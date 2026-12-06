@@ -173,6 +173,7 @@ pub fn run(
     pipelines: bool,
     list: bool,
     jobs: Option<usize>,
+    conservative: bool,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
@@ -181,6 +182,11 @@ pub fn run(
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
+    }
+    // `LARP_HOST_MIN_WAVE=32` with it: a host whose waves are all of 32 lanes (NVIDIA), where
+    // `--conservative` leaves the wave-size pin out.
+    if let Some(n) = std::env::var("LARP_HOST_MIN_WAVE").ok().and_then(|v| v.parse().ok()) {
+        larp_shader::emit::set_host_min_wave(n);
     }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
@@ -232,7 +238,11 @@ pub fn run(
                                 .flatten(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            if conservative {
+                                emit::conservatively(|| translate(job, entry.path(), &seen, &mut t, &mut checks));
+                            } else {
+                                translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            }
                         }
                         lock(&total).merge(t);
                     });

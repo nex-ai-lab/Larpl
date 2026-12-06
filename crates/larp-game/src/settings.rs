@@ -39,11 +39,25 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
+    Exposure,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// GIMZZY: whether MFG Unlocker (someone else's mod) is loaded: 0 off, 1 on.
+    MfgUnlocker,
+    /// GIMZZY: the vehicle camera's auto-centre (`larp_hle::vehicle`): 0 on (the title's own), 1 auto, 2 off.
+    VehicleCamera,
+    /// GIMZZY: the button prompts drawn as keyboard key caps (`larp_game::prompts`): 0 off, 1 on; read at start.
+    KeyPrompts,
+    /// GIMZZY: the title's ray-traced shadows and lighting: 0 off, 1 reduced (shadows off), 2 full.
+    RayTracing,
+    /// GIMZZY: every quality setting of the title at its highest: 0 default, 1 ultra.
+    Graphics,
+    /// GIMZZY: the picture's window, borderless over its monitor (`larp_gpu::ask_fullscreen`): 0 off, 1 on.
+    Fullscreen,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -60,12 +74,19 @@ impl Target {
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
-            Target::Upscaler => Some("DLSS where the card has it, else FSR"),
+            Target::Upscaler => Some("DLSS where the card has it, else FSR, else MVFG"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::Exposure => Some("0.0 EV"),
             Target::Reflex => Some("on"),
+            Target::Fullscreen => Some("off"),
+            Target::MfgUnlocker => Some("on"),
+            Target::VehicleCamera => Some("auto"),
+            Target::KeyPrompts => Some("off"),
+            Target::RayTracing => Some("full"),
+            Target::Graphics => Some("default"),
             Target::FrameGeneration => Some("off"),
-            Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameGenerator => Some("DLSS where the card has it, else FSR, else MVFG"),
             Target::TextureDetail => Some("full"),
         }
     }
@@ -79,9 +100,16 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => false,
+            | Target::TextureDetail
+            | Target::Fullscreen
+            | Target::RayTracing
+            | Target::Graphics
+            | Target::VehicleCamera
+            | Target::KeyPrompts
+            | Target::MfgUnlocker => false,
         }
     }
 }
@@ -168,7 +196,11 @@ impl Setting {
     /// nothing until the game is started again; what starts the game names
     /// it.
     pub const fn at_launch(&self) -> bool {
-        matches!(self.when, When::Start(_))
+        // This fork keeps such options (the resolution) in the file and in
+        // F10 as well, marked "next start" there: the choice is kept for the
+        // next launch, and the environment's variable still wins over it.
+        let _ = self;
+        false
     }
 }
 
@@ -186,10 +218,14 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// Medium and up only: ray-traced sun shadows at Low left 16 x 16 tile staircases on people
+/// and surfaces that grew over a run (players' report; LA2..SB2 2026-12-05); Medium (SB4) and
+/// High (SB3) did not.
+const QUALITY_MEDIUM_UP: &[Choice] = &[c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
-
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
 }
@@ -224,10 +260,21 @@ pub const SETTINGS: &[Setting] = &[
         // becomes a listed one there, while the frame resets take the
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size.
+        // buffers again for a changed size. 7680x2160 and 5120x1440 (32:9)
+        // and 5120x2160 and 3440x1440 (21:9) and 3840x2400, 2880x1800 and 2560x1600 (16:10) are not in
+        // the title's list: `apps/larp` `display_mode`
+        // lists the one asked for in place of the list's last mode for that
+        // run (ported from Darner's `native_1440p::display_mode`).
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
+            c("7680x2160", size(7680, 2160)),
+            c("5120x2160", size(5120, 2160)),
+            c("5120x1440", size(5120, 1440)),
+            c("3440x1440", size(3440, 1440)),
+            c("2880x1800", size(2880, 1800)),
+            c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
@@ -253,9 +300,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own, which renders at two thirds of the output size (off). dlss-rr: DLSS Ray Reconstruction (denoises and upscales from the G-buffer's guides; Super Resolution stands in where they or the camera are missing). DLSS and dlss-rr on a card without them (AMD, Intel) give FSR.",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dlss-rr", 3.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -310,11 +357,71 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (through NVIDIA Streamline, which shows and paces them; RTX 40 and 50 cards) or AMD FSR's (any card; shown by the layer). Either works with either upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (through NVIDIA Streamline, which shows and paces them; RTX 40 and 50 cards), AMD FSR's (any card; shown by the layer), or MVFG, the layer's own generator from the title's motion vectors (any card, no vendor runtime; from gamingwithhomie/larp). Any works with either upscaler; DLSS on an AMD or Intel card gives FSR's.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "fullscreen",
+        page: Page::Picture,
+        label: "Fullscreen",
+        about: "A borderless window over the whole monitor. Alt+Enter also switches the window, without changing this setting.",
+        target: Target::Fullscreen,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_FULLSCREEN"),
+    },
+    Setting {
+        key: "mfg_unlocker",
+        page: Page::Picture,
+        label: "MFG Unlocker (RTX 20/30/40)",
+        about: "A third-party mod, not included: more generated frames than the driver offers. Put MFGUnlocker.dll in bin\\mfg, then restart. Not supported by NVIDIA.",
+        target: Target::MfgUnlocker,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_MFG_UNLOCKER_SETTING"),
+    },
+    Setting {
+        key: "keyboard_prompts",
+        page: Page::Picture,
+        label: "Keyboard icons",
+        about: "The game's button prompts drawn as keyboard key caps, the keys your bindings use. Off by default (the game's own Xbox prompts). Takes effect at the next start.",
+        target: Target::KeyPrompts,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("the prompt icons are drawn into the title's icon movie once, as it loads"),
+        env: Some("LARP_KEY_PROMPTS"),
+    },
+    Setting {
+        key: "vehicle_camera",
+        page: Page::Picture,
+        label: "Driving camera",
+        about: "The camera in a vehicle: auto stays where you put it for 1.5 s after you move the mouse, then centres smoothly; off never re-centres; on is the title's own. Build 1.0.2.1 only.",
+        target: Target::VehicleCamera,
+        choices: &[c("on", 0.0), c("auto", 1.0), c("off", 2.0)],
+        when: When::Now,
+        env: Some("LARP_VEHICLE_AUTO_CENTER"),
+    },
+    Setting {
+        key: "ray_tracing",
+        page: Page::Picture,
+        label: "Ray tracing",
+        about: "The title's ray-traced shadows and lighting: full as the console preset has it; reduced turns its ray-traced shadows off; off turns every ray-traced switch off (faster, flatter lighting).",
+        target: Target::RayTracing,
+        choices: &[c("off", 0.0), c("reduced", 1.0), c("full", 2.0)],
+        when: When::Reset,
+        env: Some("LARP_RAY_TRACING"),
+    },
+    Setting {
+        key: "graphics",
+        page: Page::Picture,
+        label: "Graphics",
+        about: "Ultra holds every quality setting of the title that has an ultra level at ultra, and its ray-traced switches on, whatever the Untested page says. Costs frame rate.",
+        target: Target::Graphics,
+        choices: &[c("default", 0.0), c("ultra", 1.0)],
+        when: When::Reset,
+        env: Some("LARP_GRAPHICS"),
     },
     Setting {
         key: "reflex",
@@ -480,7 +587,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun: Medium at least (Low left blocky shadows).", 0x588, Kind::I32, QUALITY_MEDIUM_UP, When::Now),
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
@@ -515,3 +622,4 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+

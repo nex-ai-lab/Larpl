@@ -88,8 +88,24 @@ thread_local! {
 /// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
 /// targets and name no texture in a table.
-pub(crate) const BAKE_PIXEL_SHADERS: [&str; 4] =
-    ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
+pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
+    // PS_BakeDecorations_*
+    "c0a7fe77b1862e10",
+    "0d1575a396dfe513",
+    "b7cfd8dda91ebb6b",
+    "280967ad158cee0b",
+    // PS_DecorationBlend_* (one-time character decoration passes, #335)
+    "fcee612943c008e0",
+    "d126bcae5d5d8d26",
+    // One-time env BRDF / area light / hair phase LUT integration (e4d137db, #335):
+    // dropped once, these targets stay zeroed (black skin, crushed interiors).
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
+];
 
 // A buffer range a shader names through an unordered access view is given
 // to shaders as written (snapshot before the submission, compare and write
@@ -302,6 +318,28 @@ impl crate::host::Reuse for Views {
     }
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12; two real shader-visible heaps, no title"]
+fn every_rebound_stride_table_lives_until_the_list_is_released() {
+    let list = crate::host::host().unwrap().new_list().unwrap();
+    let heaps = [crate::descriptor::test_view_heap(), crate::descriptor::test_view_heap()];
+    let mut state = Box::<State>::default();
+    for heap in &heaps {
+        state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);
+        let host = heap.host().unwrap();
+        assert_eq!(state.heap_buffers(&list), host.strides_gpu());
+    }
+    for heap in &heaps {
+        assert!(list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
+    }
+    list.close();
+    list.release();
+    for heap in &heaps {
+        assert!(!list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -377,7 +415,8 @@ pub(crate) struct State {
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
-    heap_tables: [(u64, u64); 2],
+    /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]) and `view_shifts` ([1]).
+    heap_tables: [(u64, [usize; 2], u64); 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -853,10 +892,16 @@ impl State {
 /// fill is at another point of the list than the fill before. A single
 /// slot of the list's own is taken again for the same record, as at a walk
 /// again. A list no word of which changed keeps its place too.
+/// A persistent table's copy in a list that goes this many list resets unused is given back.
+const IDLE_RESETS: u8 = 16;
+
 #[derive(Default)]
 struct Built {
     /// It holds a list.
     made: bool,
+    /// List resets since this copy was last built (a persistent table's copy not used for
+    /// [`IDLE_RESETS`] resets is freed: each list kept every copy it ever made).
+    idle: u8,
     /// Where it stands: the part of the title's list, the host list
     /// ([`HostList::id`]), the state's serial in the order of lists
     /// ([`State::live`]), the view heap (`heap_key`), the persistent
@@ -2067,7 +2112,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, 0); 2];
+        *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -2075,7 +2120,14 @@ impl State {
         root_uav_slots.reuse();
         // (Kept with their vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        persistent.iter_mut().for_each(|b| b.made = false);
+        for b in persistent.iter_mut() {
+            b.made = false;
+            if b.idle < IDLE_RESETS {
+                b.idle += 1;
+            } else if b.words.capacity() != 0 {
+                **b = Built::default();
+            }
+        }
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
@@ -2271,6 +2323,7 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
+        self.heap_tables = Default::default();
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
@@ -2391,6 +2444,10 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        // DLSS Ray Reconstruction's G-buffer (`crate::gbuffer`): the colour
+        // formats with depth's (0: none) and the title's targets by slot.
+        let watch_gbuffer = crate::gbuffer::watching();
+        let mut gbuffer = ([0u32; 9], [0usize; 8]);
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
@@ -2410,6 +2467,13 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
+            if watch_gbuffer && let Some(slot) = gbuffer.0.get_mut(rtvs.len()) {
+                *slot = record.desc().map(|d| d.Format).filter(|f| f.0 != 0).unwrap_or_else(|| {
+                    // SAFETY: a live texture.
+                    unsafe { texture.GetDesc() }.Format
+                }).0 as u32;
+                gbuffer.1[rtvs.len()] = record.resource as usize;
+            }
             rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
         }
         self.depth = 0;
@@ -2422,6 +2486,10 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
+        if watch_gbuffer {
+            gbuffer.0[8] = u32::from(self.depth != 0);
+            crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
+        }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -2513,6 +2581,22 @@ impl State {
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
         self.set_again(list);
+    }
+
+    /// After a draw recorded into `list`: where it was one of the title's
+    /// final composites, larp's picture pass on its first target
+    /// (`crate::postfx`), before the title draws anything more there.
+    fn after_composite(&mut self, list: &HostList) {
+        if !crate::postfx::on() {
+            return;
+        }
+        let composite = crate::pipeline::host_pipeline(self.pipeline as This)
+            .is_some_and(|p| p.stages.iter().any(|s| s.shader.composite));
+        let Some(record) = self.target_views.first().copied().filter(|_| composite) else { return };
+        let Some(target) = crate::resource::host_resource(record.resource) else { return };
+        if crate::postfx::record(list, target, record.desc()) {
+            self.after_foreign(list);
+        }
     }
 
     /// The host list has none of the state the title set: the pipeline, root
@@ -3338,11 +3422,26 @@ impl State {
         }
     }
 
+    /// `LARP_FAST_HEAP_TABLES=0` disables the early `(list.id(), heaps)` cache
+    /// check in `heap_buffers` and `view_shifts` (default: on).
+    #[inline]
+    fn fast_heap_tables() -> bool {
+        crate::perf_flags::fast_heap_tables()
+    }
+
     /// For a shader that reads buffers through descriptors from tables or
     /// the view heap: the GPU address of the bound view heap's table of raw
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        let id = list.id();
+        if Self::fast_heap_tables()
+            && self.heap_tables[1].0 == id
+            && self.heap_tables[1].1 == self.heaps
+            && self.heap_tables[1].2 != 0
+        {
+            return Some(self.heap_tables[1].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3351,7 +3450,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-        let asked = (list.id(), gpu);
+        let asked = (id, self.heaps, gpu);
         if self.heap_tables[1] == asked {
             return Some(gpu);
         }
@@ -3378,6 +3477,14 @@ impl State {
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
+        let id = list.id();
+        if Self::fast_heap_tables()
+            && self.heap_tables[0].0 == id
+            && self.heap_tables[0].1 == self.heaps
+            && self.heap_tables[0].2 != 0
+        {
+            return Some(self.heap_tables[0].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3386,19 +3493,20 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let asked = (list.id(), gpu);
+        let asked = (id, self.heaps, gpu);
         if self.heap_tables[0] == asked {
             return Some(gpu);
         }
         self.heap_tables[0] = asked;
+        // The sweep is once per list, but every bound table must live until
+        // execution, including a second heap bound after the first sweep.
+        if let Some(buffer) = host.strides_buffer() {
+            list.keep(buffer);
+        }
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;
         if !list.first_use(ONCE) {
             return Some(gpu);
-        }
-        // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.strides_buffer() {
-            list.keep(buffer);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
@@ -3822,6 +3930,9 @@ impl State {
                 "dispatch: dropped, no host pipeline"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            if let Some(shaders) = crate::pipeline::refused(self.pipeline as This) {
+                crate::indirect::guard(&shaders);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4660,6 +4771,15 @@ impl State {
         if self.masked_out() {
             return;
         }
+        // More than 65,535 groups in a dimension is undefined on the host
+        // (D3D12's limit); cut to that, said once.
+        let x = if x > 65_535 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535"));
+            65_535
+        } else {
+            x
+        };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
@@ -5255,6 +5375,7 @@ impl State {
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            built.idle = 0;
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
@@ -6035,6 +6156,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.after_composite(list);
         }
         self.queried(list, ran);
         if !ran {
@@ -6206,6 +6328,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.after_composite(list);
         }
         self.queried(list, ran);
         if !ran {
@@ -6254,6 +6377,11 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            if kind == DISPATCH
+                && let Some(shaders) = crate::pipeline::refused(self.pipeline as This)
+            {
+                crate::indirect::guard(&shaders);
+            }
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256
@@ -6341,9 +6469,15 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            // (After a refused program's dispatch was dropped, every record is clamped:
+            // `crate::indirect::guard`.)
+            let guarded = parts.is_none() && crate::indirect::guarded();
+            let unclamped = parts.is_none() && !guarded;
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if guarded {
+                let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                crate::indirect::bound(list, (&args.buffer, offset), count, (kind, stride, max))
             } else {
                 Some((args.buffer.clone(), offset))
             };

@@ -3,18 +3,22 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod display_mode;
 mod heap_events;
 mod hooks;
 mod inspect;
 mod mips;
 mod pieces;
+mod precompile;
 mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod ziplogs;
 
 use std::path::PathBuf;
 
@@ -34,6 +38,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Bundle play.log, the other logs and the settings files into a .zip (Windows user name removed) for a bug report.
+    #[command(name = "ziplogs", alias = "zip-logs")]
+    ZipLogs,
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -91,6 +98,11 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Translate as the layer's retry after a host refusal does
+        /// (`larp_shader::emit::translate_conservative`; with
+        /// `LARP_HOST_MIN_WAVE` and `LARP_HOST_MAX_WAVE` for the host's waves).
+        #[arg(long)]
+        conservative: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -130,6 +142,24 @@ enum Command {
     /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
     /// administrator rights, 3 nothing to do here.
     Nvprofile,
+    /// Make the game's pipelines before play, outside the game: translate
+    /// the shaders in the given files (the game's shaders.rpf, its exe and
+    /// DLLs) and create every pipeline earlier runs listed, on every
+    /// processor, into the caches the game loads (`LARP_CACHE_DIR`). Run it
+    /// with the game's `LARP_*` switches; resumable.
+    Precompile {
+        /// Files or folders to translate the shaders of (none: only the listed pipelines).
+        paths: Vec<PathBuf>,
+        /// Only the pipelines runs drew with, and the compute pipelines.
+        #[arg(long)]
+        used_only: bool,
+        /// Return at once when nothing changed since the last precompile.
+        #[arg(long)]
+        if_needed: bool,
+        /// Threads (default: every logical processor).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -145,7 +175,10 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    agility::choose();
     larp_core::logging::init();
+    // GIMZZY: author notice (GPL-3.0 section 7(b), COPYRIGHT-GIMZZY.txt).
+    tracing::info!("start: GIMZZY build");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -172,13 +205,14 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
+            conservative,
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
             if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 larp_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs)
+            translate::run(paths, validate, pipelines, list, jobs, conservative)
         }
         Command::Run {
             exe,
@@ -189,9 +223,14 @@ fn main() -> Result<()> {
             stream_budget,
             card_budget,
             title_args,
-        } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
+        } => {
+            advisor::check();
+            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+        }
+        Command::ZipLogs => ziplogs::run(),
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::Precompile { paths, used_only, if_needed, jobs } => precompile::run(paths, used_only, if_needed, jobs),
     }
 }
 

@@ -25,9 +25,13 @@
 //! run empty, saturating without 32-bit wraparound so a list of thousands of
 //! garbage records cannot run for seconds either.
 //!
-//! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 65,535
-//! groups per dimension and 2^20 per dispatch, one-dimensional mesh
-//! dispatches, the budget) cut legitimate work beyond them; raise them if
+//! A draw record of 2^23 or more vertices or indices an instance, and a
+//! mesh record over 65,535 groups, is a slot the title has not filled (it
+//! leaves all ones there): such a record runs empty and charges nothing.
+//!
+//! shortcut: the bounds (below 2^23 vertices an instance, 2^26 vertex
+//! instances, 65,535 groups per dimension and 2^20 per dispatch,
+//! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -61,6 +65,8 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 // records run empty.
 RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 27;
+// The vertices or indices an instance from which a draw record runs empty.
+static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
 static const uint SPLIT = 2;
@@ -117,7 +123,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
-        uint count = min(want.x, 1u << 24);
+        // A record of MOST_DRAW vertices or indices an instance, or more, is
+        // no draw of the title's (a slot it has not filled): it runs empty
+        // and charges nothing (a window checker found 90 records of 2^24
+        // vertices in one list).
+        if (want.x >= MOST_DRAW) {
+            want = uint2(0, 0);
+        }
+        uint count = want.x;
         uint instances = min(want.y, (1u << 26) / max(count, 1u));
         cost = count * instances;
         draw_counts = uint2(count, instances);
@@ -138,8 +151,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+        // A record over the most a dispatch runs is a slot the title has
+        // not filled (all ones): empty, and not counted as asked either.
+        // As 65,535 groups, its meshlets would read through the garbage
+        // beside it, past every buffer.
+        if (g.x > 65535u) {
+            g = uint3(0, 0, 0);
+        }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -404,6 +424,45 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+}
+
+/// Set once a dispatch of a compute program the host refused was dropped ([`guard`]).
+static GUARDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A dispatch of a compute program the host refused (`shaders`, as named) was dropped:
+/// what it would have written – indirect arguments and counts among them – holds another
+/// frame's values or whatever the memory held, and the title's later indirect executions
+/// read it as made. From now on every indirect execution's records are bounded by the clamp
+/// ([`bound`]) before the GPU reads them, as this module's notes describe, so a record nothing
+/// wrote cannot run the card until the display driver resets.
+pub(crate) fn guard(shaders: &str) {
+    if !GUARDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::error!(
+            shaders,
+            "indirect execution: a dispatch of a program the host refused was dropped; every indirect              execution's records are bounded from now on (their work capped, records nothing wrote cannot run              away)"
+        );
+    }
+}
+
+/// Whether [`guard`] has been called.
+pub(crate) fn guarded() -> bool {
+    GUARDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records, in `list`, the clamp of the `records` records of PC kind `kind`
+/// (0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) `stride` bytes apart at `src`,
+/// counted by the word at `count` if given, into a place of the list's scratch buffer
+/// ([`clamp_into_at`]): where they are then, for an execution with the same count.
+pub(crate) fn bound(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+) -> Option<(ID3D12Resource, u64)> {
+    let bytes = validate_layout(spec, src.1, count.map(|c| c.1))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.

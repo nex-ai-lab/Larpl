@@ -411,6 +411,59 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
+    /// The value of a 32-bit float that is a constant, given as one or as a
+    /// cast of an integer constant.
+    pub(crate) fn float_k(&self, v: V) -> Option<f32> {
+        let (v, cast) = match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x) => (x, true),
+                _ => return None,
+            },
+            _ => (v, false),
+        };
+        let V::Const(i) = v else { return None };
+        match &self.consts[i as usize].1 {
+            Const::Float(bits) if !cast => Some(f32::from_bits(*bits)),
+            Const::Int(_) if cast => {
+                let (bits, x) = self.int_k(v)?;
+                (bits == 32).then_some(f32::from_bits(x as u32))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `v` is taken as a number and no infinity (`LARP_LEGACY_FINITE`, from Darner's
+    /// `assumed_finite`): a finite constant, a constant buffer, texture or buffer read, a sum,
+    /// product or select of such values (an overflow to infinity taken not to happen), or
+    /// another lane's copy of one; `depth` instructions deep at most. An assumption, not a
+    /// proof: a float texture or buffer can hold an infinity or NaN.
+    pub(crate) fn assumed_finite(&self, v: V, depth: u32) -> bool {
+        if self.float_k(v).is_some_and(f32::is_finite) {
+            return true;
+        }
+        let (Some(depth), V::Inst(i)) = (depth.checked_sub(1), v) else { return false };
+        let of = |x: V| self.assumed_finite(x, depth);
+        let opcode = |args: &[V]| args.first().and_then(|a| self.int_k(*a)).map(|k| k.1);
+        let inst = &self.insts[i as usize];
+        // (integer arithmetic on a float's bits makes any bits)
+        let float = self.int_bits(inst.ty).is_none();
+        match &inst.op {
+            Op::Cast(Cast::Bitcast, x) => of(*x),
+            Op::Extract(V::Inst(j), _) => match &self.insts[*j as usize].op {
+                // cbufferLoadLegacy; sample, load and gather; bufferLoad, rawBufferLoad
+                Op::Call(_, args) => matches!(opcode(args), Some(59..=66 | 73 | 68 | 139)),
+                _ => false,
+            },
+            Op::Bin(Bin::Mul | Bin::Add | Bin::Sub, a, b) if float => of(*a) && of(*b),
+            Op::Select(_, a, b) => of(*a) && of(*b),
+            // WaveReadLaneAt/First, QuadReadLaneAt, QuadOp: a lane read moves a value, it makes none.
+            Op::Call(_, args) if args.len() >= 2 && matches!(opcode(args), Some(117 | 118 | 122 | 123)) => {
+                of(args[1])
+            }
+            _ => false,
+        }
+    }
+
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {

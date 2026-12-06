@@ -83,10 +83,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
 /// in the description's dwords 4 and 5. Only with the builder's calls hooked: without them no
 /// structure is built, and a program is given 0.
 pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
-    // Without host ray tracing (`crate::rt::decide_host_queries`) nothing builds a structure
-    // either: a program that walks one is given 0, as without the hooks, rather than the
-    // address of title memory no build ever wrote.
-    if !hooked() || !crate::rt::host_queries() {
+    if !hooked() {
         return None;
     }
     let crate::descriptor::View::Shader(_, Some(d)) = view else {

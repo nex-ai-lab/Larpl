@@ -378,6 +378,7 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
 
 fn load(device: &ID3D12Device) -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    crate::vendor::nvidia_only()?;
     let dir = folder().ok_or("no folder for its files")?;
     let interposer = dir.join("sl.interposer.dll");
     if !interposer.is_file() {

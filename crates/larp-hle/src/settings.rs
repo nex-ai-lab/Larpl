@@ -30,7 +30,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, Page, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
 
@@ -127,6 +127,39 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The output size this run gives the title (the environment's, else the
+/// file's), after [`load`]; `None` when the title keeps its saved one.
+pub fn output_size() -> Option<(u32, u32)> {
+    let state = state();
+    let opt = state.as_ref()?.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
+    opt.written().map(size_of)
+}
+
+/// Whether the keyboard key caps replace the title's button prompts (F10 "Keyboard icons", `LARP_KEY_PROMPTS`),
+/// after [`load`]; off by default.
+pub fn key_prompts() -> bool {
+    let state = state();
+    state
+        .as_ref()
+        .and_then(|s| s.opts.iter().find(|o| matches!(o.def.target, Target::KeyPrompts)))
+        .and_then(|o| o.written())
+        == Some(1.0)
+}
+
+/// Whether the title lays its UI out on 3840x2160 (16:9) and scales it
+/// onto the output, as [`ui_layout`] has it: at every output but 4K, unless
+/// `LARP_LEGACY_UI=0`.
+pub fn legacy_ui() -> bool {
+    legacy_ui_at(output_size())
+}
+
+/// [`legacy_ui`] for an output of `output` (`None`: the title's own,
+/// 3840x2160). Takes no lock: [`applying`] holds the state's.
+fn legacy_ui_at(output: Option<(u32, u32)>) -> bool {
+    std::env::var("LARP_LEGACY_UI").as_deref().map(str::trim) != Ok("0")
+        && output.is_some_and(|(w, h)| w > 0 && h > 0 && (w, h) != (3840, 2160))
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
@@ -170,6 +203,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
+            "3" if s.target == Target::FrameGenerator => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -177,8 +211,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        Target::Exposure => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
+        },
         // One of the option's own values, by its text.
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex | Target::Fullscreen | Target::MfgUnlocker | Target::VehicleCamera | Target::KeyPrompts | Target::RayTracing | Target::Graphics => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -212,6 +250,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
 fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
     match target {
+        Target::Fullscreen => larp_gpu::ask_fullscreen(value == Some(1.0)),
+        Target::MfgUnlocker => larp_gpu::dlss::allow_mfg_unlocker(value != Some(0.0)),
+        Target::RayTracing => RT_MODE.store(value.map_or(2, |v| v as u8), std::sync::atomic::Ordering::Relaxed),
+        Target::Graphics => GFX_ULTRA.store(value == Some(1.0), std::sync::atomic::Ordering::Relaxed),
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,
             Some(2.0) => Mode::Boost,
@@ -223,6 +265,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::KeyPrompts => {}
+        Target::VehicleCamera => crate::vehicle::set_auto_center_mode(crate::vehicle::AutoCenterMode::from_u8(value.map_or(1, |v| v as u8))),
+        Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::Field { .. } | Target::OutputSize { .. } => {}
@@ -234,9 +279,12 @@ fn ours(target: Target, value: Option<f64>) {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
+        Target::Fullscreen | Target::VehicleCamera | Target::KeyPrompts | Target::RayTracing | Target::Graphics => String::new(),
+        Target::MfgUnlocker => larp_gpu::dlss::mfg_unlocker_status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::Field { .. } | Target::OutputSize { .. } => String::new(),
@@ -383,15 +431,6 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
-}
-
-/// The output size this run asks for (the environment's); `None` where the
-/// title keeps its own saved one. Known from [`load`] on.
-pub fn output_size() -> Option<(u32, u32)> {
-    let guard = state();
-    let s = guard.as_ref()?;
-    let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.env.as_ref().map(|(_, v)| size_of(*v))
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -543,9 +582,17 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+           
+            | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => None,
+            | Target::TextureDetail
+            | Target::Fullscreen
+            | Target::RayTracing
+            | Target::Graphics
+            | Target::MfgUnlocker
+            | Target::VehicleCamera
+            | Target::KeyPrompts => None,
         }
     }
 }
@@ -569,9 +616,17 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+           
+            | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => {}
+            | Target::TextureDetail
+            | Target::Fullscreen
+            | Target::RayTracing
+            | Target::Graphics
+            | Target::MfgUnlocker
+            | Target::VehicleCamera
+            | Target::KeyPrompts => {}
         }
     }
 }
@@ -594,7 +649,7 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        match floor(o.def.key, ultra(o.def).or_else(|| o.written()), was) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -629,6 +684,55 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+    }
+}
+
+/// Ray tracing mode (0 off, 1 reduced, 2 full) and whether graphics are held at ultra: the F10 options.
+static RT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+static GFX_ULTRA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// GIMZZY `graphics = ultra` (options.ini, `LARP_GRAPHICS=ultra`): every one of the title's quality
+/// settings that has an ultra level, and its ray-traced switches, is held at its highest, whatever the
+/// file or the menu says. Costs frame rate; upscaler, frame rate and resolution are left alone.
+fn ultra(def: &Setting) -> Option<f64> {
+    if !GFX_ULTRA.load(std::sync::atomic::Ordering::Relaxed) || def.page != Page::Untested {
+        return None;
+    }
+    let top = def.choices.last()?;
+    (top.text == "ultra" || (def.key.starts_with("rt_") && top.text == "on")).then_some(top.value)
+}
+
+/// What `key` is written as: `written` (ours, or `None` to leave the title's `title`), raised
+/// to a floor for the settings that have one. Ray-traced sun shadows run at Medium (1) at
+/// least: at Low they left 16 x 16 tile staircases on people and surfaces that grew over a
+/// run (players' report; LA2..SB2, 2026-12-05); Medium (SB4) and High (SB3) did not.
+fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
+    const RT_SUN_SHADOWS_MIN: f64 = 1.0;
+    // GIMZZY ray tracing (F10, `ray_tracing`, LARP_RAY_TRACING): reduced turns the title's ray-traced
+    // shadows off, off turns every one of its ray-traced switches off.
+    match RT_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 if key.starts_with("rt_") => return Some(0.0),
+        1 if key.starts_with("rt_") && key.ends_with("_shadows") => return Some(0.0),
+        _ => {}
+    }
+    if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
+        return Some(RT_SUN_SHADOWS_MIN);
+    }
+    written
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::floor;
+
+    #[test]
+    fn rt_sun_shadows_never_below_medium() {
+        assert_eq!(floor("rt_directional_shadows", None, 0.0), Some(1.0));
+        assert_eq!(floor("rt_directional_shadows", None, 1.0), None);
+        assert_eq!(floor("rt_directional_shadows", None, 2.0), None);
+        assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
+        assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
+        assert_eq!(floor("rt_local_shadows", None, 0.0), None);
     }
 }
 
@@ -688,6 +792,9 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         match *run {
             (0, _) | (_, 0) => {}
             (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            // `LARP_LEGACY_UI=0`: the UI laid out at the output's own shape
+            // (stretched where it is not 16:9), the title's way.
+            _ if std::env::var("LARP_LEGACY_UI").as_deref() == Ok("0") => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);
@@ -805,3 +912,9 @@ fn thread() -> String {
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
 }
+
+
+
+
+
+

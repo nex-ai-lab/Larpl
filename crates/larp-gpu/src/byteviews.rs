@@ -20,6 +20,10 @@
 //! `D3D12_OPTIONS22.CreateByteOffsetViewsSupported`. Where the device has
 //! it every buffer view is made that way; where it has not (vkd3d-proton),
 //! by element as before.
+//!
+//! `LARP_BYTE_VIEWS=0` makes every buffer view by element, as on a device
+//! without them, so a device removal that goes with this path can be told
+//! from one that does not (a view ending past 4 GiB is then refused again).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -66,13 +70,20 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
     BY_OFFSET
         .get_or_init(|| {
+            if std::env::var("LARP_BYTE_VIEWS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+                tracing::info!(
+                    "buffer views by byte offset: off (LARP_BYTE_VIEWS=0), every buffer view is made by element"
+                );
+                return None;
+            }
             // `D3D12_FEATURE_DATA_D3D12_OPTIONS22`: BOOL ShaderExecutionReorderingActuallyReorders,
             // BOOL CreateByteOffsetViewsSupported, UINT Max1DDispatchSize, UINT Max1DDispatchMeshSize.
             let mut options = [0i32; 4];
             // SAFETY: writes `options` of the given size.
             let asked =
                 unsafe { device.CheckFeatureSupport(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32) };
-            let supported = asked.is_ok() && options[1] != 0;
+            // (a GeForce GTX 10 card reports none: `LARP_PRETEND_GPU=pascal` hides them)
+            let supported = asked.is_ok() && options[1] != 0 && !crate::hostcaps::pretend_pascal();
             let mut raw: *mut c_void = std::ptr::null_mut();
             // SAFETY: a live device; `raw` takes a reference of its own.
             let device15 = unsafe { device.query(&DEVICE15, &mut raw) }
@@ -105,7 +116,8 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once.
+/// refuses by byte offset, or one by element that would end past where the
+/// runtime takes it ([`past_by_element`]), leaves the slot as it was, said once.
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
@@ -114,6 +126,20 @@ pub(crate) fn srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        if past_by_element(view.FirstElement, view.NumElements, element) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    first = view.FirstElement,
+                    count = view.NumElements,
+                    element,
+                    "buffer view by element ending past the buffer's first 4 GiB: not made (the runtime would remove                      the device; this card has no byte-offset views), its slot is left as it was"
+                );
+            });
+            return;
+        }
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
@@ -148,5 +174,28 @@ pub(crate) fn srv(
                 "buffer view by byte offset: refused, its slot is left as it was"
             );
         });
+    }
+}
+
+/// Whether a view by element (`count` elements of `element` bytes from element `first`) ends
+/// past the last byte Microsoft's runtime was measured to take (module comment: a raw view
+/// ending at 0xFFFFFFC0 is taken, one ending at 0xFFFFFFF0 is not). `element` 0: not known.
+fn past_by_element(first: u64, count: u32, element: u64) -> bool {
+    const LAST_TAKEN_END: u64 = 0xFFFF_FFC0;
+    first.saturating_add(u64::from(count)).saturating_mul(element) > LAST_TAKEN_END
+}
+
+#[cfg(test)]
+mod tests {
+    use super::past_by_element;
+
+    #[test]
+    fn views_past_4_gib_by_element() {
+        assert!(!past_by_element(0, 0x3FFF_FFF0, 4));
+        assert!(past_by_element(0, 0x3FFF_FFFC, 4));
+        assert!(past_by_element(0x4000_0000, 1, 4));
+        assert!(!past_by_element(1 << 20, 256, 16));
+        assert!(!past_by_element(5, 7, 0));
+        assert!(past_by_element(u64::MAX, u32::MAX, 4));
     }
 }

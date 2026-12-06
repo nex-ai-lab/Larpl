@@ -24,7 +24,8 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
-    match larp_game::identify(&hash) {
+    let build = larp_game::identify(&hash);
+    match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
@@ -41,6 +42,7 @@ pub fn run(
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
+    quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -119,10 +121,42 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad):
+    // enabled automatically when a PlayStation pad is connected or LARP_PROMPTS=playstation
+    // (set LARP_PROMPTS=xbox to keep Xbox prompts).
+    {
+        let prompts_env = std::env::var("LARP_PROMPTS").ok();
+        let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let want_ps = match env_lc.as_deref() {
+            Some("xbox") => false,
+            Some("playstation" | "ps" | "dualsense") => true,
+            _ => larp_hle::modules::gameinput::playstation_pad_present(),
+        };
+        if want_ps && let Some(b) = build {
+            match unsafe {
+                larp_game::prompts::hook::install(&image, b.key_prompts, larp_game::prompts::Style::PlayStation)
+            } {
+                Ok(()) => println!("prompts        PlayStation symbols: hook placed"),
+                Err(refused) => println!("prompts        PlayStation symbols: {refused}"),
+            }
+        }
+        larp_hle::modules::gameinput::install_dualsense_triggers();
+    }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // Keyboard key caps in place of the Xbox prompts: GIMZZY, off unless the F10 menu or LARP_KEY_PROMPTS asks.
+    if larp_hle::settings::key_prompts()
+        && std::env::var("LARP_PROMPTS").ok().is_none_or(|v| !v.trim().eq_ignore_ascii_case("playstation"))
+        && let Some(b) = build
+    {
+        // SAFETY: the mapped image, before any title thread runs.
+        match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, larp_game::prompts::Style::KeyCaps) } {
+            Ok(()) => println!("prompts        keyboard key caps: hook placed"),
+            Err(refused) => println!("prompts        keyboard key caps: {refused}"),
+        }
+    }
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
@@ -135,22 +169,36 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    // SAFETY: the mapped image, before any title thread runs.
+    unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // SAFETY: the mapped image, before any title thread runs.
+    unsafe { larp_hle::vehicle::install(&hash, image.base()) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    // The host card and what the layer does on it (`larp_gpu::vendor`); the upscaler's checks make the device anyway.
+    if let Some(line) = larp_hle::vendor::line() {
+        println!("gpu            {line}");
+    }
     dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    // The title's 16-bit range allocator: its slot ensure under the allocator's lock (DelusionFix, from upstream PR #466).
+    crate::hooks::range_allocator(&hash, image.base());
+    if matches!(console, Console::SeriesX) {
+        crate::display_mode::install(&hash, image.base(), larp_hle::settings::output_size());
+    }
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
@@ -415,5 +463,35 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
+    }
+}
+
+/// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
+/// the process when its heartbeat has not changed for 30 one-second ticks,
+/// by writing to address 0 (`+0x23cf683`, which reads as a crash); larp
+/// feeds the heartbeat while a draw waits for its pipeline, but a stall
+/// elsewhere (stream-in, a long driver call) still trips it. In
+/// VIctory-NVIDIA every run on an RTX 5060 Laptop that ended at
+/// `+0x23cf683` had stood 30 s with its frames stopped first. The flag is
+/// set again every half second, as the title may clear it while it starts.
+/// Off by default: with it a real hang stays a hang instead of ending.
+fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
+    if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    let Some(flag) = larp_loader::watchdog_quit_flag(base, hash) else {
+        eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone");
+        return;
+    };
+    eprintln!("LARP_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
+    let started = std::thread::Builder::new().name("larp-watchdog-off".to_owned()).spawn(move || loop {
+        // SAFETY: a byte of the image's writable data (the flag the
+        // watchdog reads), found by `watchdog_quit_flag`.
+        let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+        byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
     }
 }

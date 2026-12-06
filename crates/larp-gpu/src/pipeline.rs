@@ -64,6 +64,10 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
+    pub(crate) cull: bool,
+    /// One of the title's final composite programs (`crate::postfx`).
+    pub(crate) composite: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -94,7 +98,11 @@ pub(crate) fn kept() -> [u64; 4] {
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
+    shader_hashed(stage, bytes, blake3::hash(bytes))
+}
+
+/// `full` was computed from these bytes, not from a pipeline's short recorded name.
+fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
@@ -102,12 +110,15 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                composite: crate::postfx::is_composite(stage, &hash),
+                hash,
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                cull: crate::cullfirst::of_container(stage, bytes),
             })
         })
         .clone()
@@ -376,6 +387,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        cull: first.cull,
+        composite: first.composite,
     }))
 }
 
@@ -636,10 +649,28 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     if hashes.is_empty() {
         return None;
     }
+    // (`LARP_CULL_FIRST`) The culling chain is never skipped: draws would read another frame's counts.
+    if crate::cullfirst::on() && shaders.iter().any(|shader| shader.cull) {
+        return None;
+    }
     shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
+}
+
+/// When the host refused the title's pipeline `this` for good (no host pipeline will be made):
+/// its shaders, by stage, hash and the title's name.
+pub(crate) fn refused(this: This) -> Option<String> {
+    if this.is_null() || !make::refused(&pipeline(this).host) {
+        return None;
+    }
+    let shaders = &pipeline(this).shaders;
+    let named: Vec<String> = shaders
+        .iter()
+        .map(|s| format!("{} {} {}", s.stage, s.hash, make::entry_name(&s.container).unwrap_or("?")))
+        .collect();
+    Some(named.join(", "))
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
@@ -904,9 +935,11 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+pub mod precompile;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -929,6 +962,11 @@ pub fn stacks_at_stall(dump: fn()) {
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
+/// The pipeline cache folder, if there is one.
+pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
+    blobs::dir()
+}
+
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }

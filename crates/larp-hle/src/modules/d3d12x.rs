@@ -45,6 +45,8 @@ pub use larp_gpu::pipeline::{save_pipeline_cache, stacks_at_stall, wait_until_al
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;
+/// `larp precompile`: the pipelines made outside the game, before play.
+pub use larp_gpu::pipeline::precompile;
 
 /// The title's watchdog heartbeat is at `at`: it is fed while the title's
 /// threads wait for pipelines.

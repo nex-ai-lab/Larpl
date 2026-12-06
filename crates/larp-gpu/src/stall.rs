@@ -302,7 +302,7 @@ fn stacks(why: &str) {
         return;
     }
     tracing::warn!("stall: {why}; every thread's stack follows (said once)");
-    dump();
+    crate::cpusample::alone(*dump);
 }
 
 /// The name a thread was given (`SetThreadDescription`), if any.

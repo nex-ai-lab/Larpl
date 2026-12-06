@@ -26,11 +26,13 @@ mod barriers;
 mod byteviews;
 pub mod nvprofile;
 mod pix;
+mod posfetch;
 mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod drivercache;
 mod poolheap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -50,13 +52,16 @@ mod shows;
 pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
-mod governor;
 pub mod dlssfg;
+mod gbuffer;
+mod rrdecode;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+mod mvfg;
 pub mod capture;
 pub mod console;
+pub mod cpus;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -64,9 +69,11 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+mod cpusample;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod perf_flags;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -75,7 +82,9 @@ pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
+pub mod hdr;
 mod host;
+mod hostcaps;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
@@ -89,6 +98,7 @@ pub mod queue;
 mod queues;
 pub mod reflex;
 pub mod streamline;
+pub mod vendor;
 pub mod regions;
 pub mod resource;
 pub mod root;
@@ -98,6 +108,7 @@ mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
+mod postfx;
 mod memory;
 mod shadow;
 mod safecopy;
@@ -108,13 +119,16 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
+/// The title's culling chain waits for its pipelines (`LARP_CULL_FIRST`, DILIH's port).
+mod cullfirst;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
+mod tdr;
 mod texture;
 mod titleviews;
-mod planes;
+pub mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
@@ -125,7 +139,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
+pub use host::{alt_enter, ask_fullscreen, cursor_free, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
@@ -193,3 +207,9 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+/// A switch that is on unless its variable is `0` (the DILIH ports' `LARP_*`
+/// switches, on by default).
+pub(crate) fn switch_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| v.trim() != "0")
+}

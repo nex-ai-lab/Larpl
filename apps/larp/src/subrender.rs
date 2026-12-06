@@ -1,5 +1,7 @@
-//! More recording threads than the title's build has: eight, or what
-//! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! More recording threads than the title's build has: eight from 16
+//! logical processors on, six from 12, none added below (`larp_hle::cpus`;
+//! `LARP_THREADS_AUTO=0`: eight), or what `LARP_SUBRENDER_WORKERS` asks (6
+//! to 8; 5 leaves the title as it is).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -620,10 +622,12 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else as many as the PC's processors
+/// take (`larp_hle::cpus`, `LARP_THREADS_AUTO`), `most` at most.
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        let want = larp_hle::cpus::threads(larp_hle::cpus::Pool::Recording).min(most);
+        return (want > BUILT).then_some(want);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,

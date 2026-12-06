@@ -147,10 +147,6 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
-    /// Same program and interface compiled without ray queries (`no-rt/`, `-DLARP_NO_RT`),
-    /// for a host without ray tracing (`crate::rt::decide_host_queries`); its structure views
-    /// are none.
-    no_rt: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -184,40 +180,76 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
-/// The usable file for program `hash` of `stage`.
+/// The 6.10 variants of the replacements (`crate::posfetch`, `LARP_RT_POSITION_FETCH=1`): the
+/// usable files of [`variants_folder`], read at [`open`] with the switch. Used in place of the
+/// folder's own while position fetch is on.
+static VARIANTS: OnceLock<HashMap<(String, &'static str), File>> = OnceLock::new();
+
+/// The usable file for program `hash` of `stage`: its 6.10 variant while position fetch is
+/// on and there is one, else the folder's.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    let file = files().get(&(hash.to_owned(), stage))?;
-    // Without host ray tracing (a GTX 16 / 10 series card, `LARP_RT=0`) a replacement that
-    // traces cannot run: its variant without ray queries is used where there is one, else
-    // none (the translation, whose queries are misses then).
-    if !crate::rt::host_queries() && traces(file) {
-        let variant = file.no_rt.as_deref();
-        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.iter().any(|h| h == hash) {
-            said.push(hash.to_owned());
-            if variant.is_some() {
-                tracing::info!(hash, stage, "shader replacement: host ray tracing is off, its variant without ray queries (no-rt) is used");
-            } else {
-                tracing::info!(
-                    hash,
-                    stage,
-                    "shader replacement skipped: it traces rays and host ray tracing is off; the translation (its \
-                     queries missing) is used"
-                );
-            }
-        }
-        return variant;
-    }
-    Some(file)
+    let key = (hash.to_owned(), STAGES.iter().find(|s| s.0 == stage)?.0);
+    let variant = crate::posfetch::on().then(|| VARIANTS.get().and_then(|v| v.get(&key))).flatten();
+    variant.or_else(|| files().get(&key))
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
-/// which names the folders looked for.
+/// which names the folders looked for. With `LARP_RT_POSITION_FETCH=1`, also
+/// the 6.10 variants' folder ([`variants`]).
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER
+        .get_or_init(|| {
+            if switched_off() {
+                tracing::info!(
+                    "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
+                );
+                return Ok(HashMap::new());
+            }
+            folder().and_then(|dir| read(&dir))
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)?;
+    if crate::posfetch::asked() {
+        VARIANTS.get_or_init(variants);
+    }
+    Ok(())
+}
+
+/// The 6.10 variants' folder: the folder's name with `-610` (the build's
+/// `target\shader-replace-610`, from `LARP_SHADERS_610_DIR`).
+fn variants_folder(dir: &Path) -> PathBuf {
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    dir.with_file_name(format!("{name}-610"))
+}
+
+/// The 6.10 variants, and whether every replacement that reads the copies of positions has
+/// one (`crate::posfetch::set_covered`: only then are the copies left out).
+fn variants() -> HashMap<(String, &'static str), File> {
+    let found = folder().map(|d| variants_folder(&d)).and_then(|d| read(&d));
+    let variants = found.unwrap_or_else(|why| {
+        tracing::warn!("shader replacements: no 6.10 variants for position fetch ({why}); build with LARP_SHADERS_610_DIR");
+        HashMap::new()
+    });
+    let mut missing: Vec<&str> =
+        files().iter().filter(|(k, f)| reads_positions(f) && !variants.contains_key(*k)).map(|(k, _)| k.0.as_str()).collect();
+    missing.sort_unstable();
+    crate::posfetch::set_covered(missing.is_empty());
+    tracing::info!(
+        variants = variants.len(),
+        missing = ?missing,
+        "shader replacements: 6.10 variants for position fetch (LARP_RT_POSITION_FETCH=1); with any that reads the copies of \
+         positions missing, the copies are kept"
+    );
+    variants
+}
+
+/// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
+/// shader is the translation's, to tell a fault that goes with a
+/// replacement from one that does not without moving the folder.
+fn switched_off() -> bool {
+    std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "none"))
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -225,7 +257,8 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
-/// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
+/// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
+/// [`switched_off`]), else the
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
 fn folder() -> Result<PathBuf, String> {
@@ -319,31 +352,12 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    // A variant without ray queries (`no-rt/`) inherits the portable file's interface, and no
-    // structure views: it traces nothing.
-    for file in files.values_mut() {
-        let path = dir.join("no-rt").join(file.path.file_name().expect("loaded from the folder"));
-        if !path.is_file() {
-            continue;
-        }
-        match load(&path) {
-            Ok((_, mut no_rt)) => {
-                no_rt.interface.clone_from(&file.interface);
-                file.no_rt = Some(Box::new(no_rt));
-            }
-            Err(why) => {
-                refused += 1;
-                tracing::warn!(file = %path.display(), "no-rt shader replacement refused: {why}");
-            }
-        }
-    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
-        with_no_rt_variant = files.values().filter(|f| f.no_rt.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -493,7 +507,6 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
-        no_rt: None,
     };
     Ok(((hash, stage), file))
 }
@@ -595,17 +608,6 @@ fn views_text(views: &[View]) -> String {
 }
 
 /// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).
-fn traces(file: &File) -> bool {
-    const RAYTRACING_TIER_1_1: u64 = 0x10_0000;
-    let feature = Container::parse(&file.bytes).ok().is_some_and(|c| {
-        c.part(FourCC::SFI0).is_some_and(|p| {
-            p.data.get(..8).is_some_and(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])) & RAYTRACING_TIER_1_1 != 0)
-        })
-    });
-    !file.views.is_empty() || file.heap || reads_positions(file) || feature
-}
-
-/// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).
 fn reads_positions(file: &File) -> bool {
     file.bindings.iter().any(|b| {
         b.kind == 7 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(crate::rt::SLOT_POOL))
@@ -655,10 +657,44 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// NVIDIA's version (`61664` for 616.64) of the user-mode driver version DXGI gives
+/// (`a.b.1c.dddd`, e.g. 32.0.16.1664): the last digit of `c` and `d`.
+pub(crate) fn nvidia_version(umd: u64) -> u32 {
+    let (c, d) = ((umd >> 16) & 0xffff, umd & 0xffff);
+    ((c % 10) * 10_000 + d) as u32
+}
+
+/// Whether the replacement of `CS_ShadowRenderTiledCascades` is left out for the NVIDIA driver
+/// `version`: 616.x drivers' shader compiler takes all memory on its pipeline (tens of GB, the
+/// PC freezes or reboots; gamingwithhomie/larp #249), and the translated program, correct
+/// on 32-lane waves, runs instead. `LARP_NVIDIA_SHADOW_REPLACE=1` keeps the replacement,
+/// `0` leaves it out on any card. After gamingwithhomie/larp PR #452 (ZerefDragnee1l), whose
+/// range (to 621) is narrowed to 616.x: 617.42 compiles it.
+fn shadow_replacement_left_out(force: Option<&str>, version: Option<u32>) -> bool {
+    match force.map(str::trim) {
+        Some("1") => false,
+        Some("0") => true,
+        _ => version.is_some_and(|v| (61600..61700).contains(&v)),
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if hash == "191ecaed66eea3b1" && stage == "compute" {
+        let version = crate::host::host().and_then(|h| h.nvidia_driver_version());
+        let force = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
+        if shadow_replacement_left_out(force.as_deref(), version) {
+            tracing::warn!(
+                hash,
+                driver = ?version,
+                "shader replacement left out: NVIDIA 616.x drivers run out of memory compiling it (gamingwithhomie/larp \
+                 #249); the translation is used (LARP_NVIDIA_SHADOW_REPLACE=1 keeps it)"
+            );
+            return None;
+        }
+    }
     let file = file(hash, stage)?;
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
@@ -888,4 +924,31 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_variants_folder_is_beside_the_folder() {
+        let at = |d: &str| variants_folder(Path::new(d));
+        assert_eq!(at(r"C:\larp\target\shader-replace"), Path::new(r"C:\larp\target\shader-replace-610"));
+        assert_eq!(at(r"C:\larp\target\shader-replace\"), Path::new(r"C:\larp\target\shader-replace-610"));
+    }
+
+    #[test]
+    fn the_shadow_replacement_is_left_out_on_616_drivers_only() {
+        // 616.64 and 617.42: 32.0.16.1664 and 32.0.16.1742 as DXGI gives them
+        let umd = |c: u64, d: u64| 32 << 48 | c << 16 | d;
+        assert_eq!(nvidia_version(umd(16, 1664)), 61664);
+        assert_eq!(nvidia_version(umd(16, 1742)), 61742);
+        assert!(shadow_replacement_left_out(None, Some(61656)));
+        assert!(shadow_replacement_left_out(None, Some(61664)));
+        assert!(!shadow_replacement_left_out(None, Some(61742)));
+        assert!(!shadow_replacement_left_out(None, Some(62147)));
+        assert!(!shadow_replacement_left_out(None, None));
+        assert!(!shadow_replacement_left_out(Some("1"), Some(61664)));
+        assert!(shadow_replacement_left_out(Some(" 0"), None));
+    }
 }

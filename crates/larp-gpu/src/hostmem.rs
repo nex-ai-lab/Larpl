@@ -83,7 +83,9 @@ pub(crate) enum Pool {
     Bind,
     /// Frame generation's own textures (`crate::dlssfg`).
     FrameGen,
-    /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`).
+    /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`),
+    /// the picture pass's copy of the composite (`crate::postfx`) and ray
+    /// reconstruction's decoded guides (`crate::rrdecode`).
     Sharpen,
     /// Upload and staging memory the CPU fills for the card to read.
     Upload,
@@ -379,11 +381,13 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
+    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
-    let passed = over && !OVER.swap(true, Ordering::Relaxed);
+    let was_over = OVER.swap(over, Ordering::Relaxed);
+    let passed = over && !was_over;
     if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
         return;
     }

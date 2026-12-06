@@ -269,6 +269,7 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
         register_raw(hwnd);
     }
     if message == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
+        crate::vehicle::note_mouse_motion();
         raw_input(lparam);
     }
 }

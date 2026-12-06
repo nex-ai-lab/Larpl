@@ -267,10 +267,16 @@ impl GraphicsState {
         )
     }
 
-    /// The targets it draws to, as text: their formats and the depth
-    /// format (`make::listed`'s choice of quad mask variants).
-    pub(crate) fn target_set(&self) -> String {
-        format!("{:?} {}", self.targets, self.depth_format.0)
+    /// Whether the draws are a pass over the screen (DILIH's `screen_pass`):
+    /// no vertex input, no depth or stencil test, a target, triangles. Such
+    /// passes fill what later passes and frames read, so one is never
+    /// skipped while its pipeline is made (`make::ready`).
+    pub(crate) fn screen_pass(&self) -> bool {
+        self.inputs.is_empty()
+            && (self.depth_format == DXGI_FORMAT_UNKNOWN
+                || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
+            && self.targets.NumRenderTargets > 0
+            && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -546,6 +552,106 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
 }
 
+/// `LARP_REFUSE_PIPELINES=<hash>[:all],...` (a test switch): the compute programs whose
+/// pipelines are taken as refused by the host, as a driver that will not take them refuses
+/// them (`E_INVALIDARG`), without asking it: the first creation alone, or (`:all`) the
+/// retry too ([`retry_conservative`]). The hash's `:all`, if the program is listed.
+fn refusal_asked(hash: &str) -> Option<bool> {
+    static LISTED: std::sync::OnceLock<Vec<(String, bool)>> = std::sync::OnceLock::new();
+    LISTED
+        .get_or_init(|| refusals(&std::env::var("LARP_REFUSE_PIPELINES").unwrap_or_default()))
+        .iter()
+        .find(|(h, _)| h == hash)
+        .map(|&(_, all)| all)
+}
+
+/// The entries of `LARP_REFUSE_PIPELINES`: 16-digit hashes, each with whether `:all` follows.
+fn refusals(value: &str) -> Vec<(String, bool)> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .filter_map(|e| {
+            let (hash, all) = e.strip_suffix(":all").map_or((e, false), |h| (h, true));
+            let ok = hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+            if !ok {
+                tracing::warn!(entry = e, "LARP_REFUSE_PIPELINES: expects 16-digit shader hashes, this one is ignored");
+            }
+            ok.then(|| (hash.to_ascii_lowercase(), all))
+        })
+        .collect()
+}
+
+/// After the host refused the pipeline of compute program `cs` (`first`): the pipeline
+/// made once more, under the same root signature, from the program's conservative
+/// translation (`larp_shader::emit::translate_conservative`: no wave-size pin where every
+/// host wave has that size), which binds what the first one does. Said loudly either way,
+/// with the program's name: a program without a host pipeline has its dispatches dropped,
+/// and what it would have written is then guarded against (`crate::indirect::guard`).
+fn retry_conservative(
+    cs: &Shader,
+    root: &ID3D12RootSignature,
+    root_blob: &[u8],
+    first: &windows::core::Error,
+) -> Option<ID3D12PipelineState> {
+    let host = host()?;
+    let name = super::make::entry_name(&cs.container).unwrap_or("?");
+    let give_up = |why: &str| {
+        tracing::error!(
+            hash = %cs.hash,
+            name,
+            first = %first,
+            "host pipeline: REFUSED, compute program left without a host pipeline: {why}; its dispatches are \
+             dropped and indirect executions are bounded from the first one on"
+        );
+        None
+    };
+    let t = cs.translated()?;
+    if t.replaced {
+        return give_up("its code is a replacement's, which has no conservative form");
+    }
+    let again = match crate::shader_cache::host_shader_conservative(&cs.container) {
+        Ok(again) => again,
+        Err(e) => return give_up(&format!("the conservative translation failed ({e})")),
+    };
+    if again.dxil == t.host.dxil {
+        return give_up("the conservative translation is the same (no wave-size pin it may leave out)");
+    }
+    if (larp_shader::emit::HostShader { dxil: t.host.dxil.clone(), ..again.clone() }) != t.host {
+        return give_up("the conservative translation binds otherwise");
+    }
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: again.dxil.as_ptr().cast(), BytecodeLength: again.dxil.len() },
+        ..Default::default()
+    };
+    let blob = super::blobs::name("compute", root_blob, &[&again.dxil], "conservative");
+    let made = match refusal_asked(&cs.hash) {
+        Some(true) => Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG)),
+        // SAFETY: the description points at live data; the cached blob outlives the call.
+        _ => super::blobs::pipeline(&blob, "compute", |cached| unsafe {
+            host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+        }),
+    };
+    match made {
+        Ok(pso) => {
+            tracing::warn!(
+                hash = %cs.hash,
+                name,
+                first = %first,
+                "host pipeline: REFUSED by the host, made again from the conservative translation (no wave-size pin); \
+                 the program runs"
+            );
+            Some(pso)
+        }
+        Err(e) => {
+            host.log_messages();
+            give_up(&format!("the conservative translation was refused too ({e})"))
+        }
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -614,6 +720,14 @@ impl HostPipeline {
             translation(s, quad)?;
         }
         let host = host()?;
+        // What the card lacks (`crate::hostcaps`): said here once a reason, not left to the
+        // driver's refusal of each pipeline.
+        let caps = crate::hostcaps::of(&host.device);
+        for &(s, _, quad) in &stages {
+            if let Some(why) = caps.lacks(crate::hostcaps::features(&translation(s, quad)?.host.dxil)) {
+                return refuse(why, shaders);
+            }
+        }
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -784,12 +898,17 @@ impl HostPipeline {
                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                 },
             );
+            // `LARP_REFUSE_PIPELINES`: the refusal of a driver that will not take it, for tests.
+            let made = match refusal_asked(&shaders[0].hash) {
+                Some(_) => Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG)),
+                None => made,
+            };
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
-                    return None;
+                    retry_conservative(&shaders[0], &root, &root_blob, &e)?
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
@@ -1291,5 +1410,47 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    #[test]
+    fn refusals_are_read_by_hash_with_their_retry() {
+        let listed = super::refusals(" eae3498e6553afa8, 67353810417F6C19:all,,bad,4e9b58cc637d9272:all ");
+        assert_eq!(
+            listed,
+            [
+                ("eae3498e6553afa8".to_owned(), false),
+                ("67353810417f6c19".to_owned(), true),
+                ("4e9b58cc637d9272".to_owned(), true),
+            ]
+        );
+        assert!(super::refusals("").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_over_the_screen_is_told_from_geometry() {
+        let mut g = GraphicsState { topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, ..Default::default() };
+        g.targets.NumRenderTargets = 1;
+        assert!(g.screen_pass());
+        // Depth bound but not tested: still over the screen (the default tests it).
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!g.screen_pass());
+        g.depth.DepthEnable = false.into();
+        assert!(g.screen_pass());
+        g.depth.StencilEnable = true.into();
+        assert!(!g.screen_pass(), "stencil tested: geometry");
+        g.depth.StencilEnable = false.into();
+        g.inputs.push(D3D12_INPUT_ELEMENT_DESC::default());
+        assert!(!g.screen_pass(), "vertex input: geometry");
+        g.inputs.clear();
+        g.targets.NumRenderTargets = 0;
+        assert!(!g.screen_pass(), "no target: a depth-only pass");
     }
 }

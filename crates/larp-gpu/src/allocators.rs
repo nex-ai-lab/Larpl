@@ -276,6 +276,12 @@ pub(crate) fn sent_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
+/// Allocators alive, and of them reset and free (`crate::host::objects_line`).
+pub(crate) fn alive() -> (u64, usize) {
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    (COUNTS[ALIVE].load(Relaxed), free)
+}
+
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {

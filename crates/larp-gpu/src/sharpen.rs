@@ -1,9 +1,11 @@
 //! Sharpening of the upscaled picture, one strength for whichever upscaler
 //! answers the title's (the layer's settings, [`ask`]): FSR sharpens with
 //! its own RCAS, given the strength in its dispatch (`crate::fsr`); DLSS
-//! has no sharpening of its own, so an NVIDIA Image Scaling pass of ours in
-//! its sharpen-only mode runs on DLSS's output, in the title's list where
-//! the dispatch stands. With the title's own upscaler nothing is sharpened.
+//! has no sharpening of its own, so a pass of ours runs on DLSS's output, in
+//! the title's list where the dispatch stands: NVIDIA Image Scaling in its
+//! sharpen-only mode, or with `LARP_SHARPEN_MODE=cas` AMD FidelityFX CAS in
+//! its sharpen-only mode ([`Mode`]), at the same strength. With the title's
+//! own upscaler nothing is sharpened.
 //!
 //! The title sharpens neither: its FidelityFX dispatch asks for none (the
 //! FSR object's sharpness, 0 from its constructor), and its own sharpening
@@ -43,6 +45,27 @@
 //! NIS's linear mode is tuned for (1.0 is 80 nits, 12.5 is 1000); its edge
 //! threshold and its luminance ramp are absolute, its correction relative.
 //!
+//! # CAS (`LARP_SHARPEN_MODE=cas`)
+//!
+//! AMD's sources (FidelityFX CAS 1.20190610, MIT: `cas/LICENSE.txt`),
+//! `ffx_a.h` (its CPU-only half float tables cut out) and `ffx_cas.h`, inlined after our load functions
+//! ([`cas_source`]), `CasFilter` in its sharpen-only form (the 3x3
+//! neighbourhood, no scaling), 32-bit, four pixels of a 16 x 16 tile a
+//! thread as AMD's sample runs it. The constants are `CasSetup`'s for an
+//! input of the output's size ([`cas_config`]); a load outside the picture
+//! takes its edge pixel. The same copy, views, barriers and root signature
+//! as NIS's; the sampler goes unused.
+//!
+//! CAS takes colours in [0, 1]: it weighs the neighbourhood by its distance
+//! from 0 and 1, and clamps its result there. Without FFX_HDR that is what
+//! DLSS writes. With it (linear, scene-referred, unbounded) each channel is
+//! sharpened as `x / (1 + x)`, a tone mapped proxy in [0, 1), and taken back
+//! with `y / (1 - y)` (at most 1023, where CAS clamps to 1): a proxy that
+//! can be undone keeps the highlights the title's tone mapping has yet to
+//! compress, and sharpens dark and mid tones much as in SDR. (NIS's linear
+//! mode sharpens the square root of luminance instead; CAS has no such
+//! mode, and its per-channel weights want each channel bounded.)
+//!
 //! A failure (the compiler, the host's objects, a format the host cannot
 //! sample or store) is said once and gives the pass up for the run: the
 //! picture stays as DLSS made it.
@@ -72,8 +95,55 @@ pub fn strength() -> f32 {
     f32::from_bits(ASKED.load(Relaxed))
 }
 
+/// Which sharpener runs on DLSS's picture (`LARP_SHARPEN_MODE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// NVIDIA Image Scaling's sharpen-only pass (`nis`, the default).
+    Nis,
+    /// AMD FidelityFX CAS's sharpen-only pass (`cas`).
+    Cas,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Nis => "NVIDIA Image Scaling",
+            Mode::Cas => "AMD FidelityFX CAS",
+        }
+    }
+}
+
+/// `LARP_SHARPEN_MODE`'s value: `nis` or `cas`, any case; unset or empty
+/// NIS; anything else NIS, and false.
+fn parse_mode(text: Option<&str>) -> (Mode, bool) {
+    match text.map(str::trim) {
+        None | Some("") => (Mode::Nis, true),
+        Some(t) if t.eq_ignore_ascii_case("nis") => (Mode::Nis, true),
+        Some(t) if t.eq_ignore_ascii_case("cas") => (Mode::Cas, true),
+        Some(_) => (Mode::Nis, false),
+    }
+}
+
+/// The sharpener for DLSS's picture (`LARP_SHARPEN_MODE`, read once).
+pub fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let text = std::env::var("LARP_SHARPEN_MODE").ok();
+        let (mode, known) = parse_mode(text.as_deref());
+        if !known {
+            tracing::warn!("LARP_SHARPEN_MODE={}: takes nis or cas; NIS is used", text.unwrap_or_default());
+        }
+        mode
+    })
+}
+
 const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
 const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
+const FFX_A: &str = include_str!("cas/ffx_a.h");
+const FFX_CAS: &str = include_str!("cas/ffx_cas.h");
+
+/// CAS's tile: 16 by 16 pixels to a group of 64 threads (four pixels each).
+const CAS_BLOCK: u32 = 16;
 
 /// `NISOptimizer` (`NIS_Config.h`) for sharpening alone on NVIDIA's cards:
 /// 32 by 32 pixels to a group of 128 threads.
@@ -101,7 +171,7 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 
 fn give_up(why: String) {
     if GIVEN_UP.set(why.clone()).is_ok() {
-        tracing::warn!("sharpening: NVIDIA Image Scaling given up for the run; DLSS's picture is not sharpened: {why}");
+        tracing::warn!("sharpening: {} given up for the run; DLSS's picture is not sharpened: {why}", mode().name());
     }
 }
 
@@ -194,9 +264,68 @@ fn source(hdr: bool) -> String {
     options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
 }
 
+/// `CasSetup` (`ffx_cas.h`) for sharpening alone (an input of the
+/// output's size), sharpness `sharpness`, then the picture's last pixel
+/// for the loads at its edges: the shader's constants.
+fn cas_config(sharpness: f32, width: u32, height: u32) -> [u32; CONSTANTS as usize] {
+    let mut c = [0u32; CONSTANTS as usize];
+    // const0: the scale (1) and offset (0.5 * 1 - 0.5) of input to output.
+    c[0] = 1f32.to_bits();
+    c[1] = 1f32.to_bits();
+    // const1: the peak, -1 / lerp(8, 5, sharpness); [1] holds it as two
+    // halves for the packed path alone, which is not compiled; [2] is 8 x
+    // the scale.
+    c[4] = (-1.0 / (8.0 - 3.0 * sharpness.clamp(0.0, 1.0))).to_bits();
+    c[6] = 8f32.to_bits();
+    c[8] = width.saturating_sub(1);
+    c[9] = height.saturating_sub(1);
+    c
+}
+
+/// The CAS shader's source: AMD's headers, inlined, around our loads and
+/// our main (module comment), for linear HDR (`hdr`) or SDR.
+fn cas_source(hdr: bool) -> String {
+    let ours = r#"
+cbuffer Constants : register(b0) { uint4 const0; uint4 const1; uint2 last; };
+Texture2D<float4> input : register(t0);
+RWTexture2D<float4> output : register(u0);
+float3 cas_read(int2 p) { return input.Load(int3(clamp(p, int2(0, 0), int2(last)), 0)).rgb; }
+#if CAS_HDR
+// The tone mapped proxy x / (1 + x), undone by y / (1 - y).
+AF3 CasLoad(ASU2 p) { AF3 c = max(cas_read(p), 0.0); return c / (1.0 + c); }
+AF3 cas_out(AF3 c) { return c / max(1.0 - c, 1.0 / 1024.0); }
+#else
+AF3 CasLoad(ASU2 p) { return cas_read(p); }
+AF3 cas_out(AF3 c) { return c; }
+#endif
+void CasInput(inout AF1 r, inout AF1 g, inout AF1 b) {}
+"#;
+    let main = r#"
+void cas_pixel(AU2 p) {
+    if (any(p > last)) return;
+    AF3 c;
+    CasFilter(c.r, c.g, c.b, p, const0, const1, true);
+    output[p] = float4(cas_out(c), input.Load(int3(p, 0)).a);
+}
+[numthreads(64, 1, 1)]
+void main(uint3 local : SV_GroupThreadID, uint3 group : SV_GroupID) {
+    AU2 p = ARmp8x8(local.x) + AU2(group.x << 4u, group.y << 4u);
+    cas_pixel(p);
+    p.x += 8u;
+    cas_pixel(p);
+    p.y += 8u;
+    cas_pixel(p);
+    p.x -= 8u;
+    cas_pixel(p);
+}
+"#;
+    format!("#define A_GPU 1\n#define A_HLSL 1\n#define CAS_HDR {}\n{FFX_A}\n{ours}\n{FFX_CAS}\n{main}", u8::from(hdr))
+}
+
 /// What the pass records with: the heap of its views, the root signature,
-/// a pipeline for each mode (SDR, linear HDR; made at its first pass, None
-/// if it could not be), and our texture.
+/// a pipeline for each sharpener and mode (NIS SDR, NIS linear HDR, CAS
+/// SDR, CAS HDR; made at its first pass, None if it could not be), and our
+/// texture.
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -204,7 +333,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
+    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 4],
     copy: Mutex<Option<ID3D12Resource>>,
 }
 
@@ -286,25 +415,26 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
-                pipelines: [OnceLock::new(), OnceLock::new()],
+                pipelines: [const { OnceLock::new() }; 4],
                 copy: Mutex::new(None),
             })
         }
     }
 
-    /// The pipeline of the linear HDR mode (`hdr`) or the SDR one.
-    fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&ID3D12PipelineState> {
-        self.pipelines[usize::from(hdr)]
+    /// The pipeline of `mode`'s linear HDR mode (`hdr`) or its SDR one.
+    fn pipeline(&self, device: &ID3D12Device, mode: Mode, hdr: bool) -> Option<&ID3D12PipelineState> {
+        self.pipelines[usize::from(mode == Mode::Cas) * 2 + usize::from(hdr)]
             .get_or_init(|| {
-                let made = self.make(device, hdr);
+                let made = self.make(device, mode, hdr);
                 made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
             })
             .as_ref()
     }
 
-    fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, mode: Mode, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
+        let source = if mode == Mode::Cas { cas_source(hdr) } else { source(hdr) };
+        let code = crate::host::compile(&source, s!("main"), s!("cs_5_1"))?;
         // SAFETY: the description points at the live code and root
         // signature through the call.
         unsafe {
@@ -370,7 +500,8 @@ impl Pass {
             format = desc.Format.0,
             mode = if hdr { "linear HDR" } else { "SDR" },
             strength = strength(),
-            "sharpening: NVIDIA Image Scaling on DLSS's picture; a copy of the output made for its size and format"
+            "sharpening: {} on DLSS's picture; a copy of the output made for its size and format",
+            self::mode().name()
         );
         *copy = Some(made.clone());
         Some(made)
@@ -408,12 +539,15 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
+    let mode = mode();
+    let Some(pipeline) = pass.pipeline(&host.device, mode, hdr) else { return };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
-    let constants = config(strength, width, height, hdr);
+    let (nis, cas) = (config(strength, width, height, hdr), cas_config(strength, width, height));
+    let (constants, block): (*const c_void, u32) =
+        if mode == Mode::Cas { (cas.as_ptr().cast(), CAS_BLOCK) } else { ((&raw const nis).cast(), BLOCK) };
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -437,27 +571,30 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     };
     let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-    crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
+    crate::cardzones::own(
+        list,
+        if mode == Mode::Cas { "layer: CAS sharpening of DLSS's picture" } else { "layer: NIS sharpening of DLSS's picture" },
+    );
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
+    list.note_op(|| format!("{} sharpening (ours): DLSS's output copied, sharpened back into it", mode.name()));
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
     // live as long as the process; constants of the root signature's count.
     unsafe {
         host.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
-        crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
+        crate::shows::wrote(cpu(0), Some(&copy), "as the sharpener's view of its copy of the upscaled picture");
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
-        crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
+        crate::shows::wrote(cpu(1), Some(output), "as the sharpener's view of the upscaled picture");
         crate::barriers::record_textures(l, &[output_there, copy_there]);
         l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
         crate::barriers::record_textures(l, &[output_back, copy_back]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
-        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+        l.SetComputeRoot32BitConstants(0, CONSTANTS, constants, 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
-        l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        l.Dispatch(width.div_ceil(block), height.div_ceil(block), 1);
     }
     list.keep(&copy);
     state.after_foreign(list);
@@ -469,15 +606,16 @@ pub fn status() -> String {
     if strength() <= 0.0 {
         return "Off.".to_owned();
     }
+    let name = mode().name();
     if let Some(why) = GIVEN_UP.get() {
-        return format!("NVIDIA Image Scaling failed: {why}.");
+        return format!("{name} failed: {why}.");
     }
     match crate::dlss::upscaler() {
-        crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 => {
+        crate::dlss::DLSS | crate::dlss::DLSS_RR if LAST_DLSS.load(Relaxed) != 0 => {
             let mode = if HDR.load(Relaxed) { "linear HDR" } else { "SDR" };
-            format!("NVIDIA Image Scaling on DLSS's picture ({mode}).")
+            format!("{name} on DLSS's picture ({mode}).")
         }
-        crate::dlss::DLSS => "NVIDIA Image Scaling on DLSS's picture.".to_owned(),
+        crate::dlss::DLSS | crate::dlss::DLSS_RR => format!("{name} on DLSS's picture."),
         crate::dlss::FSR => "FSR's own sharpening (RCAS).".to_owned(),
         _ => "The title's own upscaler is not sharpened.".to_owned(),
     }
@@ -490,11 +628,49 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     tracing::debug!(
-        "  sharpening (NIS on DLSS's picture) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
+        "  sharpening ({} on DLSS's picture) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
          output made{}",
+        mode().name(),
         PASSES.swap(0, Relaxed) as f64 / frames,
         strength(),
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_takes_nis_or_cas() {
+        assert_eq!(parse_mode(None), (Mode::Nis, true));
+        assert_eq!(parse_mode(Some("")), (Mode::Nis, true));
+        assert_eq!(parse_mode(Some("nis")), (Mode::Nis, true));
+        assert_eq!(parse_mode(Some(" CAS ")), (Mode::Cas, true));
+        assert_eq!(parse_mode(Some("rcas")), (Mode::Nis, false));
+    }
+
+    /// `CasSetup`'s peak: -1/8 at sharpness 0, -1/5 at 1; no scaling.
+    #[test]
+    fn cas_constants_are_cas_setups() {
+        let f = f32::from_bits;
+        let soft = cas_config(0.0, 2560, 1440);
+        assert_eq!((f(soft[0]), f(soft[1]), f(soft[2]), f(soft[3])), (1.0, 1.0, 0.0, 0.0));
+        assert_eq!(f(soft[4]), -0.125);
+        assert_eq!(f(soft[6]), 8.0);
+        assert_eq!((soft[8], soft[9]), (2559, 1439));
+        assert_eq!(f(cas_config(1.0, 8, 8)[4]), -0.2);
+        assert_eq!(f(cas_config(7.0, 8, 8)[4]), -0.2, "sharpness clamped to 1");
+    }
+
+    /// Both sharpeners' shaders compile in both modes (as at the first pass).
+    #[test]
+    fn shaders_compile() {
+        use windows::core::s;
+        for hdr in [false, true] {
+            crate::host::compile(&cas_source(hdr), s!("main"), s!("cs_5_1")).expect("CAS compiles");
+            crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1")).expect("NIS compiles");
+        }
+    }
 }
