@@ -1,0 +1,35 @@
+# Builds larp.exe and the replacement shaders (including the no-rt variants for GPUs
+# without ray tracing) on a Windows runner, and uploads them as one artifact:
+# extract it over your Larp\ folder (it holds bin\larp.exe and bin\shader-replace\).
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (from rust-toolchain.toml)
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release -p larp
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out/bin | Out-Null
+          Copy-Item target/release/larp.exe out/bin/
+          Copy-Item -Recurse target/shader-replace out/bin/shader-replace
+          Get-ChildItem -Recurse out | Select-Object FullName, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-gtx16-no-rt
+          path: out/
