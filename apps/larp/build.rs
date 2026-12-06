@@ -186,7 +186,7 @@ fn replacements(shaders: &Path, out: &Path, model: &str, dxc: fn() -> PathBuf) {
         // run in its place.
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let no_rt_variant = source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\"");
-        for (dir, no_rt) in [(out.clone(), false), (out.join("no-rt"), true)] {
+        for (dir, no_rt) in [(out.to_path_buf(), false), (out.join("no-rt"), true)] {
             if no_rt && !no_rt_variant {
                 continue;
             }
