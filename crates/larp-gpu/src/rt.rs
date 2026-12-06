@@ -217,9 +217,54 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// The device's ray-tracing tier (10 for 1.0, 11 for 1.1; 0 without ray tracing), as
+/// `crate::hostcaps` has it (less what `LARP_PRETEND_GPU` hides).
+fn device_tier(device: &ID3D12Device) -> i32 {
+    crate::hostcaps::of(device).rt_tier
+}
+
+/// Decides, once the device is made and before any translation, whether the host traces the
+/// title's rays: `LARP_RT=0` (off) or `1` (on), else on at tier 1.1 and above. Off, every
+/// translated query is a miss (`larp_shader::emit::sites::set_host_queries`), replacements
+/// that trace are left out (`crate::shader_replace`), no host structure is made ([`ready`])
+/// and structure views name nothing (`crate::bvh::structure_view`): the title's ray-traced
+/// effects (shadows, reflections, occlusion) see empty structures, and nothing of DXR is used.
+pub(crate) fn decide_host_queries(device: &ID3D12Device) {
+    let tier = device_tier(device);
+    let forced = std::env::var("LARP_RT").ok().map(|v| v.trim().to_ascii_lowercase());
+    let (on, why) = match forced.as_deref() {
+        Some("0" | "off" | "false" | "no") => (false, "LARP_RT=0"),
+        Some("1" | "on" | "true" | "yes") if tier >= D3D12_RAYTRACING_TIER_1_1.0 => (true, "LARP_RT=1"),
+        Some("1" | "on" | "true" | "yes") => (false, "LARP_RT=1 asked, but the device is below tier 1.1"),
+        _ if tier >= D3D12_RAYTRACING_TIER_1_1.0 => (true, "the device is at tier 1.1 or above"),
+        _ => (false, "the device is below tier 1.1 (no ray-tracing hardware or driver support)"),
+    };
+    larp_shader::emit::sites::set_host_queries(on);
+    let tier = format!("{}.{}", tier / 10, tier % 10);
+    if on {
+        tracing::info!(tier = %tier, why, "host ray tracing: on");
+    } else {
+        tracing::warn!(
+            tier = %tier,
+            why,
+            "host ray tracing: off; ray-traced effects are translated as misses (no RT shadows, reflections or \
+             occlusion) and need no ray-tracing support"
+        );
+    }
+}
+
+/// Whether the host traces ([`decide_host_queries`]).
+pub(crate) fn host_queries() -> bool {
+    larp_shader::emit::sites::host_queries()
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
+    if !host_queries() {
+        // (said once at the device's making: `decide_host_queries`)
+        return None;
+    }
     let tier = crate::hostcaps::of(&host.device).rt_tier;
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");

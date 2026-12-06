@@ -1943,6 +1943,12 @@ fn create() -> windows::core::Result<Host> {
         let device = host_device()?;
         // The card's maker and wave size, before Streamline and any translation.
         crate::vendor::at_device(&device);
+        // Whether the host traces the title's rays (`crate::rt`): a card below ray-tracing
+        // tier 1.1 (GTX 16 and 10 series, whose DXR, where the driver offers it, runs on the
+        // shader cores), `LARP_PRETEND_GPU=pascal` or `LARP_RT=0` translates every query as a
+        // miss (`larp_shader::emit::sites::set_host_queries`); set before any translation, as
+        // the shader cache's key takes it.
+        crate::rt::decide_host_queries(&device);
         crate::posfetch::after_device(&device);
         // Before any swap chain is made.
         crate::streamline::init(&device);
