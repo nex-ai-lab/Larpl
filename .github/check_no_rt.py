@@ -44,6 +44,10 @@ for f in files:
     ok = not rt and not structures
     failed |= not ok
     print(("ok  " if ok else "FAIL"), os.path.relpath(f, base), "rt-feature:", rt, "structures:", structures)
+    # (control: the ray-traced original of the same program should show what this check looks for)
+    original = os.path.join(base, os.path.basename(f))
+    if os.path.isfile(original):
+        print("    original:", info(original))
 if not files:
     print("FAIL no no-rt shaders")
     failed = True
