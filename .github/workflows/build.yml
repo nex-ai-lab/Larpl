@@ -29,6 +29,9 @@ jobs:
           Copy-Item -Recurse target/shader-replace out/bin/shader-replace
           Get-ChildItem -Recurse out | Select-Object FullName, Length
 
+      - name: Check the no-rt shaders need no ray tracing
+        run: python .github/check_no_rt.py out/bin/shader-replace
+
       - uses: actions/upload-artifact@v4
         with:
           name: larp-gtx16-no-rt
