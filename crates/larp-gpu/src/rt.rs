@@ -253,6 +253,12 @@ pub(crate) fn decide_host_queries(device: &ID3D12Device) {
     }
 }
 
+/// Whether the host traces ([`decide_host_queries`]); for the settings (`larp_hle`): the
+/// title's own ray-traced switches default to off where it does not.
+pub fn host_traces() -> bool {
+    host_queries()
+}
+
 /// Whether the host traces ([`decide_host_queries`]).
 pub(crate) fn host_queries() -> bool {
     larp_shader::emit::sites::host_queries()

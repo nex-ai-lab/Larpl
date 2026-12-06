@@ -39,3 +39,15 @@ target\release\larp.exe run <game dir>\<the title's exe> --execute
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+## Cards without ray tracing (GTX 16 series): additions in this branch
+
+- Below DXR tier 1.1, or with `LARP_RT=0`, host ray tracing is off: ray
+  queries are translated as misses (instead of their programs being
+  refused), the shadow-ray replacements use `no-rt` variants, and the F10
+  *Ray tracing* option defaults to **off** (the title's ray-traced passes
+  are not run at all). Pick *reduced* or *full* to override.
+- A frame-rate governor holds **25 fps** by default there: it steps the
+  DLSS/FSR render size down (to a third of the output at the least) and
+  back up, and makes streamed textures coarser while the card's memory is
+  past its budget. `LARP_TARGET_FPS=<n>` (`0`: off), `LARP_TARGET_MIN_SCALE`.

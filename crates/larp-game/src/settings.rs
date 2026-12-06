@@ -83,7 +83,7 @@ impl Target {
             Target::MfgUnlocker => Some("on"),
             Target::VehicleCamera => Some("auto"),
             Target::KeyPrompts => Some("off"),
-            Target::RayTracing => Some("full"),
+            Target::RayTracing => Some("full (off on cards without ray tracing)"),
             Target::Graphics => Some("default"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR, else MVFG"),

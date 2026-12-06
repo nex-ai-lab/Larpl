@@ -252,7 +252,7 @@ fn ours(target: Target, value: Option<f64>) {
     match target {
         Target::Fullscreen => larp_gpu::ask_fullscreen(value == Some(1.0)),
         Target::MfgUnlocker => larp_gpu::dlss::allow_mfg_unlocker(value != Some(0.0)),
-        Target::RayTracing => RT_MODE.store(value.map_or(2, |v| v as u8), std::sync::atomic::Ordering::Relaxed),
+        Target::RayTracing => RT_MODE.store(value.map_or(RT_DEFAULT, |v| v as u8), std::sync::atomic::Ordering::Relaxed),
         Target::Graphics => GFX_ULTRA.store(value == Some(1.0), std::sync::atomic::Ordering::Relaxed),
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,
@@ -688,7 +688,20 @@ pub unsafe fn applying(block: *mut u8) {
 }
 
 /// Ray tracing mode (0 off, 1 reduced, 2 full) and whether graphics are held at ultra: the F10 options.
-static RT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+static RT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(RT_DEFAULT);
+/// [`RT_MODE`] left at default: full where the host traces, off where it does not (a GTX 16 or
+/// 10 series card, `LARP_RT=0`: `larp_gpu::host_traces`), so that the title does not run the
+/// ray-traced passes whose rays would all miss there.
+const RT_DEFAULT: u8 = u8::MAX;
+
+/// The ray tracing mode in effect: 0 off, 1 reduced, 2 full.
+fn rt_mode() -> u8 {
+    match RT_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        RT_DEFAULT if larp_gpu::host_traces() => 2,
+        RT_DEFAULT => 0,
+        mode => mode,
+    }
+}
 static GFX_ULTRA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// GIMZZY `graphics = ultra` (options.ini, `LARP_GRAPHICS=ultra`): every one of the title's quality
@@ -710,7 +723,7 @@ fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
     const RT_SUN_SHADOWS_MIN: f64 = 1.0;
     // GIMZZY ray tracing (F10, `ray_tracing`, LARP_RAY_TRACING): reduced turns the title's ray-traced
     // shadows off, off turns every one of its ray-traced switches off.
-    match RT_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+    match rt_mode() {
         0 if key.starts_with("rt_") => return Some(0.0),
         1 if key.starts_with("rt_") && key.ends_with("_shadows") => return Some(0.0),
         _ => {}
