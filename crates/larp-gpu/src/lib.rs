@@ -24,6 +24,7 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+pub mod nvprofile;
 mod pix;
 mod made;
 mod heaps;
@@ -86,6 +87,7 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+pub mod streamline;
 pub mod regions;
 pub mod resource;
 pub mod root;
@@ -122,7 +124,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report};
+pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

@@ -362,7 +362,6 @@ pub(crate) struct Layout {
     set_i32: usize,
     set_f32: usize,
     set_d3d12: usize,
-    set_pointer: usize,
     get_u32: usize,
     get_i32: usize,
     get_f32: usize,
@@ -375,7 +374,6 @@ const LAYOUTS: [Layout; 2] = [
         set_i32: 3,
         set_f32: 6,
         set_d3d12: 1,
-        set_pointer: 0,
         get_u32: 12,
         get_i32: 11,
         get_f32: 14,
@@ -386,7 +384,6 @@ const LAYOUTS: [Layout; 2] = [
         set_i32: 4,
         set_f32: 1,
         set_d3d12: 6,
-        set_pointer: 7,
         get_u32: 11,
         get_i32: 12,
         get_f32: 9,
@@ -440,16 +437,6 @@ impl Map {
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
 
-    /// A pointer the feature reads at its evaluation (a matrix): it must stay
-    /// valid until then.
-    pub(crate) fn set_pointer(&self, name: &std::ffi::CStr, value: *const c_void) {
-        // SAFETY: as `set_u32`.
-        let f: unsafe extern "C" fn(*mut Params, *const u8, *const c_void) =
-            unsafe { std::mem::transmute(self.slot(self.layout.set_pointer)) };
-        // SAFETY: as `set_u32`.
-        unsafe { f(self.params, name.as_ptr().cast(), value) };
-    }
-
     /// A `Get` overload into eight bytes (wider than any of the kinds read).
     fn get(&self, index: usize, name: &std::ffi::CStr) -> Option<u64> {
         let mut out = 0u64;
@@ -473,7 +460,6 @@ impl Map {
 
 /// The core's functions and what init gave.
 pub(crate) struct Ngx {
-    pub(crate) capability: GetParams,
     pub(crate) allocate: GetParams,
     pub(crate) destroy: DestroyParams,
     pub(crate) create: CreateFeature,
@@ -490,11 +476,6 @@ unsafe impl Send for Ngx {}
 unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
-
-/// NGX, once [`prepare`] made it ready.
-pub(crate) fn ngx() -> Option<&'static Ngx> {
-    NGX.get()
-}
 
 /// NGX's calls are not thread-safe: every one goes under this.
 static LOCK: Mutex<()> = Mutex::new(());
@@ -729,7 +710,6 @@ pub fn prepare() -> Result<String, String> {
     let preset = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
-        capability: get_capability,
         allocate,
         destroy,
         create,

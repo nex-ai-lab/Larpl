@@ -67,26 +67,7 @@ use crate::ShaderError;
 /// Whether the sites with a candidate body count their lanes, candidates, commits and hits
 /// and keep samples of the hits ([`SLOT_RT_COUNTS`]; diagnostics builds).
 pub fn counted() -> bool {
-    cfg!(feature = "diagnostics") && host_queries()
-}
-
-/// Whether the host traces: set once the host device is made (`larp-gpu` `host`), from its
-/// ray-tracing tier and `LARP_RT`. Without it (a card below tier 1.1, such as a GTX 16 or
-/// 10 series card, or `LARP_RT=0`) every substituted site is lowered as a miss
-/// ([`set_host_queries`]): no ray query, no structure view, no ray-tracing feature in the
-/// container, so the program needs no DXR and runs as on a console whose structures are
-/// empty.
-static HOST_QUERIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Sets whether substituted sites trace host structures (true, the default) or are lowered
-/// as misses (false). Set before the first translation: the shader cache's key takes it.
-pub fn set_host_queries(on: bool) {
-    HOST_QUERIES.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// See [`set_host_queries`].
-pub fn host_queries() -> bool {
-    HOST_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
+    cfg!(feature = "diagnostics")
 }
 
 /// D3D12 ray flags.

@@ -189,6 +189,10 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // Mouse and keyboard (`gameinput::mnk`): buttons, the wheel, the cursor.
+    if let Some(handled) = larp_gpu::window_input(hwnd, message, wparam, lparam) {
+        return handled;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);

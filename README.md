@@ -16,6 +16,10 @@ developer or publisher.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
   (GPL-2.0-only) was used as a reference for how the same title behaves under
   another layer. Fixes inspired by it were written anew in VIctory's code.
+- **[Darner](https://git.gtahub.st/TrustNo1/Darner)** by TrustNo1 and its
+  contributors (GPL-3.0) is the source of the mouse and keyboard support:
+  the bindings, the 1:1 look hook and the map and menu hooks were ported
+  from its v2026.12.04.01 release.
 
 ## Building
 

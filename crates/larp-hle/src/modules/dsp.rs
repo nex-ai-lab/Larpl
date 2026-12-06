@@ -9,11 +9,19 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here.
 //!
-//! The transforms themselves are not computed: the hardware takes impulse
-//! responses already in its own partitioned frequency-domain layout, which
-//! is not known. Outputs are silence, so reverb returns are dry.
-// shortcut: no convolution or block transform; outputs are zeros. Needs the
-// coprocessor's impulse response and spectrum layouts to do better.
+//! Mono convolutions of 1024-frame blocks are computed on the CPU ([`conv`]):
+//! the only streams the title activates (one wet-only convolution on each
+//! channel of its two reverb submixes; four 256-frame mixer blocks make one
+//! command, gains 1 and 1, input and output apart). The impulse response is
+//! the title's wave asset as stored, in the coprocessor's own layout:
+//! 2048-float partitions of interleaved complex bins (a last partition
+//! starting with the word 0xFFFFACE1 is a marker, not response), convolved
+//! with a ring of the input blocks' spectra. The title's code computes no
+//! transform, so the layout is read off the assets, not off the code.
+// shortcut: stereo and 512-frame convolutions, and the other block
+// transforms, are not computed (the title activates none); their outputs
+// are zeros. A command is computed where it is submitted, on the title's
+// mixer thread.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -62,6 +70,154 @@ pub struct Stream {
     frames: u32,
     channels: u32,
     status: Box<Status>,
+    /// A mono convolution of 1024-frame blocks, computed here ([`conv`]);
+    /// `None` for every other stream, whose output is silence.
+    conv: Option<conv::Convolver>,
+}
+
+/// CPU convolution of mono 1024-frame blocks with a partitioned
+/// frequency-domain impulse response.
+pub mod conv {
+    use std::sync::OnceLock;
+
+    /// Frames in one block.
+    pub const BLOCK: usize = 1024;
+    /// The transform's size, and the floats in one impulse response
+    /// partition (bins 0..1024, interleaved re/im).
+    const N: usize = 2 * BLOCK;
+    /// The first word of a trailing partition that is not response.
+    const MARKER: u32 = 0xFFFF_ACE1;
+
+    type C = (f32, f32);
+
+    struct Fft {
+        /// `(cos, sin)` of 2πk/N for k in 0..N/2.
+        twiddles: Vec<C>,
+        reversed: Vec<u32>,
+    }
+
+    fn fft() -> &'static Fft {
+        static FFT: OnceLock<Fft> = OnceLock::new();
+        FFT.get_or_init(|| {
+            let bits = N.trailing_zeros();
+            Fft {
+                twiddles: (0..N / 2)
+                    .map(|k| {
+                        let a = 2.0 * std::f64::consts::PI * k as f64 / N as f64;
+                        (a.cos() as f32, a.sin() as f32)
+                    })
+                    .collect(),
+                reversed: (0..N as u32).map(|i| i.reverse_bits() >> (32 - bits)).collect(),
+            }
+        })
+    }
+
+    impl Fft {
+        /// In place, unnormalized: forward with e^(-2πi kn/N), inverse
+        /// with e^(+2πi kn/N).
+        fn run(&self, buf: &mut [C], inverse: bool) {
+            for i in 0..N {
+                let j = self.reversed[i] as usize;
+                if i < j {
+                    buf.swap(i, j);
+                }
+            }
+            let mut len = 2;
+            while len <= N {
+                let half = len / 2;
+                let step = N / len;
+                for start in (0..N).step_by(len) {
+                    for j in 0..half {
+                        let (c, s) = self.twiddles[j * step];
+                        let (wr, wi) = if inverse { (c, s) } else { (c, -s) };
+                        let (br, bi) = buf[start + j + half];
+                        let t = (br * wr - bi * wi, br * wi + bi * wr);
+                        let a = buf[start + j];
+                        buf[start + j] = (a.0 + t.0, a.1 + t.1);
+                        buf[start + j + half] = (a.0 - t.0, a.1 - t.1);
+                    }
+                }
+                len *= 2;
+            }
+        }
+    }
+
+    pub struct Convolver {
+        /// The response's partitions, `N` floats each.
+        ir: Vec<f32>,
+        /// The last `partitions` input spectra (bins 0..1024, interleaved),
+        /// the newest at `pos`.
+        ring: Vec<f32>,
+        pos: usize,
+        partitions: usize,
+        work: Vec<C>,
+        acc: Vec<C>,
+    }
+
+    impl Convolver {
+        /// From the title's impulse response; `None` if it holds no whole
+        /// partition of response.
+        pub fn new(ir: &[f32]) -> Option<Self> {
+            let mut partitions = ir.len() / N;
+            if partitions > 0 && ir[(partitions - 1) * N].to_bits() == MARKER {
+                partitions -= 1;
+            }
+            (partitions > 0).then(|| Self {
+                ir: ir[..partitions * N].to_vec(),
+                ring: vec![0.0; partitions * N],
+                pos: 0,
+                partitions,
+                work: vec![(0.0, 0.0); N],
+                acc: vec![(0.0, 0.0); BLOCK],
+            })
+        }
+
+        /// One block: `output` is the convolution's newest 1024 samples,
+        /// scaled by the gain ramping from `gains[0]` to `gains[1]`.
+        pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
+            let fft = fft();
+            let work = &mut self.work;
+            for (w, &x) in work[..BLOCK].iter_mut().zip(input) {
+                *w = (x, 0.0);
+            }
+            work[BLOCK..].fill((0.0, 0.0));
+            fft.run(work, false);
+            let slot = &mut self.ring[self.pos * N..][..N];
+            for (b, &(re, im)) in work[..BLOCK].iter().enumerate() {
+                slot[2 * b] = re;
+                slot[2 * b + 1] = im;
+            }
+
+            self.acc.fill((0.0, 0.0));
+            for k in 0..self.partitions {
+                let t = (self.pos + self.partitions - k) % self.partitions;
+                let x = &self.ring[t * N..][..N];
+                let h = &self.ir[k * N..][..N];
+                for (b, acc) in self.acc.iter_mut().enumerate() {
+                    let (xr, xi) = (x[2 * b], x[2 * b + 1]);
+                    let (hr, hi) = (h[2 * b], h[2 * b + 1]);
+                    acc.0 += xr * hr - xi * hi;
+                    acc.1 += xr * hi + xi * hr;
+                }
+            }
+
+            work[..BLOCK].copy_from_slice(&self.acc);
+            work[BLOCK] = (0.0, 0.0);
+            for b in 1..BLOCK {
+                let (re, im) = self.acc[b];
+                work[N - b] = (re, -im);
+            }
+            fft.run(work, true);
+
+            let scale = 2.0 / N as f32;
+            let [g0, g1] = gains;
+            for (i, out) in output[..BLOCK].iter_mut().enumerate() {
+                let g = g0 + (g1 - g0) * i as f32 / BLOCK as f32;
+                *out = work[BLOCK + i].0 * scale * g;
+            }
+            self.pos = (self.pos + 1) % self.partitions;
+        }
+    }
 }
 
 /// One block of work.
@@ -164,8 +320,19 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
+    let conv = if kind == CONVOLUTION && channels == 1 && frames == conv::BLOCK as u32 {
+        let (ir, ir_floats) = (desc.ir, desc.ir_floats);
+        // SAFETY: the title's impulse response, `ir_floats` floats, read
+        // (copied) here at activation as the hardware takes it.
+        let ir = (!ir.is_null() && ir_floats != 0)
+            .then(|| unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) });
+        ir.and_then(conv::Convolver::new)
+    } else {
+        None
+    };
     let new = Box::new(Stream {
         dsp,
+        conv,
         frames: desc.frames,
         channels: desc.channels,
         status: Box::new(Status {
@@ -195,7 +362,8 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Completes the command at once: its output block is silence.
+/// Completes the command at once: a mono 1024-frame convolution's output is
+/// computed ([`conv`]); any other stream's is silence.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -207,10 +375,24 @@ pub extern "system" fn XDspSubmitCommand(
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     if !command.output.is_null() {
-        let samples = (stream.frames * stream.channels) as usize;
-        // SAFETY: the title's output buffer holds one block of the stream.
-        unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        if let (Some(c), false) = (stream.conv.as_mut(), command.input.is_null()) {
+            // SAFETY: the title's input and output buffers each hold one
+            // block of the stream (1024 mono frames) and are apart.
+            let (input, output) = unsafe {
+                (
+                    &*command.input.cast::<[f32; conv::BLOCK]>(),
+                    std::slice::from_raw_parts_mut(command.output, conv::BLOCK),
+                )
+            };
+            c.process(input, command.gains, output);
+        } else {
+            let samples = (stream.frames * stream.channels) as usize;
+            // SAFETY: the title's output buffer holds one block of the stream.
+            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        }
     }
+    // The output is written before the status says the command completed.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
     let status = &mut *stream.status;
     let next = status.submitted.wrapping_add(1);
     // SAFETY: the status block is read by title code on other threads.

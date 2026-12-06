@@ -61,10 +61,11 @@ pub(super) struct Menu {
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 
-/// The options of page `page`, by index into the state's.
+/// The options of page `page`, by index into the state's: not one given
+/// at the launch alone.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page])
+        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch())
         .collect()
 }
 

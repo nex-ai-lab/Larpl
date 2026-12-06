@@ -1406,6 +1406,9 @@ fn create() -> windows::core::Result<Host> {
     // And NVIDIA's Aftermath takes no device made before it was enabled.
     #[cfg(feature = "aftermath")]
     crate::aftermath::enable();
+    // And NVIDIA's driver applies this program's profile to the process,
+    // which has the shader heap setting from here on.
+    crate::nvprofile::apply();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer under its switch, in every build: a fault that
@@ -1449,6 +1452,8 @@ fn create() -> windows::core::Result<Host> {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // Before any swap chain is made.
+        crate::streamline::init(&device);
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
@@ -1468,12 +1473,6 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
-        // Whether the host traces the title's rays (`crate::rt`): a card below ray-tracing
-        // tier 1.1 (GTX 16 and 10 series, whose DXR, where the driver offers it, runs on the
-        // shader cores) or `LARP_RT=0` translates every query as a miss
-        // (`larp_shader::emit::sites::set_host_queries`); set before any translation, as the
-        // shader cache's key takes it.
-        crate::rt::decide_host_queries(&device);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -12508,7 +12507,12 @@ impl Host {
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
-            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let mut factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            // With Streamline, its proxy: the swap chain made through it is
+            // Streamline's, which presents and paces DLSS-G's frames.
+            if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
+                factory = proxy;
+            }
             // Presents that the screen's refresh does not hold, where the
             // system has them ([`TEARING`]).
             let mut tearing = windows::core::BOOL(0);
@@ -13135,6 +13139,24 @@ pub(crate) fn transition(
     }
 }
 
+/// What the input side (`larp-hle` gameinput's mouse and keyboard) does
+/// with a window message: `Some(result)` when it handled it (the procedure
+/// returns that), `None` to go on.
+pub type WindowInput = fn(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize>;
+
+static WINDOW_INPUT: std::sync::OnceLock<WindowInput> = std::sync::OnceLock::new();
+
+/// Sets the input side's handler of window messages, once.
+pub fn on_window_input(f: WindowInput) {
+    let _ = WINDOW_INPUT.set(f);
+}
+
+/// For the procedure of a window (the title's, through `larp-hle`, or
+/// ours), after [`alt_enter`]: what the input side made of `message`.
+pub fn window_input(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    WINDOW_INPUT.get().and_then(|f| f(hwnd, message, wparam, lparam))
+}
+
 /// A window of the given client size, owned by its own message thread.
 fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -13163,6 +13185,9 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
+    }
+    if let Some(handled) = window_input(hwnd.0, message, wparam.0, lparam.0) {
+        return LRESULT(handled);
     }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }

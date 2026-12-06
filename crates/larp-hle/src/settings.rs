@@ -17,6 +17,10 @@
 //! reset asked for, which the render thread commits at its next frame
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
+//!
+//! An option the title takes only at its start (the output size) is given
+//! at the launch by its environment variable and is in neither the file nor
+//! the menu (`larp_game::settings::Setting::at_launch`).
 
 mod file;
 mod menu;
@@ -302,6 +306,19 @@ pub fn load(path: PathBuf) {
             );
             continue;
         };
+        if o.def.at_launch() {
+            // Not read from the file; `default` there asks for nothing.
+            if !e.value.eq_ignore_ascii_case("default") {
+                tracing::warn!(
+                    "settings: {} line {}: {} is given at the launch ({}), not in this file; ignored",
+                    path.display(),
+                    e.line,
+                    e.key,
+                    o.def.env.unwrap_or_default()
+                );
+            }
+            continue;
+        }
         match parse(o.def, e.value) {
             Some(pick) => o.wanted = pick,
             None => tracing::warn!(
@@ -340,7 +357,7 @@ pub fn load(path: PathBuf) {
             format!(
                 "{} of {} options set: {}",
                 set.len(),
-                opts.len(),
+                opts.iter().filter(|o| !o.def.at_launch()).count(),
                 set.join(", ")
             )
         },
@@ -351,10 +368,9 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        let given = match (&o.env, o.running) {
-            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
-            (None, None) => "the title's own, its saved setting".to_owned(),
+        let given = match &o.env {
+            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            None => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -367,6 +383,15 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
+}
+
+/// The output size this run asks for (the environment's); `None` where the
+/// title keeps its own saved one. Known from [`load`] on.
+pub fn output_size() -> Option<(u32, u32)> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
+    o.env.as_ref().map(|(_, v)| size_of(*v))
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -593,6 +618,8 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // SAFETY: the caller's block, writable.
+    unsafe { ui_layout(block, first) };
     if first {
         println!(
             "settings       the title's first settings apply: {}",
@@ -602,6 +629,71 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+    }
+}
+
+/// The output size this run's first settings apply made current: the size
+/// the title makes its targets at, once (`(0, 0)` before it).
+static RUN_OUTPUT: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 0));
+
+/// Called once with the run's output size at the first settings apply,
+/// before the title makes its back buffers ([`on_output`]).
+static ON_OUTPUT: std::sync::OnceLock<Box<dyn Fn(u32, u32) + Send + Sync>> = std::sync::OnceLock::new();
+
+/// `f` is called once with the run's output size, at the title's first
+/// settings apply: the size whichever way it was chosen (the environment,
+/// or the title's own saved one), for what must be sized from it
+/// before the title makes its back buffers (`apps/larp` hooks'
+/// `backbuffer_budget`).
+pub fn on_output(f: impl Fn(u32, u32) + Send + Sync + 'static) {
+    let _ = ON_OUTPUT.set(Box::new(f));
+}
+
+/// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
+/// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
+/// of back buffers at that size, draws its interface into it and hands both
+/// planes over (`larp_gpu` planes stretches each over the window). With an
+/// output other than 4K it is on at 4K, as the back-buffer budget sized for
+/// that output expects (`apps/larp` hooks' `backbuffer_budget`); at 4K it is
+/// off, as the stock budget expects (a flag the title saved from a run at
+/// another size would otherwise stay on). The size is the run's, from its
+/// first apply: the title makes its back buffers once.
+///
+/// # Safety
+/// `block` must be the title's settings block, writable.
+unsafe fn ui_layout(block: *mut u8, first: bool) {
+    let Some((width_at, height_at)) = SETTINGS.iter().find_map(|d| match d.target {
+        Target::OutputSize { width_at, height_at } => Some((width_at, height_at)),
+        _ => None,
+    }) else {
+        return;
+    };
+    let mut run = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: inside the block (the table), by the caller.
+    unsafe {
+        if first {
+            *run = (read(block, width_at, Kind::U32) as u32, read(block, height_at, Kind::U32) as u32);
+            println!(
+                "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{}",
+                run.0,
+                run.1,
+                read(block, 0x638, Kind::Bool),
+                read(block, 0x63C, Kind::U32),
+                read(block, 0x640, Kind::U32)
+            );
+            if let Some(f) = ON_OUTPUT.get() {
+                f(run.0, run.1);
+            }
+        }
+        match *run {
+            (0, _) | (_, 0) => {}
+            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            _ => {
+                write(block, 0x638, Kind::Bool, 1.0);
+                write(block, 0x63C, Kind::U32, 3840.0);
+                write(block, 0x640, Kind::U32, 2160.0);
+            }
+        }
     }
 }
 

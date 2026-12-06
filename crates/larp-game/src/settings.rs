@@ -119,7 +119,8 @@ pub enum When {
     /// effect at once.
     Reset,
     /// At the next start, for the reason given: the field's only reader
-    /// runs once.
+    /// runs once. An option declared so is given at the launch alone
+    /// ([`Setting::at_launch`]).
     Start(&'static str),
 }
 
@@ -142,10 +143,11 @@ pub struct Choice {
     pub value: f64,
 }
 
-/// One option of the file and the menu.
+/// One option: of the file and the menu, or given at the launch alone
+/// ([`Setting::at_launch`]).
 #[derive(Debug, Clone, Copy)]
 pub struct Setting {
-    /// The file's key (ours, not the title's).
+    /// The file's key (ours, not the title's); the option's name in the log.
     pub key: &'static str,
     pub page: Page,
     pub label: &'static str,
@@ -158,6 +160,26 @@ pub struct Setting {
     /// the file.
     pub env: Option<&'static str>,
 }
+
+impl Setting {
+    /// Whether the option is given at the launch alone, by its environment
+    /// variable: one the title takes only at its start ([`When::Start`]).
+    /// It is in neither the file nor the menu, where a choice would do
+    /// nothing until the game is started again; what starts the game names
+    /// it.
+    pub const fn at_launch(&self) -> bool {
+        matches!(self.when, When::Start(_))
+    }
+}
+
+/// An option given at the launch alone has a variable to be given by.
+const _: () = {
+    let mut i = 0;
+    while i < SETTINGS.len() {
+        assert!(!SETTINGS[i].at_launch() || SETTINGS[i].env.is_some());
+        i += 1;
+    }
+};
 
 const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
@@ -184,7 +206,8 @@ const fn untested(
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
 }
 
-/// Every option, in the order of the file and the menu. Left out of the
+/// Every option: those of the file and the menu in their order there, and
+/// the one given at the launch alone. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
@@ -287,7 +310,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, or AMD FSR's. Either works with either upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (through NVIDIA Streamline, which shows and paces them; RTX 40 and 50 cards) or AMD FSR's (any card; shown by the layer). Either works with either upscaler.",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0)],
         when: When::Now,

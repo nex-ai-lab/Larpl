@@ -88,15 +88,10 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, no_rt: bool) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let mut command = Command::new(dxc);
-    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
-    if no_rt {
-        // The variant for hosts without ray tracing (`no-rt/`): its rays miss.
-        command.arg("-DLARP_NO_RT=1");
-    }
-    let run = command
+    let run = Command::new(dxc)
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -149,24 +144,12 @@ fn replacements() {
             }
             continue;
         }
-        // A replacement whose rays go through trace_shadow_rays.hlsli also gets a variant
-        // without ray queries in `no-rt/`, for hosts without ray tracing (GTX 16 / 10 series,
-        // `LARP_RT=0`): its program does not translate, so without that variant nothing would
-        // run in its place.
-        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let no_rt_variant = source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\"");
-        for (dir, no_rt) in [(out.clone(), false), (out.join("no-rt"), true)] {
-            if no_rt && !no_rt_variant {
-                continue;
-            }
-            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                continue;
-            }
-            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, no_rt) {
-                failed.push(e);
-            }
+        let to = out.join(format!("{name}.dxil"));
+        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            continue;
+        }
+        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
+            failed.push(e);
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));

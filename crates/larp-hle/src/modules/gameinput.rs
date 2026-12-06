@@ -1,11 +1,18 @@
-//! `gameinput.dll`: input devices from the host. Gamepads (host slots 0-3)
-//! come from SDL3 when its DLL is there and starts (`sdl`: XInput's pads
-//! and the DualShock 4 and DualSense too), else from XInput (`host`);
-//! while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect. `LARP_INPUT_SCRIPT`
-//! plays a script of presses on host slot 0 (`script`).
+//! `gameinput.dll`: input devices from the host. The title gets two: one
+//! gamepad and the keyboard, both connected from the start to the end.
+//!
+//! The host's pads (host slots 0-3) come from SDL3 when its DLL is there
+//! and starts (`sdl`: XInput's pads and the DualShock 4 and DualSense
+//! too), else from XInput (`host`). Every poll they are joined into the one
+//! gamepad ([`merged`]), with the keyboard's and mouse's stand-in presses
+//! on top (`FALLBACK_BUTTONS`, or `mnk` with a bindings file). The title
+//! is one player's: which host slot a pad sits in, what else the host lists
+//! as a pad ahead of it (a keyboard's analog-joystick interface, a virtual
+//! pad), and a pad that sleeps, goes and comes back in another slot are
+//! then nothing the title has to follow: its device never changes.
+//!
+//! A poll thread turns host state into readings (a new one per change).
+//! `LARP_INPUT_SCRIPT` plays a script of presses on host slot 0 (`script`).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -24,6 +31,14 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+pub(crate) mod menumouse;
+pub(crate) mod mnk;
+pub(crate) use mnk::aim_settings;
+
+/// The F10 settings menu has the input.
+pub(crate) fn f10_open() -> bool {
+    mnk::MENU_OPEN.load(Ordering::Relaxed)
+}
 mod script;
 mod sdl;
 mod stats;
@@ -58,11 +73,12 @@ const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
-/// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
+/// Host pad slots: what the host's source lists, joined into [`PAD`].
 const PADS: usize = 4;
-const FALLBACK: usize = PADS;
-const KEYBOARD: usize = PADS + 1;
-const DEVICES: usize = PADS + 2;
+/// The title's devices: the gamepad, the keyboard.
+const PAD: usize = 0;
+const KEYBOARD: usize = 1;
+const DEVICES: usize = 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
@@ -218,6 +234,27 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
 }
 
+/// The host's pads as one: every button held on any of them, each trigger
+/// its furthest press, each stick the one pushed furthest. It is how the
+/// title itself joins the devices of one player, so a second pad in the
+/// player's hands, or lying on the desk, acts as it would there.
+fn merged(pads: &[Option<PadState>; PADS]) -> PadState {
+    let reach = |x: f32, y: f32| x * x + y * y;
+    let mut all = PadState::default();
+    for pad in pads.iter().flatten() {
+        all.buttons |= pad.buttons;
+        all.left_trigger = all.left_trigger.max(pad.left_trigger);
+        all.right_trigger = all.right_trigger.max(pad.right_trigger);
+        if reach(pad.left_x, pad.left_y) > reach(all.left_x, all.left_y) {
+            (all.left_x, all.left_y) = (pad.left_x, pad.left_y);
+        }
+        if reach(pad.right_x, pad.right_y) > reach(all.right_x, all.right_y) {
+            (all.right_x, all.right_y) = (pad.right_x, pad.right_y);
+        }
+    }
+    all
+}
+
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
 /// a trigger or stick the keys drive taking the keys' value while held.
 fn with_keys(pad: PadState, keys: &PadState) -> PadState {
@@ -273,9 +310,9 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 }
 
 /// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads and keyboard. While the menu takes the input
-/// the title gets pads at rest and no keys.
-fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+/// held on the host's pads (joined) and keyboard. While the menu takes the
+/// input the title gets a pad at rest and no keys.
+fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
     use crate::settings as menu;
     // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 10] = [
@@ -304,33 +341,25 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
-    for pad in pads.iter().flatten() {
-        held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
-        // The left stick as a d-pad.
-        for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
-            if on {
-                held |= action;
-            }
+    held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
+    // The left stick as a d-pad.
+    for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
+        if on {
+            held |= action;
         }
     }
-    let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
-        (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
-    } else {
-        (pads, keys)
-    }
+    let anything = !keys.is_empty() || pad.pressed();
+    let taken = menu::input(held, anything);
+    mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
+    if taken { (PadState::default(), Vec::new()) } else { (pad, keys) }
 }
 
-/// While the layer makes the title's pipelines the title gets pads at
+/// While the layer makes the title's pipelines the title gets a pad at
 /// rest and no keys (`larp_gpu::pipeline::holding_input`): it stands at
 /// its menu, and its world starts with a press made after the last
 /// pipeline. The layer's own menu and keys are served before this.
-fn held_at_menu((pads, keys): ([Option<PadState>; PADS], Vec<KeyState>)) -> ([Option<PadState>; PADS], Vec<KeyState>) {
-    if larp_gpu::pipeline::holding_input() {
-        (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
-    } else {
-        (pads, keys)
-    }
+fn held_at_menu((pad, keys): (PadState, Vec<KeyState>)) -> (PadState, Vec<KeyState>) {
+    if larp_gpu::pipeline::holding_input() { (PadState::default(), Vec::new()) } else { (pad, keys) }
 }
 
 #[repr(C)]
@@ -398,7 +427,7 @@ impl Device {
             root_id: id,
             supported_input: kind(index),
             // Low and high frequency.
-            rumble_motors: if index < PADS { 0x3 } else { 0 },
+            rumble_motors: if index == PAD { 0x3 } else { 0 },
             ..Default::default()
         };
         Device {
@@ -531,10 +560,9 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
-    /// The motor levels the title asked for last on each pad and the rumble
-    /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
-    /// the high's.
-    rumble: [AtomicU64; PADS],
+    /// The motor levels the title asked for last and the rumble thread has
+    /// not set yet: [`RUMBLE_SET`], the low motor's level << 16, the high's.
+    rumble: AtomicU64,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -566,7 +594,7 @@ impl Hub {
             },
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
-            rumble: [const { AtomicU64::new(0) }; PADS],
+            rumble: AtomicU64::new(0),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 slots: Default::default(),
@@ -610,13 +638,14 @@ impl Hub {
         hub
     }
 
-    /// Sets on the host the motor levels the title asked for since the last
-    /// time, the newest per pad.
+    /// Sets on the host the newest motor levels the title asked for since
+    /// the last time, on every host pad: they are all the one pad's.
     fn rumble(&self) {
-        for (slot, wanted) in self.rumble.iter().enumerate() {
-            let wanted = wanted.swap(0, Ordering::Relaxed);
-            if wanted & RUMBLE_SET != 0 {
-                (lock(&self.rumbler))(slot, (wanted >> 16) as u16, wanted as u16);
+        let wanted = self.rumble.swap(0, Ordering::Relaxed);
+        if wanted & RUMBLE_SET != 0 {
+            let mut rumbler = lock(&self.rumbler);
+            for slot in 0..PADS {
+                rumbler(slot, (wanted >> 16) as u16, wanted as u16);
             }
         }
     }
@@ -638,10 +667,11 @@ impl Hub {
             stats::poll_host(wait, typed.elapsed());
             (pads, keys)
         };
+        stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
-        let events = self.state().poll(&self.devices, pads, keys);
+        let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
+        let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
     }
@@ -682,29 +712,21 @@ impl Hub {
 }
 
 impl State {
-    fn poll(
-        &mut self,
-        devices: &[Device; DEVICES],
-        pads: [Option<PadState>; PADS],
-        keys: Vec<KeyState>,
-    ) -> Vec<Event> {
+    /// A poll's state for the two devices: `pad` the host's pads joined,
+    /// `keys` the keyboard's.
+    fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, keys: Vec<KeyState>) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        let any_pad = pads.iter().any(Option::is_some);
-        // Until a host pad has pressed something: with a pad in the user's
-        // hands the keyboard is a keyboard.
-        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
-        for (slot, pad) in pads.into_iter().enumerate() {
-            // The keyboard also presses every connected pad: hosts list
-            // pads that press nothing (a keyboard's analog-joystick
-            // interface, a virtual copy of a pad), and with one listed the
-            // stand-in is gone, so a title waiting on "its" pad (at its
-            // start screen) never heard the keyboard.
-            let pad = pad.map(|p| with_keys(p, &typed));
-            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
-        }
-        let fallback = (!any_pad).then_some(Value::Pad(typed));
-        self.update(devices, FALLBACK, fallback, now, &mut events);
+        // The keyboard's and mouse's presses on the pad: from bindings.ini
+        // when it is on (`mnk`), with a host pad or without; else the fixed
+        // table's keys until a host pad has pressed something (with a pad
+        // in the user's hands the keyboard is a keyboard).
+        let typed = match mnk::sample(&keys) {
+            Some(pad) => pad,
+            None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
+            None => fallback(&keys),
+        };
+        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -726,8 +748,8 @@ impl State {
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
             slot.sequence += 1;
-            if let Value::Pad(pad) = &value {
-                stats::changed(index, slot.sequence, now, pad);
+            if matches!(value, Value::Pad(_)) {
+                stats::changed(index, slot.sequence, now);
             }
             if slot.history.len() == HISTORY {
                 slot.history.pop_front();
@@ -778,6 +800,7 @@ type Out = *mut *const c_void;
 /// The DLL's only export (ordinal 1): the input object, static and shared.
 pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
     tracing::debug!("GameInputCreate: called");
+    larp_gpu::on_window_input(mnk::window_message);
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -1182,7 +1205,7 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    if device.index >= PADS {
+    if device.index != PAD {
         return;
     }
     let [low, high, ..] = if params.is_null() {
@@ -1198,7 +1221,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // source's lock it held up the readings as well.
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
+    device.hub().rumble.store(wanted, Ordering::Relaxed);
     stats::rumble(asked.elapsed());
 }
 
@@ -1475,6 +1498,10 @@ mod host {
 
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, low, high| {
+                // Every slot is asked to rumble; XInput is slow on an empty one.
+                if !CONNECTED[slot].load(Ordering::Relaxed) {
+                    return;
+                }
                 let speeds = XINPUT_VIBRATION {
                     wLeftMotorSpeed: low,
                     wRightMotorSpeed: high,

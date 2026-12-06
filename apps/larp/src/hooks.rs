@@ -95,6 +95,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         return;
     };
     larp_hle::title_wc_heap(base + c.wc_heap_allocator);
+    backbuffer_budget(c, base);
     // The heap committed as it is used: both entries hooked, or the heap
     // stays the title's own commit (at the size patched below).
     let entries = [
@@ -211,6 +212,68 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
     );
+}
+
+/// The budget of the block the title's back buffers are carved from, sized
+/// for this run's output where it is not 4K. `tex_backbuffers_create_q`
+/// (title+0x247AD10; once, from the render thread's device init) hands a
+/// budget by console class to an allocation hook, which takes one block of
+/// that size and carves every back buffer from it; the title then breaks
+/// unless under 2 MiB of the block is left. So the budget is the use
+/// rounded up to 2 MiB, not a most, and the stock Series X one (two 4K
+/// buffers) starts at no other output.
+///
+/// The use here: two back buffers of the output's size and two of the UI
+/// plane's, which `larp_hle::settings` `ui_layout` turns on at 4K for every
+/// other output; each is this layer's own footprint of an RGBA8 target
+/// (`larp_gpu` `resource.rs` `footprint`: 64 KiB tiles of 128x128).
+/// 1920x1080 0x5200000, 2560x1440 0x5E00000, 1664x936 0x4E00000, 1280x720
+/// 0x4800000. Patched now where the run's size is known (the environment),
+/// else at the title's first settings apply, which names it and comes
+/// before the device is made.
+// shortcut: two buffers a set (the title makes three with triple buffering
+// on) of four bytes a pixel, at the size asked for (the title takes the
+// nearest of its listed modes).
+fn backbuffer_budget(c: &larp_game::hooks::Capacities, base: usize) {
+    let sites = c.backbuffer_budget;
+    if let Some((w, h)) = larp_hle::settings::output_size() {
+        patch_backbuffer_budget(&sites, base, w, h);
+    }
+    larp_hle::settings::on_output(move |w, h| patch_backbuffer_budget(&sites, base, w, h));
+}
+
+/// The budget for a `w` x `h` output, or `None` at 4K (the stock).
+fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
+    if (w, h) == (3840, 2160) || w == 0 || h == 0 {
+        return None;
+    }
+    let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
+    u32::try_from((2 * surface(3840, 2160) + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
+}
+
+/// The back-buffer block's budget patched for a `w` x `h` output, once a run.
+fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h: u32) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(size) = backbuffer_budget_for(w, h) else { return };
+    if DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut patched = 0;
+    for &(rva, opcode, stock) in sites {
+        let code = |n: u32| {
+            let mut code = [opcode; 5];
+            code[1..].copy_from_slice(&n.to_le_bytes());
+            code
+        };
+        // SAFETY: the table is for this exact image, mapped at `base`; the
+        // stock bytes are compared before the write; the back buffers'
+        // creation, the only code that runs these, has not run yet.
+        match unsafe { larp_loader::patch(base + rva, &code(stock), &code(size)) } {
+            Ok(()) => patched += 1,
+            Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
+        }
+    }
+    tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output (the UI plane at 4K), {patched} of 2 budgets patched");
 }
 
 /// The title's functions as they were, for the detours below, and where
