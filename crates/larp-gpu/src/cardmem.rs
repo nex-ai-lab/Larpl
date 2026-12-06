@@ -207,7 +207,9 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// The levels below the title's choice; read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    // The settings' levels and the governor's (`crate::governor`: the card's
+    // memory past its budget), to the most there is.
+    (TEXTURE_DROP.load(Relaxed) as u32 + crate::governor::texture_drop()).min(MOST_TEXTURE_DROP)
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.

@@ -35,3 +35,15 @@ target\release\larp.exe run <game dir>\<the title's exe> --execute
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+## Cards without ray tracing (GTX 16 series) and the frame-rate governor
+
+- Below DXR tier 1.1, or with `LARP_RT=0`, ray tracing is off: ray-traced
+  effects are translated as misses and nothing needs DXR.
+- With ray tracing off, a governor holds **25 fps** by default: it steps the
+  DLSS/FSR render size down (to a third of the output at the least) when
+  frames are slow and back up to the settings' size when there is room, and
+  makes streamed textures coarser when the card's memory is past its budget.
+  `LARP_TARGET_FPS=<n>` sets the rate (`0` turns it off, on any card),
+  `LARP_TARGET_MIN_SCALE=<0.33..1>` the least render size. Its steps are in
+  the log (`governor:`). It needs DLSS or FSR as the upscaler.

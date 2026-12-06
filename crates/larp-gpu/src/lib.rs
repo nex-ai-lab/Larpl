@@ -50,6 +50,7 @@ mod shows;
 pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
+mod governor;
 pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;

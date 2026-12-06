@@ -131,7 +131,11 @@ fn asked_upscaler() -> u32 {
 }
 
 fn asked_for() -> u64 {
-    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+    // The settings' render size, or the governor's where that is lower
+    // (`crate::governor`: it holds a frame rate on a slow card).
+    let asked = f32::from_bits(ASKED_SCALE.load(Relaxed));
+    let scale = crate::governor::scale().map_or(asked, |g| g.min(asked));
+    u64::from(scale.to_bits()) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
@@ -221,6 +225,7 @@ fn taken() -> u64 {
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
 pub fn render_frame_begins() {
+    crate::governor::render_frame_begins(f32::from_bits(ASKED_SCALE.load(Relaxed)));
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
