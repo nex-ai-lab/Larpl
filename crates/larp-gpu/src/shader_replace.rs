@@ -147,6 +147,10 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// Same program and interface compiled without ray queries (`no-rt/`, `-DLARP_NO_RT`),
+    /// for a host without ray tracing (`crate::rt::decide_host_queries`); its structure views
+    /// are none.
+    no_rt: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -183,7 +187,30 @@ struct Interface {
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    let file = files().get(&(hash.to_owned(), stage))?;
+    // Without host ray tracing (a GTX 16 / 10 series card, `LARP_RT=0`) a replacement that
+    // traces cannot run: its variant without ray queries is used where there is one, else
+    // none (the translation, whose queries are misses then).
+    if !crate::rt::host_queries() && traces(file) {
+        let variant = file.no_rt.as_deref();
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.iter().any(|h| h == hash) {
+            said.push(hash.to_owned());
+            if variant.is_some() {
+                tracing::info!(hash, stage, "shader replacement: host ray tracing is off, its variant without ray queries (no-rt) is used");
+            } else {
+                tracing::info!(
+                    hash,
+                    stage,
+                    "shader replacement skipped: it traces rays and host ray tracing is off; the translation (its \
+                     queries missing) is used"
+                );
+            }
+        }
+        return variant;
+    }
+    Some(file)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -292,12 +319,31 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
+    // A variant without ray queries (`no-rt/`) inherits the portable file's interface, and no
+    // structure views: it traces nothing.
+    for file in files.values_mut() {
+        let path = dir.join("no-rt").join(file.path.file_name().expect("loaded from the folder"));
+        if !path.is_file() {
+            continue;
+        }
+        match load(&path) {
+            Ok((_, mut no_rt)) => {
+                no_rt.interface.clone_from(&file.interface);
+                file.no_rt = Some(Box::new(no_rt));
+            }
+            Err(why) => {
+                refused += 1;
+                tracing::warn!(file = %path.display(), "no-rt shader replacement refused: {why}");
+            }
+        }
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        with_no_rt_variant = files.values().filter(|f| f.no_rt.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -447,6 +493,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
+        no_rt: None,
     };
     Ok(((hash, stage), file))
 }
@@ -545,6 +592,17 @@ fn views_text(views: &[View]) -> String {
         .map(|v| format!("t{}={}/{}{}", SLOT_RTAS + v.k, v.slot, v.dword, positions(v)))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).
+fn traces(file: &File) -> bool {
+    const RAYTRACING_TIER_1_1: u64 = 0x10_0000;
+    let feature = Container::parse(&file.bytes).ok().is_some_and(|c| {
+        c.part(FourCC::SFI0).is_some_and(|p| {
+            p.data.get(..8).is_some_and(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])) & RAYTRACING_TIER_1_1 != 0)
+        })
+    });
+    !file.views.is_empty() || file.heap || reads_positions(file) || feature
 }
 
 /// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).

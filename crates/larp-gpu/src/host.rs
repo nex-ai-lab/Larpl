@@ -1468,6 +1468,12 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // Whether the host traces the title's rays (`crate::rt`): a card below ray-tracing
+        // tier 1.1 (GTX 16 and 10 series, whose DXR, where the driver offers it, runs on the
+        // shader cores) or `LARP_RT=0` translates every query as a miss
+        // (`larp_shader::emit::sites::set_host_queries`); set before any translation, as the
+        // shader cache's key takes it.
+        crate::rt::decide_host_queries(&device);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

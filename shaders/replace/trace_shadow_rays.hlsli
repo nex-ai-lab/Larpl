@@ -607,6 +607,13 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
                                    float tmax, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
 {
     ShadowRaysHit h = shadow_rays_miss(tmax);
+#ifdef LARP_NO_RT
+    // A host without ray tracing (`no-rt\` variants, built with -DLARP_NO_RT; `crate::rt`
+    // `decide_host_queries`): every shadow ray misses, as on empty structures. No ray query
+    // is compiled, so the structure parameters are unused and leave the container, and it
+    // needs no ray-tracing tier.
+    return h;
+#else
     float t0 = max(tmin, 0.0f);
     if (!(t0 < tmax) || isnan(tmin) || any(isnan(origin)) || any(isnan(direction)))
     {
@@ -655,6 +662,7 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
         h.kind = q.CommittedTriangleFrontFace() ? 254u : 255u;
     }
     return h;
+#endif
 }
 
 // A walk entered with hit kind 0 (the four programs above).
