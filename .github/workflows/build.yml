@@ -1,0 +1,47 @@
+# Builds larp.exe and its replacement shaders, including the no-ray-queries
+# variants for DXR tier 1.0 GPUs (GTX 1660 / 1660 SUPER / 1660 Ti), from
+# thedanmaor/larp's feature/no-rt-reflections, and uploads them as one
+# artifact: extract it over your Larp\ folder (it holds bin\larp.exe and
+# bin\shader-replace\).
+name: build
+
+on:
+  push:
+    branches: [danmaor-no-rt-reflections]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (from rust-toolchain.toml)
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release -p larp
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out/bin | Out-Null
+          Copy-Item target/release/larp.exe out/bin/
+          Copy-Item -Recurse target/shader-replace out/bin/shader-replace
+          $all = (Get-ChildItem -Recurse -File out/bin/shader-replace).Count
+          $norq = (Get-ChildItem -Recurse -File out/bin/shader-replace/no-ray-queries -ErrorAction SilentlyContinue).Count
+          Write-Host "larp.exe: $((Get-Item out/bin/larp.exe).Length) bytes; shaders: $all (no-ray-queries: $norq)"
+          if ($norq -eq 0) { throw "no no-ray-queries shaders were built" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-no-rt-reflections-${{ github.sha }}
+          path: out/
+          if-no-files-found: error
