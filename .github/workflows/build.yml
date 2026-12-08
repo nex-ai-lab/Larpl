@@ -1,8 +1,14 @@
 # Builds larp.exe and its replacement shaders, including the no-ray-queries
 # variants for DXR tier 1.0 GPUs (GTX 1660 / 1660 SUPER / 1660 Ti), from
-# thedanmaor/larp's feature/no-rt-reflections, and uploads them as one
-# artifact: extract it over your Larp\ folder (it holds bin\larp.exe and
-# bin\shader-replace\).
+# thedanmaor/larp's feature/no-rt-reflections, and uploads two artifacts:
+#
+# - Larp-gtx16-no-rt-FULL-<sha>: a complete ready-to-run Larp\ folder. It is
+#   LarpCity's official v1.2.5 FULL package (launchers, bin\dlss\, bin\fsr\,
+#   bin\D3D12\; SHA-256 checked against the release's sha256.txt) with
+#   bin\larp.exe and bin\shader-replace\ replaced by this build. Copy the Larp
+#   folder to the gaming PC; no game files are included.
+# - larp-gtx16-no-rt-UPDATE-<sha>: only bin\larp.exe and bin\shader-replace\,
+#   to extract over an existing Larp\ folder.
 name: build
 
 on:
@@ -12,6 +18,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  BASE_TAG: v1.2.5
+  BASE_ZIP: larp-v1.2.5-windows-FULL.zip
 
 jobs:
   windows:
@@ -29,19 +39,68 @@ jobs:
       - name: Build
         run: cargo build --release -p larp
 
-      - name: Package
+      - name: Package the update (bin only)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force out/bin | Out-Null
-          Copy-Item target/release/larp.exe out/bin/
-          Copy-Item -Recurse target/shader-replace out/bin/shader-replace
-          $all = (Get-ChildItem -Recurse -File out/bin/shader-replace).Count
-          $norq = (Get-ChildItem -Recurse -File out/bin/shader-replace/no-ray-queries -ErrorAction SilentlyContinue).Count
-          Write-Host "larp.exe: $((Get-Item out/bin/larp.exe).Length) bytes; shaders: $all (no-ray-queries: $norq)"
+          New-Item -ItemType Directory -Force update/bin | Out-Null
+          Copy-Item target/release/larp.exe update/bin/
+          Copy-Item -Recurse target/shader-replace update/bin/shader-replace
+          $all = (Get-ChildItem -Recurse -File update/bin/shader-replace).Count
+          $norq = (Get-ChildItem -Recurse -File update/bin/shader-replace/no-ray-queries -ErrorAction SilentlyContinue).Count
+          Write-Host "larp.exe: $((Get-Item update/bin/larp.exe).Length) bytes; shaders: $all (no-ray-queries: $norq)"
           if ($norq -eq 0) { throw "no no-ray-queries shaders were built" }
+
+      - name: Fetch LarpCity's official FULL package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download $env:BASE_TAG -R larpcity/larp -p $env:BASE_ZIP -p sha256.txt -D base
+          $want = Get-Content base/sha256.txt |
+            Where-Object { $_ -match [regex]::Escape($env:BASE_ZIP) } |
+            ForEach-Object { [regex]::Match($_, '[0-9a-fA-F]{64}').Value } |
+            Where-Object { $_ } | Select-Object -First 1
+          if (-not $want) { throw "sha256.txt has no hash for $env:BASE_ZIP" }
+          $got = (Get-FileHash "base/$env:BASE_ZIP" -Algorithm SHA256).Hash
+          if ($got -ne $want.ToUpper()) { throw "SHA-256 mismatch for ${env:BASE_ZIP}: $got, release says $want" }
+          Write-Host "$env:BASE_ZIP SHA-256 $got matches the release's sha256.txt"
+          Expand-Archive "base/$env:BASE_ZIP" -DestinationPath base/unzipped
+
+      - name: Package the full folder
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Recurse -File base/unzipped -Filter larp.exe |
+            Where-Object { $_.Directory.Name -eq 'bin' } | Select-Object -First 1
+          if (-not $exe) { throw "no bin\larp.exe in $env:BASE_ZIP" }
+          $root = $exe.Directory.Parent
+          New-Item -ItemType Directory -Force full | Out-Null
+          Copy-Item -Recurse $root.FullName full/Larp
+          Copy-Item -Force update/bin/larp.exe full/Larp/bin/larp.exe
+          Remove-Item -Recurse -Force full/Larp/bin/shader-replace -ErrorAction SilentlyContinue
+          Copy-Item -Recurse update/bin/shader-replace full/Larp/bin/shader-replace
+          $hash = (Get-FileHash full/Larp/bin/larp.exe -Algorithm SHA256).Hash
+          @(
+            "LarpCity $env:BASE_TAG FULL package with larp.exe and shader-replace rebuilt from",
+            "thedanmaor/larp feature/no-rt-reflections (GTX 16-series / DXR tier 1.0 lighting and",
+            "reflections stand-in), built by ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+            "Source commit: ${{ github.sha }}",
+            "bin\larp.exe SHA-256: $hash",
+            "",
+            "The stand-in is on by default only on cards below DXR tier 1.1.",
+            "LARP_AMBIENT=0 turns it off; see README of that branch for LARP_AMBIENT / LARP_AMBIENT_SHADE.",
+            "The first start recompiles shaders (cache impact FULL vs $env:BASE_TAG)."
+          ) | Set-Content -Encoding utf8 full/Larp/GTX16-NO-RT-BUILD.txt
+          Get-ChildItem full/Larp, full/Larp/bin | Select-Object FullName, Length | Format-Table -AutoSize
+          Write-Host "bin\larp.exe SHA-256: $hash"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: larp-no-rt-reflections-${{ github.sha }}
-          path: out/
+          name: Larp-gtx16-no-rt-FULL-${{ github.sha }}
+          path: full/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-gtx16-no-rt-UPDATE-${{ github.sha }}
+          path: update/
           if-no-files-found: error
