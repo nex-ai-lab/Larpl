@@ -218,6 +218,10 @@ struct File {
     tuavs: Vec<(u8, u8, u32, u8)>,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// Same program and interface compiled without ray queries (`no-rt/`, `-DLARP_NO_RT`),
+    /// for a host without ray tracing (`crate::rt::decide_host_queries`); its structure views
+    /// are none.
+    no_rt: Option<Box<File>>,
 }
 
 impl File {
@@ -478,6 +482,15 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
+        // Without host ray tracing (a GTX 16 / 10 series card, `LARP_RT=0`) a replacement that
+        // traces cannot run: its variant without ray queries (`no-rt/`) is used where there is
+        // one, else none (the translation, whose queries are misses then). Before, such a
+        // replacement's dispatches were dropped, and what it writes (shadow masks, the lights'
+        // resolve) stayed black.
+        if !crate::rt::host_queries() && traces(base) {
+            no_rt_said(key, base.no_rt.is_some());
+            return base.no_rt.as_deref();
+        }
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
         }
@@ -833,12 +846,37 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         );
         false
     });
+    // A variant without ray queries (`no-rt/`) inherits the portable file's interface, and no
+    // structure views: it traces nothing.
+    for file in files.values_mut() {
+        let path = dir.join("no-rt").join(file.path.file_name().expect("loaded from the folder"));
+        if !path.is_file() {
+            continue;
+        }
+        match load_file(&path, bundled) {
+            Ok((_, mut no_rt)) => {
+                no_rt.interface.clone_from(&file.interface);
+                no_rt.cbvs.clone_from(&file.cbvs);
+                no_rt.srvs.clone_from(&file.srvs);
+                no_rt.srv_shift_dword = file.srv_shift_dword;
+                no_rt.tsrvs.clone_from(&file.tsrvs);
+                no_rt.tsrv_shift_dword = file.tsrv_shift_dword;
+                no_rt.tuavs.clone_from(&file.tuavs);
+                file.no_rt = Some(Box::new(no_rt));
+            }
+            Err(why) => {
+                refused += 1;
+                tracing::warn!(file = %path.display(), "no-rt shader replacement refused: {why}");
+            }
+        }
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        with_no_rt_variant = files.values().filter(|f| f.no_rt.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -1222,6 +1260,7 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         tsrv_shift_dword: None,
         tuavs: Vec::new(),
         interface: None,
+        no_rt: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1332,6 +1371,39 @@ fn views_text(views: &[View]) -> String {
         .map(|v| format!("t{}={}/{}{}", SLOT_RTAS + v.k, v.slot, v.dword, positions(v)))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Says once per program which of its forms a host without ray tracing runs.
+fn no_rt_said(key: ReplacementKey, variant: bool) {
+    static SAID: std::sync::Mutex<Vec<ReplacementKey>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.contains(&key) {
+        return;
+    }
+    said.push(key);
+    let (hash, stage) = (format!("{:016x}", key.0.0), key.1);
+    if variant {
+        tracing::info!(hash = %hash, stage, "shader replacement: host ray tracing is off, its variant without ray queries (no-rt) is used");
+    } else {
+        tracing::info!(
+            hash = %hash,
+            stage,
+            "shader replacement skipped: it traces rays and host ray tracing is off; the translation (its queries \
+             missing) is used"
+        );
+    }
+}
+
+/// Whether a replacement traces rays: it declares structure views or picks them from the
+/// heap, reads the positions' pool, or its container asks for ray-tracing tier 1.1.
+fn traces(file: &File) -> bool {
+    const RAYTRACING_TIER_1_1: u64 = 0x10_0000;
+    let feature = Container::parse(&file.bytes).ok().is_some_and(|c| {
+        c.part(FourCC::SFI0).is_some_and(|p| {
+            p.data.get(..8).is_some_and(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])) & RAYTRACING_TIER_1_1 != 0)
+        })
+    });
+    !file.views.is_empty() || file.heap || reads_positions(file) || feature
 }
 
 /// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).
@@ -1878,6 +1950,7 @@ mod tests {
             tsrv_shift_dword: None,
             tuavs: Vec::new(),
             interface: None,
+            no_rt: None,
         }
     }
 
@@ -2113,6 +2186,7 @@ mod tests {
             bindings: Vec::new(),
             views: Vec::new(),
             interface: None,
+            no_rt: None,
             heap: false,
             cbvs,
             srvs: Vec::new(),

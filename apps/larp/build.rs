@@ -104,10 +104,15 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str, no_rt: bool) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
+    let mut command = Command::new(dxc);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"]);
+    if no_rt {
+        // The variant for hosts without ray tracing (`no-rt/`): its rays miss.
+        command.arg("-DLARP_NO_RT=1");
+    }
+    let run = command
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -122,7 +127,7 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Resu
 /// The loader checks beside the executable and two directories above it.
 /// Only the usual `target/<triple>/<profile>` layout reaches the packager's
 /// shader folder that way. Stage the same files beside other Cargo builds.
-fn stage_replacements(out: &Path, built: &[PathBuf]) {
+fn stage_replacements(out: &Path, built: &[PathBuf], no_rt: &[PathBuf]) {
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     // <profile>/build/larp-<hash>/out
     let Some(bin) = cargo_out.ancestors().nth(2)
@@ -147,13 +152,16 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
         }
+        if !no_rt.is_empty() {
+            stage(&dir.join("no-rt"), no_rt);
+        }
     }
 }
 
 // The output directory is locked across builds. Within a build every job
 // owns a distinct destination (and staging file). Limit parallel DXC memory
 // use even on large machines, and keep cargo -j1 serial.
-fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<String>) {
+fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str, bool)>, failed: &mut Vec<String>) {
     if jobs.is_empty() {
         return;
     }
@@ -167,7 +175,7 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {
         std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile, opt)| compile(&compiler, from, &to, profile, opt).err())
+            .filter_map(|(from, to, profile, opt, no_rt)| compile(&compiler, from, &to, profile, opt, no_rt).err())
             .collect::<Vec<_>>()
     };
     std::thread::scope(|scope| {
@@ -206,6 +214,7 @@ fn replacements() {
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
+    let mut no_rt_built = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -233,7 +242,21 @@ fn replacements() {
         }
         let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         if !fresh(&to) {
-            jobs.push((path.as_path(), to, profile, "-O3"));
+            jobs.push((path.as_path(), to, profile, "-O3", false));
+        }
+        // A replacement whose rays go through trace_shadow_rays.hlsli also gets a variant
+        // without ray queries in `no-rt/`, for hosts without ray tracing (GTX 16 / 10 series,
+        // `LARP_RT=0`): without it the program would not run there, and what it writes
+        // (shadow masks, the lights' resolve) would stay black.
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        if source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\"") {
+            let dir = out.join("no-rt");
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let no_rt = dir.join(format!("{name}.dxil"));
+            no_rt_built.push(no_rt.clone());
+            if !fresh(&no_rt) {
+                jobs.push((path.as_path(), no_rt, profile, "-O3", true));
+            }
         }
         if name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");
@@ -241,11 +264,11 @@ fn replacements() {
             println!("cargo:rerun-if-changed={}", dir.display());
             let od = dir.join(format!("{name}.dxil"));
             if !fresh(&od) {
-                jobs.push((path.as_path(), od, profile, "-Od"));
+                jobs.push((path.as_path(), od, profile, "-Od", false));
             }
         }
     }
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
-    stage_replacements(&out, &built);
+    stage_replacements(&out, &built, &no_rt_built);
 }

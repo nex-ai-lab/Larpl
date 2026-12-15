@@ -318,6 +318,10 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        // And whether its queries trace or miss (`crate::rt::decide_host_queries`, made with
+        // the host): a translation with ray queries must not be served to a card without
+        // ray tracing, nor one with misses to a card with it.
+        hash.update(&[u8::from(larp_shader::emit::sites::host_queries())]);
         hash_amd_settings(&mut hash);
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).

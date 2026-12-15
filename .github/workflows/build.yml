@@ -1,0 +1,48 @@
+# Builds vodka.exe and the replacement shaders (including the no-rt variants for GPUs
+# without ray tracing, such as the GTX 16 series) on a Windows runner, and uploads them as
+# one artifact: extract it over your VODKA folder (vodka.exe and shader-replace\ beside it;
+# the Agility SDK files from your VODKA install stay where they are).
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain (from rust-toolchain.toml)
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: cargo build --release --locked -p larp
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target/release/vodka.exe out/
+          Copy-Item -Recurse target/shader-replace out/shader-replace
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue out/shader-replace/.vodka-build
+          Get-ChildItem -Recurse out | Select-Object FullName, Length
+
+      - name: Check the no-rt shaders need no ray tracing
+        run: python .github/check_no_rt.py out/shader-replace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-gtx16-no-rt
+          path: out/
