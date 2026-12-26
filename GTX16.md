@@ -44,6 +44,8 @@ In lmb.toml, next to the launcher, with the game and the launcher closed. Add th
 | LARP_AMBIENT_SHADE   | 1,0.6   | Darkening in corners: strength, radius in metres. |
 | LARP_AMBIENT_AIR     | 1       | Haze in the air. Milky rooms: 0.5. |
 | LARP_AMBIENT_AIR_ROOM| 0       | 1: stricter limit on haze in dark rooms. |
+| LARP_AMBIENT_SPECULAR| not set | What glass reflects. Not set: the sky, no brighter than the light around the glass. |
+|                      |         | "0.3,1": weaker reflections. "3,1": stronger. "0": as before (white in rooms). |
 | LARP_RT_MISS         | 1       | 0: the behaviour of the official build on such a card. Builds shaders again. |
 
 ## Where it comes from

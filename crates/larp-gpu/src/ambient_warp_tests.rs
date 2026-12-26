@@ -39,6 +39,24 @@ fn small_float(c: f32) -> u32 {
     (e << 6) | (e << 17) | (e << 27)
 }
 
+/// A texel of R11G11B10_FLOAT as numbers.
+fn unpack_small(v: u32) -> [f32; 3] {
+    let float = |v: u32, mantissa: u32| {
+        let (e, m) = ((v >> mantissa) & 31, (v & ((1 << mantissa) - 1)) as f32 / (1 << mantissa) as f32);
+        if e == 0 { m * (-14f32).exp2() } else { (1.0 + m) * (e as f32 - 15.0).exp2() }
+    };
+    [float(v & 2047, 6), float((v >> 11) & 2047, 6), float(v >> 22, 5)]
+}
+
+/// What follows the title's reflections' miss program.
+#[derive(Clone, Copy, PartialEq)]
+enum Reflections {
+    /// What glass gets without a setting ([`GLASS`], the image alone).
+    Glass,
+    /// `LARP_AMBIENT_SPECULAR` where the picture's depth is there.
+    Directional(Specular),
+}
+
 struct Bench {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -167,6 +185,24 @@ impl Bench {
     /// `radiance` (0 or powers of two), what its own program left is `light`, and every point is
     /// `far(x, y)` metres away.
     fn room(&self, radiance: impl Fn(u32, u32) -> f32, light: f32, far: impl Fn(u32, u32) -> f32) -> Vec<[f32; 3]> {
+        self.frame(radiance, light, far, |_, _| 0.0, None).0
+    }
+
+    /// The reflections' image after the stand-in in a room whose surfaces, 4 m away, all send out
+    /// `radiance`, where the title's program left `mirrored` (0 or powers of two).
+    fn mirrored(&self, radiance: f32, mirrored: impl Fn(u32, u32) -> f32, by: Reflections) -> Vec<[f32; 3]> {
+        self.frame(|_, _| radiance, 0.0, |_, _| 4.0, mirrored, Some(by)).1
+    }
+
+    /// The two images of [`Self::room`] and [`Self::mirrored`].
+    fn frame(
+        &self,
+        radiance: impl Fn(u32, u32) -> f32,
+        light: f32,
+        far: impl Fn(u32, u32) -> f32,
+        mirrored: impl Fn(u32, u32) -> f32,
+        by: Option<Reflections>,
+    ) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
         let device = &self.device;
         // As on the title's device: committed buffers, which start at zero.
         let pass = make(device, |bytes| {
@@ -196,15 +232,18 @@ impl Bench {
         let depth = texture(device, DXGI_FORMAT_R32_FLOAT, false);
         // (The title's depth: the near plane's 0.1 m over the distance.)
         let depth_from = upload(&|x, y| (0.1 / far(x, y)).to_bits());
+        let glass = texture(device, DXGI_FORMAT_R11G11B10_FLOAT, true);
+        let glass_from = upload(&|x, y| small_float(mirrored(x, y)));
         let back = buffer(device, D3D12_HEAP_TYPE_READBACK, size, D3D12_RESOURCE_STATE_COPY_DEST);
+        let glass_back = buffer(device, D3D12_HEAP_TYPE_READBACK, size, D3D12_RESOURCE_STATE_COPY_DEST);
 
-        // SAFETY: descriptors of live textures in a heap of three; one list, run and waited for
+        // SAFETY: descriptors of live textures in a heap of four; one list, run and waited for
         // before anything it uses is dropped.
         unsafe {
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: 3,
+                    NumDescriptors: 4,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
@@ -215,6 +254,7 @@ impl Bench {
             device.CreateShaderResourceView(&depth, None, cpu(0));
             device.CreateUnorderedAccessView(&sent, None, None, cpu(1));
             device.CreateUnorderedAccessView(&image, None, None, cpu(2));
+            device.CreateUnorderedAccessView(&glass, None, None, cpu(3));
 
             let allocator: ID3D12CommandAllocator =
                 device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
@@ -223,6 +263,8 @@ impl Bench {
             copy(&l, &sent, &sent_from, DXGI_FORMAT_R11G11B10_FLOAT, true);
             copy(&l, &image, &image_from, DXGI_FORMAT_R32_UINT, true);
             copy(&l, &depth, &depth_from, DXGI_FORMAT_R32_FLOAT, true);
+            copy(&l, &glass, &glass_from, DXGI_FORMAT_R11G11B10_FLOAT, true);
+            move_to(&l, &glass, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             move_to(&l, &sent, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             move_to(&l, &image, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             move_to(&l, &depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -238,8 +280,20 @@ impl Bench {
                 let views = Views { image, depth: gpu(0), size: [W, H], slices: 1, depth_size: [W, H] };
                 record(&l, &pass, role, &views, &words(role, &views, level, 0.0), 0.0, || all_written(&l));
             }
+            let views = Views { image: gpu(3), depth: gpu(0), size: [W, H], slices: 1, depth_size: [W, H] };
+            match by {
+                Some(Reflections::Glass) => {
+                    record_bound(&l, &pass, pass.bound.as_ref().expect("the pass"), &views, GLASS, || all_written(&l));
+                }
+                Some(Reflections::Directional(Specular { share, sky })) => {
+                    record(&l, &pass, Role::Miss, &views, &words(Role::Miss, &views, share, sky), sky, || all_written(&l));
+                }
+                None => {}
+            }
             move_to(&l, &image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
             copy(&l, &image, &back, DXGI_FORMAT_R32_UINT, false);
+            move_to(&l, &glass, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            copy(&l, &glass, &glass_back, DXGI_FORMAT_R11G11B10_FLOAT, false);
             l.Close().expect("the list closes");
             self.queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast::<ID3D12CommandList>(&l).expect("a list"))]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
@@ -250,13 +304,16 @@ impl Bench {
             let _ = CloseHandle(event);
             device.GetDeviceRemovedReason().expect("the device is still there");
 
-            let mut at = std::ptr::null_mut();
-            back.Map(0, None, Some(&mut at)).expect("map");
-            let out = (0..H * W)
-                .map(|i| unpack(at.cast::<u8>().add((i / W * PITCH + i % W * 4) as usize).cast::<u32>().read()))
-                .collect();
-            back.Unmap(0, None);
-            out
+            let read = |back: &ID3D12Resource, unpack: fn(u32) -> [f32; 3]| {
+                let mut at = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut at)).expect("map");
+                let out = (0..H * W)
+                    .map(|i| unpack(at.cast::<u8>().add((i / W * PITCH + i % W * 4) as usize).cast::<u32>().read()))
+                    .collect();
+                back.Unmap(0, None);
+                out
+            };
+            (read(&back, unpack), read(&glass_back, unpack_small))
         }
     }
 }
@@ -313,4 +370,44 @@ fn the_skys_light_does_not_flood_a_dim_room() {
     eprintln!("a dim room with the sky's light in it: {} to {}", darkest(&light), brightest(&light));
     assert!(brightest(&light) <= most * 1.35, "{} of {most}", brightest(&light));
     assert!(darkest(&light) >= 0.029);
+}
+
+#[test]
+fn a_reflection_comes_back() {
+    for c in [0.0, 0.03125, 0.125, 1.0, 64.0] {
+        assert_eq!(unpack_small(small_float(c)), [c; 3], "{c}");
+    }
+}
+
+/// The user's fault: spectacles and other glass were white. Without rays the title mirrors the open
+/// sky in them, in a dim room too: it is held to the light around, and nothing else is made brighter.
+#[test]
+fn glass_in_a_dim_room_does_not_mirror_the_sky() {
+    let bench = Bench::new();
+    let (room, sky, faint) = (0.125, 64.0, 0.03125);
+    // The sky on the left, a faint reflection in the middle, none on the right.
+    let mirrored = |x: u32, _| if x < 56 { sky } else if x < 112 { faint } else { 0.0 };
+    let asked = Reflections::Directional(Specular { share: 1.0, sky: 1.0 });
+    for (name, by, most) in [("by default", Reflections::Glass, room), ("LARP_AMBIENT_SPECULAR=1,1", asked, 3.0 * room)] {
+        let left = bench.mirrored(room, mirrored, by);
+        let part = |from: u32, to: u32| -> Vec<[f32; 3]> {
+            left.iter().enumerate().filter(|(i, _)| (from..to).contains(&(*i as u32 % W))).map(|(_, c)| *c).collect()
+        };
+        let (sky_left, faint_left, none) = (part(0, 56), part(56, 112), part(112, W));
+        eprintln!(
+            "glass, {name}: the sky's {sky} is {} to {}, {faint} is {} to {}",
+            darkest(&sky_left), brightest(&sky_left), darkest(&faint_left), brightest(&faint_left)
+        );
+        assert!(brightest(&sky_left) <= most * 1.05, "{name}: {} in a room of {room}", brightest(&sky_left));
+        assert!(darkest(&sky_left) > 0.0, "{name}: it still reflects something");
+        assert!(brightest(&faint_left) <= faint && darkest(&faint_left) >= faint * 0.95, "{name}: a reflection dimmer than the room stays");
+        assert_eq!(brightest(&none), 0.0, "{name}: and none is made up");
+    }
+}
+
+/// By day the light around is as bright as the reflection: it stays what it was.
+#[test]
+fn glass_in_daylight_keeps_its_reflection() {
+    let left = Bench::new().mirrored(4.0, |_, _| 2.0, Reflections::Glass);
+    assert!(darkest(&left) >= 1.95 && brightest(&left) <= 2.0, "{} to {}", darkest(&left), brightest(&left));
 }

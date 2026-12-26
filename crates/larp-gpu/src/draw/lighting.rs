@@ -39,6 +39,13 @@ fn miss_left_out(keep: Option<bool>, rays_found: bool, estimated: impl FnOnce() 
     }
 }
 
+/// Whether the reflections' stand-in after a dispatch of the miss program takes the rays' image
+/// alone (`crate::ambient::without_depth`): `depth` is that the picture's is there, `fill` that every
+/// texel is asked to be filled so, `glass` that glass is held to the light around without a setting.
+fn image_alone(layer: u32, depth: bool, fill: bool, glass: bool) -> bool {
+    !depth || fill || (glass && layer == crate::ambient::MISS_ALPHA)
+}
+
 /// Whether the programs that shade ray hits are left out ([`State::ray_hits_left_out`]).
 fn hits_left_out(keep: bool, rays_found: bool) -> bool {
     !keep && !rays_found
@@ -308,7 +315,8 @@ impl State {
         };
         let size = [of.Width as u32, of.Height];
         let slices = u32::from(of.DepthOrArraySize);
-        if role == Role::Miss && (depth.is_none() || crate::ambient::fill_asked()) {
+        let glass = crate::ambient::glass_by_default();
+        if role == Role::Miss && image_alone(layer, depth.is_some(), crate::ambient::fill_asked(), glass) {
             // The rays' image alone (`crate::ambient::without_depth`).
             let ran = self
                 .lighting_slot(list, &image)
@@ -368,6 +376,18 @@ mod tests {
         assert!(!miss_left_out(None, false, || true));
         assert!(!miss_left_out(Some(true), false, || false));
         assert!(miss_left_out(Some(false), true, || true));
+    }
+
+    #[test]
+    fn glass_needs_no_depth_unless_it_is_asked_for() {
+        use crate::ambient::{MISS_ALPHA, MISS_OPAQUE};
+        assert!(image_alone(MISS_ALPHA, true, false, true));
+        assert!(!image_alone(MISS_ALPHA, true, false, false));
+        assert!(!image_alone(MISS_OPAQUE, true, false, true));
+        for layer in [MISS_OPAQUE, MISS_ALPHA] {
+            assert!(image_alone(layer, false, false, false));
+            assert!(image_alone(layer, true, true, false));
+        }
     }
 
     #[test]

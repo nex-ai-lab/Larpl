@@ -34,9 +34,11 @@
 //!   dust and glass get, as a multiple of the light around (unset: 1; 0: what the title has). Without
 //!   rays both hold the sky's light indoors too: a haze, white specks.
 //! - `LARP_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found nothing take the estimate
-//!   along the reflected direction (off when unset: the reflections' miss program, which gives them
-//!   the sky, is left out for opaque surfaces: `draw/lighting.rs`). `LARP_AMBIENT_SPECULAR_BOUND=1`
-//!   and `LARP_AMBIENT_SPECULAR_FILL=1`: see [`bound_asked`], [`fill_asked`].
+//!   along the reflected direction. Unset: glass alone, whose reflected sky is made no brighter than
+//!   the light around it ([`GLASS`]; the reflections' miss program, which gives them the sky, is left
+//!   out for opaque surfaces: `draw/lighting.rs`). 0: the sky, in rooms too.
+//!   `LARP_AMBIENT_SPECULAR_BOUND=0` and `LARP_AMBIENT_SPECULAR_FILL=1`: see [`bound_asked`],
+//!   [`fill_asked`].
 //! - `LARP_AMBIENT_ONCE=1` or `subtract[:<reflectance>]`: one bounce of the title's own light, without
 //!   the stand-in's coming back to it ([`once`]). `LARP_AMBIENT_HOLD`: [`hold`].
 //! - `LARP_PROBE_NEUTRAL=<level>`: a neutral constant in place of the diffuse probe light.
@@ -315,12 +317,28 @@ fn env_most(set: Option<&str>) -> f32 {
 /// `LARP_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
 /// nothing take `share` of the estimate along the reflected direction
 /// instead of the sky's light; `sky` (0 to 1, 0 if not given) of them stays
-/// the title's sky, made no brighter than the estimate. Unset or 0: the
-/// title's sky.
+/// the title's sky, made no brighter than the estimate. 0: the title's sky.
+/// Unset: [`GLASS`], for glass alone.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Specular {
     share: f32,
     sky: f32,
+}
+
+/// Glass when `LARP_AMBIENT_SPECULAR` is unset. Its miss program runs without rays (the opaque
+/// surfaces' is left out) and mirrors the open sky in it wherever it is: spectacles, bottles and
+/// panes were white in a room a hundred times darker. The title's reflection is kept and made no
+/// brighter than the light around ([`without_depth`]), so nothing gets brighter by it, and what is
+/// found on screen is still put over it by the title's resolve.
+const GLASS: Specular = Specular { share: 1.0, sky: 1.0 };
+
+/// The reflections' stand-in from its setting, if there is one, and whether the diffuse one is an
+/// `estimate`: with that off or a constant, nothing is done that was not asked for.
+fn specular_of(set: Option<&str>, estimate: bool) -> Option<Specular> {
+    match set {
+        Some(set) => parse_specular(set),
+        None => estimate.then_some(GLASS),
+    }
 }
 
 fn parse_specular(set: &str) -> Option<Specular> {
@@ -330,15 +348,26 @@ fn parse_specular(set: &str) -> Option<Specular> {
     Some(Specular { share, sky })
 }
 
-/// Whether the reflection stand-in is asked for (`LARP_AMBIENT_SPECULAR`): only then does
-/// anything follow a dispatch of the miss program.
+/// Whether there is a reflection stand-in (`LARP_AMBIENT_SPECULAR`): only then does anything
+/// follow a dispatch of the miss program.
 pub(crate) fn specular_on() -> bool {
     specular().is_some()
 }
 
 fn specular() -> Option<Specular> {
     static SET: OnceLock<Option<Specular>> = OnceLock::new();
-    *SET.get_or_init(|| parse_specular(&std::env::var("LARP_AMBIENT_SPECULAR").unwrap_or_default()))
+    *SET.get_or_init(|| specular_of(specular_asked(), matches!(set(), Set::Estimate(_))))
+}
+
+fn specular_asked() -> Option<&'static str> {
+    static SET: OnceLock<Option<String>> = OnceLock::new();
+    SET.get_or_init(|| std::env::var("LARP_AMBIENT_SPECULAR").ok()).as_deref()
+}
+
+/// Whether glass is held to the light around by [`GLASS`], not by a setting. That needs no depth
+/// and no points of this frame, and leaves those the air's passes read as they are.
+pub(crate) fn glass_by_default() -> bool {
+    specular_asked().is_none() && specular().is_some()
 }
 
 /// `LARP_AMBIENT_ONCE`: one bounce of the light the title's own lighting put
@@ -1136,9 +1165,9 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
     true
 }
 
-/// `LARP_AMBIENT_SPECULAR_BOUND=1` (off by default): a dispatch of the miss
-/// program whose tables hold the rays' image and no depth of the picture is
-/// followed all the same, by [`without_depth`].
+/// A dispatch of the miss program whose tables hold the rays' image and no depth
+/// of the picture is followed all the same, by [`without_depth`]
+/// (`LARP_AMBIENT_SPECULAR_BOUND=0`: it is not; AURA has this off by default).
 ///
 /// Why: in the title's first minutes (the office of the opening, sessions
 /// 2026-11-28 00:37 and 00:45) the place of the depth held a 1x1 texture and
@@ -1148,7 +1177,7 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
 /// glasses and eyes mirrored the sky.
 fn bound_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_AMBIENT_SPECULAR_BOUND").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LARP_AMBIENT_SPECULAR_BOUND").is_none_or(|v| v != "0"))
 }
 
 /// `LARP_AMBIENT_SPECULAR_FILL=1` (off by default; with the reflection stand-in on): every
@@ -1321,7 +1350,7 @@ pub(crate) fn note_miss(note: MissNote) {
         "a stand-in for reflections (LARP_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
          {} frames, {} directional passes recorded after the miss program (surfaces: {}); {} of water or the alpha layer \
          and {} without usable views left as the title had them; {} depth-free passes recorded \
-         (LARP_AMBIENT_SPECULAR_BOUND=1: now {})",
+         (LARP_AMBIENT_SPECULAR_BOUND: now {})",
         now.duration_since(since).as_secs_f32(),
         s.frames.swap(0, Relaxed),
         s.ran.swap(0, Relaxed),
@@ -1362,33 +1391,49 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
             size = ?views.size,
             share,
             sky,
-            "a stand-in for reflections without the scene's depth (LARP_AMBIENT_SPECULAR_BOUND=1)"
+            glass = glass_by_default(),
+            "a stand-in for reflections without the scene's depth (LARP_AMBIENT_SPECULAR)"
         );
     });
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let mut words = [0u32; 12];
-    for (to, v) in words.iter_mut().zip([share, sky]) {
-        *to = v.to_bits();
-    }
-    let l = list.list();
     // SAFETY: an open list with the heap of the view set; the title's program
     // has just used the image through this view, so its texture is in the
     // state the view needs; the pass reads no depth (the table is given the
     // image's view, as the keep is: `draw.rs`); buffers the list keeps.
+    unsafe { record_bound(list.list(), pass, bound, views, Specular { share, sky }, || uav_barrier(list)) };
+    true
+}
+
+/// Records [`without_depth`]'s pass in `l`; `barrier` as for [`record`].
+///
+/// # Safety
+/// As [`record`], for `views.image` alone.
+unsafe fn record_bound(
+    l: &ID3D12GraphicsCommandList,
+    pass: &Pass,
+    bound: &ID3D12PipelineState,
+    views: &Views,
+    Specular { share, sky }: Specular,
+    barrier: impl Fn(),
+) {
+    let mut words = [0u32; 12];
+    for (to, v) in words.iter_mut().zip([share, sky]) {
+        *to = v.to_bits();
+    }
+    // SAFETY: the caller's.
     unsafe {
-        uav_barrier(list);
+        barrier();
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.image);
+        l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         l.SetPipelineState(bound);
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
-        uav_barrier(list);
+        barrier();
     }
-    true
 }
 
 /// After the title's program of that role, in `list` with the program's view
@@ -1630,6 +1675,12 @@ mod tests {
         assert_eq!(parse_specular("0.6, 0.25"), Some(Specular { share: 0.6, sky: 0.25 }));
         assert_eq!(parse_specular("0.6,7"), Some(Specular { share: 0.6, sky: 1.0 }));
         assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0 }));
+        // Unset: glass, with the estimate; a setting is taken as it is, one that turns it off too.
+        assert_eq!(specular_of(None, true), Some(GLASS));
+        assert_eq!(specular_of(None, false), None);
+        assert_eq!(specular_of(Some("0"), true), None);
+        assert_eq!(specular_of(Some("0.6"), true), Some(Specular { share: 0.6, sky: 0.0 }));
+        assert_eq!(specular_of(Some("0.6"), false), Some(Specular { share: 0.6, sky: 0.0 }));
     }
 
     #[test]

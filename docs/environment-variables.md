@@ -185,7 +185,8 @@ These do nothing on a card that traces rays, unless `LARP_AMBIENT_RT` or `LARP_S
 | `LARP_AMBIENT_SHADE` | `<strength>,<radius in metres>` | `1,0.6` | Darkening in creases and corners. |
 | `LARP_AMBIENT_AIR`, `LARP_AMBIENT_ALPHA` | float | `1` | Most light the air, and smoke, dust and glass, may hold, as a multiple of the light around. `0` leaves what the title has. |
 | `LARP_AMBIENT_AIR_ROOM` | `0`, `1` | `0` | Holds the air near the camera to the lesser of the room's light and the surface's behind it. |
-| `LARP_AMBIENT_SPECULAR` | `<share>[,<sky>]` | unset | Reflections whose rays found nothing take the estimate along the reflected direction. Needs `LARP_RAYMISS_ESTIMATED=1`. |
+| `LARP_AMBIENT_SPECULAR` | `<share>[,<sky>]`, `0` | unset | What glass reflects where no ray finds anything. Unset: the sky, no brighter than the light around the glass. `<share>` of the estimate along the reflected direction instead, of which `<sky>` (`0`..`1`) stays the sky, no brighter than that. `0`: the open sky, in rooms too (white glasses and panes). Opaque surfaces only with `LARP_RAYMISS_ESTIMATED=1`. |
+| `LARP_AMBIENT_SPECULAR_BOUND` | `0`, `1` | `1` | Does the same with the room's light where the picture's depth is not at hand, as in the first minutes of the story. |
 | `LARP_RAYMISS_KEEP` | `0`, `1` | unset | `1` runs the title's program that gives missed reflection rays the sky's light, for opaque surfaces too. |
 | `LARP_RT_HITS_KEEP` | `0`, `1` | `0` | `1` runs the title's programs that shade ray hits, though there are none. |
 

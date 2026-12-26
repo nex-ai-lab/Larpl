@@ -58,7 +58,7 @@ jobs:
           cargo test --locked -p larp-gpu -p larp-formats --features larp-formats/bcpack --lib -- --nocapture --test-threads=1 ambient:: draw::lighting:: draw::pc_pass::tests::lighting:: program_text:: 2>&1 | Tee-Object test.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # A filter that matches nothing also passes.
-          foreach ($want in 'a_black_room_with_a_lamp_in_it_is_lit', 'a_titles_texture_is_lit_through_the_heap_its_programs_are_bound_with') {
+          foreach ($want in 'a_black_room_with_a_lamp_in_it_is_lit', 'glass_in_a_dim_room_does_not_mirror_the_sky', 'a_titles_texture_is_lit_through_the_heap_its_programs_are_bound_with') {
             if (-not (Select-String -Path test.log -Pattern "$want \.\.\.|test .*$want" -Quiet)) { throw "$want was not run" }
           }
 
