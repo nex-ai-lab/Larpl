@@ -1,134 +1,53 @@
-# Larp More Better v0.8.1 with a stand-in for ray-traced light on cards below DXR tier 1.1
-# (GTX 1650 / 1660 / 1660 SUPER / 1660 Ti). Uploads two artifacts:
-#
-# - LarpMoreBetter-gtx16-FULL: a complete folder. It is the official LarpMoreBetter-0.8.1.zip
-#   (SHA-256 checked) with bin\larp.exe replaced by this build. No game files are included.
-# - LarpMoreBetter-gtx16-UPDATE: bin\larp.exe alone, to extract over an official 0.8.1 folder.
-name: build
-
-on:
-  push:
-    branches: [larp-more-better-gtx16]
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
-
+name: compare
+on: { push: { branches: [gtx16-check] } }
+permissions: { contents: read, actions: read }
 env:
   CARGO_TERM_COLOR: never
   BASE_URL: https://github.com/larp-more-better/larp-more-better/releases/download/v0.8.1/LarpMoreBetter-0.8.1.zip
-  BASE_SHA256: 4366518eda1362ad040477a591da75699098dbb70355e000490974cc29d7c724
-
 jobs:
-  # The programs that would trace rays translate without ray tracing, and the light estimate's
-  # passes run on Windows' software GPU over a made-up room.
-  test:
+  suite:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
+    strategy: { fail-fast: false, matrix: { include: [ { name: official, ref: 1988bc08b56c7f18a3747ea98c6bd53a9d454aa7 }, { name: gtx16, ref: fe6dd2028cd70f386613aa6301caa787634420b9 } ] } }
     steps:
       - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Rust toolchain (from rust-toolchain.toml)
-        run: rustup show
-      - uses: Swatinem/rust-cache@v2
-      - name: Shader translator
-        run: cargo test --locked -p larp-shader --lib
-      # The tests start D3D12 from D3D12\D3D12Core.dll beside them, as larp.exe does.
-      - name: The D3D12 runtime of the official 0.8.1 package
+        with: { ref: "${{ matrix.ref }}", persist-credentials: false }
+      - run: rustup show
+      - name: runtime
         shell: pwsh
         run: |
           Invoke-WebRequest $env:BASE_URL -OutFile $env:RUNNER_TEMP/base.zip
-          $got = (Get-FileHash $env:RUNNER_TEMP/base.zip -Algorithm SHA256).Hash
-          if ($got -ne $env:BASE_SHA256.ToUpper()) { throw "SHA-256 of the official package is $got" }
           Expand-Archive $env:RUNNER_TEMP/base.zip -DestinationPath $env:RUNNER_TEMP/base
           New-Item -ItemType Directory -Force target/debug/deps/D3D12 | Out-Null
           Copy-Item $env:RUNNER_TEMP/base/LarpMoreBetter-0.8.1/bin/D3D12/D3D12Core.dll target/debug/deps/D3D12/
-      - name: Light estimate
-        shell: pwsh
-        run: |
-          cargo test --locked -p larp-gpu --lib -- --nocapture --test-threads=1 ambient:: draw::lighting:: program_text:: 2>&1 | Tee-Object test.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # A filter that matches nothing also passes.
-          if (-not (Select-String -Path test.log -Pattern 'a_black_room_with_a_lamp_in_it_is_lit' -Quiet)) { throw "the light estimate was not run" }
-
-  windows:
+      - name: gpu
+        continue-on-error: true
+        timeout-minutes: 40
+        run: cargo test --locked -p larp-gpu --lib --no-fail-fast
+      - name: shader
+        continue-on-error: true
+        timeout-minutes: 40
+        run: cargo test --locked -p larp-shader --no-fail-fast
+      - name: app
+        continue-on-error: true
+        timeout-minutes: 40
+        run: cargo test --locked -p larp --no-fail-fast
+  artifacts:
     runs-on: windows-latest
-    timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Rust toolchain (from rust-toolchain.toml)
-        run: rustup show
-      - uses: Swatinem/rust-cache@v2
-
-      # As CREDITS.md says a release is built (without its profile-guided step).
-      - name: Build
-        env:
-          RUSTFLAGS: -C target-cpu=x86-64-v3
-        run: cargo build --profile dist --locked --target x86_64-pc-windows-msvc -p larp
-
-      - name: Package the update
+      - name: inspect
         shell: pwsh
+        env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          New-Item -ItemType Directory -Force update/bin | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/dist/larp.exe update/bin/
-          # The fix is in this binary: its switches and its message are.
-          $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$PWD/update/bin/larp.exe"))
-          foreach ($want in 'LARP_AMBIENT_FLOOR', 'LARP_RT_MISS', "every ray of the title's misses") {
-            if (-not $text.Contains($want)) { throw "larp.exe does not hold '$want'" }
-          }
-          Copy-Item GTX16.md update/GTX16-README.txt
-
-      - name: Fetch the official 0.8.1 package
-        shell: pwsh
-        run: |
-          Invoke-WebRequest $env:BASE_URL -OutFile base.zip
-          $got = (Get-FileHash base.zip -Algorithm SHA256).Hash
-          if ($got -ne $env:BASE_SHA256.ToUpper()) { throw "SHA-256 of the official package is $got" }
-          Expand-Archive base.zip -DestinationPath base
-
-      - name: Package the full folder
-        shell: pwsh
-        run: |
-          $root = 'base/LarpMoreBetter-0.8.1'
-          Copy-Item -Force update/bin/larp.exe "$root/bin/larp.exe"
-          Copy-Item GTX16.md "$root/GTX16-README.txt"
-          # The official Zen 5 build has no fix; without it the launcher starts bin\larp.exe.
-          Remove-Item "$root/bin/larp-znver5.exe"
-          $hash = (Get-FileHash "$root/bin/larp.exe" -Algorithm SHA256).Hash.ToLower()
-          # The package's own lists name the files that are in it.
-          $build = Get-Content "$root/bin/BUILD.txt" | Where-Object { $_ -notmatch '^bin/larp(-znver5)?\.exe\.sha256=' } |
-            ForEach-Object { $_ -replace '^cpu_variants=.*', 'cpu_variants=x86-64-v3' }
-          $build += "bin/larp.exe.sha256=$hash", "larp_exe_source=${{ github.server_url }}/${{ github.repository }}/tree/${{ github.sha }}", "larp_exe_note=gtx16: light estimate for cards below DXR tier 1.1, unofficial"
-          [IO.File]::WriteAllLines("$PWD/$root/bin/BUILD.txt", [string[]]$build)
-          $sums = "$root/bin/SHA256SUMS.txt"
-          $lines = Get-Content $sums | Where-Object { $_ -notmatch 'larp-znver5\.exe$' } | ForEach-Object {
-            $name = ($_ -split '\s+', 2)[1]
-            if ($name -in 'bin/larp.exe', 'bin/BUILD.txt') { "$((Get-FileHash "$root/$name" -Algorithm SHA256).Hash.ToLower())  $name" } else { $_ }
-          }
-          [IO.File]::WriteAllLines("$PWD/$sums", [string[]]$lines)
-          foreach ($line in $lines) {
-            $sum, $name = $line -split '\s+', 2
-            if ((Get-FileHash "$root/$name" -Algorithm SHA256).Hash.ToLower() -ne $sum) { throw "$name is not what SHA256SUMS.txt says" }
-          }
-          # It starts, beside the libraries it needs.
-          & "$root/bin/larp.exe" cpu-variant
-          if ($LASTEXITCODE -ne 0) { throw "larp.exe does not start: $LASTEXITCODE" }
-          Write-Host "$($lines.Count) files match SHA256SUMS.txt; bin/larp.exe $hash"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LarpMoreBetter-gtx16-UPDATE
-          path: update/
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LarpMoreBetter-gtx16-FULL
-          path: base/
-          if-no-files-found: error
+          gh run download 51915587856 -R ${{ github.repository }} -D got
+          foreach ($k in 'FULL','UPDATE') { Write-Host "== $k"; Get-ChildItem -Recurse -File "got/LarpMoreBetter-gtx16-$k" | ForEach-Object { "$($_.Length)`t$([IO.Path]::GetRelativePath("$PWD/got", $_.FullName))" } }
+          $root = 'got/LarpMoreBetter-gtx16-FULL/LarpMoreBetter-0.8.1'
+          Get-Content "$root/bin/BUILD.txt"
+          $n = 0
+          foreach ($line in Get-Content "$root/bin/SHA256SUMS.txt") { $sum, $name = $line -split '\s+', 2; if ((Get-FileHash "$root/$name").Hash.ToLower() -ne $sum) { throw "$name differs" }; $n++ }
+          Write-Host "$n match"
+          (Get-FileHash "$root/bin/larp.exe").Hash -eq (Get-FileHash got/LarpMoreBetter-gtx16-UPDATE/bin/larp.exe).Hash
+          & "$root/bin/larp.exe" --version; Write-Host "exit $LASTEXITCODE"
+          $p = Start-Process -FilePath (Resolve-Path "$root/larp-launcher.exe") -ArgumentList '--inventory' -WorkingDirectory (Resolve-Path $root) -PassThru -RedirectStandardOutput inv.txt -RedirectStandardError inv.err
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); Write-Host 'inventory: no answer' } else { Write-Host "inventory exit $($p.ExitCode)" }
+          Get-Content inv.txt, inv.err | Select-Object -First 80
