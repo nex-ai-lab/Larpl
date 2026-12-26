@@ -1,7 +1,7 @@
 use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_FEATURE_PRESENT_ALLOW_TEARING, IDXGIAdapter1, IDXGIFactory1,
-    IDXGIFactory5, IDXGIOutput6,
+    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory5, IDXGIFactory6, IDXGIOutput6,
 };
 use windows::core::{BOOL, Interface};
 
@@ -46,7 +46,7 @@ pub struct DisplayFacts {
 /// The vendor and usable dedicated VRAM of the hardware adapter with the most VRAM.
 pub fn adapter_info() -> Option<(u32, u64)> {
     let factory = factory()?;
-    let (vendor, dedicated, _, _) = largest_adapter(&factory)?;
+    let (vendor, dedicated, _, _) = chosen_adapter(&factory)?;
     Some((vendor, crate::cardmem::effective_dedicated_vram(dedicated)))
 }
 
@@ -54,7 +54,7 @@ pub fn adapter_info() -> Option<(u32, u64)> {
 /// before the D3D12 host exists. `None` means the probe could not confirm the capability.
 pub fn display_facts() -> Option<DisplayFacts> {
     let factory = factory()?;
-    let (vendor_id, dedicated, nvidia_gen, adapter) = largest_adapter(&factory)?;
+    let (vendor_id, dedicated, nvidia_gen, adapter) = chosen_adapter(&factory)?;
     Some(DisplayFacts {
         vendor_id,
         dedicated_vram: crate::cardmem::effective_dedicated_vram(dedicated),
@@ -68,28 +68,103 @@ fn factory() -> Option<IDXGIFactory1> {
     unsafe { CreateDXGIFactory1().ok() }
 }
 
-fn largest_adapter(factory: &IDXGIFactory1) -> Option<(u32, u64, Option<NvidiaGen>, IDXGIAdapter1)> {
-    let mut best: Option<(u32, u64, Option<NvidiaGen>, IDXGIAdapter1)> = None;
-    for idx in 0.. {
-        let Ok(adapter) = (unsafe { factory.EnumAdapters1(idx) }) else {
-            break;
-        };
-        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
-            continue;
-        };
-        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-            continue;
+fn chosen_adapter(factory: &IDXGIFactory1) -> Option<(u32, u64, Option<NvidiaGen>, IDXGIAdapter1)> {
+    let (desc, adapter) = preferred_adapter(factory)?;
+    let nvidia_gen = (desc.VendorId == 0x10DE).then(|| {
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        classify_nvidia_gen(&String::from_utf16_lossy(&desc.Description[..len]))
+    });
+    Some((desc.VendorId, desc.DedicatedVideoMemory as u64, nvidia_gen, adapter))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Candidate {
+    luid: u64,
+    vendor: u32,
+    dedicated: u64,
+    software: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Order {
+    HighPerformance,
+    Enumeration,
+}
+
+fn pick<'a>(candidates: impl IntoIterator<Item = &'a Candidate>, order: Order) -> Option<usize> {
+    let mut hardware = candidates.into_iter().enumerate().filter(|(_, c)| !c.software);
+    match order {
+        Order::HighPerformance => hardware.next().map(|(i, _)| i),
+        Order::Enumeration => hardware
+            .fold(None, |best: Option<(usize, u64)>, (i, c)| match best {
+                Some((_, most)) if c.dedicated <= most => best,
+                _ => Some((i, c.dedicated)),
+            })
+            .map(|(i, _)| i),
+    }
+}
+
+pub(crate) fn preferred_adapter(factory: &IDXGIFactory1) -> Option<(DXGI_ADAPTER_DESC1, IDXGIAdapter1)> {
+    let (order, mut found) = adapters(factory);
+    let at = pick(found.iter().map(|(c, ..)| c), order)?;
+    say_choice(order, &found, at);
+    let (_, desc, adapter) = found.swap_remove(at);
+    Some((desc, adapter))
+}
+
+type Found = Vec<(Candidate, DXGI_ADAPTER_DESC1, IDXGIAdapter1)>;
+
+fn adapters(factory: &IDXGIFactory1) -> (Order, Found) {
+    if let Ok(factory6) = factory.cast::<IDXGIFactory6>() {
+        let found = listed(|i| unsafe {
+            factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
         }
-        let vram = desc.DedicatedVideoMemory as u64;
-        if best.as_ref().is_none_or(|(_, most, _, _)| vram > *most) {
-            let nvidia_gen = (desc.VendorId == 0x10DE).then(|| {
-                let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-                classify_nvidia_gen(&String::from_utf16_lossy(&desc.Description[..len]))
-            });
-            best = Some((desc.VendorId, vram, nvidia_gen, adapter));
+        .ok());
+        if found.iter().any(|(c, ..)| !c.software) {
+            return (Order::HighPerformance, found);
         }
     }
-    best
+    (Order::Enumeration, listed(|i| unsafe { factory.EnumAdapters1(i) }.ok()))
+}
+
+fn listed(adapter_at: impl FnMut(u32) -> Option<IDXGIAdapter1>) -> Found {
+    (0..)
+        .map_while(adapter_at)
+        .filter_map(|adapter| {
+            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            let candidate = Candidate {
+                luid: (u64::from(desc.AdapterLuid.HighPart as u32) << 32) | u64::from(desc.AdapterLuid.LowPart),
+                vendor: desc.VendorId,
+                dedicated: desc.DedicatedVideoMemory as u64,
+                software: desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
+            };
+            Some((candidate, desc, adapter))
+        })
+        .collect()
+}
+
+fn say_choice(order: Order, found: &Found, at: usize) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        for (c, ..) in found {
+            tracing::info!(
+                luid = format_args!("{:#018x}", c.luid),
+                vendor = format_args!("{:#06x}", c.vendor),
+                dedicated_mib = c.dedicated >> 20,
+                software = c.software,
+                "system probe: adapter candidate"
+            );
+        }
+        if let Some((c, ..)) = found.get(at) {
+            tracing::info!(
+                ?order,
+                luid = format_args!("{:#018x}", c.luid),
+                vendor = format_args!("{:#06x}", c.vendor),
+                dedicated_mib = c.dedicated >> 20,
+                "system probe: adapter chosen"
+            );
+        }
+    });
 }
 
 fn hdr_output(adapter: &IDXGIAdapter1) -> Option<bool> {
@@ -113,4 +188,27 @@ fn tearing(factory: &IDXGIFactory1) -> Option<bool> {
             .ok()?;
     }
     Some(allowed.as_bool())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(luid: u64, vendor: u32, gib: u64, software: bool) -> Candidate {
+        Candidate { luid, vendor, dedicated: gib << 30, software }
+    }
+
+    #[test]
+    fn the_high_performance_order_wins_over_a_larger_uma_reservation() {
+        let igpu = card(1, 0x1002, 64, false);
+        let rtx = card(2, 0x10DE, 32, false);
+        let warp = card(3, 0x1414, 0, true);
+        assert_eq!(pick(&[rtx, igpu, warp], Order::HighPerformance), Some(0));
+        assert_eq!(pick(&[warp, rtx, igpu], Order::HighPerformance), Some(1));
+        assert_eq!(pick(&[igpu, rtx, warp], Order::Enumeration), Some(0));
+        assert_eq!(pick(&[rtx, card(4, 0x8086, 32, false)], Order::Enumeration), Some(0));
+        assert_eq!(pick(&[warp], Order::HighPerformance), None);
+        assert_eq!(pick(&[warp], Order::Enumeration), None);
+        assert_eq!(pick(std::iter::empty(), Order::Enumeration), None);
+    }
 }

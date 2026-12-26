@@ -31,6 +31,11 @@ const BITSET_VTABLE_FN_B_RVA: usize = 0x23c_73d0;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
+#[inline]
+pub(crate) fn set_image_base(base: usize) {
+    IMAGE_BASE.store(base, std::sync::atomic::Ordering::Release);
+}
+
 /// Verified 24-byte prologue of `vic_SpatialRadiusCullAvx2` (`0x1454c03e0..0x1454c03f8`).
 pub(crate) const SPATIAL_RADIUS_CULL_PROLOGUE: &[u8] = &[
     0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0xc5, 0x78, 0x29, 0x4c, 0x24, 0x30,

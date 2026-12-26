@@ -12,7 +12,8 @@
 //! `_SATURATION`, `_HIGHLIGHT_SATURATION`, `_BLOWOUT`, `_FLARE`,
 //! `_HUE_CORRECTION`, `_GRADE_STRENGTH`, `_VIGNETTE`; for `renodx`, RenoDX's own RenoDRT: `_WHITE_CLIP`,
 //! `_GAMMA_CORRECTION` (none, 2.2, 2.4), `_HUE_PROCESSOR` (oklab, ictcp, dtucs), `_PER_CHANNEL`), and the scene's paper
-//! white `LARP_HDR_GAME_NITS` (203; the HUD's is `LARP_HDR_PAPER_WHITE`). They change
+//! white `LARP_HDR_GAME_NITS` (203; the HUD's is `LARP_HDR_PAPER_WHITE`, which the F10
+//! menu's paper white moves with it). They change
 //! at any time ([`set`], the F10 menu); the shaders read them at their next
 //! draw. Only where the game draws in HDR do they do anything: the shaders
 //! test its HDR flag. `LARP_VIGNETTE=0` starts the screen vignette at zero
@@ -390,6 +391,10 @@ pub fn set(field: Field, value: f32) {
             put(Field::Vignette, clamped);
             put(Field::VignetteOverride, f32::from((clamped - 1.0).abs() > 0.001 || vignette_off()));
         }
+        Field::GameNits => {
+            put(field, value);
+            crate::hdr::set_paper_white(value);
+        }
         _ => put(field, value),
     }
 }
@@ -417,6 +422,9 @@ pub fn ask(field: u8, value: Option<f64>) {
             VALUES[Field::VignetteOverride as usize]
                 .store(DEFAULTS[Field::VignetteOverride as usize].load(Relaxed), Relaxed);
         }
+        if i == Field::GameNits as usize {
+            crate::hdr::clear_paper_white();
+        }
         return;
     };
     if i == Field::ToneMapper as usize {
@@ -442,6 +450,9 @@ pub fn ask(field: u8, value: Option<f64>) {
         return;
     }
     VALUES[i].store(v.to_bits(), Relaxed);
+    if i == Field::GameNits as usize {
+        crate::hdr::set_paper_white(v);
+    }
 }
 
 /// For the F10 menu: whether the tone mapping runs in this run, and with what.
@@ -543,6 +554,50 @@ pub(crate) static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_paper_white_live_changes_both_and_reset_restores_separate_defaults() {
+        // Defaults are process-wide. Exercise the startup environment through the public paths.
+        const CHILD: &str = "LARP_TEST_HDR_PAPER_WHITE_DEFAULT";
+        if let Ok(default_hud) = std::env::var(CHILD) {
+            let default_hud: f32 = default_hud.parse().unwrap();
+            assert_eq!(value(Field::GameNits), 276.0);
+            assert_eq!(crate::hdr::paper_white(), default_hud);
+
+            ask(Field::GameNits as u8, Some(250.0));
+            assert_eq!(value(Field::GameNits), 250.0);
+            assert_eq!(crate::hdr::paper_white(), 250.0);
+            ask(Field::Exposure as u8, Some(2.0));
+            assert_eq!(crate::hdr::paper_white(), 250.0);
+            set(Field::GameNits, 300.0);
+            assert_eq!(value(Field::GameNits), 300.0);
+            assert_eq!(crate::hdr::paper_white(), 300.0);
+
+            ask(Field::GameNits as u8, None);
+            assert_eq!(value(Field::GameNits), 276.0);
+            assert_eq!(crate::hdr::paper_white(), default_hud);
+            return;
+        }
+
+        for (env_hud, default_hud) in [(None, "150"), (Some("180"), "180")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "tonemap::tests::hdr_paper_white_live_changes_both_and_reset_restores_separate_defaults"])
+                .env(CHILD, default_hud)
+                .env("LARP_HDR_GAME_NITS", "276")
+                .env_remove("LARP_HDR_PAPER_WHITE");
+            if let Some(nits) = env_hud {
+                child.env("LARP_HDR_PAPER_WHITE", nits);
+            }
+            let out = child.output().unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+    }
 
     #[test]
     fn the_dwords_in_the_shaders_order() {

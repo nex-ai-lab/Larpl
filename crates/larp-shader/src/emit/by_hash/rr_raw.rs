@@ -1,27 +1,12 @@
 use super::Feed;
 
-pub(in crate::emit) const OPAQUE: u64 = 0xfd83_93c7_f4e0_e3da;
-pub(in crate::emit) const WATER: u64 = 0x0494_59e0_c78e_0d50;
-pub(in crate::emit) const WATER_SSR: u64 = 0x1127_6d0c_8bbe_180a;
-pub(in crate::emit) const CULL: u64 = 0x03e3_e267_83a5_799b;
-pub(in crate::emit) const MATERIAL: u64 = 0xf0c9_1b4d_2578_f5bf;
-pub const RR_RAW: [u64; 5] = [OPAQUE, WATER, WATER_SSR, CULL, MATERIAL];
+pub(in crate::emit) use larp_shader_abi::emit::rr::{
+    RR_RAW_ALPHA as ALPHA, RR_RAW_CULL as CULL, RR_RAW_MATERIAL as MATERIAL,
+    RR_RAW_OPAQUE as OPAQUE, RR_RAW_OPAQUE_SSR as OPAQUE_SSR,
+    RR_RAW_WATER as WATER, RR_RAW_WATER_SSR as WATER_SSR,
+};
+pub use larp_shader_abi::emit::rr::{RR_RAW, RrRaw, rr_raw};
 pub(super) const RR_RAW_TAG: u64 = 0x5252_5f52_4157_0001;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct RrRaw {
-    pub keep: u16,
-}
-
-impl Default for RrRaw {
-    fn default() -> Self {
-        Self { keep: 0x444 }
-    }
-}
-
-pub fn rr_raw(hash: u64) -> bool {
-    RR_RAW.contains(&hash)
-}
 
 thread_local! {
     static RR_RAW_SCOPE: std::cell::Cell<Option<RrRaw>> = const { std::cell::Cell::new(None) };
@@ -32,12 +17,13 @@ pub(in crate::emit) fn with_rr_raw<R>(raw: RrRaw, f: impl FnOnce() -> R) -> R {
 }
 
 pub(in crate::emit) fn scoped_rr_raw(hash: u64) -> Option<RrRaw> {
-    RR_RAW_SCOPE
-        .get()
-        .filter(|_| rr_raw(hash))
-        .map(|raw| RrRaw {
-            keep: if hash == CULL { raw.keep & 0xfff } else { 0 },
-        })
+    let raw = RR_RAW_SCOPE.get()?;
+    if raw == RrRaw::HASHED {
+        return RrRaw::hashed_output(hash).then_some(raw);
+    }
+    rr_raw(hash).then_some(RrRaw {
+        keep: if hash == CULL { raw.keep & 0xfff } else { 0 },
+    })
 }
 
 pub(super) fn feed_rr_raw(hash: u64, f: &mut Feed) -> bool {
@@ -45,7 +31,7 @@ pub(super) fn feed_rr_raw(hash: u64, f: &mut Feed) -> bool {
         return false;
     };
     f.u64(RR_RAW_TAG);
-    if hash == CULL {
+    if hash == CULL || raw == RrRaw::HASHED {
         f.u32(u32::from(raw.keep));
     }
     true
@@ -80,6 +66,50 @@ pub(in crate::emit) fn prepass(hash: u64) -> Option<Prepass> {
         WATER_SSR => Prepass {
             frame: (0x7b0, 26),
             constants: 0x74c,
+            table: 0x80c,
+            cvt: [0x818, 0x81c],
+        },
+        _ => return None,
+    })
+}
+
+
+#[derive(Clone, Copy)]
+pub(in crate::emit) struct HashedPrepass {
+    pub pixels: [(usize, u8); 2],
+    pub attempt: (usize, u8),
+    pub frame: (usize, u8),
+    pub table: usize,
+    pub cvt: [usize; 2],
+}
+
+pub(in crate::emit) fn hashed_prepass(hash: u64) -> Option<HashedPrepass> {
+    Some(match hash {
+        OPAQUE_SSR => HashedPrepass {
+            pixels: [(0x195c, 25), (0x1964, 26)],
+            attempt: (0x1ac8, 29),
+            frame: (0x1a3c, 64),
+            table: 0x1ae8,
+            cvt: [0x1af8, 0x1af4],
+        },
+        ALPHA => HashedPrepass {
+            pixels: [(0x0858, 31), (0x0860, 30)],
+            attempt: (0x09c8, 61),
+            frame: (0x0944, 8),
+            table: 0x09e4,
+            cvt: [0x09f0, 0x09f4],
+        },
+        WATER => HashedPrepass {
+            pixels: [(0x130, 4), (0x13c, 5)],
+            attempt: (0x6c0, 25),
+            frame: (0x654, 4),
+            table: 0x6dc,
+            cvt: [0x6e8, 0x6ec],
+        },
+        WATER_SSR => HashedPrepass {
+            pixels: [(0x130, 4), (0x13c, 5)],
+            attempt: (0x7f0, 27),
+            frame: (0x7b0, 26),
             table: 0x80c,
             cvt: [0x818, 0x81c],
         },

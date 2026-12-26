@@ -1,0 +1,10 @@
+/target/
+/out/
+*.exe
+*.dll
+*.rpf
+*.nvtex
+*.pack
+*.bin
+*.data
+*.index

@@ -212,6 +212,7 @@ pub enum Action {
 /// The backspace byte [`Action::Type`] carries to remove the query's last character.
 pub const BACKSPACE: u8 = 0x08;
 const SLASH: u8 = 0xBF;
+pub(crate) const SPACE: Key = Key::Other(0x20);
 
 const ACTIONS: usize = 8;
 
@@ -236,6 +237,18 @@ impl Actions {
             self.buf[self.len] = a;
             self.len += 1;
         }
+    }
+
+    fn retain_panel_shortcuts(&mut self) {
+        let mut kept = 0;
+        for i in 0..self.len {
+            let action = self.buf[i];
+            if matches!(action, Action::ToggleSheet | Action::CycleHud | Action::Device(_)) {
+                self.buf[kept] = action;
+                kept += 1;
+            }
+        }
+        self.len = kept;
     }
 
     pub fn as_slice(&self) -> &[Action] {
@@ -384,6 +397,8 @@ pub struct InputController {
     pointer: Option<Owner>,
     repeat: Option<Repeat>,
     stick: Option<Dir>,
+    space_peek: bool,
+    start_peek: Option<f64>,
 }
 
 impl Default for InputController {
@@ -475,6 +490,8 @@ impl InputController {
             pointer: None,
             repeat: None,
             stick: None,
+            space_peek: false,
+            start_peek: None,
         }
     }
 
@@ -496,6 +513,19 @@ impl InputController {
 
     pub fn reset_held(&mut self) {
         self.repeat = None;
+    }
+
+    pub(crate) fn cancel_peek(&mut self) {
+        self.space_peek = false;
+        self.start_peek = None;
+    }
+
+    pub(crate) fn peeking(&self, t: f64) -> bool {
+        self.space_peek || self.start_peek.is_some_and(|start| t - start > CHORD_WINDOW_S)
+    }
+
+    fn peek_requested(&self) -> bool {
+        self.space_peek || self.start_peek.is_some()
     }
 
     pub fn repeating(&self) -> bool {
@@ -538,6 +568,7 @@ impl InputController {
     }
 
     fn focus_lost(&mut self) {
+        self.cancel_peek();
         self.reset_held();
         if let Some(p) = self.pending.take() {
             self.pads.claim(p.button.index(), Verdict::Consume);
@@ -547,6 +578,7 @@ impl InputController {
 
     /// Forgets every held key, button and pointer press and returns a deferred Start or Select to the game.
     pub fn release_all(&mut self) -> Replays {
+        self.cancel_peek();
         let replays = self.flush_pending();
         self.reset_held();
         self.held = [None; 2];
@@ -558,6 +590,7 @@ impl InputController {
     }
 
     fn controller_disconnected(&mut self) {
+        self.start_peek = None;
         self.reset_held();
         self.pending = None;
         self.held = [None; 2];
@@ -621,6 +654,10 @@ impl InputController {
                 Verdict::Pass
             }
         };
+        if self.peek_requested() {
+            self.reset_held();
+            out.retain_panel_shortcuts();
+        }
         (Routed { verdict, replays }, out)
     }
 
@@ -661,6 +698,9 @@ impl InputController {
     ) -> Verdict {
         let i = key.index();
         if !down {
+            if key == SPACE {
+                self.space_peek = false;
+            }
             self.stop_repeat(Source::Key(key));
             return self.keys.release(i);
         }
@@ -693,6 +733,10 @@ impl InputController {
             && let Some(c) = typed(key)
         {
             out.push(Action::Type(c));
+            return Verdict::Consume;
+        }
+        if key == SPACE {
+            self.space_peek = true;
             return Verdict::Consume;
         }
         if key == Key::Other(SLASH) {
@@ -782,6 +826,9 @@ impl InputController {
     }
 
     fn release_pad(&mut self, button: PadButton) -> (Verdict, Replays) {
+        if button == PadButton::Start {
+            self.start_peek = None;
+        }
         self.stop_repeat(Source::Pad(button));
         if button.partner().is_some() {
             self.held[chord_slot(button)] = None;
@@ -814,7 +861,11 @@ impl InputController {
         };
         if ctx.sheet_open {
             if chord {
+                self.cancel_peek();
                 out.push(Action::ToggleSheet);
+            } else if button == PadButton::Start && !ctx.searching {
+                // Give Select the same opportunity to complete the closing chord.
+                self.start_peek = Some(t);
             }
             return (Verdict::Consume, self.flush_pending());
         }
@@ -877,7 +928,7 @@ impl InputController {
         } else {
             Replays::default()
         };
-        if !ctx.sheet_open {
+        if !ctx.sheet_open || self.peek_requested() {
             self.repeat = None;
             return (out, replays);
         }

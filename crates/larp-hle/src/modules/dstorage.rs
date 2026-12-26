@@ -16,9 +16,6 @@
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
 //!
-//! A BCPack request from a file is served from the decoded-result store
-//! when it holds the same request's bytes, and its decoded bytes are kept
-//! there when not ([`store`]); every other request is decoded.
 //! Diagnostics builds count the requests and their time ([`stats`]).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -30,17 +27,20 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
+#[cfg(feature = "bcpack")]
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_IO_PRIORITY_HINT_INFO, FileIoPriorityHintInfo, IoPriorityHintLow, SetFileInformationByHandle,
 };
 
+mod bridge;
 mod destinations;
-mod inflate_cache;
+mod key;
 mod stats;
-mod store;
+mod volume;
 
+use key::{FastMap, FileId, pc_key};
 use stats::{Phase, Served, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
@@ -137,23 +137,46 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if path.is_null() {
         return E_INVALIDARG;
     }
-    // Goes through `files`, so paths on our virtual drives work too; flags are
-    // passed through untouched (DirectStorage handles random worker reads).
-    let handle = super::files::open_w_as_given(
-        path,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        std::ptr::null(),
-        OPEN_EXISTING,
-        0,
-        std::ptr::null_mut(),
-    );
+    use std::os::windows::ffi::OsStringExt;
+    use larp_gpu::pc_dstorage;
+
     // SAFETY: the title passes a NUL-terminated path.
     let path_slice = unsafe {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         std::slice::from_raw_parts(path, len)
     };
     let name = String::from_utf16_lossy(path_slice);
+    let host_path = pc_dstorage::enabled().then(|| {
+        let translated = super::files::translate(path_slice);
+        let host = translated.as_deref().and_then(|s| s.strip_suffix(&[0])).unwrap_or(path_slice);
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(host))
+    });
+    // Choose the backend before opening any Win32 data handle. A live
+    // DirectStorage queue owns both metadata and fallback reads. Even an
+    // OpenFile error must not fall through to the cached reader pool.
+    if let Some(host_path) = &host_path
+        && let Some(result) = pc_dstorage::open_archive(host_path)
+    {
+        let archive = match result {
+            Ok(archive) => archive,
+            Err(hr) => {
+                tracing::warn!(path = name, hr, "dstorage: DirectStorage open failed");
+                return hr;
+            }
+        };
+        let id = FileId::new(&name, archive.size, archive.last_write_time);
+        let record_path = if pc_recording() { direct_record_path(host_path) } else { None };
+        let txp = larp_gpu::ttpf_packs::bind(host_path, &archive);
+        let file = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File { source: FileSource::Direct(archive), id: Some(id), record_path, txp },
+        );
+        return put(out, file);
+    }
+
+    let handle = super::files::open_w_as_given(
+        path, GENERIC_READ, FILE_SHARE_READ, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut(),
+    );
     if handle as isize == -1 {
         let error = std::io::Error::last_os_error();
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
@@ -163,22 +186,12 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let seeks = seek_penalty(&file);
     tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
-    let id = store::FileId::of(&name, &file);
-    let nvtex = if larp_gpu::nvtex_store::is_active() {
-        let host_path = super::files::translate(path_slice)
-            .map(|w| {
-                let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
-                String::from_utf16_lossy(&w[..end])
-            })
-            .unwrap_or_else(|| name.clone());
-        larp_gpu::nvtex_store::FileIdentity::from_open_file(&host_path, &file)
-    } else {
-        None
-    };
-    let file = Instance::create(
-        Object::new("dstorage file", &FILE_VTABLE),
-        File::new(file, seeks, id).with_nvtex(nvtex),
-    );
+    let id = FileId::of(&name, &file);
+    let mut state = File::new(file, seeks, id);
+    if pc_recording() && state.id.is_some() {
+        state.record_path = host_path.map(|host| host.to_string_lossy().into());
+    }
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
     put(out, file)
 }
 
@@ -198,7 +211,7 @@ extern "system" fn create_status_array(
     );
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
-        Object::new("dstorage status array", &STATUS_VTABLE),
+        Object::new("dstorage status array", status_methods()),
         StatusArray { entries },
     );
     put(out, array)
@@ -292,7 +305,7 @@ fn text(name: *const c_char) -> String {
         .into_owned()
 }
 
-static FACTORY_VTABLE: Methods<16> = Methods([
+pub(crate) static FACTORY_VTABLE: Methods<16> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -396,51 +409,94 @@ fn set_low_io_priority(reader: &std::fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
+// A worker executes a single job synchronously, including nested inflate-cache reads.
+// Keep the priority with that job without changing the title's request ABI.
+thread_local! {
+    static BULK_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct File {
-    generation: u64,
-    file: std::fs::File,
-    /// Handles the workers read through, reopened from `file` and given
-    /// back after each read. A synchronous handle runs one read at a time,
-    /// so workers sharing `file` would wait for each other's reads.
-    readers: Mutex<Vec<std::fs::File>>,
-    /// No more handles are opened: `file` is on a drive that seeks (or one
-    /// the host can't tell), or the host refused to reopen it. Reads that
-    /// find `readers` empty go through `file`, one at a time as before.
-    no_readers: AtomicBool,
-    /// What the decoded-result store knows it by (`None`: its size and
-    /// time could not be read; nothing of it is stored).
-    id: Option<store::FileId>,
-    /// Host path + BLAKE3 identity cached only when `LARP_NVTEX_STORE` or
-    /// `LARP_NVTEX_RECORD` is active (strictly `None` when default-OFF).
-    nvtex: Option<larp_gpu::nvtex_store::FileIdentity>,
-    length: OnceLock<u64>,
+    source: FileSource,
+    id: Option<FileId>,
+    record_path: Option<Box<str>>,
+    txp: Option<std::sync::Arc<larp_gpu::ttpf_packs::Binding>>,
+}
+
+enum FileSource {
+    Buffered(BufferedFile),
+    Direct(larp_gpu::pc_dstorage::Archive),
 }
 
 impl File {
-    /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
-    /// host can't tell). Reads go side by side only where it's known not to.
-    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        static NEXT_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        File {
-            generation: NEXT_OPEN.fetch_add(1, Ordering::Relaxed),
-            file,
-            readers: Mutex::new(Vec::new()),
-            no_readers: AtomicBool::new(seeks != Some(false)),
+    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<FileId>) -> Self {
+        Self {
+            source: FileSource::Buffered(BufferedFile {
+                file,
+                readers: Mutex::new(Vec::new()),
+                bulk_readers: Mutex::new(Vec::new()),
+                no_readers: AtomicBool::new(seeks != Some(false)),
+                length: OnceLock::new(),
+            }),
             id,
-            nvtex: None,
-            length: OnceLock::new(),
+            record_path: None,
+            txp: None,
         }
-    }
-
-    fn with_nvtex(mut self, nvtex: Option<larp_gpu::nvtex_store::FileIdentity>) -> Self {
-        self.nvtex = nvtex;
-        self
     }
 
     fn length(&self) -> std::io::Result<u64> {
         if let Some(id) = &self.id {
             return Ok(id.size());
         }
+        match &self.source {
+            FileSource::Buffered(file) => file.length(),
+            FileSource::Direct(file) => Ok(file.size),
+        }
+    }
+
+    fn archive(&self) -> Option<&larp_gpu::pc_dstorage::Archive> {
+        match &self.source {
+            FileSource::Direct(file) => Some(file),
+            FileSource::Buffered(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn buffered(&self) -> &BufferedFile {
+        match &self.source {
+            FileSource::Buffered(file) => file,
+            FileSource::Direct(_) => panic!("expected buffered file"),
+        }
+    }
+
+    fn read(&self, out: &mut [u8], offset: u64, pooled: bool) -> Result<(), (usize, HRESULT)> {
+        match &self.source {
+            FileSource::Direct(file) => {
+                check_file_range(offset, out.len(), file.size).map_err(|hr| (0, hr))?;
+                file.read_into(offset, out).then_some(()).ok_or((0, INVALID_DATA))
+            }
+            FileSource::Buffered(file) => {
+                let reader = if pooled { file.reader() } else { None };
+                let result = read_exact_at(reader.as_ref().unwrap_or(&file.file), out, offset);
+                if let Some(reader) = reader {
+                    file.pool().lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+                }
+                result
+            }
+        }
+    }
+}
+
+struct BufferedFile {
+    file: std::fs::File,
+    readers: Mutex<Vec<std::fs::File>>,
+    // Low-priority handles must never be reused by a title-memory read.
+    bulk_readers: Mutex<Vec<std::fs::File>>,
+    no_readers: AtomicBool,
+    length: OnceLock<u64>,
+}
+
+impl BufferedFile {
+    fn length(&self) -> std::io::Result<u64> {
         if let Some(length) = self.length.get() {
             return Ok(*length);
         }
@@ -448,17 +504,27 @@ impl File {
         Ok(*self.length.get_or_init(|| length))
     }
 
+    fn pool(&self) -> &Mutex<Vec<std::fs::File>> {
+        if BULK_READ.get() { &self.bulk_readers } else { &self.readers }
+    }
+
+    /// Only the buffered backend can reopen. Its callers pass arbitrary
+    /// byte offsets, lengths and slices, incompatible with NO_BUFFERING.
     /// A handle of its own for one read: a returned one, else `file`
     /// reopened (`None` if the host refuses; read through `file` then).
     fn reader(&self) -> Option<std::fs::File> {
-        self.reader_with_hint(hint_bulk_reader)
+        if BULK_READ.get() {
+            self.reader_with_hint(hint_bulk_reader)
+        } else {
+            self.reader_with_hint(|_| Ok(()))
+        }
     }
 
     fn reader_with_hint(
         &self,
         hint: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
     ) -> Option<std::fs::File> {
-        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        if let Some(reader) = self.pool().lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Some(reader);
         }
         if self.no_readers.load(Ordering::Relaxed) {
@@ -487,56 +553,25 @@ impl File {
     }
 }
 
-impl Drop for File {
-    fn drop(&mut self) {
-        inflate_cache::purge_generation(self.generation);
-    }
-}
-
 /// Whether the drive under `file` pays for seeks (a spinning disk), where
 /// reads side by side could cost more seeks than they save. `None` if the
 /// host can't tell.
 fn seek_penalty(file: &std::fs::File) -> Option<bool> {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
-    };
+    volume_seek_penalty(&volume::open_backing_volume(file)?)
+}
+
+fn volume_seek_penalty(volume: &std::fs::File) -> Option<bool> {
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
         DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
         StorageDeviceSeekPenaltyProperty,
     };
-    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
-    let mut path = vec![0u16; 512];
-    loop {
-        // SAFETY: `path` holds `path.len()` characters.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID)
-        } as usize;
-        match n {
-            0 => return None,
-            n if n >= path.len() => path.resize(n + 1, 0),
-            n => break path.truncate(n),
-        }
-    }
-    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
-    path.truncate(end);
-    path.push(0);
-    // SAFETY: a NUL-terminated path; no access is asked, only queries.
-    let handle = unsafe {
-        CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
-    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
     let query = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageDeviceSeekPenaltyProperty,
         QueryType: PropertyStandardQuery,
         AdditionalParameters: [0],
     };
-    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut answer = [0u8; size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()];
     let mut size = 0u32;
     // SAFETY: both buffers are the sizes passed; the call is synchronous.
     let ok = unsafe {
@@ -551,10 +586,11 @@ fn seek_penalty(file: &std::fs::File) -> Option<bool> {
             std::ptr::null_mut(),
         )
     };
-    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
+    let at = std::mem::offset_of!(DEVICE_SEEK_PENALTY_DESCRIPTOR, IncursSeekPenalty);
+    (ok != 0 && size as usize > at).then_some(answer[at] != 0)
 }
 
-static FILE_VTABLE: Methods<8> = Methods([
+pub(crate) static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
     release::<File> as *const (),
@@ -583,13 +619,127 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
         .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
 }
 
-/// The title polls this (entry 0, a `Sleep(1)` loop) and never
-/// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     status_result(this, index) != E_PENDING
 }
 
-static STATUS_VTABLE: Methods<5> = Methods([
+static STATUS_EPOCH: AtomicU32 = AtomicU32::new(0);
+const POLLER: usize = 0x4fb0c27;
+const DRAIN_POLLER: usize = 0x4f6584a;
+static STATUS_WAIT: OnceLock<bool> = OnceLock::new();
+static STATUS_DIAG: OnceLock<bool> = OnceLock::new();
+static POLLS: Mutex<BTreeMap<usize, &'static [AtomicU64; 2]>> = Mutex::new(BTreeMap::new());
+
+fn count_poll(rva: usize, ready: bool) {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(usize, &'static [AtomicU64; 2])>> = const { std::cell::Cell::new(None) };
+    }
+    LAST.with(|last| {
+        let counters = match last.get() {
+            Some((caller, counters)) if caller == rva => counters,
+            _ => {
+                let counters = *POLLS.lock().unwrap().entry(rva)
+                    .or_insert_with(|| Box::leak(Box::default()));
+                last.set(Some((rva, counters)));
+                counters
+            }
+        };
+        let n = counters[ready as usize].fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            let [pending, complete] = counters.each_ref().map(|c| c.load(Ordering::Relaxed));
+            tracing::info!("dstorage: IsComplete +{rva:#x} pending={pending} complete={complete}");
+        }
+    });
+}
+
+fn publish_status(entry: &AtomicI32, hr: HRESULT) {
+    entry.store(hr, Ordering::Release);
+    if status_wait_enabled() {
+        STATUS_EPOCH.fetch_add(1, Ordering::Release);
+        // SAFETY: STATUS_EPOCH is a process-lifetime, aligned atomic.
+        unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll(STATUS_EPOCH.as_ptr().cast()) };
+    }
+}
+
+fn status_wait_enabled() -> bool {
+    *STATUS_WAIT.get_or_init(|| {
+        !std::env::var("LARP_DSTORAGE_STATUS_WAIT").ok().is_some_and(|value| {
+            matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+fn status_methods() -> &'static Methods<5> {
+    let wait = status_wait_enabled();
+    let diag = *STATUS_DIAG.get_or_init(|| std::env::var_os("LARP_DSTORAGE_ISCOMPLETE_DIAG").as_deref() == Some("1".as_ref()));
+    if wait || diag { &POLL_VTABLE } else { &STATUS_VTABLE }
+}
+
+#[unsafe(naked)]
+extern "system" fn poll_status(_: Array, _: u32) -> bool {
+    core::arch::naked_asm!("mov r8, [rsp]", "jmp {from}", from = sym poll_from)
+}
+
+#[derive(Default)]
+struct Poll {
+    pending: u32,
+    observed: u32,
+}
+impl Poll {
+    fn sample(&mut self, rva: usize, ready: bool, epoch: u32) -> Option<u32> {
+        if ready || (rva != POLLER && rva != DRAIN_POLLER) {
+            self.pending = 0;
+            return None;
+        }
+        if self.pending == 0 { self.observed = epoch; }
+        self.pending += 1;
+        if self.pending < 16 { return None; }
+        self.pending = 0;
+        Some(self.observed)
+    }
+}
+fn wait_epoch(observed: u32) {
+    unsafe {
+        windows_sys::Win32::System::Threading::WaitOnAddress(
+            STATUS_EPOCH.as_ptr().cast(), (&raw const observed).cast(), 4, 1,
+        );
+    }
+}
+fn sleep_due(poll: &mut Poll, render_thread: bool, rva: usize, ready: bool, epoch: u32) -> Option<u32> {
+    if render_thread {
+        return None;
+    }
+    poll.sample(rva, ready, epoch)
+}
+extern "system" fn poll_from(this: Array, index: u32, caller: usize) -> bool {
+    thread_local! { static STREAK: std::cell::RefCell<Poll> = Default::default(); }
+    let rva = crate::runtime::main_image().and_then(|base| caller.checked_sub(base)).unwrap_or(0);
+    let epoch = STATUS_EPOCH.load(Ordering::Acquire);
+    let ready = is_complete(this, index);
+    if STATUS_DIAG.get() == Some(&true) {
+        count_poll(rva, ready);
+    }
+    if STATUS_WAIT.get() == Some(&true)
+        && let Some(observed) = STREAK.with(|p| {
+            sleep_due(&mut p.borrow_mut(), larp_core::phase::on_render_thread(), rva, ready, epoch)
+        })
+    {
+        let began = larp_core::flight::qpc_now();
+        wait_epoch(observed);
+        larp_core::flight::add_ds_wait_since(began);
+        return is_complete(this, index);
+    }
+    ready
+}
+static POLL_VTABLE: Methods<5> = Methods([
+    missing::<0> as *const (),
+    add_ref_instance::<StatusArray> as *const (),
+    release::<StatusArray> as *const (),
+    poll_status as *const (),
+    status_result as *const (),
+]);
+
+pub(crate) static STATUS_VTABLE: Methods<5> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<StatusArray> as *const (),
     release::<StatusArray> as *const (),
@@ -640,7 +790,9 @@ struct BlockedWinner {
 }
 
 struct Lanes {
-    lanes: store::FastMap<u64, Lane>,
+    workers: usize,
+    running_buffers: usize,
+    lanes: FastMap<Lane>,
     destinations: destinations::Destinations,
     next_id: u64,
     /// Submission order over all queues.
@@ -672,6 +824,7 @@ struct Lane {
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
+    pending_title: usize,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -692,6 +845,8 @@ struct Job {
     class: usize,
     seq: u64,
     request: QueuedRequest,
+    // Retained through finish, even after landed consumes the destination.
+    buffer: bool,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
@@ -746,7 +901,9 @@ fn scheduler() -> Option<&'static Scheduler> {
             Some(Scheduler {
                 active_destinations: destinations.active.clone(),
                 lanes: Mutex::new(Lanes {
-                    lanes: store::FastMap::default(),
+                    workers: 1,
+                    running_buffers: 0,
+                    lanes: FastMap::default(),
                     destinations,
                     next_id: 0,
                     next_seq: 0,
@@ -764,6 +921,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
+        larp_gpu::pc_dstorage::warm_start();
+        bridge::start(scheduler);
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let workers = std::env::var("LARP_DSTORAGE_WORKERS").ok();
         let workers = dstorage_workers_for(total_ram_mib(), parallelism, workers.as_deref(), None);
@@ -775,6 +934,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
+        scheduler.lock().workers = started.max(1);
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
@@ -805,10 +965,19 @@ impl Scheduler {
     }
 }
 
-/// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
-/// across runs ([`store`]).
-pub fn use_cache(dir: std::path::PathBuf) {
-    store::open(dir);
+pub fn warm_start(title_dir: &std::path::Path) {
+    if larp_gpu::pc_dstorage::enabled() {
+        let storage = volume::probe(title_dir);
+        if let Some(reason) = storage.reason()
+            && std::env::var_os("LARP_PC_DSTORAGE_BUFFERED").as_deref() != Some(std::ffi::OsStr::new("0"))
+        {
+            let message = volume::warning(reason);
+            tracing::warn!(storage = reason, "{message}");
+            eprintln!("{message}");
+            larp_gpu::overlay::ingame::queue_storage_warning();
+        }
+        larp_gpu::pc_dstorage::warm_start_for_volume(storage.reason().is_some());
+    }
 }
 
 /// Requests waiting for a worker and running, over every queue.
@@ -834,6 +1003,11 @@ fn set_worker_priority(foreground: bool) {
     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
 }
 
+fn normal_priority(into: Option<&Destination>, class: usize, boost_mips: bool) -> bool {
+    matches!(into, Some(Destination::Title))
+        || (boost_mips && (class >= 2 || matches!(into, Some(Destination::Buffer(_)))))
+}
+
 /// A worker: runs the next read of the most deserving queue.
 #[inline(never)]
 fn work(scheduler: &'static Scheduler) {
@@ -854,23 +1028,14 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         stats::started(job.queued);
         #[cfg(windows)]
-        let foreground = mip_normal_prio && (job.class >= 2 || matches!(job.into, Some(Destination::Buffer(_))));
+        let foreground = normal_priority(job.into.as_ref(), job.class, mip_normal_prio);
+        BULK_READ.set(job.buffer);
         #[cfg(windows)]
         if foreground {
             set_worker_priority(true);
         }
-        let nvtex_served = if larp_gpu::nvtex_store::is_active()
-            && let Some(Destination::Buffer(ref hold)) = job.into
-        {
-            try_nvtex_intercept(&job.request, hold)
-        } else {
-            false
-        };
-        let result = if nvtex_served {
-            Ok(Served::Stored)
-        } else {
-            execute(&job.request, job.into.as_ref())
-        };
+        let result = execute(&job.request, job.into.as_ref());
+        BULK_READ.set(false);
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -886,9 +1051,7 @@ fn work(scheduler: &'static Scheduler) {
         // (`Lanes::finish`): a view the title writes after the status never
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
-        if let Some(into) = job.into.take()
-            && !nvtex_served
-        {
+        if let Some(into) = job.into.take() {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         #[cfg(windows)]
@@ -918,11 +1081,15 @@ impl Lanes {
     /// `staged == 0` for oversized requests).
     #[inline(never)]
     fn start(&mut self) -> Option<Job> {
+        // Give the last available slot to title memory, even behind a flood
+        // on the same lane. Status publication still waits on all earlier seqs.
+        let reserve = self.running_buffers >= self.workers.saturating_sub(1)
+            && self.lanes.values().any(|lane| lane.pending_title != 0);
         if let Some(blocked) = self.blocked {
             let still_front = self
                 .lanes
                 .get(&blocked.lane)
-                .and_then(|l| l.reads.front())
+                .and_then(|l| l.reads.get(l.next_read(reserve)?))
                 .is_some_and(|(seq, ..)| *seq == blocked.seq);
             if !still_front {
                 self.blocked = None;
@@ -939,7 +1106,7 @@ impl Lanes {
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
+                let (seq, req, _, _) = l.reads.get(l.next_read(reserve)?)?;
                 Some((key(l, *seq), id, *seq, staging_bytes(req)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
@@ -969,7 +1136,7 @@ impl Lanes {
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
+                    let (seq, req, _, _) = l.reads.get(l.next_read(reserve)?)?;
                     fits(staging_bytes(req)).then_some((key(l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
@@ -986,7 +1153,10 @@ impl Lanes {
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (seq, request, queued, into) = lane.reads.remove(lane.next_read(reserve)?)?;
+        let buffer = matches!(into, Some(Destination::Buffer(_)));
+        self.running_buffers += usize::from(buffer);
+        lane.pending_title -= usize::from(matches!(into, Some(Destination::Title)));
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -997,6 +1167,7 @@ impl Lanes {
         lane.clock += size;
         Some(Job {
             lane: id,
+            buffer,
             #[cfg(windows)]
             class,
             seq,
@@ -1014,12 +1185,15 @@ impl Lanes {
     #[inline(never)]
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        self.running_buffers -= usize::from(job.buffer);
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
-            lane.flush();
+            if job.request.remaining.as_ref().is_none_or(|n| n.fetch_sub(1, Ordering::AcqRel) == 1) {
+                lane.flush();
+            }
         }
     }
 
@@ -1045,17 +1219,24 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let mut from = lane.reads.len();
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    lane.pending_title += usize::from(matches!(into, Some(Destination::Title)));
+                    lane.reads.push_back((seq, request, now, into));
+                }
                 Command::Status(mut status) => {
+                    bridge::reserve(lane, id, from);
+                    from = lane.reads.len();
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
                 }
             }
         }
+        bridge::reserve(lane, id, from);
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
     }
@@ -1069,10 +1250,21 @@ impl Lane {
             clock: 0,
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
+            pending_title: 0,
             statuses: VecDeque::new(),
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
             closed: false,
+        }
+    }
+
+    fn next_read(&self, reserve: bool) -> Option<usize> {
+        if !reserve {
+            Some(0)
+        } else if self.pending_title == 0 {
+            None
+        } else {
+            self.reads.iter().position(|r| matches!(r.3, Some(Destination::Title)))
         }
     }
 
@@ -1095,9 +1287,7 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            publish_status(status.entry(), first.unwrap_or(S_OK));
             stats::status_written(status.submitted);
         }
     }
@@ -1152,6 +1342,7 @@ fn close_lane(id: u64) {
             dropped.push(into);
         }
     }
+    lane.pending_title = 0;
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -1260,6 +1451,7 @@ impl Request {
 /// request is still queued or running (larp #5461).
 struct QueuedRequest {
     request: Request,
+    remaining: Option<Arc<AtomicUsize>>,
 }
 
 impl QueuedRequest {
@@ -1267,7 +1459,7 @@ impl QueuedRequest {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        Self { request }
+        Self { request, remaining: None }
     }
 
     /// Releases the held file reference early (outside the scheduler lock and
@@ -1493,7 +1685,7 @@ fn fail_with_read(request: &Request, hr: HRESULT, why: &str, read: Option<usize>
         offset = request.offset,
         source_size = request.source_size,
         ?read,
-        archive = file_id(request).and_then(store::FileId::basename),
+        archive = file_id(request).and_then(FileId::basename),
         destination_size = request.destination_size,
         intermediate_size = request.intermediate_size,
         tag = request.tag,
@@ -1563,61 +1755,75 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
-    let miss = match inflate_cache::lookup(request) {
-        inflate_cache::Lookup::Hit(data) => {
-            write_cached(request, into, &data)?;
-            return Ok(Served::Decoded);
+    #[cfg(feature = "bcpack")]
+    {
+        execute_compressed(request, into, bc, size, hard_fail_bcpack())
+    }
+    #[cfg(not(feature = "bcpack"))]
+    {
+        execute_compressed(request, into, bc, size)
+    }
+}
+
+fn log_unbaked_bcpack_error(request: &Request, bc: u8, msg: &str) {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::error!(
+            count = n,
+            bc,
+            options = format_args!("{:#x}", request.options),
+            offset = request.offset,
+            source_size = request.source_size,
+            destination_size = request.destination_size,
+            name = text(request.name),
+            "dstorage: {msg}"
+        );
+    }
+}
+
+#[cfg(feature = "bcpack")]
+fn hard_fail_bcpack_env(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+#[cfg(feature = "bcpack")]
+fn hard_fail_bcpack() -> bool {
+    static HARD_FAIL: OnceLock<bool> = OnceLock::new();
+    *HARD_FAIL.get_or_init(|| {
+        hard_fail_bcpack_env(std::env::var_os("LARP_PC_DSTORAGE_HARD_FAIL_BCPACK").as_deref())
+    })
+}
+
+#[cfg(feature = "bcpack")]
+fn execute_compressed(
+    request: &Request,
+    into: Option<&Destination>,
+    bc: u8,
+    size: usize,
+    hard_fail: bool,
+) -> Result<Served, HRESULT> {
+    let options = request.options;
+    let tables = if bc != 0 {
+        if options & MEMORY_SOURCE == 0 || hard_fail {
+            larp_gpu::pc_dstorage::record_bcpack_miss();
         }
-        inflate_cache::Lookup::Miss(miss) => Some(miss),
-        inflate_cache::Lookup::Direct => None,
+        if hard_fail {
+            log_unbaked_bcpack_error(
+                request,
+                bc,
+                "unbaked BCPack block rejected by LARP_PC_DSTORAGE_HARD_FAIL_BCPACK=1; bake with ttpfbake/rds5-bcpack-bake",
+            );
+            return Err(E_NOTIMPL);
+        }
+        Some(bcpack_tables()?)
+    } else {
+        None
     };
-    let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
-    if let (Some(wanted), Some(stored)) = (&wanted, stored) {
-        let bytes = stored.bytes();
-        if store::check() {
-            let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
-            wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
-        }
-        let n = bytes.len().min(size);
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                out[..n].copy_from_slice(&bytes[..n]);
-                Ok(n)
-            })
-        })?;
-        if let Some(miss) = miss {
-            miss.promote(&bytes[..n]);
-        }
-        return Ok(Served::Stored);
-    }
-    if let Some(data) = miss.and_then(|miss| miss.decode(request)) {
-        write_cached(request, into, &data)?;
-        if let Some(wanted) = wanted
-            && let Some(kept) = stats::timed(Phase::Store, || wanted.keep(&data))
-        {
-            wanted.put(kept);
-        }
-        return Ok(Served::Decoded);
-    }
     let source = unpacked_source(request, bc)?;
-    let mut kept = None;
     stats::timed(Phase::Write, || {
-        into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            }
-            Ok(n)
-        })
+        into_destination(request, into, size, |out| unpack(request, bc, tables, &source, out))
     })?;
-    if let (Some(wanted), Some(kept)) = (wanted, kept) {
-        wanted.put(kept);
-    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1627,97 +1833,111 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     Ok(Served::Decoded)
 }
 
-fn write_cached(request: &Request, into: Option<&Destination>, data: &[u8]) -> Result<(), HRESULT> {
+#[cfg(not(feature = "bcpack"))]
+fn execute_compressed(
+    request: &Request,
+    into: Option<&Destination>,
+    bc: u8,
+    size: usize,
+) -> Result<Served, HRESULT> {
+    let options = request.options;
+    if bc != 0 {
+        larp_gpu::pc_dstorage::record_bcpack_miss();
+        log_unbaked_bcpack_error(
+            request,
+            bc,
+            "unbaked BCPack block encountered in runtime built without bcpack feature; bake with ttpfbake/rds5-bcpack-bake",
+        );
+        return Err(E_NOTIMPL);
+    }
+    let source = read_source(request)?;
     stats::timed(Phase::Write, || {
-        into_destination(request, into, request.destination_size as usize, |out| {
-            out[..data.len()].copy_from_slice(data);
+        into_destination(request, into, size, |out| unpack_zlib(request, &source, out))
+    })?;
+    tracing::trace!(
+        options = format_args!("{options:#x}"),
+        offset = request.offset,
+        size,
+        "dstorage: request done"
+    );
+    Ok(Served::Decoded)
+}
+
+#[cfg(test)]
+fn pc_fill(request: &Request, into: Option<&Destination>, read: impl FnOnce(&mut [u8]) -> bool) -> bool {
+    let Some(mut output) = bridge::Output::new(request.destination_size as usize, into) else { return false };
+    let out = unsafe { std::slice::from_raw_parts_mut(output.ptr(request), request.destination_size as usize) };
+    output.finish(request, into, read(out))
+}
+
+fn write_bytes(request: &Request, into: Option<&Destination>, data: &[u8]) -> Result<(), HRESULT> {
+    stats::timed(Phase::Write, || {
+        into_destination(request, into, data.len(), |out| {
+            out.copy_from_slice(data);
             Ok(data.len())
         })
     })
 }
 
+fn pc_recording() -> bool {
+    static RECORD: OnceLock<bool> = OnceLock::new();
+    *RECORD.get_or_init(|| larp_gpu::pc_dstorage::enabled()
+        && std::env::var_os("LARP_NVDS_RECORD").is_some_and(|s| !s.is_empty()))
+}
+
+// Preserve the NVDS recorder's path eligibility for native DirectStorage files.
+fn direct_record_path(host_path: &std::path::Path) -> Option<Box<str>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindFirstFileW, WIN32_FIND_DATAW},
+    };
+
+    let parent = host_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let path = parent.canonicalize().ok()?.join(host_path.file_name()?);
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut entry = WIN32_FIND_DATAW::default();
+    let find = unsafe { FindFirstFileW(wide.as_ptr(), &mut entry) };
+    if find == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    unsafe { FindClose(find) };
+    (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0).then(|| host_path.to_string_lossy().into())
+}
+
+fn record_pc(key: &[u8; 48], path: &str) {
+    use std::io::Write;
+    type Recorder = Mutex<(std::fs::File, std::collections::HashSet<[u8; 48]>)>;
+    static LOG: OnceLock<Option<Recorder>> = OnceLock::new();
+    if path.contains(['\t', '\r', '\n']) { return; }
+    if let Some(rec) = LOG.get_or_init(|| {
+        let file = std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(std::env::var_os("LARP_NVDS_RECORD")?).ok()?;
+        Some(Mutex::new((file, Default::default())))
+    }) {
+        let mut rec = rec.lock().unwrap_or_else(|e| e.into_inner());
+        if rec.1.insert(*key) {
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            let _ = writeln!(rec.0, "{hex}\t{path}");
+        }
+    }
+}
+
 /// The store's name for a request's file (none for a memory source).
-fn file_id(request: &Request) -> Option<&store::FileId> {
+fn file_id(request: &Request) -> Option<&FileId> {
     let file = request.file_source()?;
     // SAFETY: a file object we created; the title keeps it open until the
     // request completes.
     unsafe { &*file }.state.id.as_ref()
 }
 
-/// Host path + BLAKE3 identity for a request's file when `nvtex_store` is active.
-fn nvtex_file_identity(request: &Request) -> Option<&larp_gpu::nvtex_store::FileIdentity> {
-    let file = request.file_source()?;
-    // SAFETY: a file object we created; `QueuedRequest` holds a reference until completion.
-    unsafe { &*file }.state.nvtex.as_ref()
-}
-
-/// Strictly default-OFF `NVTEX1` record (`LARP_NVTEX_RECORD`) and zero-decode /
-/// zero-detile bypass (`LARP_NVTEX_STORE`) hook for streamed 2D textures.
-fn try_nvtex_intercept(request: &Request, hold: &larp_gpu::mips::Hold) -> bool {
-    use larp_gpu::nvtex_store::{self, InputEncoding, RequestLogRecord, TextureKey};
-
-    let options = request.options;
-    if options & (PAGE_DESTINATION | MEMORY_SOURCE) != 0 || options & !(ZLIB | BCPACK) != 0 {
-        return false;
-    }
-    let Some(file_ident) = nvtex_file_identity(request) else {
-        return false;
-    };
-    let Some(meta) = larp_gpu::mips::nvtex_buffer_meta(hold) else {
-        return false;
-    };
-    let zlib = options & ZLIB != 0;
-    let bc = ((options & BCPACK) >> 1) as u8;
-    let Some(encoding) = InputEncoding::from_dstorage_options(zlib, bc) else {
-        return false;
-    };
-    let size_matches = match encoding {
-        InputEncoding::RawTiled => u64::from(request.destination_size) >= meta.tiled_size,
-        InputEncoding::ZlibTiled | InputEncoding::Bcpack | InputEncoding::ZlibBcpack => {
-            u64::from(request.destination_size) == meta.tiled_size
-        }
-    };
-    if !size_matches {
-        return false;
-    }
-
-    let key = TextureKey {
-        file_identity_hash: file_ident.hash,
-        offset: request.offset,
-        raw_size: u64::from(request.source_size),
-        format: meta.format,
-        width: meta.width,
-        height: meta.height,
-        mips: meta.mips,
-        swizzle_mode: meta.swizzle_mode,
-    };
-
-    if nvtex_store::record_enabled() {
-        let rec = RequestLogRecord {
-            file_path: &file_ident.path,
-            file_identity_hash: file_ident.hash,
-            offset: key.offset,
-            raw_size: key.raw_size,
-            format: key.format,
-            width: key.width,
-            height: key.height,
-            mips: key.mips,
-            swizzle_mode: key.swizzle_mode,
-            encoding,
-            bcpack_format: (bc != 0).then_some(bc),
-            intermediate_size: (zlib && bc != 0).then_some(request.intermediate_size as usize),
-        };
-        nvtex_store::record_request(&key, &rec);
-    }
-
-    if nvtex_store::store_enabled() && !meta.cpu_read {
-        return larp_gpu::mips::try_land_from_nvtex(hold, &key, bc != 0);
-    }
-    false
-}
-
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
+#[cfg(feature = "bcpack")]
 fn unpacked_source(request: &Request, bc: u8) -> Result<Source, HRESULT> {
     if bc != 0 && request.options & ZLIB != 0 {
         let (source, mut packed) = with_intermediate(
@@ -1733,6 +1953,7 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Source, HRESULT> {
     read_source(request)
 }
 
+#[cfg(any(feature = "bcpack", test))]
 fn with_intermediate<S>(
     source_size: usize,
     intermediate_size: usize,
@@ -1748,32 +1969,37 @@ fn with_intermediate<S>(
     Ok((source, intermediate))
 }
 
+fn unpack_zlib(request: &Request, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    inflate(source, out).or_else(|hr| {
+        if request.options == ZLIB {
+            if let Some(file) = request.file_source() {
+                // SAFETY: the queued request keeps the original handle live.
+                let state = &unsafe { &*file }.state;
+                let archive = state.id.as_ref().and_then(FileId::basename);
+                match retry_archive(source, out, archive, request.offset, state.length().ok(), |bytes, offset| {
+                    state.read(bytes, offset, false)
+                }) {
+                    Ok(n) => return Ok(n),
+                    Err(RetryError::Read { read, hr: retry_hr }) => {
+                        fail_with_read(request, retry_hr, "original-handle recovery read", Some(read));
+                    }
+                    Err(RetryError::Decode) => {}
+                }
+            }
+        }
+        Err(fail_with_read(request, hr, "zlib", Some(source.len())))
+    })
+}
+
 /// The last stage into `out` (the destination's size): BCPack with
 /// `tables`, else zlib. Returns the bytes it produced.
+#[cfg(feature = "bcpack")]
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).or_else(|hr| {
-            if request.options == ZLIB {
-                if let Some(file) = request.file_source() {
-                    // SAFETY: the queued request keeps the original handle live.
-                    let state = &unsafe { &*file }.state;
-                    let archive = state.id.as_ref().and_then(store::FileId::basename);
-                    match retry_archive(source, out, archive, request.offset, state.length().ok(), |bytes, offset| {
-                        read_exact_at(&state.file, bytes, offset)
-                    }) {
-                        Ok(n) => return Ok(n),
-                        Err(RetryError::Read { read, hr: retry_hr }) => {
-                            fail_with_read(request, retry_hr, "original-handle recovery read", Some(read));
-                        }
-                        Err(RetryError::Decode) => {}
-                    }
-                }
-            }
-            Err(fail_with_read(request, hr, "zlib", Some(source.len())))
-        }),
+        None => unpack_zlib(request, source, out),
     }
 }
 
@@ -1904,13 +2130,6 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     }
 }
 
-fn inflate_uninit(source: &[u8], out: &mut [std::mem::MaybeUninit<u8>]) -> Option<Result<usize, HRESULT>> {
-    (inflate_mode() == 1).then(|| {
-        let _zone = larp_tracy::zone!("dstorage: inflate");
-        stats::timed(Phase::Inflate, || with_libdeflate(|d| d.zlib_uninit(source, out)))
-    })
-}
-
 fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     with_libdeflate(|d| d.zlib(source, out))
 }
@@ -1982,6 +2201,7 @@ fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 
 /// The BCPack format's constant tables, parsed once for the process. If
 /// they do not parse every BCPack request fails: one warning, then debug.
+#[cfg(feature = "bcpack")]
 fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
     static WARNED: AtomicBool = AtomicBool::new(false);
@@ -1999,6 +2219,7 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 }
 
 /// The tables larp ships with.
+#[cfg(feature = "bcpack")]
 fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
@@ -2084,6 +2305,7 @@ impl Scratch {
         SCRATCH_WORKER.with(|worker| worker.set(true));
     }
 
+    #[cfg(any(feature = "bcpack", test))]
     fn take_kept(len: usize) -> Option<Self> {
         let mut buf = SCRATCH.with(|s| {
             let mut kept = s.borrow_mut();
@@ -2110,6 +2332,7 @@ impl Scratch {
         Ok(Scratch { buf, len })
     }
 
+    #[cfg(any(feature = "bcpack", test))]
     fn truncate(&mut self, len: usize) {
         self.len = self.len.min(len);
     }
@@ -2143,6 +2366,140 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod scratch_tests {
     use super::*;
+
+    #[test]
+    fn staging_floor_follows_installed_ram_tiers() {
+        assert_eq!(staging_floor(None), STAGING);
+        assert_eq!(staging_floor(Some(8)), STAGING);
+        assert_eq!(staging_floor(Some(13)), STAGING);
+        assert_eq!(staging_floor(Some(14)), 64 << 20);
+        assert_eq!(staging_floor(Some(15)), 64 << 20);
+        assert_eq!(staging_floor(Some(16)), 64 << 20);
+        assert_eq!(staging_floor(Some(19)), 64 << 20);
+        assert_eq!(staging_floor(Some(20)), 96 << 20);
+        assert_eq!(staging_floor(Some(31)), 96 << 20);
+        assert_eq!(staging_floor(Some(32)), 96 << 20);
+        assert_eq!(staging_floor(Some(128)), 96 << 20);
+    }
+
+    #[test]
+    fn effective_staging_raises_the_title_request_to_the_ram_floor() {
+        let title = STAGING;
+        assert_eq!(effective_staging(title, None, None), 32 << 20);
+        assert_eq!(effective_staging(title, None, Some(8)), 32 << 20);
+        assert_eq!(effective_staging(title, None, Some(15)), 64 << 20);
+        assert_eq!(effective_staging(title, None, Some(16)), 64 << 20);
+        assert_eq!(effective_staging(title, None, Some(31)), 96 << 20);
+        assert_eq!(effective_staging(title, None, Some(32)), 96 << 20);
+        assert_eq!(effective_staging(256 << 20, None, Some(32)), 256 << 20);
+        assert_eq!(effective_staging(8 << 20, None, Some(8)), STAGING);
+    }
+
+    #[test]
+    fn archive_pressure_reclaims_once_and_resumes_at_the_unread_suffix() {
+        let released = std::cell::Cell::new(0);
+        let mut out = [0; 4];
+        let mut calls = 0;
+        let result = read_exact_with(
+            &mut out,
+            17,
+            |buf, at| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        assert_eq!(at, 17);
+                        buf[..2].copy_from_slice(b"ab");
+                        Ok(2)
+                    }
+                    2 => Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES)),
+                    3 => {
+                        assert_eq!(released.get(), 1);
+                        assert_eq!(at, 19);
+                        buf.copy_from_slice(b"cd");
+                        Ok(2)
+                    }
+                    _ => unreachable!(),
+                }
+            },
+            || released.set(released.get() + 1),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(&out, b"abcd");
+        assert_eq!((calls, released.get()), (3, 1));
+    }
+
+    #[test]
+    fn archive_pressure_is_bounded_and_other_errors_pass_through() {
+        let pressure = 0x8007_05aa_u32 as i32;
+        let denied = 0x8007_0005_u32 as i32;
+        for (first, last, expected, done, reclaims) in [
+            (5, Ok(0), denied, 2, 0),
+            (1450, Err(1450), pressure, 3, 1),
+            (1450, Err(5), denied, 3, 1),
+            (1450, Ok(0), END_OF_FILE, 3, 1),
+        ] {
+            let mut out = [0; 4];
+            let mut steps = [Ok(2), Err(first), Ok(1), last].into_iter();
+            let mut releases = 0;
+            let result = read_exact_with(
+                &mut out,
+                17,
+                |buf, at| {
+                    assert_eq!(at + buf.len() as u64, 21);
+                    match steps.next().unwrap() {
+                        Ok(n) => {
+                            buf[..n].fill(1);
+                            Ok(n)
+                        }
+                        Err(code) => Err(std::io::Error::from_raw_os_error(code)),
+                    }
+                },
+                || releases += 1,
+            );
+            assert_eq!(result, Err((done, expected)));
+            assert_eq!(releases, reclaims);
+            assert_eq!(out, if done == 2 { [1, 1, 0, 0] } else { [1, 1, 1, 0] });
+        }
+    }
+
+    #[test]
+    fn archive_reads_keep_retrying_interrupts_without_spending_the_reclaim() {
+        let mut out = [0; 3];
+        let mut steps = [
+            Err(std::io::ErrorKind::Interrupted.into()),
+            Ok(1),
+            Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES)),
+            Err(std::io::ErrorKind::Interrupted.into()),
+            Ok(2),
+        ]
+        .into_iter();
+        let mut releases = 0;
+        let result = read_exact_with(
+            &mut out,
+            0,
+            |buf, _| {
+                let step: std::io::Result<usize> = steps.next().unwrap();
+                step.inspect(|&n| buf[..n].fill(4))
+            },
+            || releases += 1,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(out, [4, 4, 4]);
+        assert_eq!(releases, 1);
+        assert_eq!(read_exact_with(&mut out, u64::MAX, |_, _| unreachable!(), || unreachable!()), Err((0, END_OF_FILE)));
+    }
+
+    #[test]
+    fn explicit_staging_override_wins_over_the_ram_floor() {
+        for ram in [None, Some(8), Some(16), Some(32)] {
+            assert_eq!(effective_staging(STAGING, Some(16 << 20), ram), 16 << 20);
+            assert_eq!(effective_staging(STAGING, Some(48 << 20), ram), 48 << 20);
+            assert_eq!(effective_staging(STAGING, Some(512 << 20), ram), 512 << 20);
+        }
+    }
+
+    /// A mip buffer's destination is written whole: what the request does
+    /// not bring is zeros, whatever the buffer held before.
 
     #[test]
     fn scratch_is_reused_on_its_thread_up_to_the_cap() {
@@ -2457,12 +2814,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let file = request.file_source().ok_or(E_INVALIDARG)?;
     // SAFETY: a file object held by this request.
     let state = &unsafe { &*file }.state;
-    let reader = state.reader();
-    let read = read_exact_at(reader.as_ref().unwrap_or(&state.file), out, request.offset);
-    if let Some(reader) = reader {
-        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
-    }
-    read.map_err(|(done, hr)| fail_with_read(request, hr, "reading file source", Some(done)))
+    state.read(out, request.offset, true)
+        .map_err(|(done, hr)| fail_with_read(request, hr, "reading file source", Some(done)))
 }
 
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
@@ -2473,8 +2826,13 @@ const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
 
 #[cold]
 fn release_decoded_under_pressure() {
-    let freed = inflate_cache::purge_inflate_cache();
-    tracing::warn!(freed, "dstorage: archive read hit ERROR_NO_SYSTEM_RESOURCES; released decoded zlib cache");
+    let freed = SCRATCH.with(|scratch| {
+        let mut cached = scratch.borrow_mut();
+        let bytes = cached.iter().map(Vec::capacity).sum::<usize>();
+        cached.clear();
+        bytes
+    });
+    tracing::warn!(freed, "dstorage: archive read hit ERROR_NO_SYSTEM_RESOURCES; released local scratch buffers");
 }
 
 fn read_exact_with(
@@ -2565,7 +2923,7 @@ fn zero_rest(out: &mut [u8], written: usize) {
 /// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
 /// Spare slots follow, as on the factory: a method a newer interface adds
 /// logs its offset instead of jumping into whatever lies past the table.
-static QUEUE_VTABLE: Methods<16> = Methods([
+pub(crate) static QUEUE_VTABLE: Methods<16> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
@@ -2595,137 +2953,6 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
-
-    #[test]
-    fn staging_floor_follows_installed_ram_tiers() {
-        assert_eq!(staging_floor(None), STAGING);
-        assert_eq!(staging_floor(Some(8)), STAGING);
-        assert_eq!(staging_floor(Some(13)), STAGING);
-        assert_eq!(staging_floor(Some(14)), 64 << 20);
-        assert_eq!(staging_floor(Some(15)), 64 << 20);
-        assert_eq!(staging_floor(Some(16)), 64 << 20);
-        assert_eq!(staging_floor(Some(19)), 64 << 20);
-        assert_eq!(staging_floor(Some(20)), 96 << 20);
-        assert_eq!(staging_floor(Some(31)), 96 << 20);
-        assert_eq!(staging_floor(Some(32)), 96 << 20);
-        assert_eq!(staging_floor(Some(128)), 96 << 20);
-    }
-
-    #[test]
-    fn effective_staging_raises_the_title_request_to_the_ram_floor() {
-        let title = STAGING;
-        assert_eq!(effective_staging(title, None, None), 32 << 20);
-        assert_eq!(effective_staging(title, None, Some(8)), 32 << 20);
-        assert_eq!(effective_staging(title, None, Some(15)), 64 << 20);
-        assert_eq!(effective_staging(title, None, Some(16)), 64 << 20);
-        assert_eq!(effective_staging(title, None, Some(31)), 96 << 20);
-        assert_eq!(effective_staging(title, None, Some(32)), 96 << 20);
-        assert_eq!(effective_staging(256 << 20, None, Some(32)), 256 << 20);
-        assert_eq!(effective_staging(8 << 20, None, Some(8)), STAGING);
-    }
-
-    #[test]
-    fn archive_pressure_reclaims_once_and_resumes_at_the_unread_suffix() {
-        let released = std::cell::Cell::new(0);
-        let mut out = [0; 4];
-        let mut calls = 0;
-        let result = read_exact_with(
-            &mut out,
-            17,
-            |buf, at| {
-                calls += 1;
-                match calls {
-                    1 => {
-                        assert_eq!(at, 17);
-                        buf[..2].copy_from_slice(b"ab");
-                        Ok(2)
-                    }
-                    2 => Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES)),
-                    3 => {
-                        assert_eq!(released.get(), 1);
-                        assert_eq!(at, 19);
-                        buf.copy_from_slice(b"cd");
-                        Ok(2)
-                    }
-                    _ => unreachable!(),
-                }
-            },
-            || released.set(released.get() + 1),
-        );
-        assert_eq!(result, Ok(()));
-        assert_eq!(&out, b"abcd");
-        assert_eq!((calls, released.get()), (3, 1));
-    }
-
-    #[test]
-    fn archive_pressure_is_bounded_and_other_errors_pass_through() {
-        let pressure = 0x8007_05aa_u32 as i32;
-        let denied = 0x8007_0005_u32 as i32;
-        for (first, last, expected, done, reclaims) in [
-            (5, Ok(0), denied, 2, 0),
-            (1450, Err(1450), pressure, 3, 1),
-            (1450, Err(5), denied, 3, 1),
-            (1450, Ok(0), END_OF_FILE, 3, 1),
-        ] {
-            let mut out = [0; 4];
-            let mut steps = [Ok(2), Err(first), Ok(1), last].into_iter();
-            let mut releases = 0;
-            let result = read_exact_with(
-                &mut out,
-                17,
-                |buf, at| {
-                    assert_eq!(at + buf.len() as u64, 21);
-                    match steps.next().unwrap() {
-                        Ok(n) => {
-                            buf[..n].fill(1);
-                            Ok(n)
-                        }
-                        Err(code) => Err(std::io::Error::from_raw_os_error(code)),
-                    }
-                },
-                || releases += 1,
-            );
-            assert_eq!(result, Err((done, expected)));
-            assert_eq!(releases, reclaims);
-            assert_eq!(out, if done == 2 { [1, 1, 0, 0] } else { [1, 1, 1, 0] });
-        }
-    }
-
-    #[test]
-    fn archive_reads_keep_retrying_interrupts_without_spending_the_reclaim() {
-        let mut out = [0; 3];
-        let mut steps = [
-            Err(std::io::ErrorKind::Interrupted.into()),
-            Ok(1),
-            Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES)),
-            Err(std::io::ErrorKind::Interrupted.into()),
-            Ok(2),
-        ]
-        .into_iter();
-        let mut releases = 0;
-        let result = read_exact_with(
-            &mut out,
-            0,
-            |buf, _| {
-                let step: std::io::Result<usize> = steps.next().unwrap();
-                step.inspect(|&n| buf[..n].fill(4))
-            },
-            || releases += 1,
-        );
-        assert_eq!(result, Ok(()));
-        assert_eq!(out, [4, 4, 4]);
-        assert_eq!(releases, 1);
-        assert_eq!(read_exact_with(&mut out, u64::MAX, |_, _| unreachable!(), || unreachable!()), Err((0, END_OF_FILE)));
-    }
-
-    #[test]
-    fn explicit_staging_override_wins_over_the_ram_floor() {
-        for ram in [None, Some(8), Some(16), Some(32)] {
-            assert_eq!(effective_staging(STAGING, Some(16 << 20), ram), 16 << 20);
-            assert_eq!(effective_staging(STAGING, Some(48 << 20), ram), 48 << 20);
-            assert_eq!(effective_staging(STAGING, Some(512 << 20), ram), 512 << 20);
-        }
-    }
 
     /// A mip buffer's destination is written whole: what the request does
     /// not bring is zeros, whatever the buffer held before.
@@ -2805,7 +3032,7 @@ mod queue_tests {
         let path = std::env::temp_dir().join(format!("larp-dstorage-native-{}", std::process::id()));
         std::fs::write(&path, b"abcdef").unwrap();
         let state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None);
-        let reader = state
+        let reader = state.buffered()
             .reader_with_hint(|file| {
                 // Production tolerates rejection. Exercise the real ABI here.
                 set_low_io_priority(file).unwrap();
@@ -2826,23 +3053,23 @@ mod queue_tests {
         std::fs::write(&path, b"abcdef").unwrap();
         let state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None);
         let mut hinted = None;
-        let reader = state
+        let reader = state.buffered()
             .reader_with_hint(|file| {
                 hinted = Some(file.as_raw_handle());
                 Err(std::io::Error::from_raw_os_error(87)) // ERROR_INVALID_PARAMETER
             })
             .unwrap();
         assert_eq!(hinted, Some(reader.as_raw_handle()));
-        assert_ne!(reader.as_raw_handle(), state.file.as_raw_handle());
-        state.readers.lock().unwrap().push(reader);
-        let reused = state
+        assert_ne!(reader.as_raw_handle(), state.buffered().file.as_raw_handle());
+        state.buffered().readers.lock().unwrap().push(reader);
+        let reused = state.buffered()
             .reader_with_hint(|_| panic!("hinted a pooled reader twice"))
             .unwrap();
         assert_eq!(hinted, Some(reused.as_raw_handle()));
         let mut bytes = [0; 3];
         assert_eq!(read_exact_at(&reused, &mut bytes, 2), Ok(()));
         assert_eq!(&bytes, b"cde");
-        assert_eq!(read_exact_at(&state.file, &mut bytes, 1), Ok(()));
+        assert_eq!(read_exact_at(&state.buffered().file, &mut bytes, 1), Ok(()));
         assert_eq!(&bytes, b"bcd");
         drop(reused);
         drop(state);
@@ -2856,24 +3083,16 @@ mod queue_tests {
         let path = std::env::temp_dir().join(format!("larp-dstorage-readers-{}", std::process::id()));
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
-        let state = File {
-            generation: 0,
-            file: std::fs::File::open(&path).unwrap(),
-            readers: Mutex::new(Vec::new()),
-            no_readers: AtomicBool::new(false),
-            id: None,
-            nvtex: None,
-            length: OnceLock::new(),
-        };
-        let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
-        let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
+        let state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None);
+        let (mut a, mut b) = (state.buffered().reader().unwrap(), state.buffered().reader().unwrap());
+        let handles = [state.buffered().file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
         assert!(handles[0] != handles[1] && handles[0] != handles[2] && handles[1] != handles[2]);
         // Each its own file object (a duplicated handle would share one, and
         // its reads would still wait for each other): positions are apart.
         use std::io::Seek;
         a.seek(std::io::SeekFrom::Start(9)).unwrap();
         assert_eq!(b.stream_position().unwrap(), 0);
-        state.readers.lock().unwrap().extend([a, b]);
+        state.buffered().readers.lock().unwrap().extend([a, b]);
 
         let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
         let request = Request {
@@ -2887,7 +3106,7 @@ mod queue_tests {
         let mut past = [0u8; 32];
         assert_eq!(read_from(&request, &mut past), Err(END_OF_FILE));
         // SAFETY: created above and not shared.
-        assert_eq!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len(), 2);
+        assert_eq!(unsafe { &*file.cast::<Instance<File>>() }.state.buffered().readers.lock().unwrap().len(), 2);
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }
@@ -2901,7 +3120,7 @@ mod queue_tests {
         std::fs::write(&path, &bytes).unwrap();
         for (seeks, side_by_side) in [(Some(false), true), (Some(true), false), (None, false)] {
             let state = File::new(std::fs::File::open(&path).unwrap(), seeks, None);
-            assert_eq!(state.reader().is_some(), side_by_side, "{seeks:?}");
+            assert_eq!(state.buffered().reader().is_some(), side_by_side, "{seeks:?}");
             let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
             let request = Request {
                 options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
@@ -2913,7 +3132,7 @@ mod queue_tests {
             assert_eq!(out[..], bytes[8..24]);
             // A reopened handle is kept for the next read; none is opened otherwise.
             // SAFETY: created above and not shared.
-            let kept = unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len();
+            let kept = unsafe { &*file.cast::<Instance<File>>() }.state.buffered().readers.lock().unwrap().len();
             assert_eq!(kept, usize::from(side_by_side), "{seeks:?}");
             release::<File>(file.cast());
         }
@@ -2926,7 +3145,7 @@ mod queue_tests {
         assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), 0);
         // SAFETY: just created and not shared.
         let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
-        assert_eq!(state.no_readers.load(Ordering::Relaxed), seek_penalty(&state.file) != Some(false));
+        assert_eq!(state.buffered().no_readers.load(Ordering::Relaxed), seek_penalty(&state.buffered().file) != Some(false));
         release::<File>(raw.cast());
         std::fs::remove_file(&path).unwrap();
     }
@@ -2939,17 +3158,10 @@ mod queue_tests {
         let path = std::env::temp_dir().join(format!("larp-dstorage-unshared-{}", std::process::id()));
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
-        let state = File {
-            generation: 0,
-            file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
-            readers: Mutex::new(Vec::new()),
-            no_readers: AtomicBool::new(false),
-            id: None,
-            nvtex: None,
-            length: OnceLock::new(),
-        };
-        assert!(state.reader().is_none());
-        assert!(state.no_readers.load(Ordering::Relaxed));
+        let handle = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let state = File::new(handle, Some(false), None);
+        assert!(state.buffered().reader().is_none());
+        assert!(state.buffered().no_readers.load(Ordering::Relaxed));
 
         let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
         let request = |offset| Request {
@@ -2964,7 +3176,7 @@ mod queue_tests {
             assert_eq!(read_from(&request(56), &mut out), Err(END_OF_FILE));
         }
         // SAFETY: created above and not shared.
-        assert!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().is_empty());
+        assert!(unsafe { &*file.cast::<Instance<File>>() }.state.buffered().readers.lock().unwrap().is_empty());
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }
@@ -3103,7 +3315,9 @@ mod queue_tests {
 
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
-            lanes: store::FastMap::default(),
+            workers: 4,
+            running_buffers: 0,
+            lanes: FastMap::default(),
             destinations: Default::default(),
             next_id: 0,
             next_seq: 0,
@@ -3140,6 +3354,55 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn title_reads_keep_normal_priority_and_do_not_share_mip_handles() {
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let buffer = larp_gpu::mips::destination(ptr as usize, 64);
+        for boost in [false, true] {
+            assert!(normal_priority(Some(&Destination::Title), 0, boost));
+            assert_eq!(normal_priority(Some(&buffer), 0, boost), boost);
+        }
+        larp_gpu::mips::landed(buffer, false);
+        larp_gpu::mips::release(handle);
+
+        let file = File::new(std::fs::File::open(std::env::current_exe().unwrap()).unwrap(), Some(false), None);
+        let file = file.buffered();
+        BULK_READ.set(true);
+        let bulk = file.reader().unwrap();
+        let raw = bulk.as_raw_handle();
+        file.pool().lock().unwrap().push(bulk);
+        BULK_READ.set(false);
+        assert_ne!(file.reader().unwrap().as_raw_handle(), raw);
+    }
+
+    #[test]
+    fn title_memory_gets_the_last_worker_even_in_a_mixed_lane() {
+        for workers in [1, 4, 6] {
+            let mut lanes = test_lanes(1024);
+            lanes.workers = workers;
+            lanes.running_buffers = workers - 1;
+            lanes.lanes.insert(1, Lane::new(0, 8));
+            let (handle, ptr) = mip_handle_with_buffer(64);
+            let buffer = larp_gpu::mips::destination(ptr as usize, 64);
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(64, 0)), Some(buffer)));
+            lane.unsubmitted.push(Command::Read(
+                QueuedRequest::new(test_req(16, 0)), Some(Destination::Title),
+            ));
+            lanes.submit(1);
+            let job = lanes.start().unwrap();
+            assert!(matches!(job.into, Some(Destination::Title)));
+            lanes.finish(&job, Ok(()));
+            let mut mip = lanes.start().unwrap();
+            assert_eq!(mip.seq, 0);
+            assert_eq!(lanes.running_buffers, workers);
+            larp_gpu::mips::landed(mip.into.take().unwrap(), false);
+            lanes.finish(&mip, Ok(()));
+            assert_eq!(lanes.running_buffers, workers - 1);
+            larp_gpu::mips::release(handle);
+        }
     }
 
     #[test]
@@ -3353,6 +3616,26 @@ mod queue_tests {
     }
 
     #[test]
+    fn a_short_read_into_a_used_mip_buffer_leaves_none_of_its_old_bytes() {
+        const LEN: usize = 5000;
+        let (handle, ptr) = mip_handle_with_buffer(LEN as u64);
+        unsafe { std::ptr::write_bytes(ptr, 0xEE, LEN) };
+        let into = larp_gpu::mips::destination(ptr as usize, LEN);
+        let request = test_req(LEN as u32, 0);
+        let request = Request { destination: ptr.cast(), destination_size: LEN as u32, ..request };
+        assert_eq!(into_destination(&request, Some(&into), 3000, |out| {
+            assert_eq!(out.len(), 3000);
+            out[..1234].fill(0x11);
+            Ok(1234)
+        }), Ok(()));
+        let mut expected = vec![0u8; LEN];
+        expected[..1234].fill(0x11);
+        assert_eq!(unsafe { std::slice::from_raw_parts(ptr, LEN) }, expected);
+        larp_gpu::mips::landed(into, false);
+        larp_gpu::mips::release(handle);
+    }
+
+    #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
@@ -3471,34 +3754,440 @@ mod queue_tests {
     }
 
     #[test]
-    fn nvtex_intercept_default_off_and_dstorage_encoding_mapping() {
-        use larp_gpu::nvtex_store::InputEncoding;
+    fn status_epoch_wait_covers_the_streampager_drain_poller() {
+        let mut poll = Poll::default();
+        for _ in 0..32 { assert_eq!(poll.sample(DRAIN_POLLER + 1, false, 3), None); }
+        for _ in 0..15 { assert_eq!(poll.sample(DRAIN_POLLER, false, 3), None); }
+        assert_eq!(poll.sample(DRAIN_POLLER, false, 4), Some(3));
+        for _ in 0..15 { assert_eq!(poll.sample(DRAIN_POLLER, false, 5), None); }
+        assert_eq!(poll.sample(DRAIN_POLLER, true, 6), None);
+        for _ in 0..15 { assert_eq!(poll.sample(DRAIN_POLLER, false, 7), None); }
+        assert_eq!(poll.sample(DRAIN_POLLER, false, 8), Some(7));
+    }
 
-        assert!(!larp_gpu::nvtex_store::is_active());
-        assert_eq!(InputEncoding::from_dstorage_options(false, 0), Some(InputEncoding::RawTiled));
-        assert_eq!(InputEncoding::from_dstorage_options(true, 0), Some(InputEncoding::ZlibTiled));
-        assert_eq!(InputEncoding::from_dstorage_options(false, 4), Some(InputEncoding::Bcpack));
-        assert_eq!(InputEncoding::from_dstorage_options(true, 7), Some(InputEncoding::ZlibBcpack));
-        assert_eq!(InputEncoding::from_dstorage_options(false, 8), None);
+    #[test]
+    fn the_render_thread_never_sleeps_on_a_pending_status() {
+        for poller in [POLLER, DRAIN_POLLER] {
+            let sleeps = |render_thread| {
+                let mut poll = Poll::default();
+                (0..64).filter(|_| sleep_due(&mut poll, render_thread, poller, false, 3).is_some()).count()
+            };
+            assert_eq!((sleeps(false), sleeps(true)), (4, 0));
+        }
+    }
 
-        let (handle, ptr) = mip_handle_with_buffer(64);
-        let Destination::Buffer(hold) = larp_gpu::mips::destination(ptr as usize, 64) else {
-            panic!("expected Destination::Buffer");
+    #[test]
+    fn status_epoch_wait_is_limited_to_a_pending_scan_at_the_poller() {
+        let mut poll = Poll::default();
+        for _ in 0..32 { assert_eq!(poll.sample(POLLER + 1, false, 7), None); }
+        for _ in 0..15 { assert_eq!(poll.sample(POLLER, false, 7), None); }
+        assert_eq!(poll.sample(POLLER, true, 8), None);
+        for _ in 0..15 { assert_eq!(poll.sample(POLLER, false, 9), None); }
+        assert_eq!(poll.sample(POLLER, false, 10), Some(9));
+    }
+
+    #[test]
+    fn status_wait_defaults_on_and_gates_completion_wake() {
+        const EXPECTED: &str = "LARP_TEST_DSTORAGE_STATUS_WAIT_EXPECTED";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            let enabled = expected == "on";
+            assert_eq!(status_wait_enabled(), enabled);
+            assert!(std::ptr::eq(status_methods(), if enabled { &POLL_VTABLE } else { &STATUS_VTABLE }));
+            let before = STATUS_EPOCH.load(Ordering::Acquire);
+            let entry = AtomicI32::new(E_PENDING);
+            if enabled {
+                check_drain_poller_wake(&entry, before);
+            } else {
+                publish_status(&entry, E_INVALIDARG);
+                assert_eq!(STATUS_EPOCH.load(Ordering::Acquire), before);
+            }
+            assert_eq!(entry.load(Ordering::Acquire), E_INVALIDARG);
+            return;
+        }
+        for setting in [None, Some("0"), Some("oFf"), Some(" false "), Some("no")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "modules::dstorage::queue_tests::status_wait_defaults_on_and_gates_completion_wake"]);
+            child.env_remove("LARP_DSTORAGE_ISCOMPLETE_DIAG");
+            if let Some(setting) = setting {
+                child.env("LARP_DSTORAGE_STATUS_WAIT", setting).env(EXPECTED, "off");
+            } else {
+                child.env_remove("LARP_DSTORAGE_STATUS_WAIT").env(EXPECTED, "on");
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success(), "status wait {setting:?}: {}", String::from_utf8_lossy(&output.stdout));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+    }
+
+    fn check_drain_poller_wake(entry: &AtomicI32, before: u32) {
+        let mut poll = Poll::default();
+        for _ in 0..15 {
+            assert_eq!(poll.sample(0x4f6584a, false, before), None);
+        }
+        let observed = poll.sample(0x4f6584a, false, before).unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let waiter = scope.spawn(move || {
+                tx.send(()).unwrap();
+                unsafe {
+                    windows_sys::Win32::System::Threading::WaitOnAddress(
+                        STATUS_EPOCH.as_ptr().cast(), (&raw const observed).cast(), 4, 1000,
+                    )
+                }
+            });
+            rx.recv().unwrap();
+            publish_status(entry, E_INVALIDARG);
+            assert_ne!(waiter.join().unwrap(), 0);
+        });
+        assert_eq!(STATUS_EPOCH.load(Ordering::Acquire), before.wrapping_add(1));
+    }
+
+
+    const A_ZLIB: [u8; 28] = [
+        120, 156, 237, 193, 1, 13, 0, 0, 0, 194, 160, 108, 239, 95, 202, 30, 14, 40, 0, 0, 0,
+        160, 115, 3, 255, 173, 16, 61,
+    ];
+
+    #[test]
+    fn memory_zlib_rereads_mutated_input_and_preserves_the_tail() {
+        let mut source = A_ZLIB;
+        let mut out = [0xa5u8; 8192];
+        let mut r = test_req(source.len() as u32, ZLIB | MEMORY_SOURCE);
+        r.destination_size = out.len() as u32;
+        r.destination = out.as_mut_ptr().cast();
+        for expected in [0x41, 0x42] {
+            r.source = source.as_ptr().cast();
+            assert!(matches!(execute(&r, Some(&Destination::Title)), Ok(Served::Decoded)));
+            assert_eq!(out[..4096], [expected; 4096]);
+            assert_eq!(out[4096..], [0xa5; 4096]);
+            source.copy_from_slice(&[
+                120, 156, 237, 193, 1, 13, 0, 0, 0, 194, 160, 110, 239, 31, 202, 30, 14, 40, 0, 0, 0,
+                160, 115, 3, 15, 60, 32, 61,
+            ]);
+        }
+        r.source_size -= 4;
+        assert!(matches!(execute(&r, Some(&Destination::Title)), Err(INVALID_DATA)));
+        source = A_ZLIB;
+        r.source = source.as_ptr().cast();
+        r.source_size += 4;
+        assert!(matches!(execute(&r, Some(&Destination::Title)), Ok(Served::Decoded)));
+        assert_eq!(out[..4096], [0x41; 4096]);
+    }
+
+    #[test]
+    #[ignore = "isolated process with LARP_PC_DSTORAGE enabled or unset, with or without the SDK"]
+    fn archive_dispatch_raw_zlib_and_worker_fallback() {
+        warm_start(&std::env::temp_dir());
+        use std::os::windows::ffi::OsStrExt;
+        let path = std::env::temp_dir().join(format!("larp-direct-hle-{}.rpf", std::process::id()));
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let fixture = [&[0x37; 32][..], &A_ZLIB].concat();
+        std::fs::write(&path, fixture).unwrap();
+        let mut ptr = std::ptr::null_mut();
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut ptr), S_OK);
+        let file: *mut Instance<File> = ptr.cast();
+        let direct = unsafe { &*file }.state.archive().is_some();
+        assert_eq!(direct, std::env::var_os("LARP_TEST_DIRECT_ARCHIVE").is_some());
+        eprintln!("verified archive backing is {}", if direct { "DirectStorage" } else { "buffered" });
+
+        let q = queue_for_test();
+        assert_eq!(create_status_array(std::ptr::null(), 1, std::ptr::null(), std::ptr::null(), &mut ptr), S_OK);
+        let array: Array = ptr.cast();
+        let mut raw = [0xa5u8; 64];
+        let mut decoded = [0xa5u8; 4096];
+        let mut short = [0xa5u8; 8192];
+        for (options, offset, size, out) in [
+            (0, 3, 19, &mut raw[..]),
+            (ZLIB, 32, A_ZLIB.len() as u32, &mut decoded[..]),
+            (ZLIB, 32, A_ZLIB.len() as u32, &mut short[..]),
+        ] {
+            enqueue_request(q, &RawRequest {
+                options, destination: out.as_mut_ptr().cast(), _page_offset: 0, destination_size: out.len() as u32,
+                source: file.cast(), offset, source_size: size, intermediate_size: 0, tag: 0, name: std::ptr::null(),
+            });
+            enqueue_status(q, array, 0);
+            submit(q);
+            while !is_complete(array, 0) { wait_epoch(STATUS_EPOCH.load(Ordering::Acquire)); }
+            assert_eq!(status_result(array, 0), S_OK);
+        }
+        assert_eq!(raw[..19], [0x37; 19]);
+        assert_eq!(raw[19..], [0xa5; 45]);
+        assert_eq!(decoded, [0x41; 4096]);
+        assert_eq!(short[..4096], [0x41; 4096]);
+        assert_eq!(short[4096..], [0xa5; 4096]);
+        close(q);
+        release(q);
+        release(file);
+        release(array);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pc_key_preserves_packed_identity_and_compression_fields() {
+        let file = FileId::new("G:/data/Keys.rpf", 123_456, 789_012);
+        let mut request = test_req(0x2000, ZLIB | BCPACK | MEMORY_SOURCE);
+        request.offset = 0x1122_3344_5566;
+        request.destination_size = 0x4000;
+        request.intermediate_size = 0x9000;
+        let hash = b"g:/data/keys.rpf".iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        let expected = [
+            hash.to_le_bytes(), 123_456u64.to_le_bytes(), 789_012u64.to_le_bytes(),
+            request.offset.to_le_bytes(), 0x0000_9000_0000_2000u64.to_le_bytes(),
+            0x0000_001f_0000_4000u64.to_le_bytes(),
+        ].concat();
+        assert_eq!(pc_key(&file, &request), expected.as_slice());
+        request.options = ZLIB;
+        let plain = pc_key(&file, &request);
+        request.intermediate_size = 7;
+        assert_eq!(pc_key(&file, &request), plain);
+        assert_eq!(plain[36..40], [0; 4]);
+        assert_eq!(plain[44..], 1u32.to_le_bytes());
+    }
+
+    #[test]
+    #[ignore = "run alone with DirectStorage 1.3 DLLs and an empty temporary LARP_NVDS_PACK path"]
+    fn sdk_title_batch_4095_reads_joins_fallback() {
+        use std::io::Write;
+        let pack = std::path::PathBuf::from(std::env::var_os("LARP_NVDS_PACK").unwrap());
+        assert!(larp_gpu::pc_dstorage::enabled());
+        assert_eq!(pack.file_name().unwrap(), "bridge-test.pack");
+        let write = |path: &std::path::Path, data: &[u8]| {
+            std::fs::File::create_new(path).unwrap().write_all(data).unwrap();
         };
+        let raw = pack.with_extension("raw");
+        write(&raw, &[0x11; 128]);
+        let f = std::fs::File::open(&raw).unwrap();
+        let id = FileId::of("bridge-test.raw", &f).unwrap();
+        let mut row = pc_key(&id, &test_req(64, 0)).to_vec();
+        row.extend(64u64.to_le_bytes());
+        row.extend(64u32.to_le_bytes());
+        row.extend(64u32.to_le_bytes());
+        let mut header = b"NVDS1\0\0\0".to_vec();
+        header.extend(1u64.to_le_bytes());
+        header.extend(128u64.to_le_bytes());
+        header.extend(64u64.to_le_bytes());
+        let hash = blake3::Hasher::new().update(&[0xa5; 64]).update(&row).update(&header).finalize();
+        header.extend(hash.as_bytes());
+        write(&pack, &[&header[..], &[0xa5; 64]].concat());
+        write(&pack.with_extension("index"), &[header, row].concat());
+        let file: *mut Instance<File> = Instance::create(Object::new("dstorage file", &FILE_VTABLE),
+            File::new(f, Some(false), Some(id))).cast();
+        let desc = QueueDesc { source_type: 0, capacity: 4159, priority: 0, name: std::ptr::null(), unknown: 1 };
+        let mut ptr = std::ptr::null_mut();
+        assert_eq!(create_queue(std::ptr::null(), &desc, std::ptr::null(), &mut ptr), S_OK);
+        let q: *mut Instance<Queue> = ptr.cast();
+        assert_eq!(create_status_array(std::ptr::null(), 1, std::ptr::null(), std::ptr::null(), &mut ptr), S_OK);
+        let array: Array = ptr.cast();
+        let mut out = vec![[0u8; 64]; 4095];
+        for (i, dest) in out.iter_mut().enumerate() {
+            enqueue_request(q, &RawRequest {
+                options: 0, destination: dest.as_mut_ptr().cast(), _page_offset: 0, destination_size: 64,
+                source: file.cast(), offset: if i == 3 { 64 } else { 0 }, source_size: 64,
+                intermediate_size: 0, tag: 0, name: std::ptr::null(),
+            });
+        }
+        enqueue_status(q, array, 0);
+        assert!(!is_complete(array, 0));
+        release(file);
+        submit(q);
+        while !is_complete(array, 0) { wait_epoch(STATUS_EPOCH.load(Ordering::Acquire)); }
+        assert_eq!(status_result(array, 0), S_OK);
+        for (i, bytes) in out.iter().enumerate() {
+            assert_eq!(*bytes, [if i == 3 { 0x11 } else { 0xa5 }; 64], "read {i}");
+        }
+        close(q);
+        release(q);
+        release(array);
+        std::fs::remove_file(&raw).unwrap();
+    }
+
+    #[test]
+    fn pc_async_join_retries_once_and_preserves_status_order() {
+        let mut lanes = test_lanes(STAGING);
+        let mut lane = Lane::new(0, 16);
+        let array: Array = Instance::create(Object::new("dstorage status array", &STATUS_VTABLE),
+            StatusArray { entries: vec![AtomicI32::new(E_PENDING), AtomicI32::new(E_PENDING)].into() }).cast();
+        for seq in [0, 1, 2, 4] {
+            let mut r = test_req(64, 0);
+            r.destination = (0x1000 + seq * 64) as usize as *mut _;
+            lanes.destinations.add(r.address_destination());
+            lane.reads.push_back((seq, QueuedRequest::new(r), Stamp::now(), Some(Destination::Title)));
+        }
+        lane.pending_title = 4;
+        for (seq, index) in [(3, 0), (5, 1)] {
+            add_ref_instance(array);
+            lane.statuses.push_back((seq, Status { array, index, submitted: Stamp::now() }));
+        }
+        let later = bridge::reserve_jobs(&mut lane, 7, 3).pop().unwrap();
+        let mut jobs = bridge::reserve_jobs(&mut lane, 7, 0);
+        assert_eq!(lane.pending_title, 0);
+        lanes.lanes.insert(7, lane);
+        let scheduler = Scheduler {
+            active_destinations: lanes.destinations.active.clone(),
+            lanes: Mutex::new(lanes), work: Condvar::new(), finished: Condvar::new(),
+        };
+        scheduler.lock().finish(&later, Err(E_INVALIDARG));
+        scheduler.lock().finish(&jobs.pop().unwrap(), Ok(()));
+        bridge::retry(&scheduler, vec![jobs.pop().unwrap()]);
+        let mut lanes = scheduler.lock();
+        assert_eq!(lanes.lanes[&7].pending_title, 1);
+        let retried = lanes.start().unwrap();
+        assert_eq!(retried.seq, 1);
+        assert_eq!(lanes.lanes[&7].pending_title, 0);
+        lanes.finish(&retried, Err(INVALID_DATA));
+        assert!(!is_complete(array, 0));
+        assert!(!is_complete(array, 1));
+        assert_eq!(scheduler.active_destinations.load(Ordering::Acquire), 1);
+        lanes.finish(&jobs.pop().unwrap(), Ok(()));
+        assert_eq!(status_result(array, 0), INVALID_DATA);
+        assert_eq!(status_result(array, 1), E_INVALIDARG);
+        assert_eq!(scheduler.active_destinations.load(Ordering::Acquire), 0);
+        assert_eq!(lanes.lanes[&7].entries(), 0);
+        assert_eq!(release(array), 0);
+    }
+
+    #[test]
+    fn bridged_mip_reads_never_count_as_a_busy_worker() {
+        let mut lanes = test_lanes(STAGING);
+        let mut lane = Lane::new(0, 16);
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let into = larp_gpu::mips::destination(ptr as usize, 64);
+        lane.reads.push_back((0, QueuedRequest::new(test_req(64, 0)), Stamp::now(), Some(into)));
+        let mut job = bridge::reserve_jobs(&mut lane, 7, 0).pop().unwrap();
+        lanes.lanes.insert(7, lane);
+        larp_gpu::mips::landed(job.into.take().unwrap(), false);
+        lanes.finish(&job, Ok(()));
+        assert_eq!(lanes.running_buffers, 0);
+        larp_gpu::mips::release(handle);
+    }
+
+    #[test]
+    fn pc_title_scratch_is_disjoint_and_failed_reads_leave_title_untouched() {
+        let mut bytes = [0xabu8; 64];
         let req = Request {
-            options: MEMORY_SOURCE,
-            destination: ptr.cast(),
-            _page_offset: 0,
-            destination_size: 64,
-            source: std::ptr::null(),
-            offset: 0,
-            source_size: 64,
-            intermediate_size: 0,
-            tag: 0,
+            options: 0, destination: bytes.as_mut_ptr().cast(), _page_offset: 0, destination_size: 64,
+            source: std::ptr::null(), offset: 0, source_size: 64, intermediate_size: 0, tag: 0,
             name: std::ptr::null(),
         };
-        assert!(!try_nvtex_intercept(&req, &hold));
-        larp_gpu::mips::landed(Destination::Buffer(hold), false);
+        assert!(!pc_fill(&req, Some(&Destination::Title), |out| {
+            assert_ne!(out.as_mut_ptr().cast(), req.destination);
+            out[..32].fill(0xcd);
+            false
+        }));
+        assert_eq!(bytes, [0xab; 64]);
+        assert!(pc_fill(&req, Some(&Destination::Title), |out| {
+            assert_ne!(out.as_mut_ptr().cast(), req.destination);
+            out.fill(0xef);
+            true
+        }));
+        assert_eq!(bytes, [0xef; 64]);
+        assert!(!pc_fill(&req, Some(&Destination::Refused), |_| panic!("refused destination")));
+    }
+
+    #[test]
+    fn pc_buffer_still_reads_in_place() {
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let into = larp_gpu::mips::destination(ptr as usize, 64);
+        let req = Request {
+            options: 0, destination: ptr.cast(), _page_offset: 0, destination_size: 64,
+            source: std::ptr::null(), offset: 0, source_size: 64, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        };
+        assert!(pc_fill(&req, Some(&into), |out| {
+            assert_eq!(out.as_mut_ptr(), ptr);
+            out.fill(0x90);
+            true
+        }));
+        larp_gpu::mips::landed(into, false);
         larp_gpu::mips::release(handle);
+    }
+
+    #[cfg(feature = "bcpack")]
+    #[test]
+    fn bcpack_hard_fail_env_and_execute_reject_unbaked_request() {
+        use std::ffi::OsStr;
+
+        assert!(!hard_fail_bcpack_env(None));
+        assert!(!hard_fail_bcpack_env(Some(OsStr::new(""))));
+        assert!(!hard_fail_bcpack_env(Some(OsStr::new("0"))));
+        assert!(!hard_fail_bcpack_env(Some(OsStr::new("true"))));
+        assert!(hard_fail_bcpack_env(Some(OsStr::new("1"))));
+
+        let source = [0x11u8; 64];
+        let mut out = [0xa5u8; 256];
+        let before = larp_gpu::pc_dstorage::bcpack_misses();
+
+        let mut req = test_req(source.len() as u32, (4 << 1) | MEMORY_SOURCE);
+        req.source = source.as_ptr().cast();
+        req.destination = out.as_mut_ptr().cast();
+        req.destination_size = out.len() as u32;
+        assert!(matches!(
+            execute_compressed(&req, Some(&Destination::Title), 4, out.len(), true),
+            Err(E_NOTIMPL)
+        ));
+        assert_eq!(larp_gpu::pc_dstorage::bcpack_misses(), before + 1);
+        assert_eq!(out, [0xa5u8; 256]);
+
+        req.options = ZLIB | (7 << 1) | MEMORY_SOURCE;
+        req.intermediate_size = 128;
+        assert!(matches!(
+            execute_compressed(&req, Some(&Destination::Title), 7, out.len(), true),
+            Err(E_NOTIMPL)
+        ));
+        assert_eq!(larp_gpu::pc_dstorage::bcpack_misses(), before + 2);
+        assert_eq!(out, [0xa5u8; 256]);
+    }
+
+    #[cfg(feature = "bcpack")]
+    #[test]
+    #[ignore = "isolated process with LARP_PC_DSTORAGE_HARD_FAIL_BCPACK=1"]
+    fn bcpack_hard_fail_env_var_rejects_in_execute() {
+        assert!(hard_fail_bcpack());
+        let source = [0x22u8; 64];
+        let mut out = [0xa5u8; 256];
+        let before = larp_gpu::pc_dstorage::bcpack_misses();
+
+        let mut req = test_req(source.len() as u32, (4 << 1) | MEMORY_SOURCE);
+        req.source = source.as_ptr().cast();
+        req.destination = out.as_mut_ptr().cast();
+        req.destination_size = out.len() as u32;
+        assert!(matches!(execute(&req, Some(&Destination::Title)), Err(E_NOTIMPL)));
+        assert_eq!(larp_gpu::pc_dstorage::bcpack_misses(), before + 1);
+        assert_eq!(out, [0xa5u8; 256]);
+    }
+
+    #[cfg(not(feature = "bcpack"))]
+    #[test]
+    fn bcpack_disabled_fails_closed_with_e_notimpl_and_records_miss() {
+        let source = [0x11u8; 64];
+        let mut out = [0xa5u8; 256];
+        let before = larp_gpu::pc_dstorage::bcpack_misses();
+
+        let mut req = test_req(source.len() as u32, (4 << 1) | MEMORY_SOURCE);
+        req.source = source.as_ptr().cast();
+        req.destination = out.as_mut_ptr().cast();
+        req.destination_size = out.len() as u32;
+        assert!(matches!(execute(&req, Some(&Destination::Title)), Err(E_NOTIMPL)));
+        assert_eq!(larp_gpu::pc_dstorage::bcpack_misses(), before + 1);
+        assert_eq!(out, [0xa5u8; 256]);
+
+        req.options = ZLIB | (7 << 1) | MEMORY_SOURCE;
+        req.intermediate_size = 128;
+        assert!(matches!(execute(&req, Some(&Destination::Title)), Err(E_NOTIMPL)));
+        assert_eq!(larp_gpu::pc_dstorage::bcpack_misses(), before + 2);
+        assert_eq!(out, [0xa5u8; 256]);
+
+        // Plain zlib requests still decode cleanly without bumping bcpack_misses.
+        let mut zout = [0xa5u8; 8192];
+        let mut zreq = test_req(A_ZLIB.len() as u32, ZLIB | MEMORY_SOURCE);
+        zreq.source = A_ZLIB.as_ptr().cast();
+        zreq.destination = zout.as_mut_ptr().cast();
+        zreq.destination_size = zout.len() as u32;
+        assert!(matches!(execute(&zreq, Some(&Destination::Title)), Ok(Served::Decoded)));
+        assert_eq!(zout[..4096], [0x41u8; 4096]);
+        assert_eq!(zout[4096..], [0xa5u8; 4096]);
+        assert_eq!(larp_gpu::pc_dstorage::bcpack_misses(), before + 2);
     }
 }

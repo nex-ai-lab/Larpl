@@ -215,26 +215,80 @@ fn console_power_policy(eco_qos: Option<&str>) -> windows_sys::Win32::System::Th
     }
 }
 
+fn power_policy_fallback(
+    policy: windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_STATE,
+) -> Option<windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_STATE> {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE,
+    };
+    let both = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    if (policy.ControlMask & both) == both {
+        Some(PROCESS_POWER_THROTTLING_STATE {
+            Version: policy.Version,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        })
+    } else {
+        None
+    }
+}
+
+/// Applies `policy` via `set_info`, retrying once without
+/// `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` (unsupported on Windows 10)
+/// when both timer-resolution and execution-speed flags were requested.
+/// Returns `(applied, used_fallback)`.
+fn apply_power_policy_with(
+    policy: windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_STATE,
+    mut set_info: impl FnMut(&windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_STATE) -> bool,
+) -> (bool, bool) {
+    if set_info(&policy) {
+        return (true, false);
+    }
+    if let Some(fallback) = power_policy_fallback(policy) {
+        return (set_info(&fallback), true);
+    }
+    (false, false)
+}
+
 /// Gives the process the console's millisecond timers and keeps EcoQoS
 /// execution-speed throttling disabled so audio/XMA/mix threads stay
 /// completely unthrottled even when `LARP_UNFOCUSED_FPS` caps background
 /// frame pacing. Titles pace themselves with short waits (the title's audio
 /// mixer sleeps about 4 ms per 5.3 ms block) and cannot tune the timer on
 /// the console; Windows 11 drops both timer resolution and execution speed
-/// while the window is unfocused unless the process opts out.
+/// while the window is unfocused unless the process opts out. On Windows 10,
+/// where `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` is rejected, we
+/// retry with execution-speed throttling disabled alone.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation};
     let eco_qos = std::env::var("LARP_DISABLE_ECOQOS").ok();
     let keep = console_power_policy(eco_qos.as_deref());
-    // SAFETY: plain process settings; `keep` outlives the call.
+    let (applied, used_fallback) = apply_power_policy_with(keep, |state| {
+        // SAFETY: plain process settings; `state` outlives the call.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                std::ptr::from_ref(state).cast(),
+                size_of_val(state) as u32,
+            ) != 0
+        }
+    });
+    if used_fallback {
+        if applied {
+            tracing::info!(
+                "power throttling: IGNORE_TIMER_RESOLUTION unsupported; disabled execution-speed throttling only"
+            );
+        } else {
+            tracing::warn!("power throttling: fallback execution-speed opt-out failed");
+        }
+    } else if !applied {
+        tracing::warn!("power throttling: SetProcessInformation failed");
+    }
+    // SAFETY: plain timer resolution request for the current process.
     unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
         timeBeginPeriod(1);
     }
 }
@@ -254,5 +308,49 @@ mod power_policy_tests {
         let allow_eco_qos = console_power_policy(Some("0"));
         assert_eq!(allow_eco_qos.ControlMask, 0x4);
         assert_eq!(allow_eco_qos.StateMask, 0);
+    }
+
+    #[test]
+    fn primary_power_policy_succeeds_without_fallback() {
+        let policy = console_power_policy(None);
+        let mut seen = Vec::new();
+        let result = apply_power_policy_with(policy, |state| {
+            seen.push((state.ControlMask, state.StateMask));
+            true
+        });
+        assert_eq!(result, (true, false));
+        assert_eq!(seen, vec![(0x4 | 0x1, 0)]);
+    }
+
+    #[test]
+    fn win10_rejection_falls_back_to_execution_speed_only() {
+        let policy = console_power_policy(None);
+        let mut seen = Vec::new();
+        let result = apply_power_policy_with(policy, |state| {
+            seen.push((state.ControlMask, state.StateMask));
+            state.ControlMask == 0x1
+        });
+        assert_eq!(result, (true, true));
+        assert_eq!(seen, vec![(0x4 | 0x1, 0), (0x1, 0)]);
+
+        let mut failed_seen = Vec::new();
+        let failed = apply_power_policy_with(policy, |state| {
+            failed_seen.push((state.ControlMask, state.StateMask));
+            false
+        });
+        assert_eq!(failed, (false, true));
+        assert_eq!(failed_seen, vec![(0x4 | 0x1, 0), (0x1, 0)]);
+    }
+
+    #[test]
+    fn eco_qos_zero_does_not_retry_execution_speed_fallback() {
+        let policy = console_power_policy(Some("0"));
+        let mut seen = Vec::new();
+        let result = apply_power_policy_with(policy, |state| {
+            seen.push((state.ControlMask, state.StateMask));
+            false
+        });
+        assert_eq!(result, (false, false));
+        assert_eq!(seen, vec![(0x4, 0)]);
     }
 }

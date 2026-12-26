@@ -32,7 +32,6 @@ pub(crate) fn value_on(name: &str, value: Option<&OsStr>) -> bool {
 /// it is set to, `None` when unset or empty, and `None` with a warning for
 /// any other value (the caller decides what `None` means). Each call reads the
 /// variable again and warns again, so a caller that needs a fixed answer caches it.
-#[allow(dead_code)]
 pub fn word<'a>(name: &str, words: &[&'a str]) -> Option<&'a str> {
     word_in(name, std::env::var_os(name).as_deref(), words)
 }

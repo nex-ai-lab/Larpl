@@ -556,7 +556,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     last_roots: (0, 0),
     mapped_cache: MappedCache::new(),
 });
-static ORIG_UPDATE_DYNAMIC: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static ORIG_UPDATE_DYNAMIC: AtomicUsize = AtomicUsize::new(0);
 
 fn supported(hash: &str) -> Option<Weather> {
     if hash != IMAGE {
@@ -718,7 +718,7 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
     }
 }
 
-extern "system" fn hook_update_dynamic() {
+pub(crate) extern "system" fn hook_update_dynamic() {
     // SAFETY: detour publishes the trampoline before any title thread runs.
     let orig: extern "system" fn() =
         unsafe { std::mem::transmute(ORIG_UPDATE_DYNAMIC.load(Ordering::Acquire)) };

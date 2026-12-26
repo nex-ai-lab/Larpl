@@ -887,7 +887,7 @@ float ps_depth(float4 pos : SV_Position) : SV_Depth {
                         .EndQuery(&ctx.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
                 }
                 let t_cpu = Instant::now();
-                record(&ctx.list7, &[], &to_read);
+                record(&ctx.list7, &[], &to_read, false);
                 let cpu_us = t_cpu.elapsed().as_nanos() as f64 / 1000.0;
                 unsafe {
                     ctx.list
@@ -901,7 +901,7 @@ float ps_depth(float4 pos : SV_Position) : SV_Depth {
                         0,
                     );
                 }
-                record(&ctx.list7, &[], &back_to_write);
+                record(&ctx.list7, &[], &back_to_write, false);
                 ctx.submit_and_wait();
                 if rep == 0 {
                     ctx.check_info_queue(&format!("Probe1 {surf_name} -> {}", tgt.name));
@@ -960,7 +960,7 @@ float ps_depth(float4 pos : SV_Position) : SV_Depth {
                     ctx.list
                         .EndQuery(&ctx.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
                 }
-                record(&ctx.list7, &[], &to_read);
+                record(&ctx.list7, &[], &to_read, false);
                 unsafe {
                     ctx.list
                         .EndQuery(&ctx.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
@@ -973,7 +973,7 @@ float ps_depth(float4 pos : SV_Position) : SV_Depth {
                         0,
                     );
                 }
-                record(&ctx.list7, &[], &back_to_write);
+                record(&ctx.list7, &[], &back_to_write, false);
                 ctx.submit_and_wait();
                 if rep == 0 {
                     ctx.check_info_queue(&format!("Probe1 InList {surf_name} -> {}", tgt.name));
@@ -1330,6 +1330,7 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                 sub: WHOLE,
                 flags: FLAG_DISCARD,
             }],
+        false,
         );
         unsafe {
             ctx.list7.SetDescriptorHeaps(&[Some(uav_gpu_heap.clone())]);
@@ -1356,7 +1357,8 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                     sub: WHOLE,
                     flags: FLAG_DISCARD,
                 }],
-            );
+            false,
+        );
             let whole = sub0.footprint;
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: unsafe { std::mem::transmute_copy(&u0.res) },
@@ -1393,7 +1395,8 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                     sub: WHOLE,
                     flags: 0,
                 }],
-            );
+            false,
+        );
         } else {
             record(
                 &ctx.list7,
@@ -1406,7 +1409,8 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                     sub: WHOLE,
                     flags: FLAG_DISCARD,
                 }],
-            );
+            false,
+        );
             unsafe {
                 ctx.list7.SetDescriptorHeaps(&[Some(uav_gpu_heap.clone())]);
                 ctx.list7.ClearUnorderedAccessViewUint(
@@ -1428,7 +1432,8 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                     sub: WHOLE,
                     flags: 0,
                 }],
-            );
+            false,
+        );
         }
         // Copy 1x1 row (256-byte row pitch, 1 row -> 256 bytes) into a dedicated 512-byte verification readback buffer
         let src_loc = D3D12_TEXTURE_COPY_LOCATION {
@@ -1669,7 +1674,7 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                             flags: 0,
                         });
                     }
-                    record(&ctx.list7, &[], &b_first);
+                    record(&ctx.list7, &[], &b_first, false);
 
                     // 3. 30x clear_range: uncached GetDesc() + CreateRenderTargetView + ClearRenderTargetView.
                     for (slot, r) in rtvs.iter().enumerate() {
@@ -1697,7 +1702,7 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                     }
 
                     // 4. copied_batch to_copy (second SYNC_ALL!) + uncached GetDesc/GetCopyableFootprints + CopyTextureRegion.
-                    record(&ctx.list7, &[], &b_to_copy);
+                    record(&ctx.list7, &[], &b_to_copy, false);
                     for u in &uavs {
                         let d = unsafe { u.res.GetDesc() };
                         let mips = u32::from(d.MipLevels).max(1);
@@ -1756,7 +1761,7 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                         });
                     }
                     // 5. Final restore batch.
-                    record(&ctx.list7, &[], &b_then);
+                    record(&ctx.list7, &[], &b_then, false);
                 }
                 "2A_CACHED_KEEP_SYNC_ALL" => {
                     // Identical 576001b GPU barrier/command stream (SYNC_ALL + 3-barrier copy bounce),
@@ -1797,14 +1802,14 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                             flags: 0,
                         });
                     }
-                    record(&ctx.list7, &[], &b_first);
+                    record(&ctx.list7, &[], &b_first, false);
                     for r in &rtvs {
                         unsafe {
                             ctx.list7
                                 .ClearRenderTargetView(r.cached_rtv, &[0.0; 4], None);
                         }
                     }
-                    record(&ctx.list7, &[], &b_to_copy);
+                    record(&ctx.list7, &[], &b_to_copy, false);
                     for u in &uavs {
                         for sub in &u.subs {
                             let whole = sub.footprint;
@@ -1848,7 +1853,7 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                             flags: 0,
                         });
                     }
-                    record(&ctx.list7, &[], &b_then);
+                    record(&ctx.list7, &[], &b_then, false);
                 }
                 "2B_SYNC_NONE_CACHED" => {
                     // Single entry batch: SyncBefore = SYNC_NONE (no drain of in-flight compute!), UAVs straight to COPY_DEST.
@@ -1888,7 +1893,7 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                             flags: 0,
                         });
                     }
-                    record(&ctx.list7, &[], &b_first);
+                    record(&ctx.list7, &[], &b_first, false);
                     for r in &rtvs {
                         unsafe {
                             ctx.list7
@@ -1930,7 +1935,7 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                             }
                         }
                     }
-                    record(&ctx.list7, &[], &b_then);
+                    record(&ctx.list7, &[], &b_then, false);
                 }
                 "2C_CLEAR_UAV_UINT" => {
                     for r in &rtvs {
@@ -1969,7 +1974,7 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                             flags: 0,
                         });
                     }
-                    record(&ctx.list7, &[], &b_first);
+                    record(&ctx.list7, &[], &b_first, false);
                     unsafe {
                         ctx.list7.SetDescriptorHeaps(&[Some(uav_gpu_heap.clone())]);
                     }
@@ -1992,7 +1997,7 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                             }
                         }
                     }
-                    record(&ctx.list7, &[], &b_then);
+                    record(&ctx.list7, &[], &b_then, false);
                 }
                 "2D_SCOPED_ALLOWLIST_6" => {
                     // Only the 6 allowlisted (#5320 Focus Mode + #8 water/blood) textures get zeroed;
@@ -2055,7 +2060,7 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                             });
                         }
                     }
-                    record(&ctx.list7, &[], &b_first);
+                    record(&ctx.list7, &[], &b_first, false);
                     for r in rtvs.iter().filter(|r| r.allowlisted) {
                         unsafe {
                             ctx.list7
@@ -2097,7 +2102,7 @@ fn run_probe2(ctx: &mut BenchCtx, busy: &BusyCompute, warmup: usize, iters: usiz
                             }
                         }
                     }
-                    record(&ctx.list7, &[], &b_then);
+                    record(&ctx.list7, &[], &b_then, false);
                 }
                 _ => unreachable!(),
             }

@@ -168,7 +168,7 @@ mod tests {
             let bytes = std::fs::read(dir.join(format!("{h:016x}.dxbc"))).unwrap();
             for rr in [true, false] {
                 FOUND.with(|n| n.take());
-                let s = sun_shadows::with_settings(Settings { rr, ..Settings::DEFAULT }, || crate::emit::translate(&bytes).unwrap());
+                let s = sun_shadows::with_settings(Settings { leaf_alpha: false, rr, ..Settings::DEFAULT }, || crate::emit::translate(&bytes).unwrap());
                 let found = FOUND.with(|n| n.borrow().each_ref().map(|k| k.len() as u32));
                 assert_eq!(found, if rr { counts } else { [0; 3] }, "{h:016x} {rr}");
                 assert_eq!(host(&s), if rr { 2 } else { 0 }, "{h:016x} {rr}");

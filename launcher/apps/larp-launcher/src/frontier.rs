@@ -7,13 +7,12 @@ use larp_settings::{
     Value,
     conflicts::solve_mode,
     legacy::{self, Legacy},
-    lmb_config::{ADDON_ULTIMATE_EDITION, ADDON_VICE_CITY_PACK, LmbConfig},
+    lmb_config::LmbConfig,
     resolve::{Layers, resolve},
     store::Ini,
 };
 pub use pipeline::{
-    beer_rr_active, beer_rr_requested, effective_pipeline, override_for, pipeline_features,
-    pipeline_intent, rtx_capable, system_caps,
+    effective_pipeline, override_for, pipeline_features, pipeline_intent, system_caps,
 };
 use std::{
     sync::{
@@ -446,6 +445,7 @@ pub fn is_16_10(res: &str) -> bool {
 ///   clamp to the largest inscribed 16:9 standard mode.
 /// - On `series_s`, 16:10 and ultrawide (`w * 9 > h * 16`) clamp to the largest inscribed 16:9
 ///   standard mode at or below `2560x1440`.
+/// - Panels a few pixels off 16:9 (`1366x768`, `1360x768`) clamp the same way on either console.
 pub fn clamp_match_monitor(screen: &str, series_s: bool) -> String {
     let Some((w, h)) = parse_resolution(screen) else {
         return screen.trim().to_string();
@@ -457,13 +457,15 @@ pub fn clamp_match_monitor(screen: &str, series_s: bool) -> String {
         (1664, 936, "1664x936"),
         (1280, 720, "1280x720"),
     ];
-    let is_16_10_mode = w * 10 == h * 16;
+    let is_16_10_mode = u64::from(w) * 10 == u64::from(h) * 16;
     let is_native_16_10 = matches!((w, h), (1920, 1200) | (2560, 1600));
     if !series_s && is_native_16_10 {
         return format!("{w}x{h}");
     }
-    let is_uw = w * 9 > h * 16;
-    if is_16_10_mode || (series_s && is_uw) {
+    let (wide, tall) = (u64::from(w) * 9, u64::from(h) * 16);
+    let is_uw = wide > tall;
+    let nearly_16_9 = wide != tall && wide.abs_diff(tall) * 100 < tall;
+    if is_16_10_mode || nearly_16_9 || (series_s && is_uw) {
         let cap_w = if series_s && is_uw { w.min(2560) } else { w };
         let cap_h = if series_s && is_uw { h.min(1440) } else { h };
         if let Some(&(_, _, mode)) = STANDARD_16_9
@@ -914,6 +916,7 @@ pub fn apply_guardrail_fix_with_root(
     root: &Path,
     cfg: &mut LmbConfig,
     action: &GuardrailFixAction,
+    approved_deletion: Option<&Path>,
 ) -> Result<Option<String>> {
     match action {
         GuardrailFixAction::ModConflictFix(fix) => {
@@ -927,7 +930,7 @@ pub fn apply_guardrail_fix_with_root(
                 fix: Some(fix.clone()),
                 related_mod_id: None,
             };
-            let note = crate::mods::inventory::resolve_conflict(root, &synthetic, cfg)?;
+            let note = crate::mods::inventory::resolve_conflict(root, &synthetic, approved_deletion)?;
             Ok(Some(note))
         }
         other => {
@@ -997,6 +1000,42 @@ pub fn guardrails_for_pipeline(
         });
     }
 
+    // Stale overlay DLL warnings when mfg_unlocker = off
+    if cfg.graphics.mfg_unlocker.trim().eq_ignore_ascii_case("off") {
+        let stale_mfg = ["bin/mfg/MFGUnlocker.dll", "bin/mfg/winmm.dll"]
+            .into_iter()
+            .find(|rel| root.join(rel).is_file());
+        if let Some(rel) = stale_mfg {
+            out.push(Guardrail {
+                id: "overlay.stale_mfg_unlocker".into(),
+                severity: GuardrailSeverity::Warning,
+                title: format!("Stale {rel} found while MFG Unlocker is Off"),
+                detail: format!("{rel} is still present in the install folder and can still load even though mfg_unlocker = off. Remove or disable it if you extracted over an older release."),
+                fixes: vec![],
+            });
+        }
+        if root.join("bin/dxgi.dll").is_file() {
+            out.push(Guardrail {
+                id: "overlay.stale_dxgi_proxy".into(),
+                severity: GuardrailSeverity::Warning,
+                title: "Stale bin/dxgi.dll proxy found while MFG Unlocker is Off".into(),
+                detail: "bin/dxgi.dll is still present in the install folder (possible leftover from an older overlay install). Remove it if you did not intentionally install a DXGI proxy.".into(),
+                fixes: vec![],
+            });
+        }
+    }
+
+    // Warn when a fresh env.ini is dropped beside an existing lmb.toml
+    if root.join("lmb.toml").is_file() && root.join("env.ini").is_file() {
+        out.push(Guardrail {
+            id: "config.ignored_env_ini".into(),
+            severity: GuardrailSeverity::Warning,
+            title: "env.ini is ignored once lmb.toml exists".into(),
+            detail: crate::migrate::IGNORED_ENV_INI_WARNING.into(),
+            fixes: vec![],
+        });
+    }
+
     // 8. tree_tessellation_enabled carryover warning
     if cfg.graphics.tree_tessellation_enabled {
         out.push(Guardrail {
@@ -1050,78 +1089,101 @@ pub fn guardrails_for_pipeline(
     out
 }
 
-pub const OWNED_OVERRIDE: &str = "LARP_OWNED";
-
-fn addon_ids(list: &str) -> impl Iterator<Item = String> + '_ {
-    list.split(',')
-        .map(|id| id.trim().to_ascii_uppercase())
-        .filter(|id| !id.is_empty() && id != "NONE")
-}
-
-pub fn grant_addons(cfg: &mut LmbConfig, list: &str) {
-    for id in addon_ids(list) {
-        if id == ADDON_ULTIMATE_EDITION {
-            cfg.addons.ultimate_edition = true;
-        } else if id == ADDON_VICE_CITY_PACK {
-            cfg.addons.vice_city_pack = true;
-        } else if !cfg.addons.extra_ids.contains(&id) {
-            cfg.addons.extra_ids.push(id);
-        }
-    }
-}
-
-fn names_owned_override(key: &str) -> bool {
-    key.trim().eq_ignore_ascii_case(OWNED_OVERRIDE)
-}
-
-pub fn owned_override(cfg: &LmbConfig) -> Option<&str> {
-    cfg.overrides
-        .iter()
-        .filter(|(key, _)| names_owned_override(key))
-        .last()
-        .map(|(_, list)| list.as_str())
-}
-
-pub fn addon_owned(cfg: &LmbConfig, addon: &str) -> bool {
-    match owned_override(cfg) {
-        Some(list) => addon_ids(list).any(|id| id == addon),
-        None => cfg.owned_addon_ids().iter().any(|id| id == addon),
-    }
-}
-
-pub fn canonicalize_addons(cfg: &mut LmbConfig) {
-    for listed in std::mem::take(&mut cfg.addons.extra_ids) {
-        grant_addons(cfg, &listed);
-    }
-}
-
-pub fn reconcile_addons(cfg: &mut LmbConfig) {
-    canonicalize_addons(cfg);
-    let Some(list) = owned_override(cfg).map(str::to_owned) else {
-        return;
-    };
-    cfg.addons.ultimate_edition = false;
-    cfg.addons.vice_city_pack = false;
-    grant_addons(cfg, &list);
-    cfg.overrides.retain(|key, _| !names_owned_override(key));
-}
-
 // ---------------------------------------------------------------------------
 // Dynamic Cache Path Resolution, Migration, Clear & Move
 // ---------------------------------------------------------------------------
 
-pub fn resolved_cache_dir(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> PathBuf {
-    if !cfg.meta.cache_dir.trim().is_empty() {
-        return PathBuf::from(cfg.meta.cache_dir.trim());
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CacheDirSource {
+    Override(PathBuf),
+    Cleared(PathBuf),
+    Metadata(PathBuf),
+    Inherited(PathBuf),
+    Managed(PathBuf),
+}
+
+impl CacheDirSource {
+    pub fn display_path(&self) -> &Path {
+        match self {
+            Self::Override(p)
+            | Self::Cleared(p)
+            | Self::Metadata(p)
+            | Self::Inherited(p)
+            | Self::Managed(p) => p,
+        }
     }
-    if let Some(ovr) = cfg
+
+    pub fn child_env_path(&self) -> Option<&Path> {
+        match self {
+            Self::Cleared(_) => None,
+            Self::Override(p) | Self::Metadata(p) | Self::Inherited(p) | Self::Managed(p) => {
+                Some(p)
+            }
+        }
+    }
+
+    pub fn is_custom(&self) -> bool {
+        !matches!(self, Self::Managed(_))
+    }
+}
+
+pub fn inherited_env_cache_dir() -> Option<PathBuf> {
+    std::env::var_os("LARP_CACHE_DIR")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Resolve the shader cache directory once with consistent precedence for UI, slots, and child env:
+/// 1. Explicit TOML `[overrides] LARP_CACHE_DIR` (case-insensitive, last entry wins; empty clears)
+/// 2. `meta.cache_dir`
+/// 3. Inherited parent process `LARP_CACHE_DIR`
+/// 4. Managed slot / populated legacy discovery
+pub fn resolve_cache_dir(
+    root: &Path,
+    cfg: &LmbConfig,
+    local_app_data: Option<&Path>,
+    inherited_cache_dir: Option<&Path>,
+) -> CacheDirSource {
+    if let Some((_, val)) = cfg
         .overrides
-        .get("LARP_CACHE_DIR")
-        .filter(|s| !s.trim().is_empty())
+        .iter()
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("LARP_CACHE_DIR"))
+        .last()
     {
-        return PathBuf::from(ovr.trim());
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return CacheDirSource::Cleared(managed_cache_dir(root, cfg, local_app_data));
+        }
+        return CacheDirSource::Override(PathBuf::from(trimmed));
     }
-    managed_cache_dir(root, cfg, local_app_data)
+    if !cfg.meta.cache_dir.trim().is_empty() {
+        return CacheDirSource::Metadata(PathBuf::from(cfg.meta.cache_dir.trim()));
+    }
+    if let Some(parent) = inherited_cache_dir
+        .and_then(|p| p.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return CacheDirSource::Inherited(PathBuf::from(parent));
+    }
+    CacheDirSource::Managed(managed_cache_dir(root, cfg, local_app_data))
+}
+
+pub fn resolved_cache_dir_with_inherited(
+    root: &Path,
+    cfg: &LmbConfig,
+    local_app_data: Option<&Path>,
+    inherited_cache_dir: Option<&Path>,
+) -> PathBuf {
+    resolve_cache_dir(root, cfg, local_app_data, inherited_cache_dir)
+        .display_path()
+        .to_path_buf()
+}
+
+pub fn resolved_cache_dir(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> PathBuf {
+    resolved_cache_dir_with_inherited(root, cfg, local_app_data, None)
 }
 
 fn managed_cache_dir(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> PathBuf {
@@ -1248,16 +1310,25 @@ fn carry_source(root: &Path, local_app_data: Option<&Path>, dir: &Path) -> bool 
         && (cleanable_cache(root, local_app_data, dir) || legacy_cache(root, local_app_data, dir))
 }
 
+pub fn old_cache_dir_with_inherited(
+    root: &Path,
+    cfg: &LmbConfig,
+    local_app_data: Option<&Path>,
+    inherited_cache_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let old = PathBuf::from(cfg.meta.old_cache_dir.trim());
+    (old.is_absolute()
+        && cleanable_cache(root, local_app_data, &old)
+        && old != resolved_cache_dir_with_inherited(root, cfg, local_app_data, inherited_cache_dir))
+    .then_some(old)
+}
+
 pub fn old_cache_dir(
     root: &Path,
     cfg: &LmbConfig,
     local_app_data: Option<&Path>,
 ) -> Option<PathBuf> {
-    let old = PathBuf::from(cfg.meta.old_cache_dir.trim());
-    (old.is_absolute()
-        && cleanable_cache(root, local_app_data, &old)
-        && old != resolved_cache_dir(root, cfg, local_app_data))
-    .then_some(old)
+    old_cache_dir_with_inherited(root, cfg, local_app_data, None)
 }
 
 pub fn remove_old_cache(old: &Path) -> Result<u64> {
@@ -1268,12 +1339,27 @@ pub fn remove_old_cache(old: &Path) -> Result<u64> {
     Ok(bytes)
 }
 
-fn custom_cache(cfg: &LmbConfig) -> bool {
-    !cfg.meta.cache_dir.trim().is_empty()
-        || cfg
-            .overrides
-            .get("LARP_CACHE_DIR")
-            .is_some_and(|s| !s.trim().is_empty())
+fn custom_cache_with_inherited(
+    root: &Path,
+    cfg: &LmbConfig,
+    local_app_data: Option<&Path>,
+    inherited_cache_dir: Option<&Path>,
+) -> bool {
+    resolve_cache_dir(root, cfg, local_app_data, inherited_cache_dir).is_custom()
+}
+
+pub fn reconcile_cache_epoch_with_inherited(
+    root: &Path,
+    cfg: &mut LmbConfig,
+    release: ReleaseShaders,
+    local_app_data: Option<&Path>,
+    inherited_cache_dir: Option<&Path>,
+) -> CacheReconcile {
+    let mut outcome = rotate_cache_slot(root, cfg, release, local_app_data, inherited_cache_dir);
+    outcome.carry = outcome
+        .carry
+        .or_else(|| CatalogCarry::pending_with_inherited(root, cfg, local_app_data, inherited_cache_dir));
+    outcome
 }
 
 pub fn reconcile_cache_epoch(
@@ -1282,11 +1368,7 @@ pub fn reconcile_cache_epoch(
     release: ReleaseShaders,
     local_app_data: Option<&Path>,
 ) -> CacheReconcile {
-    let mut outcome = rotate_cache_slot(root, cfg, release, local_app_data);
-    outcome.carry = outcome
-        .carry
-        .or_else(|| CatalogCarry::pending(root, cfg, local_app_data));
-    outcome
+    reconcile_cache_epoch_with_inherited(root, cfg, release, local_app_data, None)
 }
 
 fn rotate_cache_slot(
@@ -1294,6 +1376,7 @@ fn rotate_cache_slot(
     cfg: &mut LmbConfig,
     release: ReleaseShaders,
     local_app_data: Option<&Path>,
+    inherited_cache_dir: Option<&Path>,
 ) -> CacheReconcile {
     let epoch = release.epoch();
     let recorded = cfg.meta.cache_epoch.trim().to_owned();
@@ -1326,7 +1409,7 @@ fn rotate_cache_slot(
             ..Default::default()
         };
     }
-    let custom = custom_cache(cfg);
+    let custom = custom_cache_with_inherited(root, cfg, local_app_data, inherited_cache_dir);
     let mut changed = false;
     let mut carry = None;
     if cfg.meta.cache_slot != epoch {
@@ -1347,7 +1430,7 @@ fn rotate_cache_slot(
         format!(
             "New shader version ({epoch}) — custom shader cache folder kept; shaders recompile on next launch."
         )
-    } else if old_cache_dir(root, cfg, local_app_data).is_some() {
+    } else if old_cache_dir_with_inherited(root, cfg, local_app_data, inherited_cache_dir).is_some() {
         format!(
             "New shader version ({epoch}) — started a fresh shader cache; old cache can be cleaned up in Tools."
         )
@@ -1435,12 +1518,23 @@ impl CatalogCarry {
         })
     }
 
-    pub fn pending(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> Option<Self> {
+    pub fn pending_with_inherited(
+        root: &Path,
+        cfg: &LmbConfig,
+        local_app_data: Option<&Path>,
+        inherited_cache_dir: Option<&Path>,
+    ) -> Option<Self> {
         let from = PathBuf::from(cfg.meta.old_cache_dir.trim());
-        if custom_cache(cfg) || !carry_source(root, local_app_data, &from) {
+        if custom_cache_with_inherited(root, cfg, local_app_data, inherited_cache_dir)
+            || !carry_source(root, local_app_data, &from)
+        {
             return None;
         }
         Self::between(&from, &managed_cache_dir(root, cfg, local_app_data))
+    }
+
+    pub fn pending(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> Option<Self> {
+        Self::pending_with_inherited(root, cfg, local_app_data, None)
     }
 
     fn missing(&self) -> Vec<(&'static str, PathBuf, PathBuf)> {
@@ -1669,16 +1763,28 @@ pub struct LaunchClaim {
 }
 
 impl LaunchSlot {
+    pub fn of_with_inherited(
+        root: &Path,
+        cfg: &LmbConfig,
+        local_app_data: Option<&Path>,
+        inherited_cache_dir: Option<&Path>,
+        carry: Option<CatalogCarry>,
+    ) -> Option<Self> {
+        (!custom_cache_with_inherited(root, cfg, local_app_data, inherited_cache_dir)).then(|| {
+            Self {
+                dir: managed_cache_dir(root, cfg, local_app_data),
+                carry,
+            }
+        })
+    }
+
     pub fn of(
         root: &Path,
         cfg: &LmbConfig,
         local_app_data: Option<&Path>,
         carry: Option<CatalogCarry>,
     ) -> Option<Self> {
-        (!custom_cache(cfg)).then(|| Self {
-            dir: managed_cache_dir(root, cfg, local_app_data),
-            carry,
-        })
+        Self::of_with_inherited(root, cfg, local_app_data, None, carry)
     }
 
     pub fn claim(self) -> Result<LaunchClaim> {
@@ -1802,29 +1908,6 @@ pub fn clear_cache(cache_dir: &Path) -> Result<u64> {
     dir_size_and_clear(cache_dir, true)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<u64> {
-    ensure_safe_managed_cache(src)?;
-    ensure_safe_managed_cache(dst)?;
-    fs::create_dir_all(dst)?;
-    let mut bytes = 0u64;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let sp = entry.path();
-        no_link(&sp)?;
-        let dp = dst.join(entry.file_name());
-        let ft = entry.file_type()?;
-        if ft.is_dir() {
-            bytes = bytes.saturating_add(copy_dir_recursive(&sp, &dp)?);
-        } else if ft.is_file() {
-            fs::copy(&sp, &dp)?;
-            let size = fs::metadata(&dp)?.len();
-            ensure!(size == entry.metadata()?.len(), "Incomplete cache copy");
-            bytes = bytes.saturating_add(size);
-        }
-    }
-    Ok(bytes)
-}
-
 /// Portable shader cache directory placed directly beside the launcher (`<root>/cache-<slot>`
 /// or `<root>/cache-v07`, avoiding bare `cache` excluded by `no_cache`).
 pub fn portable_cache_dir(root: &Path, cfg: &LmbConfig) -> PathBuf {
@@ -1871,20 +1954,258 @@ pub fn cache_size_bytes(cache_dir: &Path) -> u64 {
     walk(cache_dir, 0)
 }
 
-/// Move shader cache contents safely from `src` to `dst` (cross-volume safe).
+fn known_cache_entry(entry: &fs::DirEntry) -> Result<bool> {
+    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+    let kind = entry.file_type()?;
+    Ok(if kind.is_dir() {
+        matches!(
+            name.as_str(),
+            "shaders" | "pipelines" | "dxcache" | "blobs" | "dstorage" | "images"
+        )
+    } else {
+        kind.is_file()
+            && matches!(
+                name.as_str(),
+                "cache-status.json"
+                    | "pack.data"
+                    | "pack.index"
+                    | "shaders.data"
+                    | "shaders.index"
+                    | "blobs.data"
+                    | "blobs.index"
+            )
+    })
+}
+
+fn move_path(path: &Path) -> Result<PathBuf> {
+    ensure_safe_managed_cache(path)?;
+    for parent in path.ancestors().skip(1) {
+        no_link(parent)?;
+    }
+    Ok(path.canonicalize()?)
+}
+
+// A drive root can allow new directories but deny new files. Lock the ownership
+// marker inside the stage, and never create a marker in an existing directory.
+struct CacheStage {
+    path: PathBuf,
+    lock: Option<fs::File>,
+}
+
+impl CacheStage {
+    const MARKER: &str = ".larp-cache-move-v1";
+    const TAG: &[u8] = b"larp-cache-move-v1";
+
+    fn claim(path: PathBuf) -> Result<Self> {
+        no_link(&path)?;
+        let marker = path.join(Self::MARKER);
+        let lock = match fs::create_dir(&path) {
+            Ok(()) => {
+                let opened = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&marker);
+                if opened.is_err() {
+                    let _ = fs::remove_dir(&path);
+                }
+                let mut file = opened?;
+                if let Err(error) = file
+                    .try_lock()
+                    .map_err(std::io::Error::from)
+                    .and_then(|_| file.write_all(Self::TAG))
+                {
+                    drop(file);
+                    let _ = fs::remove_file(&marker);
+                    let _ = fs::remove_dir(&path);
+                    return Err(error.into());
+                }
+                file
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                no_link(&marker)?;
+                let mut file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&marker)?;
+                file.try_lock()?;
+                let mut tag = Vec::new();
+                (&mut file)
+                    .take(Self::TAG.len() as u64 + 1)
+                    .read_to_end(&mut tag)?;
+                ensure!(tag == Self::TAG, "Unrecognized staging folder");
+                file
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self {
+            path,
+            lock: Some(lock),
+        })
+    }
+}
+
+impl Drop for CacheStage {
+    fn drop(&mut self) {
+        // A failed cleanup must keep its marker so a later retry can reclaim it.
+        if matches!(self.path.join("data").try_exists(), Ok(false)) {
+            let _ = fs::remove_file(self.path.join(Self::MARKER));
+            // Windows completes deletion when the last file handle closes.
+            drop(self.lock.take());
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}
+
+/// Plan only whole-cache transfers. Never treat a folder as empty just because
+/// its entries have zero length or were skipped by the size display.
+pub struct CacheMove {
+    src: PathBuf,
+    dst: PathBuf,
+    stage: Option<CacheStage>,
+    files: Vec<(PathBuf, u64)>,
+    dirs: Vec<PathBuf>,
+}
+
+impl CacheMove {
+    pub fn plan(root: &Path, local: Option<&Path>, src: &Path, dst: &Path) -> Result<Self> {
+        Self::prepare(src, dst, carry_source(root, local, src))
+    }
+
+    fn prepare(src: &Path, dst: &Path, managed: bool) -> Result<Self> {
+        let src = move_path(src)?;
+        let dst = move_path(dst)?;
+        ensure!(
+            !dst.starts_with(&src) && !src.starts_with(&dst),
+            "Overlapping cache folders"
+        );
+        ensure!(
+            fs::read_dir(&dst)?.next().is_none(),
+            "Destination is not empty"
+        );
+        let name = dst
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("Cache folder name")?;
+        let stage = dst.with_file_name(format!(".{name}.larp-moving"));
+        ensure!(!src.starts_with(&stage), "Source overlaps staging folder");
+        let mut plan = Self {
+            src,
+            dst,
+            stage: None,
+            files: Vec::new(),
+            dirs: Vec::new(),
+        };
+        plan.collect(Path::new(""), managed)?;
+        if plan.files.iter().any(|(_, size)| *size > 0) {
+            // Setup failures use the picker's normal save-without-moving path.
+            plan.stage = Some(CacheStage::claim(stage)?);
+        }
+        Ok(plan)
+    }
+
+    fn collect(&mut self, relative: &Path, managed: bool) -> Result<()> {
+        for entry in fs::read_dir(self.src.join(relative))? {
+            let entry = entry?;
+            let path = entry.path();
+            no_link(&path)?;
+            no_cache(&path)?;
+            ensure!(
+                managed || known_cache_entry(&entry)?,
+                "Unrecognized cache entry"
+            );
+            let child = relative.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                self.dirs.push(child.clone());
+                self.collect(&child, true)?;
+            } else {
+                ensure!(kind.is_file(), "Unexpected cache entry");
+                self.files.push((child, entry.metadata()?.len()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_data(&self) -> bool {
+        self.stage.is_some()
+    }
+
+    pub fn run(self) -> Result<u64> {
+        self.copy_and_publish(|from, to| fs::copy(from, to))
+    }
+
+    fn copy_and_publish(
+        self,
+        mut copy: impl FnMut(&Path, &Path) -> std::io::Result<u64>,
+    ) -> Result<u64> {
+        let Some(stage) = &self.stage else {
+            return Ok(0);
+        };
+        let data = stage.path.join("data");
+        no_link(&data)?;
+        if data.try_exists()? {
+            fs::remove_dir_all(&data)?;
+        }
+        fs::create_dir(&data)?;
+        let result = (|| -> Result<u64> {
+            for dir in &self.dirs {
+                fs::create_dir(data.join(dir))?;
+            }
+            let mut total = 0;
+            for (file, size) in &self.files {
+                let from = self.src.join(file);
+                let to = data.join(file);
+                ensure!(move_path(&from)? == from, "Cache source changed");
+                let copied = copy(&from, &to)?;
+                ensure!(
+                    copied == *size && to.metadata()?.len() == *size,
+                    "Incomplete cache copy"
+                );
+                total += copied;
+            }
+            // Windows cannot rename a directory over an existing empty folder.
+            // remove_dir also refuses a destination populated during the copy.
+            ensure!(
+                move_path(&self.dst)? == self.dst,
+                "Cache destination changed"
+            );
+            fs::remove_dir(&self.dst)?;
+            if let Err(error) = fs::rename(&data, &self.dst) {
+                let _ = fs::create_dir(&self.dst);
+                return Err(error.into());
+            }
+            Ok(total)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&data);
+        }
+        let total = result?;
+        // Never sweep the source. Other files may have arrived during the copy.
+        for (file, size) in &self.files {
+            let from = self.src.join(file);
+            if move_path(&from).is_ok_and(|p| p == from)
+                && from.metadata().is_ok_and(|m| m.len() == *size)
+            {
+                let _ = fs::remove_file(from);
+            }
+        }
+        for dir in self.dirs.iter().rev() {
+            let _ = fs::remove_dir(self.src.join(dir));
+        }
+        Ok(total)
+    }
+}
+
+/// Move a standalone cache with no launcher-owned slot information.
 pub fn move_cache(src: &Path, dst: &Path) -> Result<u64> {
-    ensure_safe_managed_cache(src)?;
-    ensure_safe_managed_cache(dst)?;
     if src == dst || !src.try_exists()? {
         return Ok(0);
     }
-    ensure!(
-        !dst.starts_with(src) && !src.starts_with(dst),
-        "Source and destination cache folders must not overlap"
-    );
-    let copied = copy_dir_recursive(src, dst)?;
-    let _ = dir_size_and_clear(src, true);
-    Ok(copied)
+    ensure_safe_managed_cache(dst)?;
+    ensure!(!dst.starts_with(src), "Overlapping cache folders");
+    fs::create_dir_all(dst)?;
+    CacheMove::prepare(src, dst, false)?.run()
 }
 
 // ---------------------------------------------------------------------------
@@ -1896,25 +2217,22 @@ pub fn move_cache(src: &Path, dst: &Path) -> Result<u64> {
 ///
 /// Provide bootstrap paths and explicit user overrides. Normal settings travel via --config.
 pub fn v07_env(root: &Path, cfg: &LmbConfig, host: &Host) -> Result<(Map<String>, Vec<String>)> {
-    let mut out = Map::from([
-        (
+    let cache_source = resolve_cache_dir(
+        root,
+        cfg,
+        host.local.as_deref(),
+        host.inherited.get("LARP_CACHE_DIR").map(Path::new),
+    );
+    let mut out = Map::from([(
+        "LARP_DATA_DIR".into(),
+        root.join("data").to_string_lossy().into_owned(),
+    )]);
+    if let Some(cache_dir) = cache_source.child_env_path() {
+        out.insert(
             "LARP_CACHE_DIR".into(),
-            resolved_cache_dir(root, cfg, host.local.as_deref())
-                .to_string_lossy()
-                .into_owned(),
-        ),
-        (
-            "LARP_DATA_DIR".into(),
-            root.join("data").to_string_lossy().into_owned(),
-        ),
-    ]);
-    // Enable 2 MiB OS large pages for mimalloc v3 by default unless low_memory
-    // mode is active (preferring conservative 4 KiB paging) or explicitly set
-    // in the parent environment / [overrides]. Mimalloc silently falls back to
-    // 4 KiB pages when SeLockMemoryPrivilege is absent.
-    let low_memory = cfg.graphics.low_memory.trim().eq_ignore_ascii_case("on")
-        || (cfg.graphics.low_memory.trim().eq_ignore_ascii_case("auto")
-            && (1..=16384).contains(&host.ram));
+            cache_dir.to_string_lossy().into_owned(),
+        );
+    }
     if let Some(inherited) = host
         .inherited
         .get(crate::large_pages::ENV_MIMALLOC_LARGE_PAGES)
@@ -1925,24 +2243,34 @@ pub fn v07_env(root: &Path, cfg: &LmbConfig, host: &Host) -> Result<(Map<String>
             crate::large_pages::ENV_MIMALLOC_LARGE_PAGES.into(),
             inherited.into(),
         );
-    } else if !low_memory {
-        out.insert(
-            crate::large_pages::ENV_MIMALLOC_LARGE_PAGES.into(),
-            "1".into(),
-        );
     }
-    let doc = cfg.document();
     let effective = effective_pipeline(root, cfg, &host.gpu);
-    if beer_rr_requested(&doc) {
-        out.insert("LARP_RR_RT_BLEND".into(), "off".into());
-        if !beer_rr_active(&doc, &effective) {
-            out.insert("LARP_RR_RAW".into(), "0".into());
-        }
+    if cfg.graphics.shader_replace.trim().eq_ignore_ascii_case("on")
+        && !holds_dxil(&root.join("bin/shader-replace"))
+        && !cfg
+            .overrides
+            .keys()
+            .any(|k| k.trim().eq_ignore_ascii_case("LARP_SHADER_REPLACE"))
+    {
+        out.insert("LARP_SHADER_REPLACE".into(), "0".into());
     }
+    if cfg.graphics.prewarm_tier == "smart" {
+        out.insert("LARP_PREWARM_TIER".into(), "smart".into());
+    }
+    // Compile workers are a launcher preference. Auto leaves scheduling to the engine.
+    if let speed @ ("max" | "high" | "low") = cfg.graphics.compile_speed.as_str() {
+        out.insert("LARP_PIPELINE_WORKERS".into(), speed.into());
+    }
+    let sm86_warning = pipeline::bootstrap_sm86_fg(root, cfg, &host.gpu, &effective, &mut out);
+    let sm86 = out.get("LARP_SM86_FG").is_some_and(|value| value == "1");
     pipeline::bootstrap_mfg_unlocker(root, cfg, &host.gpu, &effective, &mut out);
     for (key, value) in &cfg.overrides {
         let key = key.trim().to_ascii_uppercase();
-        if key.is_empty() {
+        if key.is_empty()
+            || key == "LARP_CACHE_DIR"
+            || sm86 && key == "LARP_MFG_UNLOCKER"
+            || larp_settings::lmb_config::is_retired_ownership_override(&key)
+        {
             continue;
         }
         if value.is_empty() {
@@ -1951,10 +2279,14 @@ pub fn v07_env(root: &Path, cfg: &LmbConfig, host: &Host) -> Result<(Map<String>
             out.insert(key, value.clone());
         }
     }
+    if cfg.mods.clean_launch {
+        pipeline::enforce_clean_launch(&mut out);
+    }
     let warnings = guardrails_for_pipeline(root, cfg, &host.gpu, &effective)
         .into_iter()
         .filter(|guard| guard.severity != GuardrailSeverity::Info)
         .map(|guard| format!("{}: {}", guard.title, guard.detail))
+        .chain(sm86_warning)
         .collect();
     Ok((out, warnings))
 }
@@ -2178,17 +2510,10 @@ pub fn scoped_env(
         out.entry("LARP_RT_GI_ULTRA".into())
             .or_insert_with(|| "1".into());
     }
-    let mut ids = vec![];
-    for id in val("owned_addons").split(',') {
-        let id = id.trim().to_ascii_uppercase();
-        if !id.is_empty() && id != "NONE" && !ids.contains(&id) {
-            ids.push(id)
-        }
-    }
-    if !ids.is_empty() {
-        out.entry("LARP_OWNED".into()).or_insert(ids.join(","));
-    }
     for (k, v) in env {
+        if larp_settings::lmb_config::is_retired_ownership_override(k) {
+            continue;
+        }
         if !l.catalog.settings.iter().any(|s| s.env.as_ref() == Some(k)) {
             warnings.push(format!("uncatalogued override {k}"))
         }
@@ -2391,6 +2716,12 @@ mod tests {
         // Ultrawide must NEVER leak onto Series S!
         assert_eq!(clamp_match_monitor("3440x1440", true), "2560x1440");
         assert_eq!(clamp_match_monitor("2560x1080", true), "1920x1080");
+        for series_s in [false, true] {
+            assert_eq!(clamp_match_monitor("1366x768", series_s), "1280x720");
+            assert_eq!(clamp_match_monitor("1360x768", series_s), "1280x720");
+            assert_eq!(clamp_match_monitor("1600x900", series_s), "1600x900");
+            assert_eq!(clamp_match_monitor("1400x1050", series_s), "1400x1050");
+        }
     }
 
     #[test]
@@ -2582,6 +2913,49 @@ mod tests {
         ] {
             assert!(!vars.contains_key(locking), "{locking}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_cache_move_leaves_an_empty_destination_and_retry_publishes_every_file() -> Result<()>
+    {
+        let d = tempfile::tempdir()?;
+        let src = d.path().join("original");
+        let dst = d.path().join("chosen");
+        slot_with_catalog_and_blobs(&src)?;
+        for dir in ["dstorage", "images"] {
+            fs::create_dir(src.join(dir))?;
+            fs::write(src.join(dir).join("entry"), b"cached")?;
+        }
+        fs::create_dir(&dst)?;
+        let before = files_under(&src)?;
+        let plan = CacheMove::plan(d.path(), None, &src, &dst)?;
+        let stage = plan.stage.as_ref().unwrap().path.clone();
+        assert!(!slot_lock_path(&dst)?.exists());
+        assert!(CacheMove::plan(d.path(), None, &src, &dst).is_err());
+        let mut copies = 0;
+        let failure = plan.copy_and_publish(|from, to| {
+            assert!(fs::read_dir(&dst)?.next().is_none());
+            copies += 1;
+            if copies == 2 {
+                fs::write(to, b"partial")?;
+                return Err(std::io::Error::other("forced copy failure"));
+            }
+            fs::copy(from, to)
+        });
+        assert_eq!(failure.unwrap_err().to_string(), "forced copy failure");
+        assert!(!stage.exists());
+        assert!(fs::read_dir(&dst)?.next().is_none());
+        assert_eq!(files_under(&src)?, before);
+
+        // Simulate a crash before the previous staging folder was removed.
+        fs::create_dir_all(stage.join("data"))?;
+        fs::write(stage.join(".larp-cache-move-v1"), b"larp-cache-move-v1")?;
+        fs::write(stage.join("data/partial"), b"partial")?;
+        move_cache(&src, &dst)?;
+        assert!(!stage.exists());
+        assert_eq!(files_under(&dst)?, before);
+        assert!(files_under(&src)?.is_empty());
         Ok(())
     }
 
@@ -3748,39 +4122,6 @@ mod tests {
     }
 
     #[test]
-    fn reconciling_addons_moves_built_in_ids_out_of_extra_ids() {
-        let mut cfg = LmbConfig::default();
-        cfg.addons.extra_ids = vec![
-            "9plvssh8849x, custom77".into(),
-            "CUSTOM77".into(),
-            "none".into(),
-            "9PN4LLBR8RCH".into(),
-        ];
-        canonicalize_addons(&mut cfg);
-        assert!(cfg.addons.ultimate_edition && cfg.addons.vice_city_pack);
-        assert_eq!(cfg.addons.extra_ids, ["CUSTOM77"]);
-
-        let mut cfg = LmbConfig::default();
-        cfg.addons.extra_ids = vec!["9PLVSSH8849X".into(), "CUSTOM77".into()];
-        cfg.overrides
-            .insert("larp_owned".into(), "9PN4LLBR8RCH".into());
-        cfg.overrides.insert("LARP_KEEP".into(), "1".into());
-        assert!(!addon_owned(&cfg, ADDON_VICE_CITY_PACK));
-        reconcile_addons(&mut cfg);
-        assert!(cfg.addons.ultimate_edition && !cfg.addons.vice_city_pack);
-        assert!(!addon_owned(&cfg, ADDON_VICE_CITY_PACK));
-        assert_eq!(cfg.addons.extra_ids, ["CUSTOM77"]);
-        assert_eq!(cfg.overrides.keys().collect::<Vec<_>>(), ["LARP_KEEP"]);
-
-        let mut cfg = LmbConfig::default();
-        cfg.addons.extra_ids = vec!["9PLVSSH8849X".into(), "CUSTOM77".into()];
-        reconcile_addons(&mut cfg);
-        assert!(cfg.addons.vice_city_pack && !cfg.addons.ultimate_edition);
-        assert_eq!(cfg.owned_addon_ids(), ["9PLVSSH8849X", "CUSTOM77"]);
-        assert_eq!(cfg.addons.extra_ids, ["CUSTOM77"]);
-    }
-
-    #[test]
     fn a_custom_cache_folder_gets_no_catalog_copied_beside_it() -> Result<()> {
         let d = tempfile::tempdir()?;
         let root = d.path();
@@ -3937,7 +4278,7 @@ fn v07_keeps_xess_fg_and_dlss_nr_in_the_config() -> Result<()> {
 }
 
 #[test]
-fn v07_env_exports_bootstrap_paths_beer_rr_guards_and_explicit_overrides_only() -> Result<()> {
+fn v07_env_exports_only_paths_shader_controls_guards_and_overrides() -> Result<()> {
     use larp_settings_core::{
         registry::{Kind, REGISTRY},
         toml::LmbDoc,
@@ -3958,8 +4299,8 @@ fn v07_env_exports_bootstrap_paths_beer_rr_guards_and_explicit_overrides_only() 
         };
         doc.set(def.section, def.key, value);
     }
+    doc.set("graphics", "prewarm_tier", "smart");
     doc.set("display", "monitor", "2");
-    doc.set("addons", "extra_ids", "ABCD1234");
     let mut cfg = LmbConfig::from_document(doc);
     let mut host = Host::default();
     host.gpu.refresh = Some(144);
@@ -3970,11 +4311,19 @@ fn v07_env_exports_bootstrap_paths_beer_rr_guards_and_explicit_overrides_only() 
         [
             "LARP_CACHE_DIR",
             "LARP_DATA_DIR",
-            "LARP_RR_RAW",
-            "LARP_RR_RT_BLEND"
+            "LARP_PIPELINE_WORKERS",
+            "LARP_PREWARM_TIER",
+            "LARP_SHADER_REPLACE"
         ]
     );
-    cfg.edit_document(|doc| doc.set("graphics", "rr_raw", "off"));
+    assert_eq!(vars["LARP_SHADER_REPLACE"], "0");
+    assert_eq!(vars["LARP_PIPELINE_WORKERS"], "max");
+    assert_eq!(vars["LARP_PREWARM_TIER"], "smart");
+    cfg.edit_document(|doc| {
+        doc.set("graphics", "prewarm_tier", "full");
+        doc.set("graphics", "compile_speed", "auto");
+        doc.set("graphics", "shader_replace", "auto");
+    });
     let (vars, _) = v07_env(root, &cfg, &host)?;
     assert_eq!(
         vars.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -4007,92 +4356,147 @@ fn v07_env_leaves_the_mvfg_choice_to_lmb_toml() -> Result<()> {
 }
 
 #[test]
-fn v07_env_sets_mimalloc_large_pages_by_default_and_respects_overrides_and_low_memory() -> Result<()>
-{
+fn v07_env_leaves_mimalloc_large_pages_to_runtime_by_default() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-
-    // Default config + 32 GiB RAM: MIMALLOC_ALLOW_LARGE_OS_PAGES=1, LARP_GUEST_LARGE_PAGES unset.
-    let mut cfg = LmbConfig::default();
-    let mut host = Host::default();
-    host.ram = 32768;
-    let (vars, _) = v07_env(root, &cfg, &host)?;
-    assert_eq!(
-        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
-            .map(String::as_str),
-        Some("1")
-    );
-    assert!(!vars.contains_key("LARP_GUEST_LARGE_PAGES"));
-
-    // Explicit parent env =0 is respected (never overwritten with 1).
-    let mut host_zero = Host {
+    let mut host = Host {
         ram: 32768,
         ..Default::default()
     };
-    host_zero
-        .inherited
-        .insert("MIMALLOC_ALLOW_LARGE_OS_PAGES".into(), "0".into());
-    let (vars, _) = v07_env(root, &cfg, &host_zero)?;
-    assert_eq!(
-        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
-            .map(String::as_str),
-        Some("0")
-    );
+    let mut cfg = LmbConfig::default();
+    let var = crate::large_pages::ENV_MIMALLOC_LARGE_PAGES;
 
-    // Explicit [overrides] =0 and ="" override both default and inherited parent env.
-    cfg.overrides
-        .insert("MIMALLOC_ALLOW_LARGE_OS_PAGES".into(), "0".into());
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert!(!vars.contains_key(var));
+    assert!(!vars.contains_key("LARP_GUEST_LARGE_PAGES"));
+
+    host.inherited.insert(var.into(), "0".into());
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(vars[var], "0");
+
+    cfg = LmbConfig::from_document(larp_settings_core::toml::LmbDoc::parse(
+        r#"
+[graphics]
+low_memory = "on"
+[overrides]
+MIMALLOC_ALLOW_LARGE_OS_PAGES = "1"
+LARP_GUEST_LARGE_PAGES = "off"
+"#,
+    ));
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(vars[var], "1");
+    assert_eq!(vars["LARP_GUEST_LARGE_PAGES"], "off");
+
+    cfg.overrides.insert(var.into(), String::new());
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert!(!vars.contains_key(var));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn cache_dir_precedence_respects_override_metadata_inherited_and_clear() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let local = root.join("local");
+    let parent_cache = root.join("parent-cache");
+    let meta_cache = root.join("meta-cache");
+    let ovr_cache = root.join("ovr-cache");
+
+    let mut host = Host::default();
+    host.local = Some(local.clone());
+    host.inherited
+        .insert("LARP_CACHE_DIR".into(), parent_cache.to_string_lossy().into_owned());
+    host.inherited.insert("LARP_HDR".into(), "1".into());
+
+    // 1. Parent-only LARP_CACHE_DIR wins over managed slot, keeps unrelated LARP_* stripped.
+    let cfg = LmbConfig::default();
     let (vars, _) = v07_env(root, &cfg, &host)?;
     assert_eq!(
-        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
-            .map(String::as_str),
-        Some("0")
+        vars.get("LARP_CACHE_DIR").map(String::as_str),
+        Some(parent_cache.to_str().unwrap())
     );
-    cfg.overrides
-        .insert("MIMALLOC_ALLOW_LARGE_OS_PAGES".into(), String::new());
-    let (vars, _) = v07_env(root, &cfg, &host_zero)?;
-    assert!(!vars.contains_key("MIMALLOC_ALLOW_LARGE_OS_PAGES"));
-
-    // Explicit LARP_GUEST_LARGE_PAGES override is honored.
-    cfg.overrides.clear();
-    cfg.overrides
-        .insert("LARP_GUEST_LARGE_PAGES".into(), "off".into());
-    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert!(!vars.contains_key("LARP_HDR"));
     assert_eq!(
-        vars.get("LARP_GUEST_LARGE_PAGES").map(String::as_str),
-        Some("off")
+        resolve_cache_dir(root, &cfg, Some(&local), Some(&parent_cache)),
+        CacheDirSource::Inherited(parent_cache.clone())
+    );
+    assert!(
+        LaunchSlot::of_with_inherited(root, &cfg, Some(&local), Some(&parent_cache), None)
+            .is_none()
     );
 
-    // low_memory = "on" prefers conservative 4 KiB paging (omits default =1).
-    cfg.overrides.clear();
-    cfg.graphics.low_memory = "on".into();
-    let (vars, _) = v07_env(root, &cfg, &host)?;
-    assert!(!vars.contains_key("MIMALLOC_ALLOW_LARGE_OS_PAGES"));
-
-    // Explicit [overrides] =1 still wins even when low_memory = "on".
-    cfg.overrides
-        .insert("MIMALLOC_ALLOW_LARGE_OS_PAGES".into(), "1".into());
-    let (vars, _) = v07_env(root, &cfg, &host)?;
+    // 2. meta.cache_dir beats inherited parent LARP_CACHE_DIR.
+    let mut cfg_meta = cfg.clone();
+    cfg_meta.meta.cache_dir = meta_cache.to_string_lossy().into_owned();
+    let (vars, _) = v07_env(root, &cfg_meta, &host)?;
     assert_eq!(
-        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
-            .map(String::as_str),
-        Some("1")
+        vars.get("LARP_CACHE_DIR").map(String::as_str),
+        Some(meta_cache.to_str().unwrap())
     );
-
-    // low_memory = "auto" on <=16 GiB RAM also omits default =1; low_memory = "off" enables it.
-    cfg.overrides.clear();
-    cfg.graphics.low_memory = "auto".into();
-    let mut host_16g = Host::default();
-    host_16g.ram = 16384;
-    let (vars, _) = v07_env(root, &cfg, &host_16g)?;
-    assert!(!vars.contains_key("MIMALLOC_ALLOW_LARGE_OS_PAGES"));
-
-    cfg.graphics.low_memory = "off".into();
-    let (vars, _) = v07_env(root, &cfg, &host_16g)?;
     assert_eq!(
-        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
-            .map(String::as_str),
-        Some("1")
+        resolve_cache_dir(root, &cfg_meta, Some(&local), Some(&parent_cache)),
+        CacheDirSource::Metadata(meta_cache.clone())
     );
+
+    // 3. Case-varied TOML [overrides] LARP_CACHE_DIR beats both meta.cache_dir and parent env.
+    let mut cfg_ovr = cfg_meta.clone();
+    cfg_ovr
+        .overrides
+        .insert("larp_cache_dir".into(), ovr_cache.to_string_lossy().into_owned());
+    let (vars, _) = v07_env(root, &cfg_ovr, &host)?;
+    assert_eq!(
+        vars.get("LARP_CACHE_DIR").map(String::as_str),
+        Some(ovr_cache.to_str().unwrap())
+    );
+    assert_eq!(
+        resolve_cache_dir(root, &cfg_ovr, Some(&local), Some(&parent_cache)),
+        CacheDirSource::Override(ovr_cache.clone())
+    );
+
+    // 4. Explicit empty override clears LARP_CACHE_DIR from child env even with meta + parent set.
+    let mut cfg_clear = cfg_meta.clone();
+    cfg_clear
+        .overrides
+        .insert("LARP_CACHE_DIR".into(), "".into());
+    let (vars, _) = v07_env(root, &cfg_clear, &host)?;
+    assert!(!vars.contains_key("LARP_CACHE_DIR"));
+    assert!(matches!(
+        resolve_cache_dir(root, &cfg_clear, Some(&local), Some(&parent_cache)),
+        CacheDirSource::Cleared(_)
+    ));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn stale_overlay_proxies_and_ignored_env_ini_emit_guardrails() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::create_dir_all(root.join("bin/mfg"))?;
+    fs::write(root.join("lmb.toml"), "[graphics]\nmfg_unlocker = \"off\"\n")?;
+    fs::write(root.join("env.ini"), "LARP_MOUSE_CAMERA=off\n")?;
+    fs::write(root.join("bin/dxgi.dll"), b"stale")?;
+    fs::write(root.join("bin/mfg/MFGUnlocker.dll"), b"stale")?;
+
+    let hw = discover::Hardware::default();
+    let mut cfg = LmbConfig::default();
+    cfg.graphics.mfg_unlocker = "off".into();
+    cfg.graphics.shader_replace = "on".into();
+
+    let guards = evaluate_guardrails(root, &cfg, &hw);
+    assert!(guards.iter().any(|g| g.id == "overlay.stale_mfg_unlocker"));
+    assert!(guards.iter().any(|g| g.id == "overlay.stale_dxgi_proxy"));
+    assert!(guards.iter().any(|g| g.id == "config.ignored_env_ini" && g.detail == crate::migrate::IGNORED_ENV_INI_WARNING));
+
+    // Belt-and-suspenders: v07_env suppresses broken LARP_SHADER_REPLACE=1 when no .dxil files exist.
+    let (vars, _) = v07_env(root, &cfg, &Host::default())?;
+    assert_eq!(vars.get("LARP_SHADER_REPLACE").map(String::as_str), Some("0"));
+
+    // Auto mfg_unlocker does not emit stale overlay warnings.
+    cfg.graphics.mfg_unlocker = "auto".into();
+    let guards_auto = evaluate_guardrails(root, &cfg, &hw);
+    assert!(guards_auto.iter().all(|g| g.id != "overlay.stale_mfg_unlocker"));
+    assert!(guards_auto.iter().all(|g| g.id != "overlay.stale_dxgi_proxy"));
     Ok(())
 }

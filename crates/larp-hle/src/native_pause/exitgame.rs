@@ -23,11 +23,11 @@ fn dispatch(hash: u32, end_title: impl FnOnce()) -> bool {
     true
 }
 
-pub(super) fn enabled() -> bool {
+pub fn enabled() -> bool {
     wanted(std::env::var("LARP_EXIT_GAME").ok().as_deref())
 }
 
-pub(super) fn install() -> Result<(), &'static str> {
+pub fn install() -> Result<(), &'static str> {
     crate::scriptevents::register(received)?;
     tracing::info!(
         "pause menu: Exit Game ends the title (LARP_EXIT_GAME=0 leaves it to the title)"

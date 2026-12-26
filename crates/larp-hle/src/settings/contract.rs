@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use larp_game::settings::{BLOCK_SIZE, SETTINGS, Target};
 use larp_settings_core::pipeline::{GpuVendor, NvidiaArch, PipelineIntent, SystemCaps, resolve_pipeline};
-use larp_settings_core::registry::{Backend, BlockKind, Kind, RAW_BLOCK_REGISTRY, REGISTRY, RawBlockDef, SettingDef, SettingId, Surface};
+use larp_settings_core::registry::{Backend, BlockKind, Kind, RAW_BLOCK_REGISTRY, REGISTRY, RawBlockDef, SettingDef, Surface};
 use larp_settings_core::toml::{LmbDoc, LmbValue, parse_tolerant_bool};
 
 use super::lmb_config::{self, LmbDocument, StartupEnv};
@@ -19,6 +19,7 @@ pub(super) const ALL_CAPS: SystemCaps = SystemCaps {
     has_streamline_dll: true,
     has_dlssg_dll: true,
     has_mfg_unlocker_dll: true,
+    has_sm86_fg_dll: true,
     has_xess_fg_dll: true,
     has_dlss5_fp8: true,
     has_dlss5_fp16: true,
@@ -31,10 +32,14 @@ pub(super) const LAUNCHER_UI_ONLY: &[&str] = &["updates.check_on_startup", "upda
 /// Genuine metadata/preset-selector rows: selecting one in F10 stamps the preset's
 /// quality keys, whereas on boot the individual quality keys drive engine state.
 pub(super) const METADATA_SELECTOR_ROWS: &[&str] = &["meta.profile"];
+pub(super) const VALUES_WITHOUT_A_RUNTIME_EFFECT: &[&str] = &["graphics.shader_replace=on", "graphics.sm86_fg_hud=true"];
 
 const NR_ON: &[(&str, &str, &str)] = &[("graphics", "dlss_nr", "true")];
 
+const SM86_AT_SIX: &[(&str, &str, &str)] = &[("graphics", "sm86_fg", "on"), ("graphics", "fg_multiplier", "6x")];
+
 const PREREQUISITES: &[(&str, &[(&str, &str, &str)])] = &[
+    ("sm86_fg_engine", SM86_AT_SIX),
     ("dlss_nr_intensity", NR_ON),
     ("dlss_nr_structure", NR_ON),
     ("dlss_nr_tone", NR_ON),
@@ -47,9 +52,6 @@ pub(super) fn typed(def: &SettingDef, text: &str) -> Option<LmbValue> {
         Kind::Bool => parse_tolerant_bool(text).map(LmbValue::Bool),
         Kind::IntRange { .. } => text.parse().ok().map(LmbValue::Int),
         Kind::FloatStep { .. } => text.parse().ok().map(LmbValue::Float),
-        Kind::Text if def.id == SettingId::ExtraIds => Some(LmbValue::Array(
-            text.split(',').filter(|id| !id.is_empty()).map(|id| LmbValue::Str(id.to_owned())).collect(),
-        )),
         Kind::Enum(_) | Kind::Text => Some(LmbValue::Str(text.to_owned())),
     }
 }
@@ -73,7 +75,6 @@ pub(super) fn variants(def: &SettingDef) -> Vec<String> {
             .map(i64::to_string)
             .collect(),
         Kind::FloatStep { values } => values.iter().map(f64::to_string).collect(),
-        Kind::Text if def.id == SettingId::ExtraIds => vec!["9AAA".into(), "9AAA,9BBB".into()],
         Kind::Text => vec!["DELL U2723QE".into(), "Generic PnP Monitor 2".into()],
     };
     let default = typed(def, def.default);
@@ -189,6 +190,7 @@ pub(super) fn observe(text: &str) -> Observation {
         seen.insert(format!("env {var}"), value);
     }
     seen.insert("plan heatwave_off".into(), plan.heatwave_off.to_string());
+    seen.insert("plan auto_vrr".into(), plan.auto_vrr.to_string());
     seen.insert("plan stream_budget_mb".into(), format!("{:?}", plan.stream_budget_mb));
     seen.insert("plan card_budget_mb".into(), format!("{:?}", plan.card_budget_mb));
     seen.insert("plan skodar_at_start".into(), plan.skodar_at_start.to_string());
@@ -253,11 +255,16 @@ pub(super) fn law2_sweep(observe: &dyn Fn(&str) -> Observation, keep: &dyn Fn(us
             sweep.cases += 1;
             let after = observe(&row.with(&text).to_toml());
             let moved = changed(&before, &after);
+            let case = format!("{location}={text}");
+            let has_no_effect_by_design = VALUES_WITHOUT_A_RUNTIME_EFFECT.contains(&case.as_str());
+            if has_no_effect_by_design && !moved.is_empty() {
+                sweep.violations.push(format!("{case}: listed without a runtime effect but it changes {moved:?}"));
+            }
             for (key, value) in refusals(&after).filter(|(key, _)| moved.contains(*key)) {
                 sweep.violations.push(format!("{location}={text}: the engine refuses it ({key} = {value})"));
             }
             if moved.is_empty() {
-                if !LAUNCHER_UI_ONLY.contains(&location.as_str()) && !METADATA_SELECTOR_ROWS.contains(&location.as_str()) {
+                if !has_no_effect_by_design && !LAUNCHER_UI_ONLY.contains(&location.as_str()) && !METADATA_SELECTOR_ROWS.contains(&location.as_str()) {
                     sweep.violations.push(format!("{location}={text}: no observable effect"));
                 }
             } else {
@@ -439,8 +446,9 @@ fn fresh_state() {
 fn ceiling(key: &str, raw: f64, title: f64, shadows_held: bool) -> f64 {
     match key {
         "global_illumination_quality" if raw.max(title) >= 3.0 => 2.0,
-        "rt_directional_shadows" if raw.max(title) > 0.0 => 0.0,
-        "rt_local_shadows" | "tree_quality" | "imposter_quality" | "alpha_transmission" => raw.min(title),
+        "rt_directional_shadows" if shadows_held && raw.max(title) > 0.0 => 0.0,
+        "rt_local_shadows" if shadows_held => raw.min(title),
+        "tree_quality" | "imposter_quality" | "alpha_transmission" => raw.min(title),
         "shadow_soft_shadows" if shadows_held && raw.max(title) > 0.0 => 0.0,
         "directional_shadow_quality" if shadows_held && raw.max(title) > 1.0 => 1.0,
         _ => raw,
@@ -480,7 +488,11 @@ fn law3_raw_block_writes_never_bypass_the_guarded_clamps() {
                 child.env_remove(var);
             }
             if held {
-                child.env("LARP_SOFT_SHADOWS_LOW", "1").env("LARP_SUN_SHADOWS_MEDIUM", "1");
+                child
+                    .env("LARP_SOFT_SHADOWS_LOW", "1")
+                    .env("LARP_SUN_SHADOWS_MEDIUM", "1")
+                    .env("LARP_RT_SUN_ABOVE_LOW", "0")
+                    .env("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL", "0");
             }
             assert!(child.status().unwrap().success(), "shadows held: {held}");
         }
@@ -501,10 +513,14 @@ fn law3_raw_block_writes_never_bypass_the_guarded_clamps() {
                     unsafe { super::write(block, at, kind, title) };
                     let stamps = boot::raw_stamps(&LmbDoc::parse(&format!("[raw_block]\n{} = \"{}\"\n", raw.key, choice.text)));
                     assert_eq!(stamps.len(), 1, "{} = {}", raw.key, choice.text);
-                    unsafe { super::apply_ours(block, &stamps) }.expect("settings state");
+                    super::restamp(&stamps);
+                    unsafe { super::apply_ours(block) }.expect("settings state");
                     let got = unsafe { super::read(block, at, kind) };
                     let most = ceiling(key, choice.value, title, held);
                     assert!(got <= most, "{} = {} over title {title}: wrote {got}, guard allows {most} (held {held})", raw.key, choice.text);
+                    if !held && matches!(key, "rt_directional_shadows" | "rt_local_shadows") {
+                        assert_eq!(got, choice.value, "{key} over title {title}");
+                    }
                     cases += 1;
                     covered.insert(key);
                 }
@@ -529,7 +545,11 @@ fn law3_saved_ultra_rt_rows_never_bypass_the_guards_either() {
                 child.env_remove(var);
             }
             if held {
-                child.env("LARP_SOFT_SHADOWS_LOW", "1").env("LARP_SUN_SHADOWS_MEDIUM", "1");
+                child
+                    .env("LARP_SOFT_SHADOWS_LOW", "1")
+                    .env("LARP_SUN_SHADOWS_MEDIUM", "1")
+                    .env("LARP_RT_SUN_ABOVE_LOW", "0")
+                    .env("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL", "0");
             }
             assert!(child.status().unwrap().success(), "shadows held: {held}");
         }
@@ -551,10 +571,14 @@ fn law3_saved_ultra_rt_rows_never_bypass_the_guards_either() {
                 let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
                 let block = copy.as_mut_ptr().cast::<u8>();
                 unsafe { super::write(block, at, kind, title) };
-                unsafe { super::apply_ours(block, &[]) }.expect("settings state");
+                super::restamp(&[]);
+                unsafe { super::apply_ours(block) }.expect("settings state");
                 let got = unsafe { super::read(block, at, kind) };
                 let most = ceiling(key, choice.value, title, held);
                 assert!(got <= most, "{key} = {} over title {title}: wrote {got}, guard allows {most} (held {held})", choice.text);
+                if !held && matches!(key, "rt_directional_shadows" | "rt_local_shadows") {
+                    assert_eq!(got, choice.value, "{key} over title {title}");
+                }
                 covered.insert(key);
             }
         }

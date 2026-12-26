@@ -165,11 +165,30 @@ impl State {
         }
     }
 
+    /// The title's view `dwords` into the table at root slot `slot` of its compute tables.
+    pub(super) fn table_view(&self, slot: u8, dwords: u32) -> Option<View> {
+        let heap = match self.heaps[0] {
+            0 => return None,
+            h => crate::descriptor::heap(h as This),
+        };
+        if heap.samplers() || !dwords.is_multiple_of(8) {
+            return None;
+        }
+        let view = if self.pc_heaps_bound() {
+            self.pc_compute_view(slot, dwords / 8)?
+        } else {
+            let Some(Root::Table(base)) = self.roots_ref(true).get(usize::from(slot)) else { return None };
+            let handle = crate::rrhit::checked_descriptor_handle(*base, u64::from(dwords), heap.start, heap.end())?;
+            crate::descriptor::view_safe(handle, heap.owns_memory())?
+        };
+        Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view))
+    }
+
     /// The view of `kind` at place `at` of the program's tables, if the program declares one there,
     /// and its texture.
     fn lighting_view(&self, t: &Translated, kind: ResourceType, at: (u8, u32)) -> Option<Found> {
         t.used.iter().find(|u| u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == at)?;
-        let view = self.raw_view(true, usize::from(at.0), u64::from(at.1))?;
+        let view = self.table_view(at.0, at.1)?;
         let resource = match (&view, kind) {
             (View::Shader(r, _), ResourceType::Srv) | (View::Unordered(r, ..), ResourceType::Uav) if *r != 0 => *r,
             _ => return None,
@@ -198,11 +217,16 @@ impl State {
             .find(|(_, desc)| fits(desc))
     }
 
-    /// `view` in a slot of the list's own, in the view heap the list has set; its texture is held
-    /// with the list.
-    fn lighting_slot(&mut self, view: &View) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+    /// `view` in a slot of the list's own, in the view heap the list has set: the PC heap a
+    /// converted title's programs are bound with (`pc_pass`), or the title heap's host one. The
+    /// two have slots of their own, and a slot of the one is something else in the other. Its
+    /// texture is held with the list.
+    pub(super) fn lighting_slot(&mut self, list: &HostList, view: &View) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        if self.pc_heaps_bound() {
+            return self.pc_own_slot(list, view);
+        }
         let key = self.heaps[0];
-        if key == 0 || self.host_heaps[0] != key {
+        if key == 0 || !self.heaps_bound() {
             return None;
         }
         let heap = crate::descriptor::heap(key as This).host()?;
@@ -264,8 +288,8 @@ impl State {
         // The neutral probe light has no depth dependency.
         if role == Role::Resolve
             && crate::ambient::neutral_level().is_some()
-            && matches!(&image, View::Unordered(_, _, words) if crate::ambient::neutral_uav(words.as_deref()))
-            && let Some(handle) = self.lighting_slot(&image)
+            && matches!(&image, View::Unordered(_, _, words) if crate::ambient::neutral_uav(words.as_ref()))
+            && let Some(handle) = self.lighting_slot(list, &image)
             && crate::ambient::neutral_after(list, role, &of, handle)
         {
             return true;
@@ -287,7 +311,7 @@ impl State {
         if role == Role::Miss && (depth.is_none() || crate::ambient::fill_asked()) {
             // The rays' image alone (`crate::ambient::without_depth`).
             let ran = self
-                .lighting_slot(&image)
+                .lighting_slot(list, &image)
                 .is_some_and(|image| crate::ambient::without_depth(list, &Views { image, depth: image, size, slices: 1, depth_size: size }));
             crate::ambient::note_miss(if ran { MissNote::Bound } else { MissNote::NotReady });
             if ran || depth.is_none() {
@@ -297,12 +321,12 @@ impl State {
         if role == Role::Resolve && depth.is_none() {
             return no_views(role);
         }
-        let Some(image) = self.lighting_slot(&image) else {
+        let Some(image) = self.lighting_slot(list, &image) else {
             return no_views(role);
         };
         // (Radiance and the volumes read no depth: the table is given the image's view.)
         let (depth, depth_size) = match depth {
-            Some((view, d)) => match self.lighting_slot(&view) {
+            Some((view, d)) => match self.lighting_slot(list, &view) {
                 Some(handle) => (handle, [d.Width as u32, d.Height]),
                 None => return no_views(role),
             },

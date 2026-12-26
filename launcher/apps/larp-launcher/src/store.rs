@@ -3,6 +3,7 @@ use larp_settings::{lmb_config::LmbConfig, store::Ini};
 use larp_settings_core::toml::{LmbDoc, migrate_in_place};
 use serde::{Deserialize, Serialize};
 const MAX_RECORDS: usize = 3;
+const LAST_GOOD: &str = "settings-backup/last-good.toml";
 
 fn allowed(path: &str) -> bool {
     matches!(path, "lmb.toml" | "options.ini" | "env.ini")
@@ -130,16 +131,26 @@ fn read_lmb(root: &Path) -> Result<Option<(Vec<u8>, LmbDoc)>> {
 
 /// Read settings while the game may own writes.
 pub fn load_lmb(root: &Path) -> Result<LmbConfig> {
-    Ok(read_lmb(root)?.map_or_else(LmbConfig::default, |(_, doc)| LmbConfig::from_document(doc)))
+    Ok(read_lmb(root)?.map_or_else(LmbConfig::default, |(_, doc)| {
+        LmbConfig::from_document(migrated_document(&doc).0)
+    }))
+}
+
+fn migrated_document(original: &LmbDoc) -> (LmbDoc, bool) {
+    let mut doc = original.clone();
+    migrate_in_place(&mut doc);
+    let changed = doc != *original;
+    if changed && preset_library::preset_stamp(original) == preset_library::PresetStamp::Legacy {
+        preset_library::stamp_settings(&mut doc);
+    }
+    (doc, changed)
 }
 
 fn canonical_lmb_locked(root: &Path) -> Result<Option<(LmbDoc, bool)>> {
     let Some((bytes, original)) = read_lmb(root)? else {
         return Ok(None);
     };
-    let mut doc = original.clone();
-    migrate_in_place(&mut doc);
-    let changed = doc != original;
+    let (doc, changed) = migrated_document(&original);
     if changed {
         let backup = inside(root, Path::new("lmb.toml.bak"))?;
         if !backup.try_exists()? {
@@ -153,7 +164,7 @@ fn canonical_lmb_locked(root: &Path) -> Result<Option<(LmbDoc, bool)>> {
 /// by an older engine is migrated under the same guard as a normal save.
 pub fn reload_after_game(root: &Path) -> Result<LmbConfig> {
     let _lock = lock(root, ".launcher-start.lock")?;
-    crate::launch::ensure_idle(root)?;
+    crate::launch::ensure_settings_idle(root, false)?;
     recover_locked(root)?;
     migrate_lmb_locked(root)
 }
@@ -169,6 +180,73 @@ pub(crate) fn migrate_lmb_locked(root: &Path) -> Result<LmbConfig> {
         )?;
     }
     Ok(LmbConfig::from_document(doc))
+}
+
+/// Keeps a copy of the current `lmb.toml` for recovery. Does nothing when it does not parse.
+pub fn remember_last_good(root: &Path) -> Result<()> {
+    let Some((bytes, _)) = read_lmb(root)? else {
+        return Ok(());
+    };
+    let path = inside(root, Path::new(LAST_GOOD))?;
+    if path.try_exists()? && read(&path, LIMIT)? == bytes {
+        return Ok(());
+    }
+    fs::create_dir_all(path.parent().context("Missing backup folder")?)?;
+    atomic(&path, &bytes)
+}
+
+fn snapshot_settings(root: &Path, id: &str) -> Option<Vec<u8>> {
+    let dir = inside(root, &Path::new("settings-backup").join(id)).ok()?;
+    let journal: Journal = parse(&read(&dir.join("applied.json"), LIMIT).ok()?).ok()?;
+    let index = journal.records.iter().position(|r| r.path == "lmb.toml")?;
+    read(&dir.join(format!("{index}.bak")), LIMIT).ok()
+}
+
+fn last_good(root: &Path) -> Option<Vec<u8>> {
+    let usable = |bytes: &Vec<u8>| !bytes.is_empty() && validate_payload("lmb.toml", bytes).is_ok();
+    inside(root, Path::new(LAST_GOOD))
+        .and_then(|path| read(&path, LIMIT))
+        .ok()
+        .filter(usable)
+        .or_else(|| {
+            snapshots(root)
+                .ok()?
+                .iter()
+                .find_map(|id| snapshot_settings(root, id).filter(usable))
+        })
+}
+
+pub fn has_last_good(root: &Path) -> bool {
+    last_good(root).is_some()
+}
+
+/// Replaces `lmb.toml` with its last readable version. The replaced file stays in `settings-backup`.
+pub fn restore_last_good(root: &Path) -> Result<()> {
+    let _lock = lock(root, ".launcher-start.lock")?;
+    crate::launch::ensure_idle(root)?;
+    recover_locked(root)?;
+    let after = last_good(root).context("No good copy of lmb.toml to restore")?;
+    let path = "lmb.toml";
+    let (old, before) = snapshot(&inside(root, Path::new(path))?)?;
+    if before == after {
+        return Ok(());
+    }
+    let edit = Edit {
+        record: Record {
+            path: path.into(),
+            old,
+            new: digest(&after),
+            remove: false,
+        },
+        before,
+        after,
+    };
+    save_locked_with_summary(
+        root,
+        &[edit],
+        Some("Restored the last good lmb.toml".into()),
+    )?;
+    Ok(())
 }
 
 /// Prepare an atomic journaled edit for `lmb.toml`.
@@ -194,17 +272,21 @@ pub fn preview_lmb(root: &Path, cfg: &LmbConfig) -> Result<Option<Edit>> {
 
 /// Atomically save `lmb.toml` through the crash-safe journal with a human-readable summary.
 pub fn save_lmb(root: &Path, cfg: &LmbConfig, summary: &str) -> Result<Option<String>> {
-    save_lmb_checked(root, cfg, summary, || Ok(()))
+    save_lmb_checked(root, cfg, summary, None, || Ok(()))
 }
 
 pub fn save_lmb_checked(
     root: &Path,
     cfg: &LmbConfig,
     summary: &str,
+    cached_running: Option<bool>,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<Option<String>> {
     let _lock = lock(root, ".launcher-start.lock")?;
-    crate::launch::ensure_idle(root)?;
+    match cached_running {
+        Some(running) => crate::launch::ensure_settings_idle(root, running)?,
+        None => crate::launch::ensure_idle(root)?,
+    }
     recover_locked(root)?;
     check()?;
     let previous = canonical_lmb_locked(root)?;

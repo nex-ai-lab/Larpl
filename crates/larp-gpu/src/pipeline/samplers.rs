@@ -64,6 +64,31 @@ pub(crate) fn parse_aniso16(value: Option<&str>) -> bool {
     value.is_none_or(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
+/// Normalized, deterministic hash of the static sampler policy for PC shader/PSO cache
+/// isolation: folds `PC_ABI_VERSION`, all 27 canonical `TITLE_SAMPLERS` words, and the
+/// explicit anisotropy promotion toggle so different runtime anisotropy choices never
+/// silently alias shader or PSO cache entries.
+#[allow(dead_code)]
+pub(crate) fn pc_sampler_policy_hash(aniso16: bool) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"larp-pc-sampler-policy-v1\0");
+    h.update(&larp_shader_abi::pc::PC_ABI_VERSION.to_le_bytes());
+    h.update(&[u8::from(aniso16)]);
+    for w in &TITLE {
+        for word in w {
+            h.update(&word.to_le_bytes());
+        }
+    }
+    if aniso16 {
+        for w in &TITLE_ANISO16 {
+            for word in w {
+                h.update(&word.to_le_bytes());
+            }
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
 pub(crate) fn aniso16_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_aniso16(std::env::var("LARP_ANISO_16").ok().as_deref()))
@@ -168,6 +193,7 @@ thread_local! {
 /// Whether a name [`places`] made on this thread since the last call holds
 /// this run's own number: its blob is never read in a later run, which must
 /// not pass the pipeline over for it (`super::manifest`).
+#[cfg(test)]
 pub(crate) fn take_run_own() -> bool {
     RUN_OWN.replace(false)
 }
@@ -176,6 +202,7 @@ pub(crate) fn take_run_own() -> bool {
 /// pipelines' warm manifest (`super::manifest`): nothing where the order does
 /// not matter, the places of [`TITLE`] when [`prime`] made it whole, or this
 /// run's own places when it refused one.
+#[allow(dead_code, reason = "reserved for hosted warm manifest identity")]
 pub(crate) fn identity() -> &'static [u8] {
     let Some(made) = MADE.get() else {
         return b"unordered";

@@ -1,0 +1,149 @@
+; Project Native-VI Wave 6E — Base HAL exports (49 rehosted Xbox symbols + OS primitives + HAL control ABI)
+LIBRARY larp_hal.dll
+EXPORTS
+    ; --- Normalized Ordinal @1 export (GameInput.dll) ---
+    GameInputCreate @1
+
+    ; --- XboxBvhBuilder.dll (7 exact MSVC-mangled C++ exports) ---
+    ??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z=nvi_bvh_ctor
+    ??1XboxBvhBuilder@@QEAA@XZ=nvi_bvh_dtor
+    ?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z=nvi_bvh_build_batched_2x
+    ?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z=nvi_bvh_copy
+    ?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z=nvi_bvh_prebuild_info
+    ?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z=nvi_bvh_rehydrate_batched_2x
+    ?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z=nvi_bvh_set_64bit_morton_codes
+
+    ; --- AcpHal.dll (9 exports) ---
+    AcpHalAllocateShapeContexts
+    AcpHalCreate
+    AcpHalReleaseShapeContexts
+    ApuAlloc
+    ApuCreateHeap
+    ApuFree
+    ApuIsVirtualAddressValid
+    ApuMapApuAddress
+    ApuMapVirtualAddress
+
+    ; --- d3d12_xs.dll (3 exports) ---
+    D3D12ConfigureVirtualMemoryX
+    D3D12SerializeVersionedRootSignature
+    D3D12XboxCreateDevice
+
+    ; --- XCRDAPI.dll (1 export) ---
+    DStorageGetFactory
+
+    ; --- xapu.dll (5 exports) ---
+    XApuConnect
+    XApuDequeueResult
+    XApuDisconnect
+    XApuEnqueueCommand
+    XApuGetResultCount
+
+    ; --- chad.dll (5 exports) ---
+    XDspActivate
+    XDspConnectWithMaximumStreamLimit
+    XDspDeactivate
+    XDspDisconnect
+    XDspSubmitCommand
+
+    ; --- xg_xs.dll (2 exports) ---
+    XGCreateTextureComputer
+    XGSuggestSwizzleMode
+
+    ; --- xmem.dll (12 exports) ---
+    XMemAlloc
+    XMemAllocDefault
+    XMemAllocatePhysicalPages
+    XMemFree
+    XMemFreeDefault
+    XMemFreePhysicalPages
+    XMemGetWorkingSetStatistics
+    XMemIsToolsMemAvailable
+    XMemMapPhysicalPages
+    XMemMapPhysicalPagesScatter
+    XMemTransferMemory
+    XMemVirtualAlloc
+
+    ; --- amd_fidelityfx_loader_xbox.dll (4 exports) ---
+    ffxCreateContext
+    ffxDestroyContext
+    ffxDispatch
+    ffxQuery
+
+    ; --- Standalone PC OS/query primitives ---
+    XSystemGetDeviceType
+    XSystemGetAnalyticsInfo
+
+    ; --- Pluggable backend & telemetry control ABI ---
+    nvi_hal_abi_version
+    nvi_hal_register_backend
+    nvi_hal_is_backend_registered
+    nvi_hal_export_count
+    nvi_hal_export_name
+    nvi_hal_stub_hit_count
+    nvi_hal_total_call_count
+    nvi_hal_reset_telemetry
+    nvi_hal_set_stub_log_callback
+    HCCleanupAsync
+    HCHttpCallCloseHandle
+    HCHttpCallCreate
+    HCHttpCallDuplicateHandle
+    HCHttpCallGetRequestUrl
+    HCHttpCallPerformAsync
+    HCHttpCallRequestGetHeaderAtIndex
+    HCHttpCallRequestGetNumHeaders
+    HCHttpCallRequestGetRequestBodyBytes
+    HCHttpCallRequestGetRetryAllowed
+    HCHttpCallRequestGetRetryCacheId
+    HCHttpCallRequestGetRetryDelay
+    HCHttpCallRequestGetTimeout
+    HCHttpCallRequestGetTimeoutWindow
+    HCHttpCallRequestGetUrl
+    HCHttpCallRequestSetHeader
+    HCHttpCallRequestSetRequestBodyBytes
+    HCHttpCallRequestSetRequestBodyString
+    HCHttpCallRequestSetRetryAllowed
+    HCHttpCallRequestSetRetryCacheId
+    HCHttpCallRequestSetRetryDelay
+    HCHttpCallRequestSetTimeout
+    HCHttpCallRequestSetTimeoutWindow
+    HCHttpCallRequestSetUrl
+    HCHttpCallResponseGetHeader
+    HCHttpCallResponseGetHeaderAtIndex
+    HCHttpCallResponseGetNetworkErrorCode
+    HCHttpCallResponseGetNumHeaders
+    HCHttpCallResponseGetPlatformNetworkErrorMessage
+    HCHttpCallResponseGetResponseBodyBytes
+    HCHttpCallResponseGetResponseBodyBytesSize
+    HCHttpCallResponseGetResponseString
+    HCHttpCallResponseGetStatusCode
+    HCHttpCallSetTracing
+    HCInitialize
+    HCSettingsGetTraceLevel
+    HCTraceImplMessage
+    HCTraceSetEtwEnabled
+    nvi_hal_register_hc_v1
+    BinkClose
+    BinkDoFrame
+    BinkDoFrameAsyncMulti
+    BinkDoFrameAsyncWait
+    BinkFreeGlobals
+    BinkGetFrameBuffersInfo
+    BinkGetKeyFrame
+    BinkGetPlatformInfo
+    BinkGoto
+    BinkNextFrame
+    BinkOpenWithOptions
+    BinkPause
+    BinkRegisterFrameBuffers
+    BinkRequestStopAsyncThreadsMulti
+    BinkSetMemory
+    BinkSetOSFileCallbacks
+    BinkSetSoundSystem
+    BinkSetVolume
+    BinkSetWillLoop
+    BinkShouldSkip
+    BinkStartAsyncThread
+    BinkWait
+    BinkWaitStopAsyncThreadsMulti
+    nvi_hal_register_bink_v1

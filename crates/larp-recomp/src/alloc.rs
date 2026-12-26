@@ -21,6 +21,8 @@ use std::sync::atomic::{
 
 use super::{FunctionTarget, RecompStatus};
 
+pub mod pressure;
+
 pub const ALLOC_LCM_BUMP_RVA: usize = 0x03_1e30;
 pub const ALIGN_DOWN_REL_RVA: usize = 0x55b_0c00;
 pub const ALIGN_UP_REL_RVA: usize = 0x55b_0890;
@@ -108,6 +110,11 @@ pub(crate) const PUSH_SCOPED_TLS_ALLOC_PROLOGUE: &[u8] = &[
 ];
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn set_image_base(base: usize) {
+    IMAGE_BASE.store(base, std::sync::atomic::Ordering::Release);
+}
 
 #[inline(always)]
 pub(crate) fn lcm_u64(a: u64, b: u64) -> u64 {
@@ -204,9 +211,11 @@ unsafe fn alloc_lcm_bump_core(
     base_off: u64,
     pool_base: u64,
     state_atomic: &AtomicU64,
+    heap: usize,
 ) -> Option<u64> {
     let lcm = lcm_u64(align1, align2);
     let mut state = state_atomic.load(Relaxed);
+    let mut retries = 0;
 
     if from_top != 0 {
         loop {
@@ -215,12 +224,19 @@ unsafe fn alloc_lcm_bump_core(
             let cand = (hi.wrapping_sub(size) & 0xffff_ff80) as u64;
             let aligned = align_down_rel_inner(cand, base_off, lcm);
             if lo > (aligned as i32) {
+                pressure::fallback(heap, size, retries);
                 return None;
             }
             let new_state = ((lo as i64) as u64) | (aligned << 32);
             match state_atomic.compare_exchange_weak(state, new_state, Acquire, Relaxed) {
-                Ok(_) => return Some((aligned as u32 as u64).wrapping_add(pool_base)),
-                Err(actual) => state = actual,
+                Ok(_) => {
+                    pressure::committed(heap, pool_base, size, retries, state, new_state);
+                    return Some((aligned as u32 as u64).wrapping_add(pool_base));
+                }
+                Err(actual) => {
+                    retries += 1;
+                    state = actual;
+                }
             }
         }
     } else {
@@ -230,12 +246,19 @@ unsafe fn alloc_lcm_bump_core(
             let aligned = align_up_rel_inner(lo, base_off, lcm);
             let next_lo = (aligned as u32).wrapping_add(size) as i32;
             if next_lo > hi {
+                pressure::fallback(heap, size, retries);
                 return None;
             }
             let new_state = (state & 0xffff_ffff_0000_0000) | ((next_lo as i64) as u64);
             match state_atomic.compare_exchange_weak(state, new_state, Acquire, Relaxed) {
-                Ok(_) => return Some((aligned as u32 as u64).wrapping_add(pool_base)),
-                Err(actual) => state = actual,
+                Ok(_) => {
+                    pressure::committed(heap, pool_base, size, retries, state, new_state);
+                    return Some((aligned as u32 as u64).wrapping_add(pool_base));
+                }
+                Err(actual) => {
+                    retries += 1;
+                    state = actual;
+                }
             }
         }
     }
@@ -259,7 +282,7 @@ pub extern "win64" fn recomp_alloc_lcm_bump(
         let base_off = bias.wrapping_add(pool_base).wrapping_sub(sub_base);
         let state_atomic = &*((base + POOL_STATE_RVA) as *const AtomicU64).add(idx);
 
-        match alloc_lcm_bump_core(size as u32, from_top, align1, align2, base_off, pool_base, state_atomic) {
+        match alloc_lcm_bump_core(size as u32, from_top, align1, align2, base_off, pool_base, state_atomic, idx) {
             Some(ptr) => ptr,
             None => oom_trap(base),
         }
@@ -669,22 +692,22 @@ mod tests {
         let pool_base = 0x1_0000_0000u64;
 
         // Bottom allocation: size=0x30, align1=16, align2=64 -> lcm=64 -> offset 0, lo becomes 0x30.
-        let p0 = unsafe { alloc_lcm_bump_core(0x30, 0, 16, 64, 0, pool_base, &state) };
+        let p0 = unsafe { alloc_lcm_bump_core(0x30, 0, 16, 64, 0, pool_base, &state, 0) };
         assert_eq!(p0, Some(pool_base));
         assert_eq!(state.load(Relaxed) as u32, 0x30);
 
         // Next bottom allocation: size=0x10, align1=64, align2=32 -> aligns 0x30 up to 0x40, lo becomes 0x50.
-        let p1 = unsafe { alloc_lcm_bump_core(0x10, 0, 64, 32, 0, pool_base, &state) };
+        let p1 = unsafe { alloc_lcm_bump_core(0x10, 0, 64, 32, 0, pool_base, &state, 0) };
         assert_eq!(p1, Some(pool_base + 0x40));
         assert_eq!(state.load(Relaxed) as u32, 0x50);
 
         // Top allocation: size=0x90, align1=128, align2=256 -> (0x1000 - 0x90) & !0x7f = 0xf00, aligned down to 256 = 0xf00.
-        let p2 = unsafe { alloc_lcm_bump_core(0x90, 1, 128, 256, 0, pool_base, &state) };
+        let p2 = unsafe { alloc_lcm_bump_core(0x90, 1, 128, 256, 0, pool_base, &state, 0) };
         assert_eq!(p2, Some(pool_base + 0xf00));
         assert_eq!((state.load(Relaxed) >> 32) as u32, 0xf00);
 
         // Overflow returns None.
-        let oom = unsafe { alloc_lcm_bump_core(0x1000, 0, 16, 16, 0, pool_base, &state) };
+        let oom = unsafe { alloc_lcm_bump_core(0x1000, 0, 16, 16, 0, pool_base, &state, 0) };
         assert_eq!(oom, None);
     }
 

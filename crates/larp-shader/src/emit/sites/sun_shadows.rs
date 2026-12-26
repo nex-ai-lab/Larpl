@@ -50,12 +50,7 @@ pub const RR_PROGRAMS: [u64; 8] = [
     0xfb51_5ca9_5d69_4c18,
 ];
 
-/// The user-data kind of the word that is [`RR_ON`] while ray reconstruction takes the frame.
-pub const USER_SUN_RR: u32 = 0x110;
-/// The user-data kind of the frame seed of the sun's white noise under ray reconstruction.
-pub const USER_SUN_SEED: u32 = 0x111;
-/// The [`USER_SUN_RR`] word while ray reconstruction takes the frame.
-pub const RR_ON: u32 = 0x5252_3173;
+pub use larp_shader_abi::emit::sites::sun_shadows_abi::{RR_ON, USER_SUN_RR, USER_SUN_SEED};
 
 pub(crate) const NOISE_TEXELS: u32 = 0x1_ffff;
 const XXH_PRIME2: u32 = 2_246_822_519;
@@ -115,6 +110,7 @@ pub(crate) fn raw_noise<T: Words>(t: &mut T, x: T::W, y: T::W, seed: T::W, index
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub leaf_alpha: bool,
+    pub full_rate: bool,
     pub leaf_mip0: bool,
     pub leaf_lod_scale: f32,
     pub rr: bool,
@@ -122,7 +118,7 @@ pub struct Settings {
 
 impl Settings {
     /// What an unset environment gives.
-    pub const DEFAULT: Self = Self { leaf_alpha: false, leaf_mip0: false, leaf_lod_scale: LEAF_LOD_SCALE, rr: true };
+    pub const DEFAULT: Self = Self { leaf_alpha: true, full_rate: true, leaf_mip0: false, leaf_lod_scale: LEAF_LOD_SCALE, rr: true };
 
     /// The settings `var` names, each unset or unreadable value at its default.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
@@ -136,7 +132,8 @@ impl Settings {
             .filter(|s| s.is_finite() && *s > 0.0)
             .unwrap_or(LEAF_LOD_SCALE);
         Self {
-            leaf_alpha: flag("LARP_SUN_LEAF_ALPHA", false),
+            leaf_alpha: flag("LARP_SUN_LEAF_ALPHA", true),
+            full_rate: flag("LARP_SUN_FULL_RATE", true),
             leaf_mip0: flag("LARP_SUN_LEAF_MIP0", false),
             leaf_lod_scale: scale,
             rr: flag("LARP_SUN_RR", true),
@@ -168,6 +165,9 @@ pub fn with_settings<R>(s: Settings, f: impl FnOnce() -> R) -> R {
 
 pub(crate) fn rules(hash: u64) -> Option<Vec<u32>> {
     let s = settings();
+    if let Some(site) = FULL_RATE_SITES.iter().find(|site| site.hash == hash) {
+        return s.full_rate.then(|| vec![site.replacement]);
+    }
     let raw = is_rr_program(hash) && s.rr;
     (is_sun_program(hash) && (s.leaf_alpha || raw)).then(|| {
         let mut words = s.words();
@@ -282,11 +282,47 @@ pub(crate) fn body_ordinals(hash: u64) -> std::collections::BTreeSet<u32> {
     out
 }
 
+struct FullRateSite {
+    hash: u64,
+    len: usize,
+    fnv: u64,
+    at: usize,
+    original: u32,
+    replacement: u32,
+}
+
+const FULL_RATE_SITES: [FullRateSite; 2] = [
+    FullRateSite {
+        hash: 0x6735_3810_417f_6c19,
+        len: 4800,
+        fnv: 0xf674_d57a_15df_1e2c,
+        at: 0x248,
+        original: 0x4a06_0696,
+        replacement: 0x7e06_0296,
+    },
+    FullRateSite {
+        hash: 0x4e9b_58cc_637d_9272,
+        len: 4544,
+        fnv: 0x4fdb_e2f0_c8d3_ea21,
+        at: 0x244,
+        original: 0x4a0a_0a96,
+        replacement: 0x7e0a_0296,
+    },
+];
+
 pub(crate) fn patch_code(code: &mut [u8]) {
-    if BLOCK_MARKS.iter().all(|m| m.len != code.len()) {
+    let rate_candidate = FULL_RATE_SITES.iter().find(|site| site.len == code.len());
+    if rate_candidate.is_none() && BLOCK_MARKS.iter().all(|m| m.len != code.len()) {
         return;
     }
     let fnv = super::super::by_hash::code_key(code);
+    if let Some(site) = rate_candidate.filter(|site| site.fnv == fnv) {
+        let word = &mut code[site.at..site.at + 4];
+        if settings().full_rate && word == site.original.to_le_bytes() {
+            word.copy_from_slice(&site.replacement.to_le_bytes());
+        }
+        return;
+    }
     let Some(marks) = BLOCK_MARKS.iter().find(|m| m.len == code.len() && m.fnv == fnv) else { return };
     if !settings().leaf_alpha {
         return;
@@ -304,6 +340,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sun_rate_promotes_only_the_two_classifiers_and_opt_out_keeps_the_original() {
+        use crate::emit::{rules_for, translate};
+        use crate::{Container, FourCC, gfx10, native_programs};
+
+        let Some(corpus) = std::env::var_os("LARP_CORPUS_DXBC_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("NOTICE: skipping sun_rate corpus checks (set LARP_CORPUS_DXBC_DIR to enforce)");
+            return;
+        };
+        let dxv = std::env::var_os("LARP_DXV");
+        let on = Settings::from_vars(|_| None);
+        let off = Settings::from_vars(|key| (key == "LARP_SUN_FULL_RATE").then(|| "0".to_owned()));
+        assert!(on.full_rate);
+        assert!(!off.full_rate);
+
+        for (site, register) in FULL_RATE_SITES.iter().zip([3, 5]) {
+            let shader = std::fs::read(corpus.join(format!("{:016x}.dxbc", site.hash))).unwrap();
+            let container = Container::parse(&shader).unwrap();
+            assert_eq!(super::super::super::by_hash::hash(&container), site.hash);
+            let programs = native_programs(container.part(FourCC::DXIL).unwrap().data).unwrap();
+            assert_eq!(programs.len(), 1);
+            let native = &programs[0];
+            assert_eq!(native.stage, crate::HwStage::Cs);
+            let instruction = |code: &[u8]| {
+                gfx10::decode(code).unwrap().iter().find(|i| i.offset == site.at).unwrap().text(native.wave64)
+            };
+            let original = format!("v_add_nc_u32 v{register}, 22, v{register}");
+            assert_eq!(instruction(&native.code), original);
+            assert_eq!(native.code[site.at..site.at + 4], site.original.to_le_bytes());
+            let mut results = Vec::new();
+            for (settings, expected) in [(on, format!("v_mov_b32 v{register}, 22")), (off, original)] {
+                let (key, dxil) = with_settings(settings, || {
+                    assert_eq!(instruction(&crate::spill::patched_code(native)), expected);
+                    (rules_for(&shader), translate(&shader).unwrap().dxil)
+                });
+                let dxbc = Container::parse(&dxil).unwrap();
+                assert!(dxbc.part(FourCC::DXIL).is_some());
+                if let Some(dxv) = &dxv {
+                    let path = std::env::temp_dir().join(format!("larp-sun-rate-{}-{:016x}.dxil", std::process::id(), site.hash));
+                    std::fs::write(&path, &dxil).unwrap();
+                    let output = std::process::Command::new(dxv).arg(&path).output();
+                    std::fs::remove_file(path).unwrap();
+                    let output = output.unwrap();
+                    assert!(output.status.success(), "{:016x} full_rate={} dxv: {}{}", site.hash, settings.full_rate,
+                        String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                    eprintln!("{:016x} full_rate={} dxv_ok", site.hash, settings.full_rate);
+                }
+                results.push((key, dxil));
+            }
+            assert_ne!(results[0].0, results[1].0);
+            assert_ne!(results[0].1, results[1].1);
+        }
+
+        for hash in [0xeae3_498e_6553_afa8_u64, 0x1250_dc06_56b3_c091] {
+            let shader = std::fs::read(corpus.join(format!("{hash:016x}.dxbc"))).unwrap();
+            assert_eq!(with_settings(on, || rules_for(&shader)), with_settings(off, || rules_for(&shader)));
+        }
+    }
+
+    #[test]
     fn programs_are_sorted_and_distinct() {
         assert!(PROGRAMS.windows(2).all(|w| w[0] < w[1]));
         assert!(PROGRAMS.iter().all(|&h| is_sun_program(h)));
@@ -319,7 +414,11 @@ mod tests {
         assert_eq!(of(&[]), Settings::DEFAULT);
         assert!(!of(&[("LARP_SUN_LEAF_ALPHA", "0")]).leaf_alpha);
         assert!(!of(&[("LARP_SUN_LEAF_ALPHA", " Off ")]).leaf_alpha);
-        assert!(!of(&[("LARP_SUN_LEAF_ALPHA", "junk")]).leaf_alpha);
+        assert!(!of(&[("LARP_SUN_LEAF_ALPHA", "false")]).leaf_alpha);
+        assert!(!of(&[("LARP_SUN_LEAF_ALPHA", "no")]).leaf_alpha);
+        assert!(of(&[("LARP_SUN_LEAF_ALPHA", "junk")]).leaf_alpha);
+        assert!(of(&[("LARP_SUN_LEAF_ALPHA", "")]).leaf_alpha);
+        assert!(of(&[]).leaf_alpha);
         assert!(of(&[("LARP_SUN_LEAF_ALPHA", " On ")]).leaf_alpha);
         assert!(of(&[("LARP_SUN_LEAF_MIP0", "1")]).leaf_mip0);
         assert!(!of(&[("LARP_SUN_RR", "0")]).rr);
@@ -331,7 +430,7 @@ mod tests {
 
     #[test]
     fn rule_words_tell_every_setting_apart_and_off_ignores_the_rest() {
-        let off = Settings::DEFAULT;
+        let off = Settings { leaf_alpha: false, ..Settings::DEFAULT };
         let on = Settings { leaf_alpha: true, ..off };
         assert!(!off.leaf_alpha);
         assert_eq!(off.words(), Settings { leaf_mip0: true, leaf_lod_scale: 2.0, ..off }.words());
@@ -354,8 +453,9 @@ mod tests {
 
     #[test]
     fn overrides_reach_rules_only_for_sun_programs() {
-        let on = Settings { leaf_alpha: true, ..Settings::DEFAULT };
-        with_settings(Settings::DEFAULT, || {
+        let on = Settings::DEFAULT;
+        let off = Settings { leaf_alpha: false, ..Settings::DEFAULT };
+        with_settings(off, || {
             assert_eq!(rules(PROGRAMS[1]), None);
             assert!(!leaf_alpha(PROGRAMS[1]));
         });
@@ -372,9 +472,9 @@ mod tests {
         assert!(RR_PROGRAMS.windows(2).all(|w| w[0] < w[1]));
         assert!(RR_PROGRAMS.iter().all(|&h| is_sun_program(h)));
         assert!(Settings::DEFAULT.rr);
-        let off = Settings { rr: false, ..Settings::DEFAULT };
+        let off = Settings { leaf_alpha: false, rr: false, ..Settings::DEFAULT };
         let leaf = Settings { leaf_alpha: true, ..off };
-        let on = with_settings(Settings::DEFAULT, || (rules(RR_PROGRAMS[0]), rules(PROGRAMS[1]), raw_sun(RR_PROGRAMS[7]), raw_sun(PROGRAMS[1])));
+        let on = with_settings(Settings { leaf_alpha: false, ..Settings::DEFAULT }, || (rules(RR_PROGRAMS[0]), rules(PROGRAMS[1]), raw_sun(RR_PROGRAMS[7]), raw_sun(PROGRAMS[1])));
         let gone = with_settings(off, || (rules(RR_PROGRAMS[0]), rules(PROGRAMS[1]), raw_sun(RR_PROGRAMS[7])));
         let leaf_only = with_settings(leaf, || (rules(RR_PROGRAMS[0]), rules(PROGRAMS[1])));
         assert_eq!(on.0, Some(vec![0, 1]));

@@ -1,8 +1,8 @@
 use super::*;
-use discover::Release;
+use discover::{LaunchTarget, Release};
 use larp_settings::{
     Value, legacy,
-    lmb_config::LmbConfig,
+    lmb_config::{LmbConfig, is_retired_ownership_override},
     resolve::{Layers, resolve},
     store::Ini,
 };
@@ -44,24 +44,9 @@ fn positive_match_only() {
     assert!(!same_installation(r, Some(&r.join("unknown"))).unwrap());
     assert!(same_installation(r, Some(r)).unwrap())
 }
-pub fn ensure_idle(root: &Path) -> Result<()> {
-    let marker = lock_path(&root.join("lmb.toml"));
-    let marker = inside(
-        root,
-        Path::new(marker.file_name().context("settings lock name")?),
-    )?;
-    let stale = match fs::read(&marker) {
-        Ok(bytes) => match classify_marker(
-            std::str::from_utf8(&bytes).unwrap_or_default(),
-            is_live_larp_pid,
-        ) {
-            LockProbe::Held(_) => anyhow::bail!("game already running at this installation"),
-            LockProbe::Stale(_) => Some(bytes),
-            LockProbe::Free => None,
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err).context("Read settings lock"),
-    };
+/// Enumerate processes only on the startup worker, refresh workers, or
+/// for an explicit operation such as launch. Never cache the settings lock.
+pub fn check_game_processes(root: &Path) -> Result<()> {
     let mut sys = sysinfo::System::new();
     sys.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::All,
@@ -94,11 +79,83 @@ pub fn ensure_idle(root: &Path) -> Result<()> {
             }
             ensure!(
                 !same_installation(root, p.exe())?,
-                "game already running at this installation since {}",
-                p.start_time()
+                GameRunning {
+                    since: Some(p.start_time())
+                }
             )
         }
     }
+    Ok(())
+}
+
+/// The game holds this installation, so files the launcher shares with it must not change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameRunning {
+    pub since: Option<u64>,
+}
+
+impl std::fmt::Display for GameRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("game already running at this installation")?;
+        match self.since {
+            Some(since) => write!(f, " since {since}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for GameRunning {}
+
+/// A launch that needs a settings change first, grouped by where that setting lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchBlocked {
+    Conflicts(Vec<String>),
+    RefreshUnknown,
+    DisplayRate,
+}
+
+impl std::fmt::Display for LaunchBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflicts(blockers) => write!(f, "conflicts {blockers:?}"),
+            Self::RefreshUnknown => f.write_str("Refresh unavailable. Pick a fixed cap."),
+            Self::DisplayRate => f.write_str("Invalid display rate"),
+        }
+    }
+}
+
+impl std::error::Error for LaunchBlocked {}
+
+pub fn ensure_idle(root: &Path) -> Result<()> {
+    ensure_idle_with(root, || check_game_processes(root))
+}
+
+pub fn ensure_settings_idle(root: &Path, process_running: bool) -> Result<()> {
+    ensure_idle_with(root, || {
+        ensure!(!process_running, GameRunning { since: None });
+        Ok(())
+    })
+}
+
+fn ensure_idle_with(root: &Path, check_processes: impl FnOnce() -> Result<()>) -> Result<()> {
+    let marker = lock_path(&root.join("lmb.toml"));
+    let marker = inside(
+        root,
+        Path::new(marker.file_name().context("settings lock name")?),
+    )?;
+    let stale = match fs::read(&marker) {
+        Ok(bytes) => match classify_marker(
+            std::str::from_utf8(&bytes).unwrap_or_default(),
+            is_live_larp_pid,
+        ) {
+            LockProbe::Held(_) => anyhow::bail!(GameRunning { since: None }),
+            LockProbe::Stale(_) => Some(bytes),
+            LockProbe::Free => None,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err).context("Read settings lock"),
+    };
+    check_processes()?;
     // Recheck after the process scan in case a game claimed settings in the meantime.
     match fs::read(&marker) {
         Ok(current) if stale.as_ref() == Some(&current) => {
@@ -112,7 +169,7 @@ pub fn ensure_idle(root: &Path) -> Result<()> {
                 ),
                 LockProbe::Held(_)
             ),
-            "game already running at this installation"
+            GameRunning { since: None }
         ),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err).context("Recheck settings lock"),
@@ -122,8 +179,12 @@ pub fn ensure_idle(root: &Path) -> Result<()> {
 
 fn is_larp_image(image: &Path) -> bool {
     image.file_name().is_some_and(|name| {
+        if native_setup::is_package_tool(name) {
+            return false;
+        }
         let name = name.to_string_lossy().to_ascii_lowercase();
         (cfg!(not(windows)) && name == "larp")
+            || name == discover::LEGACY_NATIVE_IMAGE
             || (name.starts_with("larp")
                 && name.ends_with(".exe")
                 && !name.starts_with("larp-launcher")
@@ -217,7 +278,11 @@ fn is_live_larp_pid(pid: u32, started_unix: u64) -> bool {
 fn is_game_process(name: &std::ffi::OsStr) -> bool {
     matches!(
         name.to_string_lossy().to_ascii_lowercase().as_str(),
-        "larp.exe" | "larp-znver5.exe" | "larp-alderlake.exe" | "larp"
+        "larp.exe"
+            | "larp-znver5.exe"
+            | "larp-alderlake.exe"
+            | "larp"
+            | discover::LEGACY_NATIVE_IMAGE
     )
 }
 
@@ -249,6 +314,129 @@ pub fn args_v07(root: &Path, title: &Path, cfg: &LmbConfig) -> Result<Vec<String
     }
     args.push("--".into());
     Ok(args)
+}
+
+struct NativeLaunch {
+    ready: native_setup::NativeReady,
+    source: native_setup::SourceFiles,
+    packs_sealed: bool,
+}
+
+fn is_overridden(cfg: &LmbConfig, key: &str) -> bool {
+    cfg.overrides
+        .keys()
+        .any(|name| name.trim().eq_ignore_ascii_case(key))
+}
+
+fn absolute_text(root: &Path, path: impl AsRef<Path>) -> Result<String> {
+    let path = root.join(path);
+    ensure!(path.is_absolute(), "{} is not a full path", path.display());
+    Ok(path
+        .to_str()
+        .with_context(|| format!("{} is not valid Unicode", path.display()))?
+        .to_owned())
+}
+
+impl NativeLaunch {
+    fn local_pack(&self, cfg: &LmbConfig) -> Option<&native_setup::LocalPack> {
+        match &self.ready.shaders {
+            native_setup::ReadyShaders::LocalPack(pack)
+                if pack.hdr == native_setup::ShaderSettings::of(cfg).hdr =>
+            {
+                Some(pack)
+            }
+            _ => None,
+        }
+    }
+
+    fn apply(
+        &self,
+        root: &Path,
+        cfg: &LmbConfig,
+        cache_dir: &Path,
+        local_pack: Option<&native_setup::LocalPack>,
+        vars: &mut Map<String>,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
+        let mut default = |key: &str, value: String| {
+            if !is_overridden(cfg, key) {
+                vars.insert(key.into(), value);
+            }
+        };
+        if self.packs_sealed {
+            default("LARP_TTPF_PACKS_SEAL", "preflight".into());
+        }
+        if native_setup::has_direct_storage(root) {
+            default("LARP_PC_DSTORAGE", "1".into());
+        } else {
+            warnings.push(
+                "The texture packs are not used because the DirectStorage files are missing beside the game"
+                    .into(),
+            );
+        }
+        let streamline = crate::nvidia::streamline_dir(root, cfg)
+            .unwrap_or_else(|| root.join("bin/streamline"));
+        for (key, directory) in [
+            ("LARP_STREAMLINE_DIR", streamline),
+            ("LARP_FSR_PATH", root.join("bin/fsr")),
+            ("LARP_XESS_PATH", root.join("bin/xess")),
+        ] {
+            if directory.is_dir() && std::env::var_os(key).is_none() {
+                default(key, absolute_text(root, directory)?);
+            }
+        }
+        if std::env::var_os("LARP_DLSS_PATH").is_none()
+            && let Some(directory) = ["bin/dlss", "bin/streamline", "streamline", "dlss"]
+                .into_iter()
+                .find(|directory| root.join(directory).join("nvngx_dlss.dll").is_file())
+        {
+            default("LARP_DLSS_PATH", absolute_text(root, directory)?);
+        }
+        if let Some(pack) = local_pack {
+            for (key, value) in &pack.switches {
+                default(key, value.clone());
+            }
+            if let Some(path) = &pack.tune_table {
+                default("LARP_SHADER_TUNE_JSON", absolute_text(root, path)?);
+            }
+        } else if matches!(self.ready.shaders, native_setup::ReadyShaders::LocalPack(_)) {
+            warnings.push(
+                "The pre-baked shaders were made with a different HDR setting, so shaders compile while you play. Pre-bake them again to use them"
+                    .into(),
+            );
+        }
+        if cfg.graphics.prewarm_tier != "full" {
+            default("LARP_PREWARM_TIER", cfg.graphics.prewarm_tier.clone());
+        }
+        vars.entry("LARP_SHADER_PACK_ONLY".into())
+            .or_insert_with(|| "0".into());
+        let data_dir = vars
+            .get("LARP_DATA_DIR")
+            .map_or(Path::new("data"), Path::new);
+        let data_dir = absolute_text(root, data_dir)?;
+        let cache_dir = absolute_text(
+            root,
+            local_pack.map_or(cache_dir, |pack| pack.cache_dir.as_path()),
+        )?;
+        for (key, value) in [
+            ("LARP_GAME_DIR", absolute_text(root, &self.source.dir)?),
+            (
+                "LARP_TTPF_PACKS",
+                absolute_text(root, native_setup::PACKS_DIR)?,
+            ),
+            ("LARP_DATA_DIR", data_dir),
+            ("LARP_CACHE_DIR", cache_dir),
+            (
+                "LARP_PROGRESS_FILE",
+                absolute_text(root, Path::new("logs").join("prewarm-progress.json"))?,
+            ),
+            ("LARP_CONFIG", absolute_text(root, "lmb.toml")?),
+        ] {
+            vars.insert(key.into(), value);
+        }
+        vars.retain(|key, _| !is_retired_ownership_override(key));
+        Ok(())
+    }
 }
 
 pub fn args(title: &Path, console: &str, opt: &Map<String>) -> Result<Vec<String>> {
@@ -318,6 +506,7 @@ pub fn signed_preview(
                 )
             }
             if let Some(e) = &s.env
+                && !is_retired_ownership_override(e)
                 && s.owner == "options"
                 && v != "default"
             {
@@ -353,8 +542,7 @@ fn signed_env(
     let (preview, mut out) = signed_preview(root, release, opt, game, env)?;
     ensure!(
         preview.blockers.is_empty(),
-        "conflicts {:?}",
-        preview.blockers
+        LaunchBlocked::Conflicts(preview.blockers)
     );
     for change in preview.changes {
         let s = release.catalog.get(&change.key)?;
@@ -397,6 +585,9 @@ fn signed_overrides(out: &mut Map<String>, bias: Option<&str>, env: &Map<String>
         out.entry(key.into()).or_insert_with(|| "auto".into());
     }
     for (k, v) in env {
+        if is_retired_ownership_override(k) {
+            continue;
+        }
         if v.is_empty() {
             out.remove(k);
         } else {
@@ -425,10 +616,54 @@ fn signed_texture_bias_precedence() {
     }
 }
 
-fn logs(root: &Path) -> Result<(fs::File, fs::File)> {
+fn preserve_crashed_session(log: &Path) {
+    let session_path = log.join("session.json");
+    if clean(&session_path).is_err() || !session_path.is_file() {
+        return;
+    }
+    let Ok(raw) = read(&session_path, 65536) else {
+        return;
+    };
+    let Ok(val) = parse::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let crashed = !val["pending"].as_bool().unwrap_or(true)
+        && !val["spawn_failed"].as_bool().unwrap_or(false)
+        && val["exit_code"].as_i64().is_some_and(|code| code != 0)
+        && val["launch_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty());
+    if !crashed {
+        return;
+    }
+    let dest = log.join("crashed-session");
+    if clean(&dest).is_err() || fs::create_dir_all(&dest).is_err() {
+        return;
+    }
+    for name in ["session.json", "play.log", "play.log.err"] {
+        let target = dest.join(name);
+        if clean(&target).is_ok() && target.try_exists().unwrap_or(false) {
+            let _ = fs::remove_file(&target);
+        }
+        let src = log.join(name);
+        if clean(&src).is_ok() && src.is_file() {
+            let _ = fs::copy(&src, &target);
+        }
+    }
+}
+
+pub(crate) fn rotate_logs_for_launch(root: &Path) -> Result<(fs::File, fs::File)> {
     let log = root.join("logs");
     clean(&log)?;
     fs::create_dir_all(&log)?;
+    preserve_crashed_session(&log);
+    let session = log.join("session.json");
+    clean(&session)?;
+    if session.try_exists()? {
+        let prev_session = log.join("session.json.prev");
+        clean(&prev_session)?;
+        fs::rename(&session, prev_session)?;
+    }
     let open = |name: &str| -> Result<fs::File> {
         let p = log.join(name);
         clean(&p)?;
@@ -440,6 +675,10 @@ fn logs(root: &Path) -> Result<(fs::File, fs::File)> {
         Ok(fs::File::create_new(p)?)
     };
     Ok((open("play.log")?, open("play.log.err")?))
+}
+
+fn logs(root: &Path) -> Result<(fs::File, fs::File)> {
+    rotate_logs_for_launch(root)
 }
 pub fn vrr_rate(hz: u32, game: &Map<String>) -> Option<u32> {
     use larp_settings::pacing::*;
@@ -480,6 +719,79 @@ pub struct LaunchPlan {
     _lock: fs::File,
     #[cfg(windows)]
     _mutex: std::os::windows::io::OwnedHandle,
+}
+
+impl LaunchPlan {
+    pub fn release(&self) -> &Release {
+        &self.r
+    }
+
+    pub fn runtime_variables(&self) -> &Map<String> {
+        &self.vars
+    }
+}
+
+#[test]
+fn legacy_lmb_ownership_keys_load_without_rewrite_or_emission() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("lmb.toml");
+    let legacy = r#"
+dlc_ultimate_edition = true
+[display]
+frame_rate = 75
+[Addons]
+ultimate_edition = true
+addon_content_pack = true
+extra_ids = ["LEGACYID"]
+[graphics.game]
+extra_ids = ["OLDID"]
+[overrides]
+Larp_Owned = "LEGACYID"
+LARP_CUSTOM_FLAG = "keep"
+"#;
+    fs::write(&path, legacy)?;
+    let cfg = store::load_lmb(root)?;
+    assert_eq!(cfg.display.frame_rate, 75);
+    assert_eq!(
+        cfg.overrides,
+        Map::from([("LARP_CUSTOM_FLAG".into(), "keep".into())])
+    );
+    assert_eq!(fs::read_to_string(&path)?, legacy);
+
+    store::save_lmb(root, &cfg, "Save settings")?;
+    let saved = fs::read_to_string(&path)?.to_ascii_lowercase();
+    for key in [
+        "[addons]",
+        "dlc_",
+        "extra_ids",
+        "ultimate_edition",
+        "addon_content_pack",
+        "larp_owned",
+    ] {
+        assert!(!saved.contains(key), "{key} persisted in lmb.toml");
+    }
+
+    let (env, _) = frontier::v07_env(root, &cfg, &frontier::Host::default())?;
+    assert!(!env.keys().any(|key| is_retired_ownership_override(key)));
+    assert_eq!(env["LARP_CUSTOM_FLAG"], "keep");
+
+    let legacy_env = "larp_owned = LEGACYID\nLARP_CUSTOM_FLAG = keep\n";
+    let parsed = migrate::parse_legacy_env_ini(legacy_env);
+    assert_eq!(parsed, cfg.overrides);
+    let env_input = Map::from([("LARP_OWNED".into(), "LEGACYID".into())]);
+    let legacy = legacy::load()?;
+    let options = Map::from([("owned_addons".into(), "LEGACYID".into())]);
+    let (env, _) = frontier::scoped_env(
+        root,
+        &legacy,
+        &options,
+        &Map::new(),
+        &env_input,
+        &frontier::Host::default(),
+    )?;
+    assert!(!env.keys().any(|key| is_retired_ownership_override(key)));
+    Ok(())
 }
 
 #[test]
@@ -544,6 +856,16 @@ fn play_uses_verified_engine_capabilities_and_migrates_under_its_launch_lock() -
     Ok(())
 }
 
+#[cfg(all(test, not(windows)))]
+fn unsigned_dll() -> Vec<u8> {
+    let mut pe = mods::pe::synthetic_pe(0x8664, true, &[0; 160]);
+    let nt = 0x80;
+    pe[nt + 24..nt + 26].copy_from_slice(&0x020bu16.to_le_bytes());
+    pe[nt + 168..nt + 172].copy_from_slice(&((nt + 176) as u32).to_le_bytes());
+    pe[nt + 172..nt + 176].copy_from_slice(&8u32.to_le_bytes());
+    pe
+}
+
 // The fixture has PE headers but no NVIDIA Authenticode signature.
 #[cfg(all(test, not(windows)))]
 #[test]
@@ -574,11 +896,7 @@ fn installed_mfg_unlocker_resolves_the_rtx_20_and_30_launch_plan() -> Result<()>
                 fs::write(root.join(game_file), [])?;
             }
 
-            let mut pe = mods::pe::synthetic_pe(0x8664, true, &[0; 160]);
-            let nt = 0x80;
-            pe[nt + 24..nt + 26].copy_from_slice(&0x020bu16.to_le_bytes());
-            pe[nt + 168..nt + 172].copy_from_slice(&((nt + 176) as u32).to_le_bytes());
-            pe[nt + 172..nt + 176].copy_from_slice(&8u32.to_le_bytes());
+            let pe = unsigned_dll();
             for dll in [
                 "nvngx_dlss.dll",
                 "nvngx_dlssg.dll",
@@ -622,10 +940,175 @@ fn installed_mfg_unlocker_resolves_the_rtx_20_and_30_launch_plan() -> Result<()>
                 assert!(plan.use_v07, "{case}");
                 assert_eq!(plan.vars["LARP_FG_BACKEND"], "streamline", "{case}");
                 assert_eq!(plan.vars["LARP_MFG_UNLOCKER"], "1", "{case}");
+                assert_eq!(
+                    Path::new(&plan.vars["LARP_MFG_UNLOCKER_DLL"]).canonicalize()?,
+                    root.join("bin/mfg").join(name).canonicalize()?,
+                    "{case}"
+                );
                 assert!(plan.warnings.is_empty(), "{case}: {:?}", plan.warnings);
             }
         }
     }
+    Ok(())
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn installed_sm86_resolves_the_launch_plan_on_every_rtx_generation() -> Result<()> {
+    use larp_settings_core::pipeline::FgBackend;
+
+    let dir = tempfile::tempdir()?;
+    let root = &dir.path().canonicalize()?;
+    let sl = root.join("bin/streamline");
+    fs::create_dir_all(&sl)?;
+    fs::write(root.join("bin/version.json"), br#"{"version":"v0.8.0"}"#)?;
+    fs::write(root.join("bin/larp.exe"), b"fixture")?;
+    fs::write(root.join("title.exe"), b"fixture")?;
+    for game_file in discover::GAME_FILES {
+        fs::write(root.join(game_file), [])?;
+    }
+    let pe = unsigned_dll();
+    for dll in [
+        "nvngx_dlss.dll",
+        "nvngx_dlssg.dll",
+        "nvngx_dlssd.dll",
+        "sl.interposer.dll",
+        "sl.common.dll",
+        "sl.dlss_g.dll",
+        "sl.reflex.dll",
+        "sl.pcl.dll",
+    ] {
+        fs::write(sl.join(dll), &pe)?;
+    }
+    fs::create_dir_all(root.join("bin/mfg"))?;
+    fs::write(root.join("bin/mfg/MFGUnlocker.dll"), &pe)?;
+    crate::sm86_fg::fake_install(root);
+    let ini = root.join("bin/sm86/dlssg_sm86.ini");
+    let configure = |edits: &[(&str, &str, &str)]| -> Result<()> {
+        let mut cfg = LmbConfig::default();
+        cfg.edit_document(|doc| {
+            doc.set("graphics", "fg_multiplier", "4x");
+            doc.set("graphics", "sm86_fg", "on");
+            doc.set("display", "vsync", "off");
+            for (section, key, value) in edits {
+                doc.set(section, key, *value);
+            }
+        });
+        store::save_lmb(root, &cfg, "SM86 frame generation")?;
+        Ok(())
+    };
+    let resolve = |hw: &discover::Hardware| -> Result<(Map<String>, Vec<String>)> {
+        let plan = preflight(root, hw)?;
+        Ok((plan.vars.clone(), plan.warnings.clone()))
+    };
+    let card = |model: &str| discover::Hardware {
+        gpu: Some(format!("GeForce RTX {model}")),
+        vendor: Some(0x10de),
+        hags_enabled: Some(true),
+        is_windows_11_or_newer: true,
+        refresh: Some(144),
+        ..Default::default()
+    };
+    for model in ["2080", "3080", "4080", "5080"] {
+        let hw = card(model);
+        for (engine, multiplier, name, generated) in [
+            ("xess", "2x", "XeSS", 1),
+            ("xess", "4x", "XeSS", 3),
+            ("xess", "6x", "XeSS", 3),
+            ("dlss", "2x", "DLSS", 1),
+            ("dlss", "6x", "DLSS", 5),
+        ] {
+            configure(&[
+                ("graphics", "sm86_fg_engine", engine),
+                ("graphics", "fg_multiplier", multiplier),
+            ])?;
+            let case = format!("RTX {model}, {engine}, {multiplier}");
+            let effective = frontier::effective_pipeline(root, &store::load_lmb(root)?, &hw);
+            assert_eq!(effective.fg_backend, FgBackend::DlssStreamline, "{case}");
+            let (vars, warnings) = resolve(&hw)?;
+            assert_eq!(vars["LARP_SM86_FG"], "1", "{case}");
+            assert_eq!(vars["LARP_MFG_UNLOCKER"], "0", "{case}");
+            assert_eq!(vars["LARP_FG_BACKEND"], "streamline", "{case}");
+            assert_eq!(
+                Path::new(&vars["LARP_SM86_FG_DLL"]).canonicalize()?,
+                root.join("bin/sm86/version.dll"),
+                "{case}"
+            );
+            let clamped = engine == "xess" && multiplier == "6x";
+            assert_eq!(warnings.is_empty(), !clamped, "{case}: {:?}", warnings);
+            let text = fs::read_to_string(&ini)?;
+            assert!(
+                text.contains(&format!(
+                    "Engine={name}\r\nMaxGeneratedFrames={generated}\r\n"
+                )),
+                "{case}: {text}"
+            );
+            assert!(text.contains("DebugHud=0\r\n"), "{case}");
+        }
+    }
+
+    let hw = card("3080");
+    configure(&[
+        ("overrides", "LARP_MFG_UNLOCKER", "1"),
+        ("graphics", "sm86_fg_hud", "on"),
+    ])?;
+    let (vars, warnings) = resolve(&hw)?;
+    assert_eq!(vars["LARP_SM86_FG"], "1");
+    assert_eq!(vars["LARP_MFG_UNLOCKER"], "0");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("cannot run together"))
+    );
+    assert!(fs::read_to_string(&ini)?.contains("DebugHud=1\r\n"));
+
+    let stands_down = |vars: &Map<String>| {
+        !vars.contains_key("LARP_SM86_FG_DLL")
+            && vars.get("LARP_SM86_FG").is_none_or(|value| value == "0")
+    };
+    configure(&[("graphics", "latency_mode", "frame_warp")])?;
+    let (vars, warnings) = resolve(&hw)?;
+    assert!(stands_down(&vars), "{:?}", vars);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("Frame Warp"))
+    );
+    configure(&[
+        ("graphics", "latency_mode", "frame_warp"),
+        ("graphics", "frame_warp_with_fg", "on"),
+    ])?;
+    assert_eq!(resolve(&hw)?.0["LARP_SM86_FG"], "1");
+
+    configure(&[("mods", "clean_launch", "true")])?;
+    let (vars, _) = resolve(&hw)?;
+    assert!(
+        stands_down(&vars) && !vars.contains_key("LARP_MFG_UNLOCKER_DLL"),
+        "{:?}",
+        vars
+    );
+    assert_eq!(vars["LARP_SM86_FG"], "0");
+    assert_eq!(vars["LARP_MFG_UNLOCKER"], "0");
+
+    configure(&[
+        ("graphics", "sm86_fg", "off"),
+        ("graphics", "fg_backend", "dlss_streamline"),
+    ])?;
+    let (vars, _) = resolve(&hw)?;
+    assert!(stands_down(&vars));
+    assert_eq!(vars["LARP_MFG_UNLOCKER"], "1");
+
+    configure(&[])?;
+    let amd = discover::Hardware {
+        gpu: Some("Radeon RX 9070 XT".into()),
+        vendor: Some(0x1002),
+        ..card("0")
+    };
+    assert!(stands_down(&resolve(&amd)?.0));
+    assert!(crate::sm86_fg::remove(root)?);
+    let (vars, warnings) = resolve(&hw)?;
+    assert!(stands_down(&vars));
+    assert!(warnings.iter().any(|warning| warning.contains("bin/sm86")));
     Ok(())
 }
 
@@ -648,6 +1131,10 @@ fn prepare(
     let _lock =
         lock(root, ".launcher-start.lock").context("Another launch or save is in progress")?;
     ensure_idle(root)?;
+    let recovered_saves = saves::recover_interrupted_locked(root)?;
+    if recovered_saves > 0 {
+        launcher_log(root, "Put back saves from an interrupted import or restore");
+    }
     if let Ok(restored) = mods::inventory::restore_stashed_proxies(root)
         && !restored.is_empty()
     {
@@ -664,15 +1151,47 @@ fn prepare(
         r = discover::verify_for_launch_with_options(root, force_v3)?;
     }
 
-    let title = discover::game(root, &discover::steam_roots(), &discover::xbox_roots())
-        .context("Select target executable")?;
+    let native = if r.launch_target() == LaunchTarget::NativeDirect {
+        if !r.stamp.unchanged()? {
+            r = discover::verify_for_launch_with_options(root, force_v3)?;
+        }
+        if let Err(error) = native_setup::retire_legacy_shaders_locked(root) {
+            launcher_log(
+                root,
+                &format!("Older shader files were left in place: {error:#}"),
+            );
+        }
+        let ready = native_setup::recorded_state(root)?;
+        let source = native_setup::launch_source(root, &ready)?;
+        let packs_sealed = native_setup::require_texture_bake(root, &source.dir)?.sealed;
+        Some(NativeLaunch {
+            ready,
+            source,
+            packs_sealed,
+        })
+    } else {
+        None
+    };
+    let title = match &native {
+        Some(native) => native.source.exe.clone(),
+        None => discover::game_to_launch(root, &discover::steam_roots(), &discover::xbox_roots())?,
+    };
     let title_id = discover::title_id(root, Some(&title));
 
     if r.is_v07 {
         let hw = hardware()?;
+        let first_settings = native.is_some()
+            && !root.join("lmb.toml").try_exists()?
+            && !root.join("options.ini").try_exists()?;
         // Ensure lmb.toml exists (migrating from legacy v0.6 once if needed)
         let (mut cfg, mut mig) =
             migrate::migrate_if_needed_locked_with_hardware(root, &_lock, Some(&hw))?;
+        if first_settings && cfg.graphics.prewarm_tier == "full" {
+            cfg.graphics.prewarm_tier = "smart".into();
+            if let Some(edit) = store::preview_lmb(root, &cfg)? {
+                store::save_locked(root, &[edit])?;
+            }
+        }
         if let Some(notice) = migrate::check_and_quarantine_shader_replace(root, &r.version)? {
             mig.warnings.push(format!(
                 "Quarantined stale shader-replace to {}: {}",
@@ -680,24 +1199,17 @@ fn prepare(
                 notice.reason
             ));
         }
-        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        let reconciled = frontier::reconcile_cache_epoch(
-            root,
-            &mut cfg,
-            frontier::ReleaseShaders::of(&r),
-            local_app_data.as_deref(),
-        );
-        if reconciled.changed
-            && let Some(edit) = store::preview_lmb(root, &cfg)?
-        {
-            store::save_locked(root, &[edit])?;
+        if let Some(msg) = migrate::normalize_missing_shader_replace(root, &mut cfg) {
+            if let Some(edit) = store::preview_lmb(root, &cfg)? {
+                store::save_locked(root, &[edit])?;
+            }
+            mig.warnings.push(msg);
         }
         if let Some(p) = profile {
             let presets = preset_library::discover(root);
             let preset =
                 preset_library::find(&presets, p).with_context(|| format!("Unknown preset {p}"))?;
             preset_library::apply(&mut cfg, preset);
-            // Save updated lmb.toml without re-acquiring .launcher-start.lock (we already hold it)
             if let Some(edit) = store::preview_lmb(root, &cfg)? {
                 store::save_locked(root, &[edit])?;
             }
@@ -707,12 +1219,41 @@ fn prepare(
             }
         }
 
-        let runtime_exes = preflight::runtime_exe_paths(root);
+        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let inherited_cache_dir = frontier::inherited_env_cache_dir();
+        let local_pack = native.as_ref().and_then(|native| native.local_pack(&cfg));
+        let reconciled = if local_pack.is_some() {
+            frontier::CacheReconcile::default()
+        } else {
+            frontier::reconcile_cache_epoch_with_inherited(
+                root,
+                &mut cfg,
+                frontier::ReleaseShaders::of(&r),
+                local_app_data.as_deref(),
+                inherited_cache_dir.as_deref(),
+            )
+        };
+        if reconciled.changed
+            && let Some(edit) = store::preview_lmb(root, &cfg)?
+        {
+            store::save_locked(root, &[edit])?;
+        }
+
+        let runtime_exes = match &native {
+            Some(_) => vec![r.exe.clone()],
+            None => preflight::runtime_exe_paths(root),
+        };
         let _ = preflight::ensure_gpu_preference(&runtime_exes);
         let _ = preflight::ensure_game_bar_registration(&runtime_exes);
         let _ = preflight::run_health_checks(root, &cfg, &hw, None, title.parent());
 
-        let host = frontier::Host::probe(root, cfg.effective_console() == "series-s", hw.clone());
+        let mut host =
+            frontier::Host::probe(root, cfg.effective_console() == "series-s", hw.clone());
+        if let Some(ref cache_dir) = inherited_cache_dir {
+            host.inherited
+                .entry("LARP_CACHE_DIR".into())
+                .or_insert_with(|| cache_dir.to_string_lossy().into_owned());
+        }
         let (mut vars, mut warnings) = frontier::v07_env(root, &cfg, &host)?;
         let mod_inv = mods::inventory::scan(root, &cfg, host.local.as_deref());
         let clean_launch = cfg.mods.clean_launch;
@@ -734,12 +1275,37 @@ fn prepare(
         }
 
         warnings.extend(mig.warnings);
-        crate::nvidia::check_v07(root, &cfg, &hw)?;
+        let nv_check = crate::nvidia::check_v07(root, &cfg, &hw)?;
+        warnings.extend(nv_check.warnings);
+        if nv_check.disable_dlss5_nr {
+            vars.insert("LARP_DLSS_NR".into(), "0".into());
+        }
 
-        let argv = args_v07(root, &title, &cfg)?;
+        let argv = match &native {
+            Some(native) => {
+                let cache_dir = frontier::resolved_cache_dir_with_inherited(
+                    root,
+                    &cfg,
+                    local_app_data.as_deref(),
+                    inherited_cache_dir.as_deref(),
+                );
+                native.apply(root, &cfg, &cache_dir, local_pack, &mut vars, &mut warnings)?;
+                Vec::new()
+            }
+            None => args_v07(root, &title, &cfg)?,
+        };
         let screen = hw.selected_resolution(&cfg.display.monitor);
-        let slot =
-            frontier::LaunchSlot::of(root, &cfg, local_app_data.as_deref(), reconciled.carry);
+        let slot = if local_pack.is_some() {
+            None
+        } else {
+            frontier::LaunchSlot::of_with_inherited(
+                root,
+                &cfg,
+                local_app_data.as_deref(),
+                inherited_cache_dir.as_deref(),
+                reconciled.carry,
+            )
+        };
         return Ok(LaunchPlan {
             title_id,
             base,
@@ -800,8 +1366,7 @@ fn prepare(
         let (preview, _) = frontier::preview(root, &l, &opt, &game, &env, &hw)?;
         ensure!(
             preview.blockers.is_empty(),
-            "conflicts {:?}",
-            preview.blockers
+            LaunchBlocked::Conflicts(preview.blockers)
         );
         let host = frontier::Host::probe(root, console == "series-s", hw.clone());
         let (vars, warnings) = frontier::scoped_env(root, &l, &opt, &game, &env, &host)?;
@@ -833,8 +1398,8 @@ fn prepare(
             if opt.get("launcher_pacing").is_some_and(|v| v == "auto") {
                 let hz = hw
                     .selected_refresh(monitor_sel)
-                    .context("Refresh unavailable. Pick a fixed cap.")?;
-                let cap = vrr_rate(hz, &game).context("Invalid display rate")?;
+                    .context(LaunchBlocked::RefreshUnknown)?;
+                let cap = vrr_rate(hz, &game).context(LaunchBlocked::DisplayRate)?;
                 vars.insert("LARP_FRAME_RATE".into(), cap.to_string());
                 // Never export competing LARP_FRAME_PACING + LARP_FRAME_RATE together
                 vars.remove("LARP_FRAME_PACING");
@@ -1100,6 +1665,9 @@ fn a_failed_preflight_leaves_the_catalog_carry_for_the_retry() -> Result<()> {
     fs::create_dir(root.join("bin"))?;
     fs::write(root.join("bin/larp.exe"), b"engine")?;
     fs::write(root.join("title.exe"), b"title")?;
+    for name in discover::GAME_FILES {
+        fs::write(root.join(name), [])?;
+    }
     let ship = |epoch: &str, hash: &str| {
         fs::write(
             root.join("bin/version.json"),
@@ -1182,12 +1750,25 @@ pub fn play(root: &Path, facts: Option<&str>) -> Result<i32> {
     play_with_options(root, facts, None, false)
 }
 
+/// Whether a direct `--play` that failed with `error` opens the launcher to pick the game folder.
+pub fn asks_for_game_folder(error: &anyhow::Error, started_by_launcher: bool) -> bool {
+    !started_by_launcher && error.is::<discover::GameFolderMissing>()
+}
+
 pub fn play_with_options(
     root: &Path,
     facts: Option<&str>,
     profile: Option<&str>,
     force_v3: bool,
 ) -> Result<i32> {
+    let _textures = if discover::launch_target(root) == LaunchTarget::NativeDirect {
+        Some(
+            native_setup::texture_bake_lock(&resolved_root(root)?)
+                .context("Wait for texture baking to finish before playing")?,
+        )
+    } else {
+        None
+    };
     let plan = prepare(root, profile, force_v3, || {
         play_hardware(facts, || {
             #[cfg(windows)]
@@ -1304,7 +1885,11 @@ pub fn play_with_options(
     if let Some(memory) = &memory {
         launcher_log(root, memory);
     }
-    let mut child = match spawn(root, &r.exe, &argv, &vars, &env, files) {
+    let working_dir = match r.launch_target() {
+        LaunchTarget::NativeDirect => r.exe.parent().context("game folder")?,
+        LaunchTarget::Hosted => root,
+    };
+    let mut child = match spawn(working_dir, &r.exe, &argv, &vars, &env, files) {
         Ok(child) => child,
         Err(e) => {
             session["pending"] = false.into();
@@ -1357,7 +1942,7 @@ fn spawn(
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(exe);
     for (k, _) in std::env::vars_os() {
-        let upper = k.to_string_lossy().to_ascii_uppercase();
+        let upper = k.to_string_lossy().trim().to_ascii_uppercase();
         if upper.starts_with("LARP_")
             || upper == "VISE_XINPUT_NO_BOOTSTRAP"
             || upper == "VISE_DISABLE_BOOTSTRAP"
@@ -1375,7 +1960,10 @@ fn spawn(
     Ok(Child(
         cmd.args(args)
             .current_dir(root)
-            .envs(env)
+            .envs(
+                env.iter()
+                    .filter(|(key, _)| !is_retired_ownership_override(key)),
+            )
             .stdin(Stdio::null())
             .stdout(files.0)
             .stderr(files.1)
@@ -1459,7 +2047,7 @@ mod win {
         let mut env = std::collections::BTreeMap::new();
         for (k, v) in std::env::vars_os() {
             let k = k.to_string_lossy().to_ascii_uppercase();
-            if !k.starts_with("LARP_")
+            if !k.trim_start().starts_with("LARP_")
                 && k != "VISE_XINPUT_NO_BOOTSTRAP"
                 && k != "VISE_DISABLE_BOOTSTRAP"
             {
@@ -1472,7 +2060,9 @@ mod win {
             }
         }
         for (k, v) in vars {
-            env.insert(k.clone(), v.into());
+            if !is_retired_ownership_override(k) {
+                env.insert(k.clone(), v.into());
+            }
         }
         let mut block = vec![];
         for (k, v) in env {
@@ -1660,6 +2250,13 @@ pub fn log_failure(root: &Path, message: &str) -> Result<()> {
     Ok(())
 }
 #[test]
+fn only_a_direct_play_without_a_game_folder_opens_the_launcher() {
+    let missing = anyhow::Error::new(discover::GameFolderMissing { configured: true });
+    assert!(asks_for_game_folder(&missing, false));
+    assert!(!asks_for_game_folder(&missing, true));
+    assert!(!asks_for_game_folder(&anyhow::anyhow!("other"), false));
+}
+#[test]
 fn append_failure() {
     let dir = tempfile::tempdir().unwrap();
     for m in ["one", "two"] {
@@ -1771,6 +2368,51 @@ fn f10_seeds_under_settings_lock_and_preserves_explicit_modes() -> Result<()> {
 }
 
 #[test]
+fn the_next_launch_puts_back_saves_from_an_interrupted_restore() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::create_dir(root.join("bin"))?;
+    fs::write(root.join("bin/version.json"), br#"{"version":"v0.7.0"}"#)?;
+    fs::write(root.join("bin/larp.exe"), b"engine")?;
+    fs::write(root.join("title.exe"), b"title")?;
+    for name in discover::GAME_FILES {
+        fs::write(root.join(name), [])?;
+    }
+    let title = root.join("data/1234ABCD");
+    let pending = title.join(".save-transaction");
+    for (path, bytes) in [
+        (title.join("saves/account/slot1.sav"), &b"half restored"[..]),
+        (pending.join("old/account/slot1.sav"), b"progress"),
+        (pending.join("old/account/slot2.sav"), b"more progress"),
+        (pending.join("new/account/slot3.sav"), b"never published"),
+        (
+            pending.join("journal.json"),
+            br#"{"displaced":["account/slot1.sav","account/slot2.sav"],
+                "installed":["account/slot1.sav","account/slot3.sav"],"created_dirs":[]}"#,
+        ),
+    ] {
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, bytes)?;
+    }
+    let hw = discover::Hardware {
+        vendor: Some(0x1002),
+        ..Default::default()
+    };
+    drop(prepare(root, None, true, || Ok(hw))?);
+    assert_eq!(
+        fs::read(title.join("saves/account/slot1.sav"))?,
+        b"progress"
+    );
+    assert_eq!(
+        fs::read(title.join("saves/account/slot2.sav"))?,
+        b"more progress"
+    );
+    assert!(!title.join("saves/account/slot3.sav").exists());
+    assert!(!pending.exists());
+    Ok(())
+}
+
+#[test]
 fn stale_marker_does_not_block_play_save_or_update() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -1778,6 +2420,9 @@ fn stale_marker_does_not_block_play_save_or_update() -> Result<()> {
     fs::write(root.join("bin/version.json"), br#"{"version":"v0.7.0"}"#)?;
     fs::write(root.join("bin/larp.exe"), b"engine")?;
     fs::write(root.join("title.exe"), b"title")?;
+    for name in discover::GAME_FILES {
+        fs::write(root.join(name), [])?;
+    }
 
     let marker = lock_path(&root.join("lmb.toml"));
     let non_game_owner = format!("pid = {}\nstarted_unix = 0\n", std::process::id());
@@ -1839,6 +2484,9 @@ fn clean_launch_and_reshade_vise_env_plumbing() -> Result<()> {
     fs::write(root.join("bin/version.json"), r#"{"version":"v0.7.0"}"#)?;
     fs::write(root.join("bin/larp.exe"), b"engine")?;
     fs::write(root.join("title.exe"), b"title")?;
+    for name in discover::GAME_FILES {
+        fs::write(root.join(name), [])?;
+    }
 
     // Install VISE + ReShade dxgi.dll
     let zip = mods::vise::build_synthetic_vise_zip("0.8.0", false);
@@ -1897,5 +2545,679 @@ fn clean_launch_and_reshade_vise_env_plumbing() -> Result<()> {
         Some("1")
     );
     assert!(!clean_plan.vars.contains_key("VISE_MENU_OVERLAY"));
+    drop(clean_plan);
+
+    for name in discover::GAME_FILES {
+        fs::remove_file(root.join(name))?;
+    }
+    let absent = root.join("not on this pc");
+    for (game_dir, configured) in [("", false), (absent.to_str().context("path")?, true)] {
+        cfg.meta.game_dir = game_dir.into();
+        store::save_lmb(root, &cfg, "shared")?;
+        let shared = fs::read(root.join("lmb.toml"))?;
+        let error = prepare(root, None, true, || {
+            panic!("stops before the hardware probe")
+        })
+        .err()
+        .context("launch must stop")?;
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&discover::GameFolderMissing { configured })
+        );
+        assert_eq!(fs::read(root.join("lmb.toml"))?, shared);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    use native_setup::{
+        DIRECT_STORAGE_DLLS, NATIVE_EXE, PACKS_DIR, SHADER_PACK_DIR, SOURCE_EXE,
+        testing::{Install, put, settled},
+    };
+
+    fn hardware() -> Result<discover::Hardware> {
+        Ok(discover::Hardware {
+            vendor: Some(0x1002),
+            ..Default::default()
+        })
+    }
+
+    fn plan(root: &Path) -> LaunchPlan {
+        settled(|| prepare(root, None, false, hardware)).unwrap()
+    }
+
+    fn refused(root: &Path) -> anyhow::Error {
+        settled(|| {
+            prepare(root, None, false, || {
+                panic!("stops before the hardware probe")
+            })
+        })
+        .err()
+        .unwrap()
+    }
+
+    fn add_direct_storage(root: &Path) {
+        for name in DIRECT_STORAGE_DLLS {
+            put(&root.join(name), "library");
+        }
+    }
+
+    fn text(path: PathBuf) -> String {
+        path.to_str().unwrap().into()
+    }
+
+    fn save(root: &Path, change: impl FnOnce(&mut LmbConfig)) {
+        let mut cfg = store::load_lmb(root).unwrap_or_default();
+        change(&mut cfg);
+        settled(|| store::save_lmb(root, &cfg, "test")).unwrap();
+    }
+
+    fn found<const N: usize>(vars: &Map<String>, keys: [&str; N]) -> [Option<String>; N] {
+        keys.map(|key| vars.get(key).cloned())
+    }
+
+    #[test]
+    fn a_finished_setup_launches_the_game_directly_with_runtime_compilation() {
+        let install = Install::new();
+        install.set_up();
+        let root = &install.root;
+        add_direct_storage(root);
+        let plan = plan(root);
+        assert_eq!(plan.r.launch_target(), LaunchTarget::NativeDirect);
+        assert_eq!(plan.r.exe, root.join(NATIVE_EXE));
+        assert!(plan.argv.is_empty(), "{:?}", plan.argv);
+        assert_eq!(plan.title_id, "1A2B3C4D");
+        let expected = [
+            ("LARP_GAME_DIR", text(install.source.clone())),
+            ("LARP_DATA_DIR", text(root.join("data"))),
+            (
+                "LARP_PROGRESS_FILE",
+                text(root.join("logs").join("prewarm-progress.json")),
+            ),
+            ("LARP_CONFIG", text(root.join("lmb.toml"))),
+            ("LARP_TTPF_PACKS", text(root.join(PACKS_DIR))),
+            ("LARP_TTPF_PACKS_SEAL", "preflight".into()),
+            ("LARP_PC_DSTORAGE", "1".into()),
+            ("LARP_SHADER_PACK_ONLY", "0".into()),
+            ("LARP_PREWARM_TIER", "smart".into()),
+        ];
+        for (key, value) in expected {
+            assert_eq!(plan.vars.get(key), Some(&value), "{key}");
+        }
+        let cache = Path::new(&plan.vars["LARP_CACHE_DIR"]);
+        assert!(cache.is_absolute());
+        assert_ne!(cache, root.join("cache"));
+        assert!(plan.slot.is_some());
+        assert!(
+            !plan
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("DirectStorage")),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn direct_launch_finds_both_dlss_models_in_the_sealed_streamline_directory() {
+        let install = Install::new();
+        install.set_up();
+        let root = &install.root;
+        let streamline = root.join("bin/streamline");
+        put(&root.join("bin/dlss/nvngx_dlss.license.txt"), "license");
+        for model in ["nvngx_dlss.dll", "nvngx_dlssd.dll"] {
+            put(&streamline.join(model), model);
+        }
+        let launch = plan(root);
+        let directory = Path::new(&launch.vars["LARP_DLSS_PATH"]);
+        assert_eq!(directory, streamline);
+        assert!(directory.join("nvngx_dlss.dll").is_file());
+        assert!(directory.join("nvngx_dlssd.dll").is_file());
+        drop(launch);
+
+        let dlss = root.join("bin/dlss");
+        put(&dlss.join("nvngx_dlss.dll"), "legacy SR model");
+        assert_eq!(Path::new(&plan(root).vars["LARP_DLSS_PATH"]), dlss);
+
+        fs::remove_file(dlss.join("nvngx_dlss.dll")).unwrap();
+        fs::rename(&streamline, root.join("streamline")).unwrap();
+        assert_eq!(
+            Path::new(&plan(root).vars["LARP_DLSS_PATH"]),
+            root.join("streamline")
+        );
+        fs::rename(root.join("streamline"), root.join("dlss")).unwrap();
+        assert_eq!(
+            Path::new(&plan(root).vars["LARP_DLSS_PATH"]),
+            root.join("dlss")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn direct_launch_hands_the_runtime_every_frame_generation_library() {
+        use larp_settings_core::pipeline::probe_install_dlls_with_overrides;
+
+        const STREAMLINE: [&str; 5] = [
+            "sl.interposer.dll",
+            "sl.common.dll",
+            "sl.dlss_g.dll",
+            "sl.reflex.dll",
+            "sl.pcl.dll",
+        ];
+        let install = Install::new();
+        install.set_up();
+        let root = &install.root;
+        let streamline = root.join("bin/streamline");
+        let dlss = root.join("bin/dlss");
+        put(&streamline.join("nvngx_dlssg.dll"), unsigned_dll());
+        put(&dlss.join("nvngx_dlss.dll"), unsigned_dll());
+        for name in STREAMLINE {
+            put(&streamline.join(name), unsigned_dll());
+        }
+        for name in ["winmm.dll", "MFGUnlocker.dll"] {
+            put(&root.join("bin/mfg").join(name), unsigned_dll());
+        }
+        let plan = |sm86: &str, dll: Option<&str>| {
+            save(root, |cfg| {
+                cfg.edit_document(|doc| {
+                    doc.set("graphics", "fg_backend", "dlss_streamline");
+                    doc.set("graphics", "fg_multiplier", "2x");
+                    doc.set("graphics", "sm86_fg", sm86);
+                    doc.set("display", "vsync", "off");
+                });
+                cfg.overrides = dll
+                    .map(|dll| ("LARP_MFG_UNLOCKER_DLL".into(), dll.into()))
+                    .into_iter()
+                    .collect();
+            });
+            settled(|| {
+                prepare(root, None, false, || {
+                    Ok(discover::Hardware {
+                        gpu: Some("GeForce RTX 3080".into()),
+                        vendor: Some(0x10de),
+                        hags_enabled: Some(true),
+                        refresh: Some(144),
+                        ..Default::default()
+                    })
+                })
+            })
+            .unwrap()
+            .vars
+            .clone()
+        };
+        let path = |vars: &Map<String>, key: &str| PathBuf::from(&vars[key]);
+        let runtime_probe = |vars: &Map<String>| {
+            probe_install_dlls_with_overrides(
+                root,
+                Some(&path(vars, "LARP_STREAMLINE_DIR")),
+                Some(&path(vars, "LARP_DLSS_PATH")),
+                None,
+                None,
+            )
+        };
+
+        let vars = plan("off", None);
+        assert_eq!(path(&vars, "LARP_STREAMLINE_DIR"), streamline);
+        assert_eq!(path(&vars, "LARP_DLSS_PATH"), dlss);
+        assert_eq!(vars["LARP_MFG_UNLOCKER"], "1");
+        assert_eq!(
+            path(&vars, "LARP_MFG_UNLOCKER_DLL"),
+            root.join("bin/mfg/winmm.dll")
+        );
+        let probe = runtime_probe(&vars);
+        assert!(probe.has_dlssg_dll && probe.has_external_mfg_dll);
+        assert_eq!(
+            plan("off", Some("D:\\custom\\winmm.dll"))["LARP_MFG_UNLOCKER_DLL"],
+            "D:\\custom\\winmm.dll"
+        );
+
+        crate::sm86_fg::fake_install(root);
+        let vars = plan("on", None);
+        assert_eq!(vars["LARP_SM86_FG"], "1");
+        assert!(!vars.contains_key("LARP_MFG_UNLOCKER_DLL"));
+        let probe = runtime_probe(&vars);
+        assert!(probe.has_dlssg_dll && probe.has_sm86_fg_dll);
+
+        for name in STREAMLINE {
+            fs::rename(streamline.join(name), dlss.join(name)).unwrap();
+        }
+        assert_eq!(path(&plan("on", None), "LARP_STREAMLINE_DIR"), dlss);
+    }
+
+    #[test]
+    fn a_saved_prewarm_choice_is_kept() {
+        let install = Install::new();
+        install.set_up();
+        save(&install.root, |cfg| {
+            cfg.graphics.prewarm_tier = "full".into()
+        });
+        let plan = plan(&install.root);
+        assert_ne!(
+            plan.vars.get("LARP_PREWARM_TIER").map(String::as_str),
+            Some("smart")
+        );
+        assert_eq!(
+            store::load_lmb(&install.root)
+                .unwrap()
+                .graphics
+                .prewarm_tier,
+            "full"
+        );
+    }
+
+    #[test]
+    fn zero_partial_and_complete_bakes_gate_native_play_and_resume() -> Result<()> {
+        use native_setup::{bake_texture_packs, prepare_core, testing::ARCHIVES};
+
+        for partial in [23, 37] {
+            let install = Install::new();
+            let root = &install.root;
+            let request = install.request();
+            for archive in ARCHIVES {
+                fs::remove_file(install.source.join(archive))?;
+            }
+            for index in 0..55 {
+                put(
+                    &install.source.join(format!("textures/{index:02}.ttpf")),
+                    format!("source {index}"),
+                );
+            }
+            prepare_core(&request, &install.tools, &install.tools.cancel, &mut |_| {})?;
+            assert!(refused(root).to_string().contains("0 / 55"));
+            assert!(launch_play_error(root).contains("0 / 55"));
+
+            install.tools.fail_after_archives.set(Some(partial));
+            assert!(
+                bake_texture_packs(&request, &install.tools, &install.tools.cancel, &mut |_| {})
+                    .is_err()
+            );
+            assert!(
+                refused(root)
+                    .to_string()
+                    .contains(&format!("{partial} / 55"))
+            );
+            assert!(launch_play_error(root).contains(&format!("{partial} / 55")));
+            let first = root.join(PACKS_DIR).join("textures/00.txp");
+            let written = first.metadata()?.modified()?;
+
+            install.tools.fail_after_archives.set(None);
+            let report =
+                bake_texture_packs(&request, &install.tools, &install.tools.cancel, &mut |_| {})?;
+            assert_eq!(
+                (report.textures_kept, report.textures_baked),
+                (partial, 55 - partial)
+            );
+            assert_eq!(first.metadata()?.modified()?, written);
+            save(root, |cfg| {
+                cfg.overrides
+                    .insert("LARP_TTPF_PACKS".into(), "other-packs".into());
+            });
+            assert_eq!(
+                plan(root).vars["LARP_TTPF_PACKS"],
+                text(root.join(PACKS_DIR))
+            );
+        }
+        Ok(())
+    }
+
+    fn install_with_a_partly_recorded_bake(recorded: usize) -> Install {
+        use native_setup::{JOURNAL_FILE, testing::ARCHIVES};
+        let install = Install::new();
+        install.set_up();
+        for archive in ARCHIVES {
+            install.put_baked_pack(archive, 6);
+        }
+        native_setup::bake_texture_packs(
+            &install.request(),
+            &install.tools,
+            &install.tools.cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        let mut journal = install.journal();
+        journal.textures.finished = None;
+        while journal.textures.verified.len() > recorded {
+            journal.textures.verified.pop_last();
+        }
+        journal.save(&install.root).unwrap();
+        assert!(install.root.join(JOURNAL_FILE).is_file());
+        install.tools.forget_calls();
+        install
+    }
+
+    #[test]
+    fn existing_packs_from_this_source_play_without_setup_and_are_checked_by_the_runtime() {
+        for recorded in [0, 2] {
+            let install = install_with_a_partly_recorded_bake(recorded);
+            for dll in DIRECT_STORAGE_DLLS {
+                put(&install.root.join(dll), "dll");
+            }
+            let vars = plan(&install.root).vars;
+            assert_eq!(vars["LARP_TTPF_PACKS"], text(install.root.join(PACKS_DIR)));
+            assert_eq!(vars["LARP_PC_DSTORAGE"], "1");
+            assert_eq!(vars.get("LARP_TTPF_PACKS_SEAL"), None);
+            assert_eq!(install.tools.started("ttpf-bake"), 0);
+        }
+        let install = install_with_a_partly_recorded_bake(5);
+        assert_eq!(plan(&install.root).vars["LARP_TTPF_PACKS_SEAL"], "preflight");
+    }
+
+    #[test]
+    fn existing_packs_from_another_source_or_cut_short_still_block_play() {
+        use native_setup::testing::ARCHIVES;
+        let install = install_with_a_partly_recorded_bake(2);
+        let short = install.pack(ARCHIVES[4]).with_extension("txp");
+        let bytes = fs::read(&short).unwrap();
+        fs::write(&short, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(refused(&install.root).to_string().contains("4 / 5"));
+
+        let install = install_with_a_partly_recorded_bake(2);
+        fs::File::options()
+            .write(true)
+            .open(install.source.join(ARCHIVES[4]))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+            .unwrap();
+        assert!(refused(&install.root).to_string().contains("4 / 5"));
+    }
+
+    #[test]
+    fn setup_keeps_existing_packs_baked_at_another_level() -> Result<()> {
+        use native_setup::testing::ARCHIVES;
+        let install = install_with_a_partly_recorded_bake(2);
+        let pack = install.pack(ARCHIVES[4]).with_extension("txp");
+        let before = fs::read(&pack)?;
+        assert_eq!((&before[..8], before[20]), (b"NVTXP001".as_slice(), 6));
+        let report = native_setup::bake_texture_packs(
+            &install.request(),
+            &install.tools,
+            &install.tools.cancel,
+            &mut |_| {},
+        )?;
+        assert_eq!((report.textures_baked, report.textures_kept), (0, 5));
+        assert_eq!(fs::read(&pack)?, before);
+        assert_eq!(plan(&install.root).vars["LARP_TTPF_PACKS_SEAL"], "preflight");
+        Ok(())
+    }
+
+    fn launch_play_error(root: &Path) -> String {
+        format!("{:#}", play(root, None).unwrap_err())
+    }
+
+    #[test]
+    fn pack_loss_corruption_and_missing_or_invalid_records_block_until_repaired() -> Result<()> {
+        use native_setup::{JOURNAL_FILE, bake_texture_packs, testing::PACKS};
+
+        let install = Install::new();
+        install.set_up();
+        let root = &install.root;
+        let request = install.request();
+        let repair =
+            || bake_texture_packs(&request, &install.tools, &install.tools.cancel, &mut |_| {});
+        let missing = install.pack(PACKS[0]);
+        let corrupt = install.pack(PACKS[1]);
+        fs::remove_file(&missing)?;
+        let original = fs::read(&corrupt)?;
+        let original_time = corrupt.metadata()?.modified()?;
+        fs::write(&corrupt, vec![0; original.len()])?;
+        fs::File::options()
+            .write(true)
+            .open(&corrupt)?
+            .set_modified(original_time)?;
+        put(&root.join(PACKS_DIR).join("unrelated.txp"), "extra");
+        assert!(refused(root).to_string().contains("3 / 5"));
+        assert_eq!(repair()?.textures_baked, 2);
+        assert_eq!(fs::read(&corrupt)?, original);
+        drop(plan(root));
+
+        let journal_file = root.join(JOURNAL_FILE);
+        fs::remove_file(&journal_file)?;
+        assert!(refused(root).to_string().contains("0 / 5"));
+        assert_eq!(repair()?.textures_baked, 0);
+        drop(plan(root));
+
+        let mut journal = install.journal();
+        journal.textures.finished.as_mut().unwrap().archive_count = 4;
+        journal.save(root)?;
+        assert!(refused(root).to_string().contains("5 / 5"));
+        repair()?;
+        drop(plan(root));
+
+        fs::write(&journal_file, b"invalid setup records")?;
+        assert!(format!("{:#}", refused(root)).contains("Cannot understand"));
+        assert_eq!(install.set_up().textures_baked, 0);
+        drop(plan(root));
+
+        for archive in native_setup::testing::ARCHIVES {
+            fs::remove_file(install.source.join(archive))?;
+        }
+        assert!(
+            refused(root)
+                .to_string()
+                .contains("Check the source texture archives")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn direct_storage_needs_both_libraries_and_respects_an_override() {
+        let install = Install::new();
+        install.set_up();
+        let root = &install.root;
+        for name in DIRECT_STORAGE_DLLS {
+            put(&root.join(name), "library");
+            let plan = plan(root);
+            assert_eq!(plan.vars.get("LARP_PC_DSTORAGE"), None, "{name}");
+            assert!(
+                plan.warnings
+                    .iter()
+                    .any(|warning| warning.contains("DirectStorage"))
+            );
+            fs::remove_file(root.join(name)).unwrap();
+        }
+        add_direct_storage(root);
+        save(root, |cfg| {
+            for (key, value) in [("LARP_PC_DSTORAGE", "0"), ("LARP_TTPF_PACKS_SEAL", "lazy")] {
+                cfg.overrides.insert(key.into(), value.into());
+            }
+        });
+        assert_eq!(
+            found(
+                &plan(root).vars,
+                ["LARP_PC_DSTORAGE", "LARP_TTPF_PACKS_SEAL"]
+            ),
+            [Some("0".into()), Some("lazy".into())]
+        );
+    }
+
+    #[test]
+    fn a_local_shader_pack_is_the_cache_the_game_reads_and_the_compiler_stays_on() {
+        let install = Install::new();
+        let request = install.local_baker();
+        install.set_up_with(&request).0.unwrap();
+        let root = &install.root;
+        let plan = plan(root);
+        let tune_table = root.join("Shader Config").join("tune table.json");
+        for (key, value) in [
+            ("LARP_SHADER_PACK_ONLY", "0".to_owned()),
+            ("LARP_PREWARM_TIER", "smart".into()),
+            ("LARP_CACHE_DIR", text(root.join("cache/baked"))),
+            ("LARP_TEST_SWITCH", "7".into()),
+            ("LARP_SHADER_TUNE_JSON", text(tune_table)),
+        ] {
+            assert_eq!(plan.vars.get(key), Some(&value), "{key}");
+        }
+        let read_by_game = Path::new(&plan.vars["LARP_CACHE_DIR"]).join("shaders");
+        assert_eq!(
+            native_setup::pack_format(&read_by_game).unwrap(),
+            native_setup::PackFormat::Bindless
+        );
+        assert!(!root.join("cache").join("shaders").exists());
+        assert!(plan.slot.is_none());
+        drop(plan);
+        fs::remove_dir_all(read_by_game).unwrap();
+        let message = format!("{:#}", refused(root));
+        assert!(
+            message.contains("shader pack") && message.contains("run setup again"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_pack_baked_for_another_hdr_setting_is_not_used() {
+        let install = Install::new();
+        let root = &install.root;
+        install.set_up_with(&install.local_baker()).0.unwrap();
+        let baked = text(root.join("cache/baked"));
+        assert_eq!(plan(root).vars["LARP_CACHE_DIR"], baked);
+        save(root, |cfg| cfg.display.hdr = true);
+        let other = plan(root);
+        assert_ne!(other.vars["LARP_CACHE_DIR"], baked);
+        assert_eq!(other.vars["LARP_SHADER_PACK_ONLY"], "0");
+        assert_eq!(other.vars.get("LARP_TEST_SWITCH"), None);
+        assert!(other.slot.is_some());
+        assert!(other.warnings.iter().any(|warning| warning.contains("HDR")));
+        drop(other);
+        install.set_up_with(&install.local_baker()).0.unwrap();
+        assert_eq!(plan(root).vars["LARP_CACHE_DIR"], baked);
+        save(root, |cfg| cfg.display.hdr = false);
+        assert_ne!(plan(root).vars["LARP_CACHE_DIR"], baked);
+    }
+
+    #[test]
+    fn an_older_shader_pack_never_reaches_the_game() {
+        let install = Install::new();
+        install.leave_an_older_shader_pack();
+        let root = &install.root;
+        let pack = root.join("cache").join(SHADER_PACK_DIR);
+        assert!(pack.join("shaders.data").is_file());
+        let plan = plan(root);
+        assert_eq!(plan.vars["LARP_SHADER_PACK_ONLY"], "0");
+        let cache = Path::new(&plan.vars["LARP_CACHE_DIR"]);
+        assert!(!cache.starts_with(root.join("cache")));
+        assert!(plan.slot.is_some());
+        assert!(!pack.join("shaders.data").exists() && !pack.join("shaders.index").exists());
+        assert!(install.tools.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn retired_ownership_settings_never_reach_the_game() {
+        let install = Install::new();
+        let request = install.local_baker();
+        let profile = install.root.join("Shader Config").join("gpu profile.json");
+        let allowed = fs::read(&profile).unwrap();
+        let retired = ["LARP_OWNED", "larp_owned"];
+        put(&profile, r#"{"switches":{"LARP_OWNED":"1"}}"#);
+        let error = install.set_up_with(&request).0.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unsupported switch"),
+            "{error:#}"
+        );
+        put(&profile, allowed);
+        install.set_up_with(&request).0.unwrap();
+        save(&install.root, |cfg| {
+            for key in retired {
+                cfg.overrides.insert(key.into(), "1".into());
+            }
+        });
+        let vars = plan(&install.root).vars;
+        assert_eq!(vars["LARP_TEST_SWITCH"], "7");
+        let leaked: Vec<_> = vars
+            .keys()
+            .filter(|key| {
+                is_retired_ownership_override(key) || key.to_ascii_uppercase().contains("OWNED")
+            })
+            .collect();
+        assert!(leaked.is_empty(), "{leaked:?}");
+    }
+
+    #[test]
+    fn a_moved_source_folder_stops_before_launch_and_can_be_chosen_again() {
+        let install = Install::new();
+        install.set_up();
+        let root = &install.root;
+        let moved = install.source.with_file_name("Moved Files");
+        fs::rename(&install.source, &moved).unwrap();
+        let error = refused(root);
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&discover::GameFolderMissing { configured: true })
+        );
+        assert!(asks_for_game_folder(&error, false));
+        assert!(
+            format!("{error:#}").contains("choose the folder again"),
+            "{error:#}"
+        );
+        save(root, |cfg| cfg.meta.game_dir = text(moved.clone()));
+        assert!(refused(root).to_string().contains("5 / 5"));
+        let request = native_setup::SetupRequest::new(root, &moved);
+        let report = install.set_up_with(&request).0.unwrap();
+        assert_eq!((report.textures_baked, report.textures_kept), (0, 5));
+        assert_eq!(plan(root).vars["LARP_GAME_DIR"], text(moved.clone()));
+
+        put(&moved.join(SOURCE_EXE), "updated title code");
+        let message = format!("{:#}", refused(root));
+        assert!(message.contains("changed since setup"), "{message}");
+    }
+
+    #[test]
+    fn unfinished_or_damaged_setups_do_not_launch() {
+        let install = Install::new();
+        assert!(format!("{:#}", refused(&install.root)).contains("run setup"));
+        let stop_at = |action| {
+            install.tools.cancel_when_starting.set(Some(action));
+            install.set_up_with(&install.local_baker()).0.unwrap_err();
+            install.tools.cancel_when_starting.set(None);
+            let cancel = &install.tools.cancel;
+            cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        };
+        stop_at("verify");
+        assert!(format!("{:#}", refused(&install.root)).contains("run setup"));
+        stop_at("bake");
+        let mut finished = install.journal();
+        let mut publishing = finished.clone();
+        publishing.pending = Some(native_setup::PendingPublish {
+            staging: "cache/.moonshot-staging".into(),
+            target: "cache/baked".into(),
+            files: Vec::new(),
+        });
+        publishing.save(&install.root).unwrap();
+        assert!(format!("{:#}", refused(&install.root)).contains("Setup has not finished"));
+        finished.save(&install.root).unwrap();
+        assert!(refused(&install.root).to_string().contains("0 / 5"));
+        install.set_up();
+        drop(plan(&install.root));
+        put(&install.root.join(native_setup::RUNTIME_DLL), "replaced");
+        assert!(format!("{:#}", refused(&install.root)).contains(native_setup::RUNTIME_DLL));
+    }
+
+    #[test]
+    fn running_games_are_recognised_by_image_name() {
+        for name in [
+            "Native-VI.exe",
+            "native-vi.EXE",
+            "larp.exe",
+            "larp-znver5.exe",
+        ] {
+            assert!(
+                is_larp_image(&Path::new("some folder").join(name)),
+                "{name}"
+            );
+            assert!(is_game_process(name.as_ref()), "{name}");
+        }
+        for name in [
+            "native-vi-convert.exe",
+            "native-vi-baker.exe",
+            "larp-convert.exe",
+            "larp-baker.exe",
+            "Larp-Shader-Baker.exe",
+            "larp-launcher.exe",
+            "other.exe",
+        ] {
+            assert!(!is_larp_image(Path::new(name)), "{name}");
+            assert!(!is_game_process(name.as_ref()), "{name}");
+        }
+    }
 }

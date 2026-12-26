@@ -12,12 +12,11 @@
 //! - `vic_MarkStreamingBit` (`+0x4d9ed60`, 53 B — #19 hottest self) and
 //!   `vic_MarkStreamingBitRaw` (`+0x4d9edf0`, 93 B): flattens a 4-deep call
 //!   chain (`+0x4d9eda0` → `+0x4d9edb0` → `+0x4d9ede0` → `+0x4d9edf0`) into a
-//!   single leaf function and adds a read-before-`LOCK OR` check so already-set
-//!   streaming residency bits cause zero cross-core atomic RFOs.
+//!   single leaf function.
 
 use std::sync::atomic::{
     AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
-    Ordering::{AcqRel, Acquire, Relaxed, Release},
+    Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
 };
 
 use super::{FunctionTarget, RecompStatus, STATS};
@@ -75,7 +74,7 @@ const CRIT_SECTION_WAKE_RVA: usize = 0x001_9c50;
 const RWLOCK_GET_TID_RVA: usize = 0x000_63f0;
 const WAIT_EVENT_ACQ_SLOW_RVA: usize = 0x000_6180;
 const WAIT_EVENT_REL_SLOW_RVA: usize = 0x000_62d0;
-const GFX_FLUSH_EVENT_TABLE_RVA: usize = 0x75d_efc0;
+pub const GFX_FLUSH_EVENT_TABLE_RVA: usize = 0x75d_efc0;
 const GFX_FLUSH_WAIT_OBJ_RVA: usize = 0x02a_1be0;
 const STREAMING_MGR_PTR_RVA: usize = 0x764_b240;
 const MPMC_DRAIN_ITEM_RVA: usize = 0x000_4330;
@@ -178,6 +177,23 @@ static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static INIT_TLS_TID_ADDR: AtomicUsize = AtomicUsize::new(0);
 static CRIT_SECTION_WAIT_ADDR: AtomicUsize = AtomicUsize::new(0);
 static STREAMING_MGR_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn set_image_base(base: usize) {
+    IMAGE_BASE.store(base, Release);
+    INIT_TLS_TID_ADDR.store(if base == 0 { 0 } else { base.wrapping_add(INIT_TLS_TID_RVA) }, Release);
+    CRIT_SECTION_WAIT_ADDR.store(if base == 0 { 0 } else { base.wrapping_add(CRIT_SECTION_WAIT_RVA) }, Release);
+    STREAMING_MGR_SLOT.store(if base == 0 { 0 } else { base.wrapping_add(STREAMING_MGR_PTR_RVA) }, Release);
+}
+static GFX_FLUSH_EVENT_TABLE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_gfx_flush_event_table(address: usize) {
+    GFX_FLUSH_EVENT_TABLE.store(address, Release);
+}
+
+fn gfx_flush_event_table(base: usize, published: usize) -> usize {
+    if published == 0 { base + GFX_FLUSH_EVENT_TABLE_RVA } else { published }
+}
 
 // ---------------------------------------------------------------------------
 // 1. `vic_CriticalSectionLock` (`+0x4b40`).
@@ -389,9 +405,7 @@ unsafe fn mark_streaming_bit_raw_inner(mgr: *const u8, id: u32) {
         if idx == 0x0fff_ffff {
             let base = (mgr.add(0x7678) as *const *const u8).read();
             let slot = &*(base.add(0x10_4948) as *const AtomicU32);
-            if (slot.load(Relaxed) & 0x4000) == 0 {
-                slot.fetch_or(0x4000, Relaxed);
-            }
+            slot.fetch_or(0x4000, SeqCst);
             return;
         }
 
@@ -404,10 +418,7 @@ unsafe fn mark_streaming_bit_raw_inner(mgr: *const u8, id: u32) {
 
         let table_ptr = (mgr.add(rem * 160 + 0x58) as *const *const AtomicU32).read();
         let slot = &*table_ptr.add(word_idx);
-        // Test-before-LOCK OR: avoids exclusive cache-line RFOs when already marked.
-        if (slot.load(Relaxed) & bit_mask) == 0 {
-            slot.fetch_or(bit_mask, Relaxed);
-        }
+        slot.fetch_or(bit_mask, SeqCst);
     }
 }
 
@@ -493,6 +504,24 @@ pub extern "win64" fn recomp_mpmc_drain_queue(q: *mut u8) {
 // 5. `SYNC_UnlockCriticalSection` (`+0x4d9dab0`, 15,073 xrefs).
 
 type CritSectionWakeFn = unsafe extern "win64" fn(*mut u8);
+
+const DIAGNOSTIC_OWNER: u32 = 0xffff_fffe;
+const DIAGNOSTIC_LOCK_TRIES: u32 = 4096;
+
+pub(crate) unsafe fn try_critical_section_lock(lock: *mut u8) -> bool {
+    let state = unsafe { &*(lock as *const AtomicU64) };
+    let held = (u64::from(DIAGNOSTIC_OWNER) << 32) | 1;
+    for _ in 0..DIAGNOSTIC_LOCK_TRIES {
+        if state.load(Relaxed) == UNLOCKED_STATE
+            && state.compare_exchange(UNLOCKED_STATE, held, Acquire, Relaxed).is_ok()
+        {
+            unsafe { (lock.add(0x10) as *mut u32).write(1) };
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
 
 #[inline(always)]
 unsafe fn critical_section_unlock_inner(lock: *mut u8, wake: CritSectionWakeFn) {
@@ -838,7 +867,7 @@ pub extern "win64" fn recomp_wait_gfx_flush_sync(sync_ptr: *mut u32, mode: u8, f
                 }
             }
         }
-        let table = (base + GFX_FLUSH_EVENT_TABLE_RVA) as *const *mut u8;
+        let table = gfx_flush_event_table(base, GFX_FLUSH_EVENT_TABLE.load(Acquire)) as *const *mut u8;
         let event = table.add(thread_idx).read();
         let wait_obj: FlushWaitObjFn = std::mem::transmute(base + GFX_FLUSH_WAIT_OBJ_RVA);
         wait_obj(event, 1);
@@ -1183,6 +1212,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_flush_event_table_is_the_published_home_or_the_title_static() {
+        assert_eq!(gfx_flush_event_table(0x1_4000_0000, 0), 0x1_475d_efc0);
+        assert_eq!(gfx_flush_event_table(0x1_4000_0000, 0x1_4b48_94c0), 0x1_4b48_94c0);
+    }
+
+    #[test]
     fn target_ranges_cover_every_sync_detour_once() {
         assert_eq!(TARGET_RANGES.len(), 16);
         let mut starts: Vec<usize> = TARGET_RANGES.iter().map(|r| r.1).collect();
@@ -1235,6 +1270,28 @@ mod tests {
             (lock.add(0x10) as *mut u32).write(1);
         }
         1
+    }
+
+    #[test]
+    fn a_tried_critical_section_excludes_others_and_unlocks_through_the_title_path() {
+        static WOKEN: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "win64" fn wake(_: *mut u8) {
+            WOKEN.fetch_add(1, Relaxed);
+        }
+        let mut words = [UNLOCKED_STATE, 0, 0, 0];
+        let lock = words.as_mut_ptr() as *mut u8;
+        unsafe {
+            let state = &*(lock as *const AtomicU64);
+            assert!(try_critical_section_lock(lock));
+            assert!(!try_critical_section_lock(lock));
+            critical_section_unlock_inner(lock, wake);
+            assert_eq!((state.load(Relaxed), WOKEN.load(Relaxed)), (UNLOCKED_STATE, 0));
+
+            assert!(try_critical_section_lock(lock));
+            state.fetch_add(1, Relaxed);
+            critical_section_unlock_inner(lock, wake);
+            assert_eq!((state.load(Relaxed), WOKEN.load(Relaxed)), (UNLOCKED_STATE | 1, 1));
+        }
     }
 
     #[test]

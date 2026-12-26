@@ -1637,7 +1637,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires real NVIDIA D3D12 + NVAPI silicon (NVIDIA hardware)"]
+    #[ignore = "requires real NVIDIA D3D12 + NVAPI silicon (GPU hardware)"]
     fn gb202_silicon_verified_cvv_and_oob_queues() {
         use windows::Win32::Graphics::{
             Direct3D::D3D_FEATURE_LEVEL_12_0,

@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use larp_settings::lmb_config::LmbConfig;
 use larp_settings_core::presets::{self, BUILTIN_PRESETS, ImportedPreset, Preset};
 use larp_settings_core::{
-    registry::{RAW_BLOCK_REGISTRY, REGISTRY, SettingId},
+    registry::{PresetScope, RAW_BLOCK_REGISTRY, REGISTRY, SettingId},
     toml::{LmbDoc, LmbValue, migrate_in_place},
 };
 use sha2::{Digest, Sha256};
@@ -109,36 +109,155 @@ pub fn stage_import(
     Ok((imported, target))
 }
 
+mod legacy;
+
+fn canonical_default(def: &larp_settings_core::registry::SettingDef) -> &'static str {
+    match (def.default, def.kind) {
+        ("on", larp_settings_core::registry::Kind::Bool) => "true",
+        ("off", larp_settings_core::registry::Kind::Bool) => "false",
+        (value, _) => value,
+    }
+}
+
+fn post_v081_quality_settings_default(doc: &LmbDoc) -> bool {
+    REGISTRY.iter().all(|def| {
+        if def.id == SettingId::GraphicsPreset
+            || def.preset_scope != PresetScope::Quality
+            || legacy::V081_SETTINGS
+                .iter()
+                .any(|&(section, key, _)| section == def.section && key == def.key)
+        {
+            return true;
+        }
+        match doc.get(def.section, def.key).and_then(LmbValue::scalar_text) {
+            None => true,
+            Some(value) => value.eq_ignore_ascii_case(canonical_default(def)),
+        }
+    })
+}
+
 pub fn settings_fingerprint(doc: &LmbDoc) -> String {
-    let values = REGISTRY
+    let console = doc
+        .get("meta", "console")
+        .and_then(LmbValue::scalar_text)
+        .unwrap_or_else(|| "series-x".into());
+    let settings = REGISTRY
         .iter()
-        .filter(|def| def.id != SettingId::GraphicsPreset)
-        .map(|def| {
-            let value = doc.get(def.section, def.key);
-            match value {
+        .filter(|def| {
+            def.id != SettingId::GraphicsPreset && def.preset_scope == PresetScope::Quality
+        })
+        .map(|def| (def.section, def.key, canonical_default(def)));
+    fingerprint(
+        doc,
+        Some(console),
+        settings,
+        RAW_BLOCK_REGISTRY.iter().map(|def| def.key),
+    )
+}
+
+pub fn legacy_v081_settings_fingerprint(doc: &LmbDoc) -> String {
+    fingerprint(
+        doc,
+        None,
+        legacy::V081_SETTINGS.iter().copied(),
+        legacy::RAW_BLOCK.iter().copied(),
+    )
+}
+
+pub fn legacy_v080_settings_fingerprint(doc: &LmbDoc) -> String {
+    let settings = legacy::V081_SETTINGS
+        .iter()
+        .filter_map(|&(section, key, default)| {
+            let default = match (section, key) {
+                ("graphics", "fg_camera") | ("controls", "ds_ps5_feel") => return None,
+                ("graphics", "sharpen_mode") => "nis",
+                ("controls", "pad_first_person") => "square_dpad_down",
+                _ => default,
+            };
+            Some((section, key, default))
+        });
+    fingerprint(doc, None, settings, legacy::RAW_BLOCK.iter().copied())
+}
+
+fn fingerprint(
+    doc: &LmbDoc,
+    console: Option<String>,
+    settings: impl Iterator<Item = (&'static str, &'static str, &'static str)>,
+    raw_block: impl Iterator<Item = &'static str>,
+) -> String {
+    let values = console
+        .into_iter()
+        .chain(settings.map(|(section, key, default)| {
+            match doc.get(section, key) {
                 Some(LmbValue::Array(items)) => items
                     .iter()
                     .filter_map(LmbValue::as_str)
                     .collect::<Vec<_>>()
                     .join(", "),
-                _ => value.and_then(LmbValue::scalar_text).unwrap_or_else(|| {
-                    match def.default {
-                        "on" if def.kind == larp_settings_core::registry::Kind::Bool => "true",
-                        "off" if def.kind == larp_settings_core::registry::Kind::Bool => "false",
-                        value => value,
-                    }
-                    .to_owned()
-                }),
+                value => value
+                    .and_then(LmbValue::scalar_text)
+                    .unwrap_or_else(|| default.to_owned()),
             }
-        })
-        .chain(RAW_BLOCK_REGISTRY.iter().map(|def| {
-            doc.get("raw_block", def.key)
+        }))
+        .chain(raw_block.map(|key| {
+            doc.get("raw_block", key)
                 .and_then(LmbValue::scalar_text)
                 .unwrap_or_else(|| "default".into())
         }))
         .collect::<Vec<_>>();
     let data = serde_json::to_vec(&values).expect("setting values are strings");
     format!("{:x}", Sha256::digest(data))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresetStamp {
+    Missing,
+    Current,
+    Legacy,
+    Modified,
+}
+
+fn matches_v080_low_spec_migrated_by_v081(doc: &LmbDoc, stored: &str) -> bool {
+    if doc.get("meta", "launcher_preset").and_then(LmbValue::as_str) != Some("low_spec_8gb") {
+        return false;
+    }
+    let ui_half_is_default = match doc.get("graphics", "ui_half") {
+        None => true,
+        Some(value) => value
+            .scalar_text()
+            .is_some_and(|text| text.eq_ignore_ascii_case("default")),
+    };
+    if !ui_half_is_default {
+        return false;
+    }
+    let mut pre_v081 = doc.clone();
+    pre_v081.set("graphics", "ui_half", "half");
+    stored == legacy_v080_settings_fingerprint(&pre_v081)
+}
+
+pub fn preset_stamp(doc: &LmbDoc) -> PresetStamp {
+    let Some(stored) = doc
+        .get("meta", "launcher_preset_settings")
+        .and_then(LmbValue::as_str)
+    else {
+        return PresetStamp::Missing;
+    };
+    if stored == settings_fingerprint(doc) {
+        PresetStamp::Current
+    } else if post_v081_quality_settings_default(doc)
+        && (stored == legacy_v081_settings_fingerprint(doc)
+            || stored == legacy_v080_settings_fingerprint(doc)
+            || matches_v080_low_spec_migrated_by_v081(doc, stored))
+    {
+        PresetStamp::Legacy
+    } else {
+        PresetStamp::Modified
+    }
+}
+
+pub(crate) fn stamp_settings(doc: &mut LmbDoc) {
+    let fingerprint = settings_fingerprint(doc);
+    doc.set("meta", "launcher_preset_settings", fingerprint.as_str());
 }
 
 pub fn apply(cfg: &mut LmbConfig, preset: &Preset) {
@@ -154,8 +273,7 @@ pub fn apply(cfg: &mut LmbConfig, preset: &Preset) {
         // This launcher metadata only tracks the displayed name. Starting the
         // game always reads the copied settings above from the document.
         doc.set("meta", "launcher_preset", preset.name.as_str());
-        let fingerprint = settings_fingerprint(doc);
-        doc.set("meta", "launcher_preset_settings", fingerprint.as_str());
+        stamp_settings(doc);
     });
 }
 

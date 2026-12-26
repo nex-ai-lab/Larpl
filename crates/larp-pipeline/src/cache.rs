@@ -1,6 +1,8 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
@@ -15,6 +17,40 @@ fn shaders_scope_digest() -> [u8; 32] {
     *blake3::hash(SHADERS_SCOPE_DOMAIN).as_bytes()
 }
 
+static CACHE_OPEN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static NO_CONVERT: Cell<bool> = const { Cell::new(false) };
+    static NO_CONVERT_REFUSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Monotonic count of successful [`Cache::open`] / [`Cache::open_with_packfile`] calls.
+pub fn cache_open_count() -> u64 {
+    CACHE_OPEN_COUNT.load(Ordering::Relaxed)
+}
+
+/// Runs `f` with [`Cache::get_or_convert_bytes`] restricted to cache hits only:
+/// any cache miss refuses to invoke [`Converter::convert`] and returns an error.
+/// Returns `(result, refused_miss)` where `refused_miss` is `true` if a miss was blocked.
+pub fn with_no_convert<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    struct Guard {
+        prev_active: bool,
+        prev_refused: bool,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NO_CONVERT.with(|c| c.set(self.prev_active));
+            NO_CONVERT_REFUSED.with(|c| c.set(self.prev_refused));
+        }
+    }
+    let prev_active = NO_CONVERT.with(|c| c.replace(true));
+    let prev_refused = NO_CONVERT_REFUSED.with(|c| c.replace(false));
+    let _guard = Guard { prev_active, prev_refused };
+    let out = f();
+    let refused = NO_CONVERT_REFUSED.with(|c| c.get());
+    (out, refused)
+}
+
 /// Identifies one conversion result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CacheKey(blake3::Hash);
@@ -27,6 +63,10 @@ impl CacheKey {
         h.update(&converter.version().to_le_bytes());
         h.update(input);
         CacheKey(h.finalize())
+    }
+
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        CacheKey(blake3::Hash::from_bytes(bytes))
     }
 
     pub fn as_bytes(&self) -> &[u8; 32] {
@@ -95,6 +135,7 @@ impl Cache {
         } else {
             None
         };
+        CACHE_OPEN_COUNT.fetch_add(1, Ordering::Relaxed);
         Ok(Cache { root, packfile })
     }
 
@@ -180,6 +221,14 @@ impl Cache {
         if let Some(bytes) = self.get_promoting(&key) {
             return Ok(bytes);
         }
+        if NO_CONVERT.with(|c| c.get()) {
+            NO_CONVERT_REFUSED.with(|c| c.set(true));
+            anyhow::bail!(
+                "shader pack-only cache miss for {} key {}",
+                converter.id(),
+                key.to_hex()
+            );
+        }
 
         let output = converter
             .convert(input)
@@ -193,6 +242,23 @@ impl Cache {
             tracing::warn!(%error, converter = converter.id(), key = %key.to_hex(), "cache: converted output not persisted");
         }
         Ok(output)
+    }
+
+    pub fn store_bytes(&self, key: &CacheKey, payload: &[u8]) -> Result<()> {
+        let path = self.path_for(key);
+        let flight = Flight::new(&path);
+        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
+        if self.get_stored(key).as_deref() == Some(payload) {
+            return Ok(());
+        }
+        if NO_CONVERT.with(|c| c.get()) {
+            NO_CONVERT_REFUSED.with(|c| c.set(true));
+            anyhow::bail!("shader pack-only cache write for key {}", key.to_hex());
+        }
+        match &self.packfile {
+            Some(pack) => pack.put(*key.as_bytes(), payload),
+            None => write_legacy_file(&path, payload),
+        }
     }
 
     /// Removes `key` from both the packfile store (via tombstone) and legacy layout.
@@ -620,6 +686,33 @@ mod tests {
         assert!(pack.get(key.as_bytes()).is_none());
         assert!(!cache.contains(&key));
         assert!(!flights().lock().unwrap().contains_key(&path));
+    }
+
+    #[test]
+    fn with_no_convert_serves_hits_and_refuses_misses_without_converting() {
+        let dir = TestDir::with_packfile(true);
+        let cache = &dir.0;
+        let calls = AtomicU64::new(0);
+        let converter = TestConverter(|input: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(input.to_vec())
+        });
+
+        // Populate one entry normally.
+        assert_eq!(cache.get_or_convert_bytes(&converter, b"cached-hit").unwrap(), b"cached-hit");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Cache hit under with_no_convert succeeds without calling converter.
+        let (hit, refused_hit) = with_no_convert(|| cache.get_or_convert_bytes(&converter, b"cached-hit"));
+        assert_eq!(hit.unwrap(), b"cached-hit");
+        assert!(!refused_hit);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Cache miss under with_no_convert fails and never calls converter.
+        let (miss, refused_miss) = with_no_convert(|| cache.get_or_convert_bytes(&converter, b"uncached-miss"));
+        assert!(miss.is_err());
+        assert!(refused_miss);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

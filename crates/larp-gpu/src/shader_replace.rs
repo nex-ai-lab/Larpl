@@ -339,26 +339,140 @@ pub fn open() -> Result<(), String> {
     let _ = crate::hdr::hdr_enabled();
     FOLDER
         .get_or_init(|| {
-            if switched_off() {
-                tracing::info!(
-                    "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
-                );
-                return Ok(HashMap::new());
-            }
             let _ = sig_guard_enabled();
-            match folder()? {
-                Some(dir) => read(&dir).map(compact),
-                None => Ok(HashMap::new()),
+            let off = switched_off();
+            let mut files = if off {
+                HashMap::new()
+            } else {
+                match folder()? {
+                    Some(dir) => read(&dir).map(compact)?,
+                    None => HashMap::new(),
+                }
+            };
+            let inserted = install_embedded_into(&mut files, gi_steady::enabled(off))?;
+            if off {
+                if files.is_empty() {
+                    tracing::info!(
+                        "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
+                    );
+                } else {
+                    tracing::info!(
+                        embedded = files.len(),
+                        "shader replacements: folder off (LARP_SHADER_REPLACE=0); embedded steady temporal GI explicitly enabled"
+                    );
+                }
+            } else if inserted {
+                tracing::info!(
+                    hash = gi_steady::HASH,
+                    "shader replacements: embedded steady temporal GI loaded, logged again when it binds (LARP_GI_STEADY=0 disables)"
+                );
             }
+            Ok(files)
         })
         .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
 }
 
-/// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
-/// shader is the translation's, to tell a fault that goes with a
-/// replacement from one that does not without moving the folder.
+pub(crate) mod native;
+
+mod gi_steady {
+    //! Embedded steady temporal GI resolve (`34fb51b8a0312e82`, compute).
+    //!
+    //! Adapted from Beer 0.13.0 (GPL-3.0-or-later): keeps an 8-frame reprojection
+    //! history floor, runs a 6x6 neighbour search when all 4 taps fail the normal
+    //! test (reducing pulsing on lit foliage), and averages newly disoccluded
+    //! pixels (`<= 3` frames of history) across a 5x5 same-class neighbourhood.
+    //!
+    //! Enabled by default (`LARP_GI_STEADY=0` / `off` / `false` / `no` / `none`
+    //! disables, or `LARP_SHADER_REPLACE_SKIP=34fb51b8a0312e82`). When replacement
+    //! is off, only `LARP_GI_STEADY=1` enables the embedded build. An explicit
+    //! `34fb51b8a0312e82.compute.dxil` in a `LARP_SHADER_REPLACE` folder takes
+    //! precedence over this embedded build.
+
+    pub(crate) const HASH: &str = "34fb51b8a0312e82";
+    pub(crate) const STAGE: &str = "compute";
+    pub(crate) const EMBEDDED_1M: &str = "embedded/34fb51b8a0312e82.compute.steady.dxil";
+    pub(crate) const DXIL_1M: &[u8] = include_bytes!("shaders/steady.1m.dxil");
+    pub(crate) const DXIL_2M: &[u8] = include_bytes!("shaders/steady.2m.dxil");
+
+    fn enabled_value(value: Option<&str>, replacements_off: bool) -> bool {
+        if replacements_off {
+            return value.is_some_and(|v| v.trim() == "1");
+        }
+        !value.is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no" | "none"
+            )
+        })
+    }
+
+    pub(crate) fn enabled(replacements_off: bool) -> bool {
+        let val = std::env::var("LARP_GI_STEADY").ok();
+        enabled_value(val.as_deref(), replacements_off)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn enabled_defaults_on_and_honors_off_values() {
+            assert!(enabled_value(None, false));
+            assert!(enabled_value(Some(""), false));
+            assert!(enabled_value(Some("1"), false));
+            assert!(enabled_value(Some("on"), false));
+            assert!(enabled_value(Some("true"), false));
+            for off in ["0", " 0 ", "off", "OFF", "false", "no", "none"] {
+                assert!(!enabled_value(Some(off), false), "{off:?}");
+            }
+        }
+
+        #[test]
+        fn replacements_off_requires_an_explicit_steady_opt_in() {
+            for value in [None, Some(""), Some("0"), Some("true"), Some("on")] {
+                assert!(!enabled_value(value, true), "{value:?}");
+            }
+            assert!(enabled_value(Some(" 1 "), true));
+        }
+    }
+}
+
+fn embedded_gi_steady() -> Result<File, String> {
+    let mut base = load_bytes(
+        PathBuf::from(gi_steady::EMBEDDED_1M),
+        gi_steady::STAGE,
+        ShaderKind::Compute,
+        gi_steady::DXIL_1M.to_vec(),
+    )?;
+    let wide = load_bytes(
+        PathBuf::from("embedded/heap-2097152/34fb51b8a0312e82.compute.steady.dxil"),
+        gi_steady::STAGE,
+        ShaderKind::Compute,
+        gi_steady::DXIL_2M.to_vec(),
+    )?;
+    base.wide = Some(Box::new(wide));
+    Ok(base)
+}
+
+fn install_embedded_into(
+    files: &mut HashMap<(ReplacementHash, &'static str), File>,
+    gi_steady_on: bool,
+) -> Result<bool, String> {
+    if !gi_steady_on {
+        return Ok(false);
+    }
+    let hash = ReplacementHash::parse(gi_steady::HASH)
+        .ok_or_else(|| "invalid embedded steady GI hash".to_owned())?;
+    if files.contains_key(&(hash, gi_steady::STAGE)) {
+        return Ok(false);
+    }
+    files.insert((hash, gi_steady::STAGE), embedded_gi_steady()?);
+    Ok(true)
+}
+
+/// Disable replacements unless the embedded steady resolve is explicitly enabled.
 pub(crate) fn switched_off() -> bool {
     std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| off_value(&v))
 }
@@ -378,9 +492,14 @@ fn off_value(value: &str) -> bool {
 /// (the default folders are looked for, as when it is unset).
 fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
     match value.to_str() {
-        Some(text) => Some(text.trim()).filter(|t| !t.is_empty()).map(PathBuf::from),
+        Some(text) => Some(text.trim()).filter(|t| !t.is_empty() && !switch_value(t)).map(PathBuf::from),
         None => Some(PathBuf::from(value)),
     }
+}
+
+fn switch_value(value: &str) -> bool {
+    let value = value.trim();
+    off_value(value) || ["1", "on", "true", "auto"].iter().any(|on| value.eq_ignore_ascii_case(on))
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -1103,7 +1222,12 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    let file = load_bytes(path.to_owned(), stage, kind, bytes)?;
+    Ok(((hash, stage), file))
+}
+
+fn load_bytes(path: PathBuf, stage: &'static str, kind: ShaderKind, mut bytes: Vec<u8>) -> Result<File, String> {
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
@@ -1122,9 +1246,9 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     if digest_set {
         bytes[4..20].copy_from_slice(&digest);
     }
-    let file = File {
+    Ok(File {
         store_provenance: larp_shader::emit::StoreProvenance::scan_dxil(&bytes),
-        path: path.to_owned(),
+        path,
         bytes: bytes.into(),
         digest_set,
         bindings,
@@ -1137,8 +1261,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         at_6_10: None,
-    };
-    Ok(((hash, stage), file))
+    })
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1638,6 +1761,15 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
 }
 
 pub(crate) fn apply_with_meta(hash: &str, stage: &str, host: &mut HostShader) -> Option<Applied<'static>> {
+    if crate::perf_flags::pc_bindless_mode() {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            "shader replacement refused: legacy root-signature replacements cannot bind in PC bindless mode"
+        );
+        return None;
+    }
     if skipped_by_env(hash) {
         return None;
     }
@@ -1838,6 +1970,15 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// dwords are not where the layout says), as is a layout parameter of another
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
+    if crate::perf_flags::pc_bindless_mode() {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            "shader replacement refused: legacy .interface without_translation bypass is retired in PC bindless mode"
+        );
+        return None;
+    }
     let file = file(hash, stage)?;
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
@@ -2116,6 +2257,16 @@ mod env_tests {
         // Only spaces: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
     }
+
+    #[test]
+    fn a_switch_names_no_folder_and_the_default_folders_are_looked_for() {
+        for v in ["1", "on", "ON", "true", "True", "auto", " Auto ", "0", "off", "OFF", "none", " None "] {
+            assert_eq!(named_folder(OsStr::new(v)), None, "{v:?} is a switch, not a folder");
+        }
+        for v in [r"D:\larp\shader-replace", "shaders", "online", "10", r".\1"] {
+            assert_eq!(named_folder(OsStr::new(v)), Some(PathBuf::from(v)), "{v:?} names a folder");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2161,6 +2312,7 @@ mod manifest_abi_tests {
         assert!(!independent_interface("compute", &f));
     }
 
+    #[cfg(feature = "runtime-shader-compiler")]
     const INDEPENDENT_COMPUTE: [&str; 5] = [
         "002e93a6cc2aa355",
         "07c93bfb77fecebb",
@@ -2188,6 +2340,7 @@ strides
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "runtime-shader-compiler")]
     #[test]
     #[ignore = "requires the five original <hash>.dxbc files in LARP_DETERMINISM_CORPUS"]
     fn independent_compute_originals_now_translate() {
@@ -3004,10 +3157,15 @@ pub(crate) struct ShaderReplaceSnapshot {
     pub(crate) refused: Vec<String>,
     pub(crate) skipped: Vec<String>,
     pub(crate) excluded_nvidia: Vec<String>,
+    pub(crate) native_bound: Vec<String>,
+    pub(crate) native_fallback: Vec<String>,
 }
 
 /// Returns the replacement file name if `(hash, stage)` has an active loaded replacement.
-pub(crate) fn lookup_replace_file(hash: &str, stage: &str) -> Option<String> {
+pub(crate) fn lookup_replace_file(hash: &str, stage: &str, native_pipeline: bool) -> Option<String> {
+    if native_pipeline {
+        return native::is_bound(hash, stage).then(|| native::STEADY.file.to_owned());
+    }
     if FOLDER.get().and_then(|f| f.as_ref().ok()).is_none() {
         return None;
     }
@@ -3064,5 +3222,562 @@ pub(crate) fn snapshot() -> ShaderReplaceSnapshot {
         refused,
         skipped,
         excluded_nvidia,
+        native_bound: native::names(true),
+        native_fallback: native::names(false),
+    }
+}
+
+
+/// Cut 1 Phase 2 Native PC SM 6.6 Bindless replacement gate and validator.
+///
+/// Enforces:
+/// - Versioned manifest parity (`PC_ABI_VERSION`, `PC_ABI_DIGEST`, `UNIVERSAL_PC_ROOT_BLOB_SHA256`,
+///   and optional `PcPassLayout::link_hash`).
+/// - Zero legacy `space1..=4` (`t252`/`t253`/`t254`/`t255`, `space2`, `space3`, `space4`) bindings.
+/// - Complete retirement of legacy `.interface` / `without_translation` bypasses (all 5
+///   `INDEPENDENT_COMPUTE` originals translate natively via `larp-shader`).
+/// - Universal 29-DWORD root validation for Blackwell `-Od` (`191ecaed66eea3b1`) and HDR composite
+///   (`b13 space50`, Ordinal 6) replacements.
+pub mod pc_abi {
+    use std::fmt;
+
+    use larp_shader_abi::pc::{PC_ABI_DIGEST, PC_ABI_VERSION};
+
+    use crate::pipeline::pc_root::{
+        PcDxilBindingAudit, UNIVERSAL_PC_ROOT_BLOB_SHA256, verify_pc_dxil_bindings_abi,
+    };
+
+    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    /// Shadow compute shader hash requiring a Blackwell `-Od` variant on NVIDIA 616-620 drivers.
+    pub const PC_BLACKWELL_OD_SHADOW_HASH: &str = "191ecaed66eea3b1";
+
+    /// Versioned manifest accompanying any Cut 1 PC-ABI replacement DXIL.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PcReplacementManifest {
+        pub abi_version: u32,
+        pub abi_digest: [u8; 32],
+        pub root_blob_sha256: [u8; 32],
+        pub link_hash: Option<[u8; 32]>,
+        pub is_od_variant: bool,
+    }
+
+    impl PcReplacementManifest {
+        pub const fn current(link_hash: Option<[u8; 32]>, is_od_variant: bool) -> Self {
+            Self {
+                abi_version: PC_ABI_VERSION,
+                abi_digest: PC_ABI_DIGEST,
+                root_blob_sha256: UNIVERSAL_PC_ROOT_BLOB_SHA256,
+                link_hash,
+                is_od_variant,
+            }
+        }
+    }
+
+    /// Validated summary of a PC universal-root replacement DXIL.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PcReplacementAudit {
+        pub dxil_audit: PcDxilBindingAudit,
+        pub is_blackwell_od_shadow: bool,
+        pub uses_hdr_layer_cbv: bool,
+        pub uses_nvapi_op98: bool,
+        pub uses_rect_draw_cbv: bool,
+    }
+
+    /// Reason a replacement shader was rejected under Phase 2 PC ABI mode.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum PcReplacementError {
+        AbiVersionMismatch { actual: u32, expected: u32 },
+        AbiDigestMismatch,
+        RootBlobDigestMismatch,
+        LinkHashMismatch,
+        LegacyWithoutTranslationForbidden,
+        LegacyRootBindingRejected(String),
+    }
+
+    impl fmt::Display for PcReplacementError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::AbiVersionMismatch { actual, expected } => {
+                    write!(f, "PC replacement ABI version {actual} != expected {expected}")
+                }
+                Self::AbiDigestMismatch => write!(f, "PC replacement ABI digest mismatch"),
+                Self::RootBlobDigestMismatch => {
+                    write!(f, "PC replacement universal root blob SHA-256 mismatch")
+                }
+                Self::LinkHashMismatch => write!(f, "PC replacement PcPassLayout link_hash mismatch"),
+                Self::LegacyWithoutTranslationForbidden => write!(
+                    f,
+                    "legacy .interface without_translation bypass is forbidden in PC bindless mode"
+                ),
+                Self::LegacyRootBindingRejected(why) => {
+                    write!(f, "replacement DXIL violates universal 29-DWORD PC root: {why}")
+                }
+            }
+        }
+    }
+
+    impl std::error::Error for PcReplacementError {}
+
+    /// Legacy `.interface` / `without_translation` replacements are strictly forbidden in PC ABI mode.
+    pub const fn without_translation_pc(
+        _hash: &str,
+        _stage: &str,
+    ) -> Result<(), PcReplacementError> {
+        Err(PcReplacementError::LegacyWithoutTranslationForbidden)
+    }
+
+    /// Strictly validates a PC-ABI replacement DXIL and its versioned manifest against the
+    /// universal 29-DWORD PC root signature (`b0..=b5 space0`, `b13 space50`, `b0 space51`,
+    /// `u127 space99`, `s0..=s26 space0`).
+    pub fn validate_pc_replacement_dxil(
+        hash: &str,
+        stage: &str,
+        dxil: &[u8],
+        manifest: &PcReplacementManifest,
+        expected_link_hash: Option<[u8; 32]>,
+    ) -> Result<PcReplacementAudit, PcReplacementError> {
+        if manifest.abi_version != PC_ABI_VERSION {
+            return Err(PcReplacementError::AbiVersionMismatch {
+                actual: manifest.abi_version,
+                expected: PC_ABI_VERSION,
+            });
+        }
+        if manifest.abi_digest != PC_ABI_DIGEST {
+            return Err(PcReplacementError::AbiDigestMismatch);
+        }
+        if manifest.root_blob_sha256 != UNIVERSAL_PC_ROOT_BLOB_SHA256 {
+            return Err(PcReplacementError::RootBlobDigestMismatch);
+        }
+        if let Some(exp_hash) = expected_link_hash
+            && manifest.link_hash != Some(exp_hash)
+        {
+            return Err(PcReplacementError::LinkHashMismatch);
+        }
+        let dxil_audit = verify_pc_dxil_bindings_abi(dxil)
+            .map_err(PcReplacementError::LegacyRootBindingRejected)?;
+        let is_blackwell_od_shadow =
+            stage == "compute" && hash.eq_ignore_ascii_case(PC_BLACKWELL_OD_SHADOW_HASH) && manifest.is_od_variant;
+        Ok(PcReplacementAudit {
+            uses_hdr_layer_cbv: dxil_audit.uses_hdr_layer_cbv,
+            uses_nvapi_op98: dxil_audit.uses_nvapi_op98,
+            uses_rect_draw_cbv: dxil_audit.uses_rect_draw_cbv,
+            dxil_audit,
+            is_blackwell_od_shadow,
+        })
+    }
+
+    /// Selects and validates a PC universal-root replacement, honoring the Blackwell `-Od`
+    /// shadow policy for `191ecaed66eea3b1` and rejecting any legacy-root DXIL.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_pc_replacement<'a>(
+        hash: &str,
+        stage: &str,
+        o3_candidate: Option<(&'a [u8], &PcReplacementManifest)>,
+        od_candidate: Option<(&'a [u8], &PcReplacementManifest)>,
+        expected_link_hash: Option<[u8; 32]>,
+        env_override: Option<&str>,
+        nvidia_driver_version: Option<u32>,
+        is_nvidia_blackwell: bool,
+    ) -> Result<Option<(&'a [u8], PcReplacementAudit)>, PcReplacementError> {
+        let chosen = if stage == "compute" && hash.eq_ignore_ascii_case(PC_BLACKWELL_OD_SHADOW_HASH) {
+            match nvidia_shadow_policy(
+                hash,
+                stage,
+                env_override,
+                nvidia_driver_version,
+                is_nvidia_blackwell,
+                od_candidate.is_some(),
+            ) {
+                NvidiaShadowPolicy::SkipByOverride | NvidiaShadowPolicy::SkipMissingOd => None,
+                NvidiaShadowPolicy::UseOd => od_candidate,
+                NvidiaShadowPolicy::UseO3 => o3_candidate,
+            }
+        } else {
+            o3_candidate
+        };
+        let Some((dxil, manifest)) = chosen else {
+            return Ok(None);
+        };
+        let audit =
+            validate_pc_replacement_dxil(hash, stage, dxil, manifest, expected_link_hash)?;
+        Ok(Some((dxil, audit)))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::pipeline::pc_root::synthetic_pc_dxil_for_test;
+
+        #[test]
+        fn pc_abi_rejects_legacy_root_replacements_and_without_translation() {
+            assert_eq!(
+                without_translation_pc("002e93a6cc2aa355", "compute"),
+                Err(PcReplacementError::LegacyWithoutTranslationForbidden)
+            );
+
+            let manifest = PcReplacementManifest::current(None, false);
+            // Legacy t252 space1 (SLOT_TABLES)
+            let legacy_t252 = synthetic_pc_dxil_for_test(6, 6, &[(2, 0, 0, 0), (4, 1, 252, 252)]);
+            assert!(matches!(
+                validate_pc_replacement_dxil("deadbeef00000001", "compute", &legacy_t252, &manifest, None),
+                Err(PcReplacementError::LegacyRootBindingRejected(_))
+            ));
+
+            // Legacy space2 promo CBV
+            let legacy_space2 = synthetic_pc_dxil_for_test(6, 6, &[(2, 2, 0, 0)]);
+            assert!(matches!(
+                validate_pc_replacement_dxil("deadbeef00000002", "pixel", &legacy_space2, &manifest, None),
+                Err(PcReplacementError::LegacyRootBindingRejected(_))
+            ));
+
+            // Legacy space3 flat table CBV
+            let legacy_space3 = synthetic_pc_dxil_for_test(6, 6, &[(2, 3, 0, 0)]);
+            assert!(matches!(
+                validate_pc_replacement_dxil("deadbeef00000003", "compute", &legacy_space3, &manifest, None),
+                Err(PcReplacementError::LegacyRootBindingRejected(_))
+            ));
+
+            // Legacy version / digest mismatch
+            let valid_dxil = synthetic_pc_dxil_for_test(6, 6, &[(2, 0, 4, 4)]);
+            let mut bad_ver = manifest;
+            bad_ver.abi_version = 1;
+            assert_eq!(
+                validate_pc_replacement_dxil("deadbeef00000004", "compute", &valid_dxil, &bad_ver, None),
+                Err(PcReplacementError::AbiVersionMismatch { actual: 1, expected: PC_ABI_VERSION })
+            );
+            let mut bad_root = manifest;
+            bad_root.root_blob_sha256[0] ^= 0xff;
+            assert_eq!(
+                validate_pc_replacement_dxil("deadbeef00000004", "compute", &valid_dxil, &bad_root, None),
+                Err(PcReplacementError::RootBlobDigestMismatch)
+            );
+        }
+
+        #[test]
+        fn pc_abi_validates_blackwell_od_and_hdr_composite_universal_root_replacements() {
+            let link_hash = [0x42u8; 32];
+            let od_dxil = synthetic_pc_dxil_for_test(6, 6, &[(2, 0, 2, 2), (2, 0, 4, 4), (2, 0, 5, 5)]);
+            let od_manifest = PcReplacementManifest::current(Some(link_hash), true);
+            let o3_manifest = PcReplacementManifest::current(Some(link_hash), false);
+
+            // On NVIDIA Blackwell driver 618.00, 191ecaed66eea3b1 selects the PC universal-root -Od variant.
+            let selected = select_pc_replacement(
+                PC_BLACKWELL_OD_SHADOW_HASH,
+                "compute",
+                Some((&od_dxil, &o3_manifest)),
+                Some((&od_dxil, &od_manifest)),
+                Some(link_hash),
+                None,
+                Some(61_800),
+                true,
+            )
+            .expect("blackwell -Od valid")
+            .expect("should select -Od variant");
+            assert!(selected.1.is_blackwell_od_shadow);
+
+            // A legacy-root -Od variant for 191ecaed66eea3b1 MUST still be rejected!
+            let legacy_od_dxil = synthetic_pc_dxil_for_test(6, 6, &[(4, 1, 253, 253)]);
+            assert!(matches!(
+                select_pc_replacement(
+                    PC_BLACKWELL_OD_SHADOW_HASH,
+                    "compute",
+                    None,
+                    Some((&legacy_od_dxil, &od_manifest)),
+                    Some(link_hash),
+                    None,
+                    Some(61_800),
+                    true,
+                ),
+                Err(PcReplacementError::LegacyRootBindingRejected(_))
+            ));
+
+            // HDR composite replacement binding b13 space50 (Ordinal 6) + b4 space0 + s0 space0 passes!
+            let hdr_dxil = synthetic_pc_dxil_for_test(
+                6,
+                6,
+                &[(2, 0, 2, 2), (2, 0, 4, 4), (2, 50, 13, 13), (1, 0, 0, 0)],
+            );
+            let hdr_manifest = PcReplacementManifest::current(Some(link_hash), false);
+            let hdr_audit = validate_pc_replacement_dxil(
+                "abcdef0123456789",
+                "pixel",
+                &hdr_dxil,
+                &hdr_manifest,
+                Some(link_hash),
+            )
+            .expect("HDR composite universal-root replacement must pass");
+            assert!(hdr_audit.uses_hdr_layer_cbv);
+            assert!(!hdr_audit.uses_nvapi_op98);
+        }
+    }
+}
+
+#[cfg(test)]
+mod gi_steady_embedded_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_gi_steady_parses_1m_and_2m_without_positions() {
+        let file = embedded_gi_steady().expect("embedded steady GI parses");
+        assert!(!file.digest_set, "1M DXIL container digest must already be signed");
+        assert!(!file.packed_shifts, "steady GI reads t253 shifts, not packed t252 shifts");
+        assert!(!reads_positions_in_any_variant(&file), "steady GI must not bind positions pool");
+        let wide = file.wide.as_deref().expect("2M wide-heap variant must be present");
+        assert!(!wide.digest_set, "2M DXIL container digest must already be signed");
+        for (label, f) in [("1m", &file), ("2m", wide)] {
+            assert!(
+                f.bindings.iter().any(|b| b.kind == 4 && b.space == ROOT_CBV_SPACE && b.lower == u32::from(SLOT_TABLES)),
+                "{label}: missing t252 table SRV binding"
+            );
+            assert!(
+                f.bindings.iter().any(|b| b.kind == 4 && b.space == ROOT_CBV_SPACE && b.lower == u32::from(SLOT_SHIFTS)),
+                "{label}: missing t253 shift SRV binding"
+            );
+            assert!(
+                f.bindings.iter().any(|b| b.kind == 2 && b.space == USER_DATA_SPACE && b.lower == 0),
+                "{label}: missing b0 user-data CBV binding"
+            );
+            assert!(
+                f.bindings.iter().any(|b| b.kind == 1 && b.space == SAMPLER_SPACE && b.lower == 0),
+                "{label}: missing s0 sampler binding"
+            );
+            assert!(
+                f.bindings.iter().any(|b| b.kind == 1 && b.space == SAMPLER_SPACE && b.lower == 1),
+                "{label}: missing s1 sampler binding"
+            );
+        }
+    }
+
+    #[test]
+    fn steady_shader_files_match_their_recorded_checksums() {
+        let files: [(&str, &[u8]); 7] = [
+            ("steady.1m.dxil", gi_steady::DXIL_1M),
+            ("steady.2m.dxil", gi_steady::DXIL_2M),
+            ("steady.pc.dxil", native::STEADY.dxil),
+            ("steady.hlsl", include_bytes!("shaders/steady.hlsl")),
+            ("steady_heap_layout.hlsli", include_bytes!("shaders/steady_heap_layout.hlsli")),
+            ("steady_heap_root.hlsli", include_bytes!("shaders/steady_heap_root.hlsli")),
+            ("steady_pc_root.hlsli", include_bytes!("shaders/steady_pc_root.hlsli")),
+        ];
+        let expected: Vec<String> =
+            files.iter().map(|(name, bytes)| format!("{}  {name}", crate::runtime_truth::sha256_hex(bytes))).collect();
+        assert_eq!(include_str!("shaders/SHA256SUMS").lines().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn embedded_gi_steady_respects_toggle_and_folder_precedence() {
+        let mut off_map = HashMap::new();
+        assert!(!install_embedded_into(&mut off_map, false).unwrap());
+        assert!(off_map.is_empty());
+
+        let mut on_map = HashMap::new();
+        assert!(install_embedded_into(&mut on_map, true).unwrap());
+        let key = (ReplacementHash::parse(gi_steady::HASH).unwrap(), gi_steady::STAGE);
+        assert!(on_map.contains_key(&key));
+
+        // Explicit folder replacement for 34fb51b8a0312e82 must win over embedded steady GI.
+        let mut custom = embedded_gi_steady().unwrap();
+        custom.path = PathBuf::from("folder/34fb51b8a0312e82.compute.dxil");
+        let mut folder_map = HashMap::new();
+        folder_map.insert(key, custom);
+        assert!(!install_embedded_into(&mut folder_map, true).unwrap());
+        assert_eq!(folder_map[&key].path, PathBuf::from("folder/34fb51b8a0312e82.compute.dxil"));
+    }
+
+    #[test]
+    fn embedded_gi_steady_passes_binding_check_and_injects_slot_shifts() {
+        let steady = embedded_gi_steady().expect("embedded steady GI parses");
+        let make_host = || HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: vec![
+                UserData { index: 4, slot: 0, root: RootType::Table, dword: 0, sparse: 4 },
+                UserData { index: 5, slot: 1, root: RootType::Table, dword: 0, sparse: 5 },
+            ],
+            samplers: vec![[0; 4], [0; 4]],
+            static_samplers: vec![StaticSampler::from_words([0; 4]), StaticSampler::from_words([0; 4])],
+            root_cbvs: Vec::new(),
+            root_srvs: vec![SLOT_TABLES],
+            root_uavs: Vec::new(),
+            store_provenance: Default::default(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            flat_tables: Vec::new(),
+            promo_cbvs: Vec::new(),
+            static_views: Vec::new(),
+            global_sampler_regs: false,
+        };
+        for (label, variant) in [("1m", &steady), ("2m", steady.wide.as_deref().unwrap())] {
+            let mut host = make_host();
+            let applied = apply_file(gi_steady::HASH, gi_steady::STAGE, &mut host, variant)
+                .unwrap_or_else(|| panic!("{label}: apply_file refused embedded steady GI"));
+            assert!(!applied.packed_shifts, "{label}: packed_shifts must be false");
+            assert!(host.root_srvs.contains(&SLOT_TABLES), "{label}: SLOT_TABLES missing");
+            assert!(host.root_srvs.contains(&SLOT_SHIFTS), "{label}: SLOT_SHIFTS not injected");
+        }
+    }
+
+    #[cfg(feature = "runtime-shader-compiler")]
+    #[test]
+    fn embedded_gi_steady_matches_translated_34fb51b8_console_shader() {
+        let Some(corpus) = std::env::var_os("LARP_CORPUS_DXBC_DIR")
+            .or_else(|| std::env::var_os("LARP_TEST_CORPUS_DIR"))
+        else {
+            return;
+        };
+        let path = PathBuf::from(corpus).join("34fb51b8a0312e82.dxbc");
+        let bytes = std::fs::read(&path).expect("read the requested temporal resolve corpus shader");
+        let translated = larp_shader::emit::with_cs_bank0(larp_shader::emit::CsBank0::default(), || {
+            larp_shader::emit::with_uldc_cs_s3_only(false, || {
+                larp_shader::emit::with_uldc_cs_s2_only(false, || {
+                    larp_shader::emit::with_flat_table_uldc(false, || {
+                        larp_shader::emit::with_promo_cbv_uldc(false, || {
+                            larp_shader::emit::with_cs_single_root(false, || larp_shader::emit::translate(&bytes))
+                        })
+                    })
+                })
+            })
+        })
+        .expect("translate 34fb51b8a0312e82.dxbc");
+        let steady = embedded_gi_steady().expect("embedded steady GI parses");
+        for (label, variant) in [("1m", &steady), ("2m", steady.wide.as_deref().unwrap())] {
+            let mut host = translated.clone();
+            let applied = apply_file(gi_steady::HASH, gi_steady::STAGE, &mut host, variant)
+                .unwrap_or_else(|| panic!("{label}: apply_file refused steady GI against real 34fb51b8a0312e82"));
+            assert!(!applied.packed_shifts, "{label}: packed_shifts must be false");
+            assert!(
+                host.user_data.iter().any(|u| u.index == 4 && u.root == RootType::Table),
+                "{label}: missing table 0 user-data dword 4"
+            );
+            assert!(
+                host.user_data.iter().any(|u| u.index == 5 && u.root == RootType::Table),
+                "{label}: missing table 1 user-data dword 5"
+            );
+            assert!(host.root_srvs.contains(&SLOT_TABLES), "{label}: missing SLOT_TABLES");
+            assert!(host.root_srvs.contains(&SLOT_SHIFTS), "{label}: missing SLOT_SHIFTS");
+        }
+    }
+
+    #[test]
+    fn embedded_gi_steady_gpu_creates_compute_pso_cleanly() {
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(host_dev) = crate::host::host() else {
+            return;
+        };
+        let steady = embedded_gi_steady().expect("embedded steady GI parses");
+        let mut host_shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: vec![
+                UserData { index: 4, slot: 0, root: RootType::Table, dword: 0, sparse: 4 },
+                UserData { index: 5, slot: 1, root: RootType::Table, dword: 0, sparse: 5 },
+            ],
+            samplers: vec![[0; 4], [0; 4]],
+            static_samplers: vec![StaticSampler::from_words([0; 4]), StaticSampler::from_words([0; 4])],
+            root_cbvs: Vec::new(),
+            root_srvs: vec![SLOT_TABLES],
+            root_uavs: Vec::new(),
+            store_provenance: Default::default(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            flat_tables: Vec::new(),
+            promo_cbvs: Vec::new(),
+            static_views: Vec::new(),
+            global_sampler_regs: false,
+        };
+        let applied = apply_file(gi_steady::HASH, gi_steady::STAGE, &mut host_shader, &steady)
+            .expect("apply_file accepted 1M steady GI");
+        let params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: 8,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: u32::from(SLOT_TABLES),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: u32::from(SLOT_SHIFTS),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let static_sampler = |reg: u32| D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MaxLOD: f32::MAX,
+            ShaderRegister: reg,
+            RegisterSpace: SAMPLER_SPACE,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        };
+        let samplers = [static_sampler(0), static_sampler(1)];
+        let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: samplers.len() as u32,
+                    pStaticSamplers: samplers.as_ptr(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+                },
+            },
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        let mut err: Option<ID3DBlob> = None;
+        unsafe { D3D12SerializeVersionedRootSignature(&rs_desc, &mut blob, Some(&mut err)) }
+            .expect("serialize steady GI root signature");
+        let blob = blob.expect("root signature blob");
+        let root_sig: ID3D12RootSignature = unsafe {
+            let slice = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            host_dev.device.CreateRootSignature(0, slice)
+        }
+        .expect("CreateRootSignature for steady GI");
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig)),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: applied.bytes.as_ptr().cast(),
+                BytecodeLength: applied.bytes.len(),
+            },
+            ..Default::default()
+        };
+        let pso: windows::core::Result<ID3D12PipelineState> =
+            unsafe { host_dev.device.CreateComputePipelineState(&desc) };
+        let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
+        assert!(pso.is_ok(), "CreateComputePipelineState failed for embedded steady GI: {pso:?}");
     }
 }

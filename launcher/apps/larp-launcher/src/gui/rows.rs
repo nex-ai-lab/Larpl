@@ -31,11 +31,11 @@ impl Section {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Core => "Graphics",
-            Self::Display => "Display & HDR",
+            Self::Display => "Display",
             Self::Controls => "Controls",
-            Self::Overlay => "Overlay & HUD",
+            Self::Overlay => "Overlay",
             Self::Advanced => "Experimental",
-            Self::PreLaunch => "Pre-Launch",
+            Self::PreLaunch => "Launch",
             Self::Raw => "Raw Engine Tweaks",
         }
     }
@@ -74,7 +74,6 @@ pub(crate) static ROWS: LazyLock<Vec<Row>> = LazyLock::new(|| {
         .chain(RAW_BLOCK_REGISTRY.iter().map(SearchHit::RawBlock))
         .map(Row::new)
         .collect();
-    place_after(&mut rows, "rr_raw", "ray_reconstruction");
     place_after(&mut rows, "fg_camera", "fg_multiplier");
     rows
 });
@@ -91,28 +90,95 @@ fn place_after(rows: &mut Vec<Row>, key: &str, neighbour: &str) {
     rows.insert(at, row);
 }
 
+// A description here opts a setting into the everyday view.
+fn common_help(source: SearchHit) -> Option<&'static str> {
+    let SearchHit::Setting(def) = source else {
+        return None;
+    };
+    use SettingId::*;
+    Some(match def.id {
+        GraphicsPreset => {
+            "Choose a balance between picture quality and speed, then adjust individual settings below."
+        }
+        Upscaler => {
+            "Render at a lower resolution and rebuild the full picture to improve frame rate."
+        }
+        UpscalerMode => {
+            "Choose Quality for a sharper image or Performance for more frames per second."
+        }
+        FgBackend => {
+            "Add extra frames for smoother movement, or let Auto pick a compatible method."
+        }
+        FgMultiplier => {
+            "Choose how many frames you see per rendered frame, including the original (2× adds one)."
+        }
+        RayReconstruction => {
+            "Use DLSS on an RTX card to reduce grain in ray-traced lighting and reflections."
+        }
+        RtUltra => "Increase the quality of ray-traced effects at the cost of extra graphics work.",
+        TextureDetail => {
+            "Lower texture detail if higher resolution surfaces use too much video memory."
+        }
+        MotionBlur => "Soften fast movement or turn blur off for a clearer view while turning.",
+        WindowMode => "Choose how the game window fills your screen.",
+        Resolution => {
+            "Set the image width and height in pixels, or match your monitor for the sharpest picture."
+        }
+        Vsync => "Match frames to the display refresh to reduce screen tearing.",
+        FrameRate => "Limit frames per second to reduce heat and power use (0 = uncapped).",
+        Hdr => {
+            "Use a wider range of colors and brightness on a display with HDR enabled in Windows."
+        }
+        KbmEnabled => "Allow the keyboard and mouse to control the game.",
+        ControlPreset => "Pick a starting layout for keyboard and mouse controls.",
+        MixedInput => "Use a controller and keyboard or mouse together without switching modes.",
+        DsHaptics => "Feel movement and impacts through vibration on a DualSense controller.",
+        PerfOverlay => {
+            "Show the frame rate and performance details during play, or hide them for a clear view."
+        }
+        Monitor => "Choose the screen where the game opens.",
+        Movies => "Choose whether to show the opening movies at startup.",
+        PrewarmTier => {
+            "Prepare shaders before play to reduce stutter, or use Smart to focus on shaders you use most."
+        }
+        Console => {
+            "Choose the base graphics profile the game uses for settings you leave unchanged."
+        }
+        StreamBudget => "Set the memory budget for loading textures in MB (0 = Automatic).",
+        _ => return None,
+    })
+}
+
 fn about(key: &str) -> &'static str {
     match key {
-        "fg_backend" => {
-            "Auto picks for you: Streamline (Skodar) on RTX 40/50 with DLSS (RTX 20/30 too once the MFG Unlocker is installed), XeSS when XeSS is the upscaler, and FSR on AMD, Intel and everything else. Streamline (Skodar) is NVIDIA DLSS frame generation with multi-frame. DLSS NGX is the older NVIDIA path, 2x only. MVFG is the engine's own generator, 2x to 6x on any GPU. FSR runs on any GPU at 2x. XeSS reaches 4x on Intel Arc."
+        "compile_speed" => {
+            "Max uses all CPU cores. Max and High override low-RAM and Intel thread limits. Auto lets the engine choose."
         }
-        "fg_multiplier" => {
-            "How many frames are shown for each rendered frame. 2x works on every backend. 3x and up need Streamline (Skodar) on RTX 50 (or the MFG Unlocker on RTX 40), MVFG, or XeSS on Intel Arc. On RTX 20/30, Streamline (Skodar) needs the MFG Unlocker in bin/mfg even at 2x; without it Auto uses FSR."
+        "sm86_fg" => {
+            "Runs DLSS or XeSS frame generation on RTX 20, 30, 40 and 50 cards through Streamline. Requires NVIDIA R580 or newer. Replaces the MFG Unlocker."
         }
-        "ray_reconstruction" => {
-            "DLSS Ray Reconstruction cleans up ray-traced lighting and reflections with NVIDIA's AI denoiser. Needs an RTX GPU and DLSS as the upscaler."
-        }
-        "rr_raw" => {
-            "Sharper, cleaner ray-traced reflections: raw reflection rays go straight to DLSS Ray Reconstruction. Needs an NVIDIA RTX GPU; on AMD, Intel and GTX cards it stays inactive, also inside the PS5 Pro and High-End PC presets that ship with it. One click wires the whole combo: DLSS + Ray Reconstruction + RT Quality (Crisp) + Raw Reflections, with the legacy RR blend switched off. Turning it off leaves the rest alone."
-        }
+        "sm86_fg_engine" => "XeSS supports 2× to 4×. DLSS supports 2× to 6×.",
+        "sm86_fg_hud" => "Shows the SM86 latency and frame cadence overlay in the game.",
         "fg_camera" => {
-            "Camera data sent to DLSS Frame Generation. Projection avoids pan ghosting; Synced (GPU) uses render-frame matrices to reduce character warble; Real uses legacy CPU camera."
+            "Camera data sent to DLSS Frame Generation. Real is the default. Projection uses projection-only camera data."
         }
         "ds_ps5_feel" => {
             "Uses PS5 engine and shake tuning on PlayStation DualSense controllers only. Auto leaves Xbox controllers on stock Xbox rumble."
         }
+        "overlay_style" => {
+            "Classic restores the original OG F10 settings menu with all parameters and multi-language support. Press M in it to open the compact OG panel. Modern is the v0.8 F10 menu."
+        }
+        "sun_shadow_sharpness" => {
+            "Sharpness of sun shadow edges in percent (100 = stock; higher keeps palm/far shadows crisp; best with Sun shadow quality on Ultra)."
+        }
         "rt_gi_ultra" => {
             "Higher-quality ray-traced indirect light, the bounce lighting in shade and interiors. Costs GPU time and video memory, so it suits high-end cards."
+        }
+        "legacy_audio_clamp" => {
+            "Leave this off. If sound cuts out or crackles, turn it on to go back to the stock clamped 2-slot audio buffer on the next launch."
+        }
+        "path_tracing" => {
+            "Experimental path-traced lighting. Lite: Traced indirect lighting and stock sun shadows; Full adds bounced indirect light and path-traced sun shadows. Requires DLSS Ray Reconstruction and a game restart; works best with Raw Reflections."
         }
         _ => "",
     }
@@ -125,7 +191,6 @@ impl Row {
                 let section = match def.tab {
                     Tab::Graphics if def.id == SettingId::StreamBudget => Section::PreLaunch,
                     Tab::Graphics => Section::Core,
-                    Tab::Experimental if def.id == SettingId::RrRaw => Section::Core,
                     Tab::DisplayHdr => Section::Display,
                     Tab::Controls => Section::Controls,
                     Tab::OverlayHud => Section::Overlay,
@@ -165,7 +230,11 @@ impl Row {
             }
             SearchHit::RawBlock(raw) => (Section::Raw, Kind::Choice, raw.when),
         };
+        let launcher_only = matches!(
+            source, SearchHit::Setting(def) if def.surface == registry::Surface::LauncherOnly
+        );
         let help = match when {
+            When::Live if launcher_only => "",
             When::Live => "Can be changed in F10 during play.",
             When::FrameReset => "Takes effect when the game resets the renderer.",
             When::Restart => "Takes effect on game restart.",
@@ -174,23 +243,15 @@ impl Row {
             source,
             key: source.key(),
             title: source.label(),
-            about: about(source.key()),
+            about: common_help(source).unwrap_or_else(|| about(source.key())),
             help,
             section,
             kind,
         }
     }
 
-    pub(crate) fn listed(self) -> bool {
-        self.key != "rr_rt_blend"
-    }
-
-    pub(crate) fn grants_addon(self) -> bool {
-        matches!(
-            self.source,
-            SearchHit::Setting(def)
-                if matches!(def.id, SettingId::UltimateEdition | SettingId::ViceCityPack)
-        )
+    pub(crate) fn common(self) -> bool {
+        common_help(self.source).is_some()
     }
 
     pub(crate) fn location(self) -> (&'static str, &'static str) {
@@ -237,7 +298,6 @@ impl Row {
 
     pub(crate) fn accepts(self, raw: &str) -> bool {
         match self.source {
-            SearchHit::Setting(def) if def.id == SettingId::ExtraIds => valid_extra_ids(raw),
             SearchHit::Setting(def) => def.accepts(raw),
             SearchHit::RawBlock(raw_def) => raw == "default" || raw_def.accepts(raw),
         }
@@ -255,13 +315,6 @@ impl Row {
         let (section, key) = self.location();
         cfg.edit_document(|doc| {
             let value = match self.source {
-                SearchHit::Setting(def) if def.id == SettingId::ExtraIds => LmbValue::Array(
-                    raw.split(',')
-                        .map(str::trim)
-                        .filter(|id| !id.is_empty())
-                        .map(LmbValue::from)
-                        .collect(),
-                ),
                 SearchHit::RawBlock(_) if raw == "default" => {
                     doc.remove(section, key);
                     return;
@@ -305,6 +358,7 @@ impl Row {
                 ("frame_rate", "0", _) => "Uncapped".into(),
                 ("hdr_peak_nits", "0", _) => "Auto (EDID)".into(),
                 (_, _, "") => raw.into(),
+                (_, _, "%") => format!("{raw}%"),
                 _ => format!("{raw} {unit}"),
             };
         }
@@ -320,9 +374,10 @@ impl Row {
         }
         match raw {
             "vanilla" | "game" if self.key == "hdr_tonemap" => "Vanilla (Game)".into(),
-            "projection" if self.key == "fg_camera" => "Projection (Default)".into(),
-            "synced" if self.key == "fg_camera" => "Synced (GPU)".into(),
-            "real" if self.key == "fg_camera" => "Real (CPU)".into(),
+            "smart" if self.key == "prewarm_tier" => "Smart (Recommended)".into(),
+            "real" if self.key == "fg_camera" => "Real (Default)".into(),
+            "modern" if self.key == "overlay_style" => "Modern (v0.8)".into(),
+            "classic" if self.key == "overlay_style" => "Classic (Legacy OG)".into(),
             "renodrt" => "RenoDRT".into(),
             "renodx" => "RenoDX".into(),
             "psychov" => "PsychoV".into(),
@@ -336,6 +391,7 @@ impl Row {
             "nis" => "NIS".into(),
             "cas" => "CAS".into(),
             "fp8" | "fp16" => raw.to_ascii_uppercase(),
+            raw if self.key == "sun_shadow_sharpness" => format!("{raw}%"),
             raw if self.key == "fg_multiplier" && raw.ends_with('x') => raw.replace('x', "×"),
             raw if self.key == "resolution" => raw.replace('x', "×"),
             raw => raw
@@ -351,14 +407,6 @@ impl Row {
                 .join(" "),
         }
     }
-}
-
-pub(crate) fn valid_extra_ids(text: &str) -> bool {
-    text.trim().is_empty()
-        || text.split(',').all(|id| {
-            let id = id.trim();
-            (4..=20).contains(&id.len()) && id.bytes().all(|ch| ch.is_ascii_alphanumeric())
-        })
 }
 
 pub(crate) fn index(key: &str) -> usize {

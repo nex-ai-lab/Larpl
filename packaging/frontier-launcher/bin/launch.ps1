@@ -456,12 +456,10 @@ $spec = [ordered]@{
     max_refresh     = @('auto', '^(auto|[1-9][0-9]{1,3})$', 'auto or a refresh rate in Hz')
     view_distance   = @('1.00', '^[0-3](\.[0-9]{1,2})?$', 'a scale such as 1.00 (the game''s) or 1.25')
     fg_target       = @('off', '^(off|auto|[1-9][0-9]{1,3})$', 'off, auto or frames a second')
-    fg_camera       = @('projection', '^(projection|synced|real)$', 'projection, synced or real')
+    fg_camera       = @('real', '^(projection|real)$', 'projection or real')
     fg_min_fps      = @('off', '^(off|[2-9][0-9]|[1-4][0-9]{2})$', 'off or frames a second (20 to 499)')
     precompile      = @('off', '^(on|off)$', 'on or off')
     streamline      = @('auto', '^(auto|on|off)$', 'auto, on or off')
-    rr_rt_blend     = @('off', '^off$', 'off')
-    rr_raw          = @('off', '^(on|off)$', 'on or off')
     stream_pool_12g = @('default', '^(default|auto|on|off)$', 'default, auto, on or off')
     weather_fix     = @('on', '^(on|off)$', 'on or off')
     rain_fix        = @('on', '^(on|off)$', 'on or off')
@@ -579,7 +577,7 @@ function Resolve-AutoPreset([int64]$VramMb, [string]$SavedPreset) {
 }
 
 function Test-ProfileOptionsPristine($Options, $Spec) {
-    $owned = @('resolution', 'stream_budget', 'kept_textures', 'ui_half', 'rt_experimental', 'rr_rt_blend', 'stream_pool_12g')
+    $owned = @('resolution', 'stream_budget', 'kept_textures', 'ui_half', 'rt_experimental', 'stream_pool_12g')
     foreach ($k in $owned) {
         if ($Options.ContainsKey($k) -and $Spec.Contains($k) -and $Options[$k] -ne $Spec[$k][0]) {
             return $false
@@ -646,7 +644,7 @@ function Apply-LaunchProfileOptions(
     $profFile = Resolve-PresetFile $BinDir $RootDir $ProfileName
     if (-not (Test-Path -LiteralPath $profFile)) { return $null }
     $bundledPresets = @('Default', 'High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)')
-    $profileOwned = @('resolution', 'stream_budget', 'kept_textures', 'ui_half', 'rt_experimental', 'rr_rt_blend', 'stream_pool_12g')
+    $profileOwned = @('resolution', 'stream_budget', 'kept_textures', 'ui_half', 'rt_experimental', 'stream_pool_12g')
     $presetLauncherKeys = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     if (-not $IsTool) { foreach ($po in $profileOwned) { [void]$presetLauncherKeys.Add($po) } }
     $presetGameKeys = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -822,7 +820,6 @@ function Apply-MemoryRuntimeDefaults($Defaults, $Options, [int64]$RamMb) {
         $Defaults['LARP_SHED_DXIL'] = '1'
         $Defaults['LARP_INFLATE_CACHE_MB'] = '0'
         $Defaults['LARP_TEX_UPLOAD_BOUND_MB'] = '64'
-        $Defaults['LARP_COPY_SLABS_MB'] = '64'
         $Defaults['LARP_WC_KEEP'] = '16'
         return
     }
@@ -837,7 +834,7 @@ function Apply-MemoryRuntimeDefaults($Defaults, $Options, [int64]$RamMb) {
 function Get-MemoryModeSummary($Options) {
     $mode = if ($Options['low_memory'] -eq 'on') { 'Low RAM' } else { 'Auto' }
     $names = @('LARP_PREWARM_TIER', 'LARP_KEEP_DRAWN_PIPELINES', 'LARP_KEEP_LASTING_PIPELINES', 'LARP_SHED_DXIL',
-        'LARP_INFLATE_CACHE_MB', 'LARP_TEX_UPLOAD_BOUND_MB', 'LARP_COPY_SLABS_MB', 'LARP_WC_KEEP', 'MIMALLOC_PURGE_DELAY')
+        'LARP_INFLATE_CACHE_MB', 'LARP_TEX_UPLOAD_BOUND_MB', 'LARP_WC_KEEP', 'MIMALLOC_PURGE_DELAY')
     $values = foreach ($name in $names) {
         $value = [Environment]::GetEnvironmentVariable($name)
         "$name=$(if ($value) { $value } else { 'engine default' })"
@@ -1052,16 +1049,14 @@ $runtimeDefaults = [ordered]@{
     LARP_DSTORAGE_FAST_EMPTY_PROBE = '1'
     LARP_DSTORAGE_SKIP_EMPTY_WAKE = '1'
     LARP_DRAW_BORROW_FED = '1'
-    LARP_READONLY_EXTENT_CACHE = '0'
     LARP_DSTORAGE_LOW_IO_PRIO = '1'
     LARP_NATIVE_FENCE_WAIT = '0'
     LARP_FILL_AT_CLOSE = '0'
-    LARP_PSO_IDLE_HYDRATE = '1'
+    LARP_PSO_IDLE_HYDRATE = $null
     LARP_LIGHTING_SPLIT_4WAY = $null
     LARP_INFLATE_CACHE_MB = $null
     LARP_SHED_DXIL = $null
     LARP_TEX_UPLOAD_BOUND_MB = $null
-    LARP_COPY_SLABS_MB = $null
     LARP_WC_KEEP = $null
     LARP_ASYNC_RESIDENT = $null
     LARP_RAM_TRIM = $null
@@ -1092,19 +1087,21 @@ Get-ChildItem env:LARP_* | Where-Object {
         'LARP_RESOLUTION', 'LARP_DLSS_RR_SCALE',
         'LARP_AUDIO_LOGICAL_CAP', 'LARP_AUDIO_MIXER_DEMOTE', 'LARP_AUDIO_PACER_HIRES', 'LARP_AUDIO_PRIO',
         'LARP_AUDIO_SPATIAL_PCM', 'LARP_AUDIO_TIMING', 'LARP_AUDIO_TELEMETRY', 'LARP_PAD_PARTIAL_TRIGGER',
-        'LARP_SHADER_REPLACE',
-        'LARP_RR_DENOISER', 'LARP_DLSS_JITTER_32', 'LARP_SECONDARY_MIP_BIAS', 'LARP_ALLOW_TREE_TESSELLATION',
+        'LARP_SHADER_REPLACE', 'LARP_LIGHTING_SPLIT', 'LARP_LIGHTING_SPLIT_3WAY',
+        'LARP_RR_DENOISER', 'LARP_RR_FULL_RATE', 'LARP_DLSS_JITTER_32', 'LARP_DLSS_JITTER_SEQ', 'LARP_STREAM_OUTPUT_MIPS', 'LARP_SECONDARY_MIP_BIAS', 'LARP_ALLOW_TREE_TESSELLATION',
         'LARP_BIND_PLAN', 'LARP_FRAME_RING_PAGES', 'LARP_FRAME_RING_PAGE_KB', 'LARP_DSP_SILENCE_SKIP',
         'LARP_DSP_FAST', 'LARP_SAFECOPY_VEX128',
         'LARP_DESC_BATCH_32', 'LARP_CONST_RAW_SRV_CACHE', 'LARP_PLACED_WORDS_FAST', 'LARP_DSTORAGE_ZLIB_PERSIST',
         'LARP_ASYNC_PRELUDE_SPLIT', 'LARP_DSTORAGE_ZLIB_CAP_MB', 'LARP_KEEP_MIN_FREE_MB', 'LARP_DESC_WAIT_ON_ADDR',
         'LARP_RT_NVAPI_NATIVE', 'LARP_RT_NVAPI_ELIDE_COPIES', 'LARP_RR_RT_BLEND',
-        'LARP_DXCACHE_PROBE', 'LARP_OWNED_SLAB', 'LARP_BATCH_REMAKE', 'LARP_PLACED_BUFFER_FAST',
+        'LARP_DXCACHE_PROBE', 'LARP_REUSABLE_SLAB', 'LARP_BATCH_REMAKE', 'LARP_PLACED_BUFFER_FAST',
+        'LARP_XBOX_RIP', 'LARP_SUBRENDER_A2_FIRST', 'LARP_PIPELINE_READY_FAST',
+        'LARP_WCDEMAND_LAZY_TAKEN', 'LARP_WRITEBACK_INLINE',
         'LARP_STORE_PROVENANCE', 'LARP_TUPDATE_HLE', 'LARP_SYSDEP_WAIT_MODE', 'LARP_SYSDEP_SPIN_ITERS', 'LARP_ACHIEVEMENTS', 'LARP_OPT_FENCE_WAIT',
         'LARP_DSTORAGE_STAGING_MB', 'LARP_TABLE_REUSE_V3', 'LARP_ASYNC_GAMESAVE',
-        'LARP_CARD_SUBHEAPS', 'LARP_OWNED_SLAB_BUDGET', 'LARP_TEXEVENT_THREADS', 'LARP_REBAR_UPLOADED',
+        'LARP_CARD_SUBHEAPS', 'LARP_REUSABLE_SLAB_BUDGET', 'LARP_TEXEVENT_THREADS', 'LARP_REBAR_UPLOADED',
         'LARP_BIND_SPARE_TRIM',
-        'LARP_RR_HIT_FILTER', 'LARP_RR_HIT_SOURCE', 'LARP_DLSS_RR_MASK', 'LARP_RR_SANITIZE_COLOR',
+        'LARP_RR_HIT_FILTER', 'LARP_RR_HIT_SOURCE', 'LARP_DLSS_RR_MASK', 'LARP_DLSS_RR_EXPOSURE', 'LARP_FG_UI_ALPHA', 'LARP_RR_SANITIZE_COLOR',
         'LARP_RR_PRESET', 'LARP_DLSS_RR_PRESET', 'LARP_RR_CAMERA_RH', 'LARP_AIM_VIGNETTE', 'LARP_WEATHER_FIX', 'LARP_WEATHER', 'LARP_WEATHER_VARIANCE', 'LARP_RAIN_FIX',
         'LARP_ALLOW_LOW_NV_HEAP', 'LARP_SKIP_NV_PROFILE_PROMPT', 'LARP_PIPELINE_CACHE_DIR', 'LARP_SHADER_CERT'
     )
@@ -1249,7 +1246,6 @@ $logicalCpus = if ($OverrideLogicalProcessors -gt 0) { $OverrideLogicalProcessor
 $audioDeviceMs = Resolve-AudioDeviceMs $opt['audio_buffer']
 if ($audioDeviceMs -and -not $env:LARP_AUDIO_DEVICE_MS) { $env:LARP_AUDIO_DEVICE_MS = $audioDeviceMs }
 if ($opt['audio_priority'] -eq 'off' -and -not $env:LARP_AUDIO_PRIORITY) { $env:LARP_AUDIO_PRIORITY = '0' }
-$env:LARP_INPLACE = '0'
 $env:LARP_HEAP_AHEAD = '0'
 # Deliberate default: Mode-1 detour bridge regressed +0.39 ms on 8-worker builds and
 # LARP_RECOMP_TABLES conflicts with descriptor_tables hooks (docs/rea-cpu-handoff.md).
@@ -1361,7 +1357,7 @@ if (-not $env:LARP_SHADER_REPLACE) {
     }
 }
 $env:LARP_FG_TARGET = $opt['fg_target']
-if (-not $env:LARP_FG_CAMERA -and $opt['fg_camera'] -ne 'projection') { $env:LARP_FG_CAMERA = $opt['fg_camera'] }
+if (-not $env:LARP_FG_CAMERA -and $opt['fg_camera'] -ne 'real') { $env:LARP_FG_CAMERA = $opt['fg_camera'] }
 $env:LARP_FG_MIN_FPS = $opt['fg_min_fps']
 if ($opt['fg_hudless'] -eq 'off') { $env:LARP_FG_HUDLESS = '0' } elseif ($opt['fg_hudless'] -eq 'on') { $env:LARP_FG_HUDLESS = '1' }
 if ($opt['amd_leave_out'] -ne 'default') { $env:LARP_AMD_LEAVE_OUT = $opt['amd_leave_out'] }
@@ -1400,11 +1396,6 @@ try {
     if ($uRow) { $curUpscaler = $uRow.Value.Trim().ToLowerInvariant() }
 } catch { }
 if ($curUpscaler -eq 'dlss-rr') { $env:LARP_RR_HIT_DISTANCE = '1' }
-if ($opt['rr_rt_blend'] -eq 'off' -and -not $env:LARP_RR_RT_BLEND) { $env:LARP_RR_RT_BLEND = 'off' }
-if ($opt['rr_raw'] -eq 'on') {
-    if (-not $env:LARP_RR_RAW) { $env:LARP_RR_RAW = '1' }
-    if ($curUpscaler -eq 'dlss-rr' -and -not $env:LARP_RR_RAW_TITLE) { $env:LARP_RR_RAW_TITLE = 'beer' }
-}
 # Screen surfaces kept in video memory first (WDDM priorities; default: cards over 12 GB, crates\larp-gpu\src\residency.rs).
 if ($opt['vram_priority'] -ne 'default' -and -not $env:LARP_RESIDENCY_PRIORITY) { $env:LARP_RESIDENCY_PRIORITY = $(if ($opt['vram_priority'] -eq 'on') { '1' } else { '0' }) }
 function Set-ControllerAndMfgEnvironment($Options) {

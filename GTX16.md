@@ -1,21 +1,25 @@
-# Larp More Better 0.8.1 for GTX 16 cards (unofficial)
+# Larp More Better 0.9.0 for GTX 16 cards (unofficial)
 
-This is Larp More Better v0.8.1 with one change: on a card below DXR tier 1.1 (GTX 1650, 1660,
+This is Larp More Better v0.9.0 with one change: on a card below DXR tier 1.1 (GTX 1650, 1660,
 1660 SUPER, 1660 Ti) indirect light is estimated from the picture instead of being left black or
 wrong. On an RTX card or any other with DXR 1.1, light is made as in the official build.
 
 It is an estimate, not ray tracing: reflections come from the screen only, light sources off the
 screen count only through what was seen in the last seconds, and small rooms can look flatter than
-on an RTX card.
+on an RTX card. Path tracing and the other ray tracing options of 0.9.0 need an RTX card.
 
 ## Install
 
-FULL: extract into a new folder and start larp-launcher.exe.
-UPDATE: extract over an official 0.8.1 folder, replacing bin\larp.exe.
-On a Zen 5 CPU, also delete bin\larp-znver5.exe from the official folder: it has no fix.
+FULL: extract into a new folder on an NTFS drive, start larp-launcher.exe and follow Native Setup:
+choose the folder with your game files, then Prepare to Play. Setup converts the game and bakes its
+textures once, which takes a while and a lot of disk space. The launcher says how much.
+UPDATE: extract over an official 0.9.0 folder, replacing the files in tools, then run Native Setup
+once more. The baked textures are kept. On a Zen 5 CPU, also delete tools\larp_runtime_znver5.dll
+from the official folder: it has no fix.
 
-The first start builds all shaders again. Let the counter at the top of the screen finish.
-The launcher's updater replaces larp.exe with the official one, which has no fix.
+From 0.8.x: use a new folder; 0.9.0 has its own setup. Tools > Save manager imports your saves.
+
+The launcher's updater replaces these files with the official ones, which have no fix.
 
 ## Is it on?
 

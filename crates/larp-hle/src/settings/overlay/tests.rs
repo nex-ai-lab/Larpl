@@ -5,7 +5,7 @@ use larp_ingame_ui::settings::value;
 use larp_ingame_ui::{HostError, SettingId, When as Takes};
 
 use super::super::{Opt, State, file, store};
-use super::{Link, apply, boot_from, fixed, kept_text, link, persist, upscaler_index};
+use super::{Link, apply, boot_from, bvh_tier_label, fixed, kept_text, link, persist, upscaler_index};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("larp-overlay-host-{}-{name}", std::process::id()));
@@ -109,7 +109,7 @@ fn a_change_is_applied_kept_in_the_files_and_read_back_at_the_next_start() {
     let frame_rate = s.opts.iter().find(|o| o.def.key == "frame_rate").expect("frame_rate");
     assert!(frame_rate.queued.is_some(), "a live block option waits for the manager's update");
     assert_eq!(change(&mut s, SettingId::Hdr, value::ON), Ok(Takes::Start));
-    assert_eq!(change(&mut s, SettingId::RtQuality, 1), Ok(Takes::Start));
+    assert_eq!(change(&mut s, SettingId::RtQuality, 1), Ok(Takes::Reset));
     assert_eq!(change(&mut s, SettingId::BootHint, value::OFF), Ok(Takes::Now));
     assert_eq!(change(&mut s, SettingId::PerfHud, value::HUD_EXPANDED), Ok(Takes::Now));
     assert_eq!(larp_gpu::overlay::perf::size(), larp_gpu::overlay::perf::Size::Medium);
@@ -136,6 +136,22 @@ fn a_change_is_applied_kept_in_the_files_and_read_back_at_the_next_start() {
 }
 
 #[test]
+fn picking_the_classic_f10_menu_saves_it_asks_for_the_classic_menu_and_reads_back() {
+    let path = scratch("overlay-style").join("settings.ini");
+    let mut s = fresh(path.clone());
+    assert_eq!(change(&mut s, SettingId::OverlayStyle, value::OVERLAY_STYLE_CLASSIC), Ok(Takes::Now));
+    assert!(larp_gpu::overlay::ingame::classic());
+    assert!(super::super::full_asked(), "the classic menu is asked for without taking the settings lock again");
+    assert!(kept(&path, "menu_style.ini").lines().any(|l| l.trim() == "overlay_style = classic"));
+    assert_eq!(boot_from(&fresh(path.clone())).get(SettingId::OverlayStyle), value::OVERLAY_STYLE_CLASSIC);
+    let _ = super::super::open_asked_full();
+    assert_eq!(change(&mut s, SettingId::OverlayStyle, value::OVERLAY_STYLE_MODERN), Ok(Takes::Now));
+    assert!(!larp_gpu::overlay::ingame::classic());
+    assert!(!super::super::full_asked(), "going back to the modern menu asks for no hand-off");
+    assert_eq!(boot_from(&fresh(path)).get(SettingId::OverlayStyle), value::OVERLAY_STYLE_MODERN);
+}
+
+#[test]
 fn ds_ps5_feel_round_trips_registry_f10_and_startup_environment() {
     use super::super::lmb_config::{LmbDocument, StartupEnv, build_startup_plan, read_menu_values};
     use larp_settings_core::registry::{Backend, PresetScope, SettingId as CoreId, When, setting};
@@ -155,7 +171,7 @@ fn ds_ps5_feel_round_trips_registry_f10_and_startup_environment() {
         let mut doc = LmbDocument::from_file_text("");
         assert_eq!(apply(&mut state, id, index), Ok(Takes::Start));
         let edit = super::stage_lmb_persist(&mut state, id, index).unwrap();
-        super::apply_pending_lmb_edit(&mut doc, edit, false);
+        super::apply_pending_lmb_edit(&mut doc, edit, false, false);
 
         let reloaded = LmbDocument::from_file_text(&doc.to_file_text());
         assert_eq!(reloaded.get_str(canon.section, canon.key).as_deref(), Some(*token));
@@ -748,7 +764,7 @@ fn an_unlisted_launcher_fps_cap_shows_custom_and_survives_an_unrelated_f10_edit(
     assert!(apply(&mut state, SettingId::UpscaleQuality, 0).is_ok());
     let edit = stage_lmb_persist(&mut state, SettingId::UpscaleQuality, 0).expect("staged");
     let mut doc = LmbDocument::parse(LMB);
-    apply_pending_lmb_edit(&mut doc, edit, false);
+    apply_pending_lmb_edit(&mut doc, edit, false, false);
     let saved = LmbDocument::parse(&doc.serialize());
     assert_eq!(saved.get_i64("display", "frame_rate"), Some(90));
     assert_eq!(saved.get_str("graphics", "upscaler_mode").as_deref(), Some("perf"));
@@ -827,98 +843,6 @@ fn launch_seeds_allow_live_edits_and_only_configured_locks_refuse_them() {
             assert_eq!(apply(&mut state, id, value), Err(HostError::Rejected));
         }
     }
-}
-
-#[test]
-fn beer_rr_enables_and_saves_dlss_prerequisites_together() {
-    use super::super::lmb_config::{self, LmbDocument};
-    use larp_ingame_ui::OverlayHost;
-
-    const CHILD: &str = "LARP_TEST_BEER_RR";
-    if std::env::var_os(CHILD).is_none() {
-        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.args([
-            "--exact",
-            "settings::overlay::tests::beer_rr_enables_and_saves_dlss_prerequisites_together",
-        ])
-        .env(CHILD, "1");
-        for var in [
-            "LARP_LOCK_ENV",
-            "LARP_UPSCALER",
-            "LARP_DLSS_RR",
-            "LARP_RR_RAW",
-            "LARP_RT_ULTRA",
-        ] {
-            cmd.env_remove(var);
-        }
-        assert!(cmd.status().unwrap().success());
-        return;
-    }
-
-    let dir = scratch("beer-rr");
-    let path = dir.join("lmb.toml");
-    std::fs::write(
-        &path,
-        "[graphics]\nupscaler = 'fsr'\nrr_raw = false\nrt_ultra = 'off'\nrr_rt_blend = 'on'\n",
-    )
-    .unwrap();
-    lmb_config::set_active_path(Some(path.clone()));
-    super::super::load(dir.join("settings.ini"));
-    let mut host = super::OverlaySettings;
-    assert_eq!(host.current(SettingId::RayReconstruction), Some(value::OFF));
-
-    assert_eq!(host.current(SettingId::RtQuality), Some(value::RT_STOCK));
-    let check_combo = |host: &mut super::OverlaySettings, quality, mode| {
-        for v in [value::ON, value::OFF] {
-            assert_eq!(
-                host.apply_live_setting(SettingId::RrRaw, v, Takes::Start),
-                Ok(Takes::Start)
-            );
-            assert_eq!(
-                host.current(SettingId::Upscaler),
-                Some(value::UPSCALER_DLSS_RR)
-            );
-            assert_eq!(host.current(SettingId::RayReconstruction), Some(value::ON));
-            assert_eq!(host.current(SettingId::RtQuality), Some(quality));
-            assert_eq!(host.current(SettingId::RrRtBlend), Some(value::OFF));
-            host.persist_setting(SettingId::RrRaw, v).unwrap();
-            lmb_config::flush_lmb_writes_sync().unwrap();
-            let doc = LmbDocument::load_file(&path).unwrap().canonical_doc();
-            assert_eq!(
-                doc.get("graphics", "upscaler").and_then(|v| v.as_str()),
-                Some("dlss")
-            );
-            assert_eq!(
-                doc.get("graphics", "ray_reconstruction"),
-                Some(&larp_settings_core::toml::LmbValue::Bool(true))
-            );
-            assert_eq!(
-                doc.get("graphics", "rt_ultra").and_then(|v| v.as_str()),
-                Some(mode)
-            );
-            assert_eq!(
-                doc.get("graphics", "rr_rt_blend").and_then(|v| v.as_str()),
-                Some("off")
-            );
-            assert_eq!(
-                doc.get("graphics", "rr_raw"),
-                Some(&larp_settings_core::toml::LmbValue::Bool(v == value::ON))
-            );
-        }
-    };
-    check_combo(&mut host, value::RT_CRISP, "crisp");
-    assert_eq!(
-        host.apply_live_setting(SettingId::RtQuality, value::RT_MAX, Takes::Start),
-        Ok(Takes::Start)
-    );
-    host.persist_setting(SettingId::RtQuality, value::RT_MAX)
-        .unwrap();
-    assert_eq!(
-        host.apply_live_setting(SettingId::RrRtBlend, 1, Takes::Start),
-        Err(HostError::Rejected)
-    );
-    check_combo(&mut host, value::RT_MAX, "max");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1003,7 +927,7 @@ fn f10_edits_of_preset_settings_make_a_named_preset_custom_and_other_edits_keep_
             state.store.preset.iter_mut().for_each(|preset| preset.choice = 0);
         }
         let mut doc = LmbDocument::from_file_text(lmb);
-        apply_pending_lmb_edit(&mut doc, edit, leave);
+        apply_pending_lmb_edit(&mut doc, edit, leave, false);
         doc.to_file_text()
     }
 
@@ -1295,7 +1219,7 @@ fn first_person_fov_applies_live_persists_and_is_never_locked_by_the_launcher() 
     let lmb = |s: &mut State, v: u16| {
         let mut doc = super::super::lmb_config::LmbDocument::parse("[controls]\nfirst_person = true\n");
         let edit = super::stage_lmb_persist(s, SettingId::FirstPersonFov, v).expect("staged");
-        super::apply_pending_lmb_edit(&mut doc, edit, false);
+        super::apply_pending_lmb_edit(&mut doc, edit, false, false);
         super::super::lmb_config::LmbDocument::parse(&doc.serialize())
     };
     let doc = lmb(&mut s, 31);
@@ -1387,8 +1311,8 @@ fn raw_rows_templates_and_exports_round_trip_through_lmb_toml() {
     assert_eq!(host.current(SettingId::RawTweaks), Some(value::ON));
     assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original, "Raw Engine Tweaks is never saved");
 
-    assert_eq!(host.timing(SettingId::GraphicsPreset), Takes::Start);
-    assert_eq!(host.apply_live_setting(SettingId::GraphicsPreset, SERIES_X, Takes::Now), Ok(Takes::Start));
+    assert_eq!(host.timing(SettingId::GraphicsPreset), Takes::Reset);
+    assert_eq!(host.apply_live_setting(SettingId::GraphicsPreset, SERIES_X, Takes::Now), Ok(Takes::Reset));
     host.persist_setting(SettingId::GraphicsPreset, SERIES_X).unwrap();
     let doc = saved();
     assert_eq!(text(&doc, "meta", "profile").as_deref(), Some("series_x"));
@@ -1409,20 +1333,21 @@ fn raw_rows_templates_and_exports_round_trip_through_lmb_toml() {
         })
         .expect("a raw field series_x owns");
     let canon = raw.canon().unwrap();
-    assert_eq!(host.timing(raw), Takes::Start);
-    assert_eq!(host.apply_live_setting(raw, v, Takes::Now), Ok(Takes::Start));
+    let want_raw = raw.spec().when;
+    assert_eq!(host.timing(raw), want_raw);
+    assert_eq!(host.apply_live_setting(raw, v, Takes::Now), Ok(want_raw));
     host.persist_setting(raw, v).unwrap();
     let doc = saved();
     assert_eq!(text(&doc, "raw_block", canon.key).as_deref(), Some(canon.tokens[usize::from(v)]), "{raw:?}");
     assert_eq!(text(&doc, "meta", "profile").as_deref(), Some("custom"));
     assert_eq!(host.current(SettingId::GraphicsPreset), Some(0));
     assert_eq!(host.current(raw), Some(v));
-    assert_eq!(host.apply_live_setting(raw, 0, Takes::Now), Ok(Takes::Start));
+    assert_eq!(host.apply_live_setting(raw, 0, Takes::Now), Ok(want_raw));
     host.persist_setting(raw, 0).unwrap();
     assert_eq!(saved().get("raw_block", canon.key), None, "Game default takes {} out", canon.key);
     assert_eq!(host.current(raw), Some(0));
 
-    assert_eq!(host.apply_live_setting(SettingId::GraphicsPreset, FIRST_SAVED, Takes::Now), Ok(Takes::Start));
+    assert_eq!(host.apply_live_setting(SettingId::GraphicsPreset, FIRST_SAVED, Takes::Now), Ok(Takes::Reset));
     host.persist_setting(SettingId::GraphicsPreset, FIRST_SAVED).unwrap();
     let doc = saved();
     assert_eq!(detect_active_preset(&doc, &all), "Mine");
@@ -1471,4 +1396,531 @@ fn f10_sync_interval_reaches_the_live_present_interval() {
 
     larp_gpu::set_sync_interval(before);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn path_tracing_enables_prerequisites_without_clobbering_other_settings() {
+    use super::super::lmb_config::{self, LmbDocument};
+    use larp_ingame_ui::OverlayHost;
+
+    const CHILD: &str = "LARP_TEST_PT_PREREQS";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "settings::overlay::tests::path_tracing_enables_prerequisites_without_clobbering_other_settings",
+                "--nocapture",
+            ])
+            .env(CHILD, "1");
+        for (var, _) in std::env::vars_os() {
+            if var.to_string_lossy().starts_with("LARP_") && var != CHILD {
+                child.env_remove(var);
+            }
+        }
+        assert!(child.status().unwrap().success());
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("larp-pt-prereqs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lmb.toml");
+    std::fs::write(
+        &path,
+        "[display]\nframe_rate = 90\n[graphics]\nupscaler = 'fsr'\nfg_camera = 'projection'\nrt_ultra = 'off'\nrt_gi_ultra = false\n         motion_blur = false\n[overrides]\nLARP_CUSTOM_KEEP = 'yes'\n",
+    )
+    .unwrap();
+    fn dummy_pt_view() -> Option<(u32, u64)> { Some((0, 1)) }
+    let _ = larp_gpu::pt::install(dummy_pt_view);
+    larp_gpu::pt::publish();
+    lmb_config::set_active_path(Some(path.clone()));
+    super::super::load(dir.join("settings.ini"));
+    let mut host = super::OverlaySettings;
+
+    assert_eq!(host.current(SettingId::PathTracing), Some(value::PT_OFF));
+    assert_eq!(host.current(SettingId::RayReconstruction), Some(value::OFF));
+    assert_eq!(host.current(SettingId::RtQuality), Some(value::RT_STOCK));
+    assert_eq!(host.current(SettingId::RtGiUltra), Some(value::OFF));
+
+    for (v, expected_mode) in [(value::PT_LITE, "lite"), (value::PT_FULL, "full")] {
+        assert_eq!(host.apply_live_setting(SettingId::PathTracing, v, Takes::Reset), Ok(Takes::Reset));
+        assert_eq!(host.current(SettingId::PathTracing), Some(v));
+        assert_eq!(host.current(SettingId::Upscaler), Some(value::UPSCALER_DLSS_RR));
+        assert_eq!(host.current(SettingId::RayReconstruction), Some(value::ON));
+        assert_eq!(host.current(SettingId::RtQuality), Some(value::RT_CRISP));
+        assert_eq!(host.current(SettingId::RtGiUltra), Some(value::ON));
+
+        host.persist_setting(SettingId::PathTracing, v).unwrap();
+        lmb_config::flush_lmb_writes_sync().unwrap();
+        let saved = LmbDocument::load_file(&path).unwrap();
+        let canon = saved.canonical_doc();
+        assert_eq!(canon.get("graphics", "path_tracing").and_then(|x| x.as_str()), Some(expected_mode));
+        assert_eq!(canon.get("graphics", "upscaler").and_then(|x| x.as_str()), Some("dlss"));
+        assert_eq!(canon.get("graphics", "ray_reconstruction"), Some(&larp_settings_core::toml::LmbValue::Bool(true)));
+        assert_eq!(canon.get("graphics", "rt_ultra").and_then(|x| x.as_str()), Some("crisp"));
+        assert_eq!(canon.get("graphics", "rt_gi_ultra"), Some(&larp_settings_core::toml::LmbValue::Bool(true)));
+        assert_eq!(canon.get("display", "frame_rate"), Some(&larp_settings_core::toml::LmbValue::Int(90)));
+        assert_eq!(canon.get("graphics", "fg_camera").and_then(|x| x.as_str()), Some("projection"));
+        assert_eq!(canon.get("graphics", "motion_blur"), Some(&larp_settings_core::toml::LmbValue::Bool(false)));
+        assert_eq!(saved.get_str("overrides", "LARP_CUSTOM_KEEP").as_deref(), Some("yes"));
+    }
+
+    assert_eq!(host.apply_live_setting(SettingId::RtQuality, value::RT_MAX, Takes::Reset), Ok(Takes::Reset));
+    host.persist_setting(SettingId::RtQuality, value::RT_MAX).unwrap();
+    lmb_config::flush_lmb_writes_sync().unwrap();
+    assert_eq!(host.apply_live_setting(SettingId::PathTracing, value::PT_FULL, Takes::Reset), Ok(Takes::Reset));
+    assert_eq!(host.current(SettingId::RtQuality), Some(value::RT_MAX));
+    host.persist_setting(SettingId::PathTracing, value::PT_FULL).unwrap();
+    lmb_config::flush_lmb_writes_sync().unwrap();
+    assert_eq!(
+        LmbDocument::load_file(&path).unwrap().canonical_doc().get("graphics", "rt_ultra").and_then(|x| x.as_str()),
+        Some("max")
+    );
+
+    assert_eq!(host.apply_live_setting(SettingId::PathTracing, value::PT_OFF, Takes::Reset), Ok(Takes::Reset));
+    host.persist_setting(SettingId::PathTracing, value::PT_OFF).unwrap();
+    lmb_config::flush_lmb_writes_sync().unwrap();
+    let after_off = LmbDocument::load_file(&path).unwrap();
+    let canon_off = after_off.canonical_doc();
+    assert_eq!(canon_off.get("graphics", "path_tracing").and_then(|x| x.as_str()), Some("off"));
+    assert_eq!(canon_off.get("graphics", "rt_gi_ultra"), Some(&larp_settings_core::toml::LmbValue::Bool(true)));
+    assert_eq!(canon_off.get("graphics", "rt_ultra").and_then(|x| x.as_str()), Some("max"));
+    assert_eq!(canon_off.get("display", "frame_rate"), Some(&larp_settings_core::toml::LmbValue::Int(90)));
+    assert_eq!(canon_off.get("graphics", "fg_camera").and_then(|x| x.as_str()), Some("projection"));
+
+    let ps5_idx = larp_settings_core::presets::BUILTIN_PRESETS
+        .iter()
+        .position(|preset| preset.name == "ps5_pro")
+        .map(|i| u16::try_from(i + 1).unwrap())
+        .expect("ps5_pro preset");
+    assert_eq!(host.apply_live_setting(SettingId::GraphicsPreset, ps5_idx, Takes::Reset), Ok(Takes::Reset));
+    host.persist_setting(SettingId::GraphicsPreset, ps5_idx).unwrap();
+    lmb_config::flush_lmb_writes_sync().unwrap();
+    assert_eq!(host.current(SettingId::GraphicsPreset), Some(ps5_idx));
+    assert_eq!(host.current(SettingId::PathTracing), Some(value::PT_OFF));
+
+    assert_eq!(host.apply_live_setting(SettingId::PathTracing, value::PT_FULL, Takes::Reset), Ok(Takes::Reset));
+    host.persist_setting(SettingId::PathTracing, value::PT_FULL).unwrap();
+    lmb_config::flush_lmb_writes_sync().unwrap();
+    let after_pt = LmbDocument::load_file(&path).unwrap().canonical_doc();
+    assert_eq!(after_pt.get("meta", "profile").and_then(|x| x.as_str()), Some("custom"));
+    assert_eq!(host.current(SettingId::GraphicsPreset), Some(0));
+
+    assert_eq!(host.apply_live_setting(SettingId::GraphicsPreset, ps5_idx, Takes::Reset), Ok(Takes::Reset));
+    host.persist_setting(SettingId::GraphicsPreset, ps5_idx).unwrap();
+    lmb_config::flush_lmb_writes_sync().unwrap();
+    let after_preset = LmbDocument::load_file(&path).unwrap().canonical_doc();
+    assert_eq!(after_preset.get("graphics", "path_tracing"), None);
+    assert_eq!(host.current(SettingId::PathTracing), Some(value::PT_OFF));
+
+    assert_eq!(host.apply_live_setting(SettingId::RtGiUltra, value::OFF, Takes::Reset), Ok(Takes::Reset));
+    host.persist_setting(SettingId::RtGiUltra, value::OFF).unwrap();
+    lmb_config::flush_lmb_writes_sync().unwrap();
+    super::super::record_override("LARP_RT_GI_ULTRA");
+    assert_eq!(
+        host.apply_live_setting(SettingId::PathTracing, value::PT_FULL, Takes::Start),
+        Err(HostError::Rejected)
+    );
+    assert_eq!(host.current(SettingId::PathTracing), Some(value::PT_OFF));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn alone(name: &str, child: &str, vars: &[(&str, &str)]) -> bool {
+    if std::env::var_os(child).is_some() {
+        return false;
+    }
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", &format!("settings::overlay::tests::{name}"), "--nocapture"]);
+    for (var, _) in std::env::vars_os() {
+        if var.to_string_lossy().starts_with("LARP_") {
+            cmd.env_remove(var);
+        }
+    }
+    assert!(cmd.env(child, "1").envs(vars.iter().copied()).status().unwrap().success());
+    true
+}
+
+#[test]
+fn heat_haze_respects_the_launch_pipeline_skip() {
+    const NAME: &str = "heat_haze_respects_the_launch_pipeline_skip";
+    const CHILD: &str = "LARP_TEST_HEATWAVE_PIN";
+    if alone(NAME, CHILD, &[(CHILD, "pinned"), ("LARP_SKIP_PIPELINES", "deadbeef00000001, 0AE87DF57872CDDB ")]) {
+        alone(NAME, CHILD, &[(CHILD, "unrelated"), ("LARP_SKIP_PIPELINES", "deadbeef00000001")]);
+        alone(NAME, CHILD, &[]);
+        return;
+    }
+
+    let dir = scratch("heatwave-pin");
+    let mut s = fresh(dir.join("settings.ini"));
+    let id = SettingId::HeatHaze;
+    if std::env::var(CHILD).as_deref() == Ok("pinned") {
+        assert_eq!(super::lock_reason(&s, id), Some(super::LockReason::Launch));
+        assert_eq!(boot_from(&s).label(id), "Off");
+        assert_eq!(change(&mut s, id, value::ON), Err(HostError::Rejected));
+        assert_eq!(boot_from(&s).label(id), "Off");
+    } else {
+        assert_eq!(super::lock_reason(&s, id), None);
+        assert_eq!(boot_from(&s).label(id), "On");
+        assert_eq!(change(&mut s, id, value::OFF), Ok(Takes::Now));
+        assert_eq!(boot_from(&s).label(id), "Off");
+        assert_eq!(change(&mut s, id, value::ON), Ok(Takes::Now));
+        assert_eq!(boot_from(&s).label(id), "On");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn path_tracing_built_in() {
+    fn view() -> Option<(u32, u64)> {
+        Some((0, 1))
+    }
+    let _ = larp_gpu::pt::install(view);
+    larp_gpu::pt::publish();
+}
+
+#[test]
+fn a_locked_prerequisite_refuses_path_tracing_before_it_is_asked() {
+    const NAME: &str = "a_locked_prerequisite_refuses_path_tracing_before_it_is_asked";
+    const CHILD: &str = "LARP_TEST_PT_LOCKED";
+    let locks = [("LARP_UPSCALER", "Upscal"), ("LARP_RT_GI_ULTRA", "Ray-Traced GI")];
+    let Ok(var) = std::env::var(CHILD) else {
+        for (var, _) in locks {
+            alone(NAME, CHILD, &[(CHILD, var)]);
+        }
+        return;
+    };
+    let locked = locks.into_iter().find(|(name, _)| *name == var).expect("a known lock").1;
+    let mut s = fresh(scratch("pt-locked").join("settings.ini"));
+    apply(&mut s, SettingId::Upscaler, upscaler_index(larp_gpu::dlss::FSR).unwrap()).unwrap();
+    s.store.lock_policy = super::extra::LockPolicy::startup();
+    super::extra::record_override(&var);
+    let before = SettingId::ALL.map(|id| super::shown(&s, id));
+    let why = super::pick_path_tracing(&mut s, value::PT_FULL).unwrap_err();
+    assert!(why.contains(locked) && why.contains("locked"), "{var}: {why}");
+    assert_eq!(larp_gpu::pt::last_error(), None, "{var}: path tracing was asked before its prerequisites held");
+    assert_eq!(wanted(&s, "upscaler"), Some("fsr"));
+    assert_eq!(SettingId::ALL.map(|id| super::shown(&s, id)), before);
+    assert!(larp_gpu::pt::ask_mode(2).is_err());
+    assert!(larp_gpu::pt::last_error().is_some(), "asking while path tracing is missing must leave a trace");
+}
+
+#[test]
+fn path_tracing_is_shown_unavailable_until_its_hooks_are_in() {
+    if alone("path_tracing_is_shown_unavailable_until_its_hooks_are_in", "LARP_TEST_PT_UNAVAILABLE", &[]) {
+        return;
+    }
+    let mut s = fresh(scratch("pt-unavailable").join("settings.ini"));
+    assert_eq!(super::lock_reason(&s, SettingId::PathTracing), Some(super::LockReason::Unavailable));
+    assert_eq!(apply(&mut s, SettingId::PathTracing, value::PT_LITE), Err(HostError::Rejected));
+    path_tracing_built_in();
+    assert_eq!(super::lock_reason(&s, SettingId::PathTracing), None);
+}
+
+struct KeptSwitch {
+    name: &'static str,
+    id: SettingId,
+    key: &'static str,
+    var: &'static str,
+    takes: Takes,
+    hook: fn(),
+    asked: fn() -> bool,
+}
+
+#[test]
+fn standalone_rtao_is_kept_across_restarts_and_yields_to_its_variable() {
+    kept_across_restarts(KeptSwitch {
+        name: "standalone_rtao_is_kept_across_restarts_and_yields_to_its_variable",
+        id: SettingId::StandaloneRtao,
+        key: "standalone_rtao",
+        var: "LARP_STANDALONE_RTAO",
+        takes: Takes::Reset,
+        hook: path_tracing_built_in,
+        asked: larp_gpu::pt::rtao_asked,
+    });
+}
+
+#[test]
+fn a_saved_standalone_gi_never_suspends_full_path_tracing_and_only_its_variable_turns_it_on() {
+    use super::super::{boot, lmb_config};
+    use larp_gpu::pt;
+    use larp_ingame_ui::OverlayHost;
+    use larp_settings_core::pipeline::{NvidiaArch, PipelineIntent, resolve_pipeline};
+    const NAME: &str = "a_saved_standalone_gi_never_suspends_full_path_tracing_and_only_its_variable_turns_it_on";
+    const CHILD: &str = "LARP_TEST_STALE_GI";
+    const SAVED: &str = "[graphics]\nupscaler = 'dlss'\nray_reconstruction = true\nrt_gi_ultra = true\npath_tracing = 'full'\npt_gi_only = true\n";
+    if alone(NAME, CHILD, &[(CHILD, "upgraded")]) {
+        alone(NAME, CHILD, &[(CHILD, "read_only")]);
+        alone(NAME, CHILD, &[(CHILD, "asked"), ("LARP_PT_GI_ONLY", "1")]);
+        return;
+    }
+    let case = std::env::var(CHILD).unwrap();
+    let dir = scratch(&format!("stale-gi-{case}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lmb.toml");
+    std::fs::write(&path, SAVED).unwrap();
+    if case != "read_only" {
+        let report = boot::migrate_file(&path).unwrap().expect("the retired key is removed");
+        assert_eq!(report.removed_retired, ["graphics.pt_gi_only"]);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("pt_gi_only"));
+    }
+    let doc = lmb_config::LmbDocument::load_file(&path).unwrap();
+    for change in lmb_config::build_startup_plan(&doc, false).resolve(|var| std::env::var_os(var).is_some()) {
+        if let lmb_config::StartupEnv::Menu(var, _) = change {
+            assert_ne!(var, "LARP_PT_GI_ONLY");
+        }
+    }
+    let canonical = doc.canonical_doc();
+    let caps = boot::SystemCaps { nvidia_arch: NvidiaArch::Ada40, ..boot::fail_open_caps() };
+    let effective = resolve_pipeline(&PipelineIntent::from_lmb(&canonical), &caps);
+    let vars: Vec<_> = boot::path_tracing_env(&canonical, &effective).collect();
+    assert!(!vars.is_empty());
+    for (var, text) in vars {
+        unsafe { std::env::set_var(var, text) };
+    }
+    pt::hit_scene_hooked();
+    path_tracing_built_in();
+    lmb_config::set_active_path(Some(path));
+    super::super::load(dir.join("settings.ini"));
+    let mut host = super::OverlaySettings;
+    let asked = case == "asked";
+    assert_eq!(pt::gi_only_asked(), asked);
+    assert_eq!((pt::runtime_mode(), pt::suspended()), (if asked { 0 } else { 2 }, None));
+    assert_eq!(host.current(SettingId::PathTracing), Some(if asked { value::PT_OFF } else { value::PT_FULL }));
+    if asked {
+        assert_eq!(host.apply_live_setting(SettingId::PathTracing, value::PT_FULL, Takes::Reset), Ok(Takes::Reset));
+        assert!(!pt::gi_only_asked());
+        assert_eq!(host.current(SettingId::PathTracing), Some(value::PT_FULL));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn full_rate_distant_shadows_are_kept_across_restarts_and_yield_to_their_variable() {
+    kept_across_restarts(KeptSwitch {
+        name: "full_rate_distant_shadows_are_kept_across_restarts_and_yield_to_their_variable",
+        id: SettingId::RtDistantFull,
+        key: "rt_distant_full",
+        var: "LARP_RT_DISTANT_FULL",
+        takes: Takes::Now,
+        hook: crate::rt_distant::hooked,
+        asked: crate::rt_distant::is_full,
+    });
+}
+
+fn kept_across_restarts(switch: KeptSwitch) {
+    use super::super::lmb_config::{self, LmbDocument};
+    use larp_ingame_ui::OverlayHost;
+    const CHILD: &str = "LARP_TEST_KEPT_SWITCH";
+    let KeptSwitch { name, id, key, var, takes, hook, asked } = switch;
+    if alone(name, CHILD, &[(CHILD, "saved")]) {
+        for forced in ["1", "0"] {
+            alone(name, CHILD, &[(CHILD, "forced"), (var, forced)]);
+        }
+        return;
+    }
+    let dir = scratch(&format!("{key}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lmb.toml");
+    let forced = std::env::var(var).ok();
+    if let Some(forced) = &forced {
+        std::fs::write(&path, format!("[graphics]\n{key} = {}\n", forced == "0")).unwrap();
+        super::super::record_override(var);
+    } else {
+        std::fs::write(&path, "[graphics]\nupscaler = 'fsr'\n").unwrap();
+    }
+    lmb_config::set_active_path(Some(path.clone()));
+    super::super::load(dir.join("settings.ini"));
+    let mut host = super::OverlaySettings;
+    let locked = |id| super::state().as_ref().and_then(|s| super::lock_reason(s, id));
+    let startup = |inherited: bool| {
+        lmb_config::build_startup_plan(&LmbDocument::load_file(&path).unwrap(), false)
+            .resolve(|name| inherited && name == var)
+            .into_iter()
+            .filter(|change| matches!(change, lmb_config::StartupEnv::Menu(name, value) if *name == var && value == "1"))
+            .count()
+    };
+
+    if let Some(forced) = forced {
+        hook();
+        assert_eq!(startup(true), 0, "the variable wins over the saved choice");
+        assert_eq!(startup(false), usize::from(forced == "0"));
+        let shown = if forced == "1" { value::ON } else { value::OFF };
+        assert_eq!(host.current(id), Some(shown), "the row shows what runs, not what is saved");
+        assert!(locked(id).is_some());
+        assert_eq!(host.apply_live_setting(id, value::ON - shown, takes), Err(HostError::Rejected));
+        assert_eq!(asked(), forced == "1");
+        return;
+    }
+
+    assert_eq!(locked(id), Some(super::LockReason::Unavailable), "no hooks, no choice");
+    assert_eq!(host.apply_live_setting(id, value::ON, takes), Err(HostError::Rejected));
+    hook();
+    assert_eq!((locked(id), host.current(id), startup(false)), (None, Some(value::OFF), 0));
+
+    let others = |host: &super::OverlaySettings| {
+        SettingId::ALL.into_iter().filter(|other| *other != id).map(|other| host.current(other)).collect::<Vec<_>>()
+    };
+    let before = others(&host);
+    for (v, saved, vars) in [(value::ON, true, 1), (value::OFF, false, 0), (value::ON, true, 1)] {
+        assert_eq!(host.apply_live_setting(id, v, takes), Ok(takes));
+        host.persist_setting(id, v).unwrap();
+        lmb_config::flush_lmb_writes_sync().unwrap();
+        assert_eq!(host.current(id), Some(v));
+        assert_eq!(asked(), saved);
+        assert_eq!(host.held_reason(id), None, "the frame reset is still to come");
+        let doc = LmbDocument::load_file(&path).unwrap().canonical_doc();
+        assert_eq!(doc.get("graphics", key), Some(&larp_settings_core::toml::LmbValue::Bool(saved)));
+        assert_eq!(startup(false), vars, "the next start asks for it again");
+    }
+    assert_eq!(others(&host), before, "path tracing and its prerequisites are left alone");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn rows(s: &State) -> Vec<(SettingId, Option<u16>)> {
+    SettingId::ALL
+        .into_iter()
+        .filter(|&id| id != SettingId::GraphicsPreset && !matches!(link(id), Link::Start { .. }))
+        .map(|id| (id, super::shown(s, id)))
+        .collect()
+}
+
+fn raw_holds() -> std::collections::BTreeMap<usize, f64> {
+    use larp_settings_core::registry::{RAW_BLOCK_REGISTRY, When};
+    RAW_BLOCK_REGISTRY
+        .iter()
+        .filter(|raw| raw.when != When::Restart && raw.key != "manual_mip_bias")
+        .filter_map(|raw| super::super::raw_overrides(|held| held.stamp(raw.offset)).map(|v| (raw.offset, v)))
+        .collect()
+}
+
+#[test]
+fn a_graphics_preset_moves_every_row_it_decides_live_from_f10_and_from_the_inbox() {
+    use super::super::{inbox, lmb_config};
+    use larp_ingame_ui::OverlayHost;
+    use larp_settings_core::presets::BUILTIN_PRESETS;
+    use larp_settings_core::registry::{BlockKind, RAW_BLOCK_REGISTRY, When};
+
+    if alone(
+        "a_graphics_preset_moves_every_row_it_decides_live_from_f10_and_from_the_inbox",
+        "LARP_TEST_PRESET_LIVE",
+        &[],
+    ) {
+        return;
+    }
+    const OMITTED: [Option<u16>; 5] = [Some(value::PT_OFF), Some(0), Some(0), Some(0), Some(3)];
+    path_tracing_built_in();
+    let mut boots = [None, None];
+    for (route, seen) in ["f10", "inbox"].into_iter().zip(&mut boots) {
+        let dir = scratch(&format!("preset-{route}"));
+        let path = dir.join("lmb.toml");
+        std::fs::write(&path, "[display]\nframe_rate = 90\n[graphics]\nupscaler = 'fsr'\nupscaler_mode = 'perf'\ndlss_preset = 'k'\n").unwrap();
+        lmb_config::set_active_path(Some(path.clone()));
+        super::super::restamp(&[]);
+        super::super::load(dir.join("settings.ini"));
+        let mut host = super::OverlaySettings;
+        let mut trail = Vec::new();
+        for (i, preset) in BUILTIN_PRESETS.iter().enumerate() {
+            let own = [
+                (SettingId::PathTracing, value::PT_LITE),
+                (SettingId::RawImposterQuality, 1),
+                (SettingId::RawGrassLod, 2),
+                (SettingId::LodScale, 1),
+                (SettingId::MotionBlurLimit, 0),
+            ];
+            for (id, v) in own {
+                host.apply_live_setting(id, v, Takes::Reset).unwrap_or_else(|e| panic!("{id:?}: {e:?}"));
+                host.persist_setting(id, v).unwrap();
+            }
+            assert_eq!(own.map(|(id, _)| (id, host.current(id))), own.map(|(id, v)| (id, Some(v))));
+            lmb_config::flush_lmb_writes_sync().unwrap();
+            let choice = u16::try_from(i + 1).unwrap();
+            if route == "f10" {
+                host.apply_live_setting(SettingId::GraphicsPreset, choice, Takes::Reset).unwrap();
+            } else {
+                let batch = inbox::parse_batch(&format!("@persist = true\npreset = {}\n", preset.name));
+                let (results, expect) = inbox::apply_batch(&batch, super::super::state().as_mut());
+                assert_eq!(results[0].error, None, "{}", preset.name);
+                assert!(expect.any_reset, "{}", preset.name);
+            }
+            let live = rows(super::super::state().as_ref().unwrap());
+            assert_eq!(host.current(SettingId::PathTracing), Some(value::PT_OFF), "{}", preset.name);
+            let held = raw_holds();
+            let wants: std::collections::BTreeMap<usize, f64> = RAW_BLOCK_REGISTRY
+                .iter()
+                .filter(|raw| raw.when != When::Restart && raw.key != "manual_mip_bias")
+                .filter_map(|raw| {
+                    let text = preset.settings.get("raw_block", raw.key)?.scalar_text()?;
+                    if raw.kind == BlockKind::Bool {
+                        let on = lmb_config::parse_tolerant_bool(&text)?;
+                        return Some((raw.offset, f64::from(u8::from(on))));
+                    }
+                    raw.choices.iter().find(|c| c.text.eq_ignore_ascii_case(&text)).map(|c| (raw.offset, c.value))
+                })
+                .collect();
+            assert_eq!(held, wants, "{}: raw rows held after {route}", preset.name);
+            if route == "f10" {
+                host.persist_setting(SettingId::GraphicsPreset, choice).unwrap();
+            }
+            lmb_config::flush_lmb_writes_sync().unwrap();
+            super::super::load(dir.join("settings.ini"));
+            let booted = rows(super::super::state().as_ref().unwrap());
+            assert_eq!(own.map(|(id, _)| super::shown(super::super::state().as_ref().unwrap(), id)), OMITTED, "{}", preset.name);
+            let has_a_choice = |id: SettingId| {
+                id.canon().is_none_or(|canon| {
+                    preset.settings.get(canon.section, canon.key).is_none_or(|value| super::token_index(canon, value).is_some())
+                })
+            };
+            let moved: Vec<_> =
+                live.iter().zip(&booted).filter(|(live, booted)| live != booted && has_a_choice(live.0)).collect();
+            assert!(moved.is_empty(), "{}: {route} does not run what the next start would: {moved:?}", preset.name);
+            trail.push(booted);
+        }
+        *seen = Some(trail);
+    }
+    assert_eq!(boots[0], boots[1]);
+    lmb_config::set_active_path(None);
+}
+
+#[test]
+fn a_preset_that_cannot_be_applied_leaves_every_row_as_it_was() {
+    use super::super::lmb_config;
+    use larp_settings_core::presets::Preset;
+    use larp_settings_core::toml::LmbDoc;
+
+    if alone("a_preset_that_cannot_be_applied_leaves_every_row_as_it_was", "LARP_TEST_PRESET_REFUSED", &[]) {
+        return;
+    }
+    let dir = scratch("preset-refused");
+    let path = dir.join("lmb.toml");
+    std::fs::write(&path, "[graphics]\nupscaler = 'fsr'\n").unwrap();
+    lmb_config::set_active_path(Some(path));
+    let mut s = fresh(dir.join("settings.ini"));
+    let before = rows(&s);
+    let preset = Preset::new(
+        "traced",
+        LmbDoc::parse("[graphics]\nupscaler = 'xess'\nupscaler_mode = 'balanced'\npath_tracing = 'full'\n"),
+    );
+    let why = super::apply_preset_live(&mut s, &preset, true).unwrap_err();
+    assert!(why.contains("path tracing"), "{why}");
+    assert_eq!(rows(&s), before);
+
+    let half = Preset::new(
+        "half",
+        LmbDoc::parse("[graphics]\nupscaler_mode = 'balanced'\nupscaler = 'xess'\nmotion_blur_limit = 5\n"),
+    );
+    super::apply_preset_live(&mut s, &half, true).unwrap_err();
+    assert_eq!(rows(&s), before);
+    lmb_config::set_active_path(None);
+}
+
+#[test]
+fn every_running_bvh_tier_is_named_like_its_setting() {
+    let options = SettingId::RawBvhQuality.spec().options;
+    let named: Vec<_> = (0..5).map(|tier| bvh_tier_label(tier).unwrap()).collect();
+    for (tier, (name, option)) in named.iter().zip(&options[1..]).enumerate() {
+        let option = option.split(" (").next().unwrap();
+        assert_eq!(*name, format!("Running: {option} (Tier {tier})"));
+    }
+    assert_eq!((options.len(), bvh_tier_label(5)), (6, None));
 }

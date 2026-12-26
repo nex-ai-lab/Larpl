@@ -58,7 +58,7 @@
 //! where the layer registers its resource, inside the title's creation
 //! ([`creating`] at its entry, [`taking`] from `crate::shadow::register`),
 //! so no copy or view of it is made before. Its initial data, and the whole
-//! buffer at the close of each write lock on it ([`unlocking`]), go up from
+//! buffer at write unlock (only authored spans for M6 [`unlock_view`]), go up from
 //! title memory to the copy ahead of the next submission
 //! (`crate::shadow::owned_sends`). Its release ([`released`]) gives the
 //! range back and lets the copy go.
@@ -72,7 +72,10 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::Relaxed,
+};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::finals::{Class, Ended};
@@ -133,8 +136,26 @@ pub(crate) fn creation_under_way() -> Option<(u16, u16, bool)> {
     CREATING.with(Cell::get).map(|c| (c.bind, c.mem_flags, c.ring))
 }
 
-pub(crate) fn creation_tag() -> u32 {
-    CREATING.with(Cell::get).map_or(0, |c| u32::from(c.bind) << 16 | u32::from(c.mem_flags))
+/// Whether `gbuf_create_resource` on this thread is creating a buffer whose
+/// backing memory will be written by the CPU (`initial_data` copy on return,
+/// ring member locked and rewritten under `gbuf_ring_lock_write`, non-GPU-write
+/// `bufobj` candidate, Heap 0 coherent buffer, or readback buffer).
+///
+/// Leaving these to the title's WC/coherent heap lets `wcheap` and `bufobj`
+/// manage them as `Plan::Uploaded` / `Plan::Owned` (`shadow.owned = true`,
+/// zero `Step::Refresh` ops, zero VEH promotions, zero `CARDED` churn).
+#[expect(dead_code, reason = "retain WC-heap classification after removing the arena caller")]
+pub(crate) fn creating_cpu_written() -> bool {
+    CREATING.with(Cell::get).is_some_and(|c| {
+        if c.mem_flags & 0x1F80 == 0x980 {
+            return false;
+        }
+        c.initial_data
+            || c.ring
+            || !take_bind(class_bind(&c))
+            || (c.mem_flags & 3) > 1
+            || ((c.mem_flags >> 3) & 2) != 0
+    })
 }
 
 /// A function that makes rings whose members are taken (the shallow-water
@@ -160,6 +181,20 @@ pub fn object_rings_making(entering: bool) {
 /// The bind flags the take is for: unordered access, or a copy destination.
 fn take_bind(bind: u16) -> bool {
     bind & 0x80 != 0 || bind == 0x104 || bind == 0x108
+}
+
+/// Pre-allocation eligibility for lazy interior commit of `Taken(None)` buffers:
+/// strictly owned allocation, no initial data, GPU-write `take_bind(bind)`,
+/// WC CPU kind (0 or 1), non-readback, non-texture (`0x1F80 != 0x980`),
+/// and non-ring.
+pub fn lazy_taken_preeligible(bind: u16, mem_flags: u16, allocates: bool, initial_data: bool) -> bool {
+    allocates
+        && !initial_data
+        && take_bind(bind)
+        && (mem_flags & 3) <= 1
+        && (mem_flags & 0x1F80) != 0x980
+        && ((mem_flags >> 3) & 2) == 0
+        && RING_DEPTH.with(Cell::get) == 0
 }
 
 /// The bind the class's rule (`crate::bufobj::decide`) is asked with for
@@ -218,9 +253,9 @@ const LEFTS: usize = 3;
 /// registration.
 pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered {
     use crate::shadow::Registered;
-    let Some(mut c) = CREATING.with(Cell::get) else { return Registered::Mirrored };
+    let Some(mut c) = CREATING.with(Cell::get) else { return Registered::Title };
     if c.registered.is_some() {
-        return Registered::Mirrored;
+        return Registered::Title;
     }
     let owning = (c.allocates && len > 0).then(|| {
         let owning = ownership();
@@ -245,6 +280,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
             c.readback = true;
             c.decided = Some(Err(crate::bufobj::Out::ReadbackObject));
             CREATING.with(|cell| cell.set(Some(c)));
+            crate::wcdemand::reject_pending();
             crate::copyback::readbacks::created(start, len, coherent);
             return Registered::Taken(true);
         }
@@ -267,6 +303,19 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     };
     drop(owning);
     let taken = candidate && left.is_none();
+    if taken
+        && !c.initial_data
+        && !c.ring
+        && !c.readback
+        && c.allocates
+        && (c.mem_flags & 3) <= 1
+        && (c.mem_flags & 0x1F80) != 0x980
+        && ((c.mem_flags >> 3) & 2) == 0
+    {
+        crate::wcdemand::confirm_pending_taken(start, len);
+    } else {
+        crate::wcdemand::reject_pending();
+    }
     c.registered = Some((start, len, taken));
     // A buffer object of `crate::bufobj` (the API's creation is its
     // registration). A taken buffer is left out of that class for its
@@ -292,7 +341,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
         OBJECT.with(|o| *o.borrow_mut() = Some(object.clone()));
         return Registered::Uploaded(object);
     }
-    if taken { Registered::Taken(c.initial_data) } else { Registered::Mirrored }
+    if taken { Registered::Taken(c.initial_data) } else { Registered::Title }
 }
 
 /// At the return of a creation that allocated `resource`'s memory: the
@@ -395,6 +444,7 @@ pub fn create_ended(ok: bool) {
         #[cfg(feature = "diagnostics")]
         counts::add(counts::UNREGISTERED, 1);
     }
+    crate::wcdemand::finalize_create(ok);
 }
 
 /// `gbuf_create_resource` returned true for `resource` without allocating:
@@ -403,13 +453,14 @@ pub fn create_ended(ok: bool) {
 /// class by the same rule as one that allocated
 /// ([`crate::bufobj::decide`]: no GPU-write bind, no readback mark, all of it
 /// in one heap), and two more: no resource of the API was registered
-/// inside the creation (it stays a mirrored buffer, as before), and no
+/// inside the creation (it stays in title memory), and no
 /// registered buffer or object holds a byte of it (an alias over a live
 /// owner, whose events say when the bytes change; nothing is let go). In
 /// the class it is registered at the return with count x stride, and its
 /// release is seen at `gbuf_release` ([`buffer_releasing`]).
 pub fn created_borrowed(resource: Resource) {
     use crate::bufobj::Out;
+    crate::wcdemand::reject_pending();
     if !BORROWED_RELEASES.load(Relaxed)
         || resource.memory == 0
         || resource.len == 0
@@ -519,7 +570,7 @@ pub fn watched_ring_locked(name: usize, ring: usize, member: Option<u8>, members
 }
 
 /// Whether `resource` is a taken buffer (its range is the GPU's).
-fn is_taken(resource: &Resource) -> bool {
+pub fn is_taken(resource: &Resource) -> bool {
     resource.len > 0
         && crate::regions::touches_taken(resource.memory, resource.len)
         && crate::regions::in_taken(resource.memory, resource.len)
@@ -543,6 +594,7 @@ static OWNERSHIP: Mutex<()> = Mutex::new(());
 fn ownership() -> MutexGuard<'static, ()> {
     OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner())
 }
+
 
 /// Another title buffer was still registered over a buffer being taken,
 /// and was let go (`crate::shadow::register`); `copy`: it had a host copy.
@@ -662,12 +714,37 @@ fn open() -> std::sync::MutexGuard<'static, BTreeMap<usize, Open>> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+static REFUSED_UPLOADS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn refused_uploads() -> u64 {
+    REFUSED_UPLOADS.load(Relaxed)
+}
+
+fn upload_taken(memory: usize, len: usize) {
+    if let Err(uncovered) = crate::wcdemand::ensure_committed(memory, len) {
+        let refused = REFUSED_UPLOADS.fetch_add(1, Relaxed) + 1;
+        if refused.is_power_of_two() {
+            tracing::error!(
+                memory = format_args!("{memory:#x}"),
+                len,
+                committed_pages = uncovered.committed,
+                refused,
+                "a taken buffer's pages could not all be committed at its unlock: this write is not uploaded"
+            );
+        }
+        return;
+    }
+    let now = crate::shadow::taken_written(memory as u64);
+    count_taken(memory, now.is_some());
+}
+
 /// `tex_lock` returned true for `lock`: a lock that may write (any mode
 /// but read) over the heap ends what is final there before the title has
-/// its pointer, and is noted open.
-pub fn locked(lock: Lock) {
+/// its pointer, and is noted open. False when the span's memory could not
+/// be committed: the title must not be given its pointer.
+pub fn locked(lock: Lock) -> bool {
     if lock.ptr == 0 || lock.size == 0 {
-        return;
+        return true;
     }
     if lock.mode != 1 && crate::uma_harvest::on() {
         crate::uma_harvest::window_opened();
@@ -676,7 +753,7 @@ pub fn locked(lock: Lock) {
     // by what that is (`crate::copyback::readbacks`).
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
         crate::copyback::readbacks::locked(&rb, lock.mode == 1);
-        return;
+        return true;
     }
     // A buffer object of `crate::bufobj`: a read lock takes it out of the
     // class (the CPU reads GPU output there); a write lock is noted open on
@@ -687,7 +764,7 @@ pub fn locked(lock: Lock) {
         } else {
             crate::bufobj::lock_opened(&object);
         }
-        return;
+        return true;
     }
     // A read lock on a buffer the GPU owns: the title reads GPU output
     // there, which title memory does not hold (must be 0).
@@ -695,6 +772,9 @@ pub fn locked(lock: Lock) {
         if let Some(resource) = lock.resource
             && is_taken(&resource)
         {
+            if !span_committed(&lock) {
+                return false;
+            }
             if READ_LOCKS_TAKEN.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(
                     memory = format_args!("{:#x}", resource.memory),
@@ -704,12 +784,17 @@ pub fn locked(lock: Lock) {
                      title memory does not hold (said once; counted)"
                 );
             }
+            return true;
         }
-        return;
+        return span_committed(&lock);
     }
-    let Some(end) = lock.ptr.checked_add(lock.size) else { return };
+    let Some(end) = lock.ptr.checked_add(lock.size) else { return true };
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
-        return;
+        return true;
+    }
+    if !span_committed(&lock) {
+        close_harvest_window(lock);
+        return false;
     }
     crate::finals::end(lock.ptr, end, Ended::LockOpened);
     #[cfg(feature = "diagnostics")]
@@ -731,6 +816,16 @@ pub fn locked(lock: Lock) {
     let entry = open.entry(lock.ptr).or_insert(Open { end, openers: 0 });
     entry.end = entry.end.max(end);
     entry.openers += 1;
+    true
+}
+
+fn span_committed(lock: &Lock) -> bool {
+    if !crate::wcdemand::any_sparse() {
+        return true;
+    }
+    let uploaded_whole = lock.resource.filter(|resource| lock.mode != 1 && is_taken(resource));
+    uploaded_whole.is_none_or(|buffer| crate::wcdemand::ensure_committed(buffer.memory, buffer.len).is_ok())
+        && crate::wcdemand::ensure_committed(lock.ptr, lock.size).is_ok()
 }
 
 /// The buffer object of `crate::bufobj`'s class that `lock` is on: the
@@ -764,16 +859,80 @@ enum NotFinal {
 #[cfg(feature = "diagnostics")]
 const NOT_FINALS: usize = 5;
 
+// Only GPU-owned write locks on the exact member can skip whole uploads.
+pub(crate) fn view_lock(lock: Lock, size: usize) -> bool {
+    lock.mode == 2 && lock.size >= size && lock.ptr != 0
+        && lock.resource.is_some_and(|r| r.memory == lock.ptr && r.len == size && !r.texture()
+            && r.bind & 0x80 != 0 && is_taken(&r))
+        && crate::regions::in_wc_heap(lock.ptr, size)
+        && crate::copyback::readbacks::at(lock.ptr).is_none()
+        && lock_object(&lock).is_none()
+        && open().get(&lock.ptr).is_some_and(|entry| entry.openers == 1)
+}
+
+/// Close the pinned M6 per-view lock. Do all ordinary bookkeeping, but
+/// never dispatch the whole title-memory upload for a partial write.
+pub(crate) fn unlock_view(lock: Lock, shadow: &std::sync::Arc<crate::shadow::Shadow>, bytes: &[u8], spans: &[(usize, usize)]) -> bool {
+    if !view_lock(lock, bytes.len()) || !begin_unlock(lock) || close_open(lock.ptr) != Some(true) {
+        return false;
+    }
+    let sent = crate::shadow::stage_view(shadow, bytes, spans);
+    if sent {
+        close_harvest_window(lock);
+    }
+    count_taken(lock.ptr, sent);
+    sent
+}
+
 /// `tex_unlock(lock)` is about to run: the end of a write window. The
 /// locked part of the buffer becomes final with a new generation if
 /// nothing says otherwise ([`NotFinal`]).
 pub fn unlocking(lock: Lock) {
-    if lock.ptr == 0 || lock.size == 0 {
+    if !begin_unlock(lock) {
         return;
     }
+    close_harvest_window(lock);
+    finish_unlock(lock);
+}
+
+fn close_harvest_window(lock: Lock) {
     if lock.mode != 1 && crate::uma_harvest::on() {
         crate::uma_harvest::window_closed(lock.ptr, lock.size);
     }
+}
+
+fn begin_unlock(lock: Lock) -> bool {
+    if lock.ptr == 0 || lock.size == 0 {
+        return false;
+    }
+    true
+}
+
+fn close_open(ptr: usize) -> Option<bool> {
+    let mut open = open();
+    let entry = open.get_mut(&ptr)?;
+    entry.openers -= 1;
+    let last = entry.openers == 0;
+    if last {
+        open.remove(&ptr);
+    }
+    Some(last)
+}
+
+fn count_taken(memory: usize, sent: bool) {
+    if registry_on() && let Some(b) = registry().get_mut(&memory) {
+        b.lock_uploads += 1;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        check::now(memory);
+        counts::add(if sent { counts::TAKEN_UNLOCKS } else { counts::TAKEN_UNLOCKS_LOST }, 1);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = sent;
+}
+
+fn finish_unlock(lock: Lock) {
     // A readback object: a CPU write found at the close goes up whole.
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
         crate::copyback::readbacks::closing(&rb);
@@ -794,36 +953,11 @@ pub fn unlocking(lock: Lock) {
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
-    let seen = {
-        let mut open = open();
-        match open.get_mut(&lock.ptr) {
-            None => None,
-            Some(entry) => {
-                entry.openers -= 1;
-                let last = entry.openers == 0;
-                if last {
-                    open.remove(&lock.ptr);
-                }
-                Some(last)
-            }
-        }
-    };
+    let seen = close_open(lock.ptr);
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
-        let now = crate::shadow::taken_written(resource.memory as u64);
-        if registry_on()
-            && let Some(b) = registry().get_mut(&resource.memory)
-        {
-            b.lock_uploads += 1;
-        }
-        // The member's bytes as the close leaves them (diagnostics).
-        #[cfg(feature = "diagnostics")]
-        check::now(resource.memory);
-        #[cfg(feature = "diagnostics")]
-        counts::add(if now.is_some() { counts::TAKEN_UNLOCKS } else { counts::TAKEN_UNLOCKS_LOST }, 1);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = now;
+        upload_taken(resource.memory, resource.len);
         return;
     }
     let (start, end) = (
@@ -865,6 +999,15 @@ pub fn unlocking(lock: Lock) {
 /// ends (a fresh allocation: a final range there was another buffer's,
 /// which [`released`] should have ended).
 pub fn created(resource: Resource, initial_data: bool) {
+    // A ring without a D3D resource locks its owned +0x18 system allocation.
+    if crate::perf_flags::m6_de_uma()
+        && resource.memory != 0 && resource.len != 0 && resource.owned_here() && !resource.texture()
+        && CREATING.with(Cell::get).is_some_and(|c| {
+            c.ring && c.allocates && c.registered.is_none() && !c.taken_ring && !take_bind(class_bind(&c))
+        })
+    {
+        crate::m6_host::retail::created_cpu_ring(resource.memory, resource.len);
+    }
     // A buffer object of `crate::bufobj`: no final range is made for it.
     let uploaded = object_created(&resource);
     let mine = stale_takes(&resource);
@@ -933,6 +1076,9 @@ pub fn created(resource: Resource, initial_data: bool) {
 pub fn released(memory: usize, cpu_kind: u8) {
     if memory == 0 {
         return;
+    }
+    if crate::perf_flags::m6_de_uma() {
+        crate::m6_host::retail::backing_released(memory);
     }
     // A buffer object of `crate::bufobj` (either heap, in the class or
     // not): its entry goes, however it was registered.
@@ -1602,6 +1748,43 @@ pub(crate) mod check {
 }
 
 #[cfg(test)]
+mod tests {
+    #[test]
+    fn uploaded_srv_requires_raw_read_only_wc_provenance() {
+        use crate::bufobj::{Heap, Object};
+        let object = Object::new(0x10000, 4096, 8, 1, Heap::WcHeap, true, false, false, true);
+        let origin = object.origin();
+        assert!(object.rebar_candidate());
+        assert!(origin.small_srv(48 << 10));
+        assert!(!origin.small_srv(0));
+        assert!(!origin.small_srv((48 << 10) + 1));
+        let mut bad = origin;
+        for bind in [1, 2, 4, 0x80, 0x88, 0x104, 0x108, 0x109] {
+            bad.bind = bind;
+            assert!(!bad.small_srv(1), "raw bind {bind:#x}");
+        }
+        bad.bind = 9;
+        assert!(bad.small_srv(1));
+        for flags in [0, 2, 3, 0x11, 0x981, (44 << 7) | 1] {
+            bad.mem_flags = flags;
+            assert!(!bad.small_srv(1));
+        }
+        for (heap, borrowed, ring) in [(Heap::Coherent, false, false), (Heap::WcHeap, true, false), (Heap::WcHeap, false, true)] {
+            assert!(!Object::new(0x10000, 4096, 8, 1, heap, false, borrowed, ring, false).rebar_candidate());
+        }
+        crate::bufobj::lock_opened(&object);
+        assert!(!object.rebar_candidate());
+        crate::bufobj::lock_closing(&object);
+        object.leave(crate::bufobj::Leave::CopyDest);
+        assert!(!object.rebar_candidate());
+    }
+}
+
+pub(crate) fn creation_tag() -> u32 {
+    CREATING.with(Cell::get).map_or(0, |c| u32::from(c.bind) << 16 | u32::from(c.mem_flags))
+}
+
+#[cfg(test)]
 mod taken_overlap_tests {
     use super::*;
     use std::cell::RefCell;
@@ -1729,5 +1912,370 @@ mod taken_overlap_tests {
 
         released(BASE, 2);
         assert!(!crate::regions::touches_taken(BASE, LEN));
+    }
+}
+
+#[cfg(test)]
+mod lazy_taken_wcheap_tests {
+    use super::*;
+    use crate::wcdemand::lazy_taken_tests::TestWcHeap;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+
+    const PAGE: usize = 4096;
+
+    #[test]
+    fn lazy_taken_preeligible_rejects_false_candidates() {
+        // Valid GPU-write UAV/copy-dest, WC cpu_kind 0/1, owned, no-init, non-readback, non-texture, non-ring.
+        for bind in [0x80u16, 0x88, 0x104, 0x108] {
+            for cpu_kind in [0u16, 1] {
+                assert!(lazy_taken_preeligible(bind, cpu_kind, true, false), "bind={bind:#x} cpu={cpu_kind}");
+            }
+        }
+        // Reject initial_data.
+        assert!(!lazy_taken_preeligible(0x80, 1, true, true));
+        // Reject borrowed (allocates == false).
+        assert!(!lazy_taken_preeligible(0x80, 1, false, false));
+        // Reject non-GPU-write bind.
+        assert!(!lazy_taken_preeligible(0x08, 1, true, false));
+        // Reject coherent heap cpu_kind (2/3).
+        assert!(!lazy_taken_preeligible(0x80, 2, true, false));
+        assert!(!lazy_taken_preeligible(0x80, 3, true, false));
+        // Reject readback ((mem_flags >> 3) & 2 != 0 -> bit 4 = 0x10).
+        assert!(!lazy_taken_preeligible(0x80, 0x11, true, false));
+        // Reject texture special mem_flags (0x1F80 == 0x980).
+        assert!(!lazy_taken_preeligible(0x80, 0x0981, true, false));
+        // Reject ring member (RING_DEPTH > 0).
+        ring_filling(true);
+        assert!(!lazy_taken_preeligible(0x80, 1, true, false));
+        ring_filling(false);
+        assert!(lazy_taken_preeligible(0x80, 1, true, false));
+    }
+
+    #[test]
+    fn lazy_taken_lock_mode1_write_lock_and_whole_resource_close_preserve_data() {
+        let heap = TestWcHeap::new(16);
+        let a = heap.allocator;
+        let base = heap.base;
+        // Register the test WC reservation in `regions` so `wcheap::registering` and `locked`/`unlocking` see it.
+        crate::regions::reserved(base, 16 * PAGE, 0x2000_3000, 0x283, 0x2404, false);
+
+        let start = heap.page(0);
+        let len = 4 * PAGE;
+        let mem_flags: u16 = 0x05; // owned (bit 2) | cpu_kind 1
+        let bind: u16 = 0x80; // UAV
+
+        // Full confirmed Taken(None) creation lifecycle.
+        {
+            let _cg = crate::wcdemand::enter_create_scope();
+            creating(bind, mem_flags, true, false);
+            assert!(lazy_taken_preeligible(bind, mem_flags, true, false));
+            {
+                let _ag = crate::wcdemand::arm_alloc_defer(len);
+                crate::wcdemand::allocated(a, start, len);
+            }
+            assert_eq!(heap.state_of(start).0, MEM_RESERVE);
+            let reg = registering(start, len);
+            assert!(matches!(reg, crate::shadow::Registered::Taken(false)));
+            created(Resource { mem_flags, bind, memory: start, len }, false);
+            create_ended(true);
+        }
+
+        // All 4 interior pages must be deferred after confirmation.
+        for i in 0..4 {
+            assert_eq!(heap.state_of(heap.page(i)).0, MEM_RESERVE, "page {i} should stay deferred");
+        }
+        assert!(crate::wcdemand::overlaps_sparse(start, len));
+
+        let res = Resource { mem_flags, bind, memory: start, len };
+
+        // 1. Legacy read lock (mode == 1) on page 0 -> proactively commits page 0 only.
+        locked(Lock { ptr: heap.page(0), size: PAGE, mode: 1, resource: Some(res) });
+        assert_eq!(heap.state_of(heap.page(0)).0, MEM_COMMIT, "mode==1 lock must commit locked span");
+        assert_eq!(heap.state_of(heap.page(1)).0, MEM_RESERVE);
+        assert_eq!(heap.state_of(heap.page(2)).0, MEM_RESERVE);
+        assert_eq!(heap.state_of(heap.page(3)).0, MEM_RESERVE);
+
+        let partial_lock = Lock { ptr: heap.page(1), size: PAGE, mode: 2, resource: Some(res) };
+        locked(partial_lock);
+        for i in 0..4 {
+            assert_eq!(heap.state_of(heap.page(i)).0, MEM_COMMIT, "a write lock left page {i} of its buffer missing");
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping([0xDEu8, 0xAD, 0xBE, 0xEF].as_ptr(), heap.page(1) as *mut u8, 4);
+        }
+
+        unlocking(partial_lock);
+        for i in 0..4 {
+            assert_eq!(heap.state_of(heap.page(i)).0, MEM_COMMIT, "page {i} must be committed on whole close");
+        }
+        assert!(!crate::wcdemand::overlaps_sparse(start, len));
+        let got = unsafe { std::slice::from_raw_parts(heap.page(1) as *const u8, 4) };
+        assert_eq!(got, &[0xDE, 0xAD, 0xBE, 0xEF], "touched bytes must survive whole-resource close");
+
+        // 4. Rejected take (non-taken ring in registering) -> fallback-commits all pages before return.
+        let p8 = heap.page(8);
+        ring_filling(true);
+        {
+            let _cg = crate::wcdemand::enter_create_scope();
+            creating(bind, mem_flags, true, false);
+            {
+                let _ag = crate::wcdemand::arm_alloc_defer(2 * PAGE);
+                crate::wcdemand::allocated(a, p8, 2 * PAGE);
+            }
+            assert_eq!(heap.state_of(p8).0, MEM_RESERVE);
+            // registering sees non-taken ring -> Left::Ring -> rejects pending -> commits immediately!
+            let reg = registering(p8, 2 * PAGE);
+            assert!(!matches!(reg, crate::shadow::Registered::Taken(_)));
+            create_ended(true);
+        }
+        ring_filling(false);
+        assert_eq!(heap.state_of(p8).0, MEM_COMMIT, "ring-rejected take must fallback-commit");
+        assert_eq!(heap.state_of(p8 + PAGE).0, MEM_COMMIT);
+        assert!(!crate::wcdemand::overlaps_sparse(p8, 2 * PAGE));
+        crate::wcdemand::freeing(a, p8);
+
+        // 5. Readback taken in registering -> rejects lazy deferral and fallback-commits immediately!
+        let p10 = heap.page(10);
+        let rb_flags: u16 = 0x15; // readback (bit 4) | owned (bit 2) | cpu_kind 1
+        {
+            let _cg = crate::wcdemand::enter_create_scope();
+            creating(bind, rb_flags, true, false);
+            {
+                let _ag = crate::wcdemand::arm_alloc_defer(2 * PAGE);
+                crate::wcdemand::allocated(a, p10, 2 * PAGE);
+            }
+            assert_eq!(heap.state_of(p10).0, MEM_RESERVE);
+            let reg = registering(p10, 2 * PAGE);
+            assert!(matches!(reg, crate::shadow::Registered::Taken(true)));
+            create_ended(true);
+        }
+        assert_eq!(heap.state_of(p10).0, MEM_COMMIT, "readback take must fallback-commit");
+        assert_eq!(heap.state_of(p10 + PAGE).0, MEM_COMMIT);
+        assert!(!crate::wcdemand::overlaps_sparse(p10, 2 * PAGE));
+        released(p10, 1);
+        crate::wcdemand::freeing(a, p10);
+        released(start, 1);
+        crate::wcdemand::freeing(a, start);
+    }
+
+    fn taken(heap: &TestWcHeap, key: usize, start: usize, len: usize) -> Resource {
+        let resource = Resource { mem_flags: 0x05, bind: 0x80, memory: start, len };
+        let _scope = crate::wcdemand::enter_create_scope();
+        creating(resource.bind, resource.mem_flags, true, false);
+        let alloc = crate::wcdemand::arm_alloc_defer(len);
+        assert!(crate::wcdemand::allocated(heap.allocator, start, len));
+        alloc.returned(start);
+        crate::shadow::register(key, start as u64, len as u64);
+        assert!(crate::wcdemand::creation_committed());
+        created(resource, false);
+        create_ended(true);
+        resource
+    }
+
+    fn deferred_taken(heap: &TestWcHeap, key: usize, start: usize, len: usize) -> Resource {
+        let resource = taken(heap, key, start, len);
+        assert!(crate::wcdemand::overlaps_sparse(start, len));
+        resource
+    }
+
+    fn submit(host: &crate::host::Host, record: impl FnOnce(&windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList)) {
+        let list = host.new_list().unwrap();
+        list.mark_work();
+        record(list.list());
+        list.close();
+        host.execute(&[&list]);
+    }
+
+    fn gpu_bytes(host: &crate::host::Host, start: usize, len: usize) -> Vec<u8> {
+        let copy = crate::shadow::find(start as u64, len as u64).unwrap();
+        let out = host.read_back_buffer(crate::hostmem::Pool::ReadBack, len as u64).unwrap();
+        submit(host, |list| unsafe {
+            list.CopyBufferRegion(&out, 0, &copy.buffer, copy.offset(start as u64), len as u64)
+        });
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            out.Map(0, None, Some(&mut mapped)).unwrap();
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), len).to_vec();
+            out.Unmap(0, None);
+            bytes
+        }
+    }
+
+    fn title_heap() -> TestWcHeap {
+        let heap = TestWcHeap::new(16);
+        crate::regions::reserved(heap.base, 16 * PAGE, 0x2000_3000, 0x283, 0x2404, false);
+        heap
+    }
+
+    fn device() -> &'static crate::host::Host {
+        crate::host::host().expect("the test needs a device")
+    }
+
+    fn gpu_writes(host: &crate::host::Host, start: usize, bytes: &[u8]) {
+        let len = bytes.len() as u64;
+        let copy = crate::shadow::find(start as u64, len).unwrap();
+        let (upload, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len).unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+        submit(host, |list| unsafe { list.CopyBufferRegion(&copy.buffer, copy.offset(start as u64), &upload, 0, len) });
+        assert_eq!(gpu_bytes(host, start, bytes.len()), bytes);
+    }
+
+    fn pattern(len: usize, seed: usize) -> Vec<u8> {
+        (0..len).map(|i| (i.wrapping_mul(seed) ^ (i >> 7)) as u8 | 1).collect()
+    }
+
+    fn write_lock(resource: Resource, ptr: usize) -> Lock {
+        Lock { ptr, size: PAGE, mode: 2, resource: Some(resource) }
+    }
+
+    fn end(heap: &TestWcHeap, key: usize, start: usize) {
+        crate::shadow::unregister(key, start as u64);
+        released(start, 1);
+        crate::wcdemand::freeing(heap.allocator, start);
+    }
+
+    #[test]
+    fn a_partial_write_lock_commits_its_whole_buffer_and_the_unlock_uploads_it() {
+        const KEY: usize = 0x3b5_0001;
+        let heap = title_heap();
+        let host = device();
+        let (start, len) = (heap.page(4), 4 * PAGE);
+        let resource = deferred_taken(&heap, KEY, start, len);
+        gpu_writes(host, start, &pattern(len, 1));
+
+        let refused = refused_uploads();
+        let lock = write_lock(resource, heap.page(5));
+        assert!(locked(lock));
+        for page in 4..8 {
+            assert_eq!(heap.state_of(heap.page(page)).0, MEM_COMMIT, "page {page} was missing under a write lock");
+        }
+        assert!(!crate::wcdemand::overlaps_sparse(start, len));
+        unsafe { std::ptr::write_bytes(heap.page(5) as *mut u8, 0x6B, PAGE) };
+        unlocking(lock);
+        let mut written = vec![0u8; len];
+        written[PAGE..2 * PAGE].fill(0x6B);
+        assert_eq!(gpu_bytes(host, start, len), written);
+        assert_eq!(refused_uploads(), refused);
+        end(&heap, KEY, start);
+    }
+
+    #[test]
+    fn a_write_lock_whose_buffer_has_a_refused_tail_fails_and_uploads_nothing() {
+        const KEY: usize = 0x3b5_0002;
+        let heap = title_heap();
+        let host = device();
+        let (start, len) = (heap.page(4), 4 * PAGE);
+        let resource = deferred_taken(&heap, KEY, start, len);
+        let prior = pattern(len, 3);
+        gpu_writes(host, start, &prior);
+
+        let refusal = crate::wcdemand::lazy_taken_tests::refuse_commits_of(heap.page(7));
+        let lock = write_lock(resource, start);
+        assert!(!locked(lock), "a write lock was handed out over a buffer with a missing tail");
+        assert!(!open().contains_key(&start));
+        assert!(!locked(Lock { ptr: heap.page(7), mode: 1, ..lock }), "a read lock over a refused page succeeded");
+        assert_eq!(heap.state_of(heap.page(7)).0, MEM_RESERVE);
+        assert_eq!(gpu_bytes(host, start, len), prior);
+
+        drop(refusal);
+        assert!(locked(lock));
+        unlocking(lock);
+        assert_eq!(gpu_bytes(host, start, len), vec![0u8; len]);
+        end(&heap, KEY, start);
+    }
+
+    #[test]
+    fn an_upload_refused_at_the_unlock_never_happens_later() {
+        const KEY: usize = 0x3b5_0003;
+        const BESIDE: usize = 0x3b5_0004;
+        const SUCCESSOR: usize = 0x3b5_0005;
+        let heap = title_heap();
+        let host = device();
+        let (start, len) = (heap.page(4), 4 * PAGE);
+        let resource = deferred_taken(&heap, KEY, start, len);
+        let beside = deferred_taken(&heap, BESIDE, heap.page(10), 2 * PAGE);
+        gpu_writes(host, start, &pattern(len, 5));
+
+        let refused = refused_uploads();
+        open().insert(start, Open { end: start + PAGE, openers: 1 });
+        let refusal = crate::wcdemand::lazy_taken_tests::refuse_commits_of(heap.page(7));
+        unlocking(write_lock(resource, start));
+        drop(refusal);
+        assert_eq!(refused_uploads(), refused + 1);
+        assert!(!open().contains_key(&start));
+        assert_eq!(gpu_bytes(host, start, len), pattern(len, 5));
+
+        let lock_beside = || {
+            let lock = write_lock(beside, beside.memory);
+            assert!(locked(lock));
+            unlocking(lock);
+        };
+        let later = pattern(len, 7);
+        gpu_writes(host, start, &later);
+        lock_beside();
+        assert!(locked(Lock { mode: 1, ..write_lock(resource, start) }));
+        assert_eq!(gpu_bytes(host, start, len), later, "a refused upload went up over a later GPU write");
+
+        end(&heap, KEY, start);
+        deferred_taken(&heap, SUCCESSOR, start, len);
+        let reused = pattern(len, 11);
+        gpu_writes(host, start, &reused);
+        lock_beside();
+        assert_eq!(gpu_bytes(host, start, len), reused, "a refused upload reached the address's next buffer");
+        assert_eq!(refused_uploads(), refused + 1);
+        end(&heap, SUCCESSOR, start);
+        end(&heap, BESIDE, beside.memory);
+    }
+
+    #[test]
+    fn a_failed_creation_ended_before_its_free_leaves_the_next_buffer_alone() {
+        const REFUSED: usize = 0x3b5_0006;
+        const SUCCESSOR: usize = 0x3b5_0007;
+        let heap = title_heap();
+        let host = device();
+        let (start, len) = (heap.page(4), 4 * PAGE);
+        {
+            let _scope = crate::wcdemand::enter_create_scope();
+            creating(0x80, 0x05, true, false);
+            let alloc = crate::wcdemand::arm_alloc_defer(len);
+            assert!(crate::wcdemand::allocated(heap.allocator, start, len));
+            alloc.returned(start);
+            crate::shadow::register(REFUSED, start as u64, len as u64);
+            assert!(crate::regions::in_taken(start, len));
+            create_ended(false);
+            assert!(!crate::regions::in_taken(start, len));
+            assert!(!crate::shadow::let_go_taken(start as u64), "the failed creation left its copy behind");
+            end(&heap, REFUSED, start);
+            std::thread::scope(|scope| {
+                scope.spawn(|| taken(&heap, SUCCESSOR, start, len));
+            });
+            create_ended(false);
+        }
+        assert!(crate::regions::in_taken(start, len));
+        gpu_writes(host, start, &pattern(len, 13));
+        end(&heap, SUCCESSOR, start);
+    }
+
+    #[test]
+    fn a_lock_over_missing_pages_fails_under_the_harvest_too() {
+        const KEY: usize = 0x3b5_0008;
+        let heap = title_heap();
+        let (start, len) = (heap.page(4), 4 * PAGE);
+        let resource = deferred_taken(&heap, KEY, start, len);
+        crate::uma_harvest::harvesting_here(|| {
+            assert!(crate::uma_harvest::on());
+            let windows = crate::uma_harvest::windows_open_here();
+            let refusal = crate::wcdemand::lazy_taken_tests::refuse_commits_of(heap.page(7));
+            assert!(!locked(write_lock(resource, start)), "the harvest let a lock over missing pages through");
+            assert!(!locked(Lock { mode: 1, ..write_lock(resource, heap.page(7)) }));
+            assert!(!open().contains_key(&start));
+            assert_eq!(crate::uma_harvest::windows_open_here(), windows, "a refused lock left its write window open");
+            drop(refusal);
+            assert!(locked(write_lock(resource, start)));
+            assert!(!crate::wcdemand::overlaps_sparse(start, len));
+            unlocking(write_lock(resource, start));
+            assert_eq!(crate::uma_harvest::windows_open_here(), windows);
+        });
+        end(&heap, KEY, start);
     }
 }

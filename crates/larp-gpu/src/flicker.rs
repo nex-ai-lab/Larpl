@@ -19,6 +19,14 @@ struct Counts {
     shader_class: Option<&'static str>,
 }
 
+impl Counts {
+    fn unbound(&self) -> impl Iterator<Item = (&'static str, u32)> {
+        [("pso_unready", self.compiling), ("pso_failed", self.failed)]
+            .into_iter()
+            .filter(|&(_, lost)| lost > 0)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Slot(&'static str, u64);
 
@@ -97,17 +105,23 @@ impl Draw {
             return None;
         }
         NOTES.with_borrow_mut(|notes| {
-            debug_assert!(!notes.active);
+            if notes.active {
+                return None;
+            }
             notes.active = true;
             notes.slots.clear();
             notes.events.clear();
             notes.overflow = 0;
             notes.missing = None;
-        });
-        Some(Self)
+            Some(Self)
+        })
     }
 
     pub(crate) fn finish(&self, pipeline: This, indirect: bool, result: Result<(), Reason>) {
+        self.finish_many(pipeline, indirect, result, 1);
+    }
+
+    pub(crate) fn finish_many(&self, pipeline: This, indirect: bool, result: Result<(), Reason>, n: u32) {
         let (key, shader) = crate::pipeline::indirect_drop_identity(pipeline);
         let Some(key) = key.map(|key| (key, shader.unwrap_or_default())) else {
             return;
@@ -119,19 +133,19 @@ impl Draw {
             counts.shader_class = crate::pipeline::flicker_shader_class(pipeline);
             let result = result.map_err(|reason| notes.missing.unwrap_or(reason));
             match result {
-                Ok(()) if indirect => counts.indirect += 1,
-                Ok(()) => counts.draws += 1,
-                Err(Reason::BeingMade) => counts.compiling += 1,
-                Err(_) => counts.failed += 1,
+                Ok(()) if indirect => counts.indirect += n,
+                Ok(()) => counts.draws += n,
+                Err(Reason::BeingMade) => counts.compiling += n,
+                Err(_) => counts.failed += n,
             }
             if result.is_ok() {
                 for &(slot, null) in &notes.slots {
-                    frame.slots.entry((key, slot)).or_default()[usize::from(null)] += 1;
+                    frame.slots.entry((key, slot)).or_default()[usize::from(null)] += n;
                 }
                 for &slot in &notes.events {
-                    add_event(frame, Some(key), slot, 1);
+                    add_event(frame, Some(key), slot, n);
                 }
-                frame.overflow += notes.overflow;
+                frame.overflow += notes.overflow * n;
             }
         });
     }
@@ -452,7 +466,6 @@ struct PresentState {
     rr_mask: &'static str,
     rr_hit_filter: &'static str,
     texture_bias: BiasToken,
-    raw: Option<crate::rrraw::state::Row>,
 }
 
 impl PresentState {
@@ -482,7 +495,6 @@ impl std::fmt::Display for PresentState {
             rr_mask,
             rr_hit_filter,
             texture_bias,
-            raw,
         } = *self;
         let (jitter_phase, jitter_period) = u.jitter_phase().unzip();
         let [jitter_x, jitter_y] = u
@@ -515,8 +527,7 @@ impl std::fmt::Display for PresentState {
             Or(jitter_period),
             Or(jitter_x),
             Or(jitter_y),
-        )?;
-        raw.map_or(Ok(()), |raw| write!(f, " {raw}"))
+        )
     }
 }
 
@@ -536,7 +547,6 @@ fn present_state(number: u64) {
         rr_mask: crate::dlss::rr_mask_mode_name(crate::dlss::rr_mask_mode()),
         rr_hit_filter: crate::rrdecode::hit_filter_name(crate::rrdecode::hit_filter()),
         texture_bias: BiasToken { offset: bias_offset, nvidia: bias_nvidia },
-        raw: crate::rrraw::state::present_row(),
     };
     tracing::info!("{state}");
     if let Some(reason) = state.anomaly() {
@@ -614,8 +624,8 @@ pub(crate) fn present(number: u64) {
         }
     }
     for (&key, count) in &current.counts {
-        if count.compiling > 0 {
-            emit(number, qpc, Some(key), "pso_unready", 0, count.compiling);
+        for (kind, lost) in count.unbound() {
+            emit(number, qpc, Some(key), kind, 0, lost);
         }
     }
     std::mem::swap(older, previous);
@@ -724,6 +734,23 @@ mod tests {
         assert!(!dip(12, 1, 8));
         assert!(!dip(12, 0, 0));
         assert!(!dip(0, 0, 8));
+    }
+
+    #[test]
+    fn compiling_and_failed_draws_are_separate_counted_losses() {
+        let lost = |compiling, failed| {
+            let counts = Counts {
+                draws: 9,
+                compiling,
+                failed,
+                ..Counts::default()
+            };
+            counts.unbound().collect::<Vec<_>>()
+        };
+        assert_eq!(lost(0, 0), []);
+        assert_eq!(lost(2, 0), [("pso_unready", 2)]);
+        assert_eq!(lost(0, 3), [("pso_failed", 3)]);
+        assert_eq!(lost(2, 3), [("pso_unready", 2), ("pso_failed", 3)]);
     }
 
     #[test]
@@ -928,19 +955,7 @@ mod tests {
             rr_mask: "bias",
             rr_hit_filter: "bilateral3",
             texture_bias: BiasToken { offset: -1.0, nvidia: false },
-            raw: None,
         }
-    }
-
-    #[test]
-    fn present_state_row_carries_raw_fields_only_on_an_armed_boot() {
-        let unarmed = sample_state().to_string();
-        assert!(unarmed.ends_with(" texture_bias=auto"), "{unarmed}");
-        assert!(!unarmed.contains("raw_"), "{unarmed}");
-        let row = crate::rrraw::state::Row::UNARMED;
-        let armed = PresentState { raw: Some(row), ..sample_state() }.to_string();
-        assert_eq!(armed, format!("{unarmed} {row}"), "the control: an armed boot appends its raw fields");
-        assert!(armed.contains(" raw_token=0 ") && armed.ends_with(" raw_held_title_stock_total=0"), "{armed}");
     }
 
     #[test]

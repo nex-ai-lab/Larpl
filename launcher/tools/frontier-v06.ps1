@@ -23,7 +23,7 @@ $argvBlock = Block '$args_ = @(' 'Write-Host "game:'
 Invoke-Expression (Block 'function Get-HostRamMb' '$primaryAdapter = Get-PrimaryRenderAdapter $OverrideVramMb')
 $reset = Block '$runtimeDefaults = [ordered]' '$hostRamMb = Get-HostRamMb'
 Invoke-Expression $reset
-$runtimeInputs = ($runtimeDefaults.Keys | ForEach-Object {
+$runtimeInputs = ($runtimeDefaults.Keys | Where-Object { $_ -ne 'LARP_OWNED' } | ForEach-Object {
     $value = switch ($runtimeDefaults[$_]) { '1' {'0'} '0' {'1'} 'auto' {'pooled'} 'full' {'essential'} default {'off'} }
     "$_=$value"
 }) -join ';'
@@ -359,7 +359,7 @@ function Run-Case($case) {
     $warnings = @(Invoke-Expression $finalBlock 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
     Invoke-Expression $argvBlock
     $vars = [ordered]@{}
-    Get-ChildItem Env: | Where-Object Name -match '^(LARP_|MIMALLOC_PURGE_DELAY|EXTRA_KEY)' | Sort-Object Name | ForEach-Object {
+    Get-ChildItem Env: | Where-Object Name -match '^(LARP_|MIMALLOC_PURGE_DELAY|EXTRA_KEY)' | Where-Object Name -ne 'LARP_OWNED' | Sort-Object Name | ForEach-Object {
         if (!$cpu -or $_.Name -ne 'LARP_CORES') {
             $vars[$_.Name] = $_.Value.Replace($here,'{root}')
         } elseif ($_.Value -and ($_.Name -ceq 'larp_cores' -or !$vars.Contains('LARP_CORES'))) {

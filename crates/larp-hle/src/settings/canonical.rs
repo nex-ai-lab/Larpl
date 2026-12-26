@@ -50,6 +50,10 @@ fn with_registry_defaults(base: &LmbDoc) -> LmbDoc {
     migrate_in_place(&mut defaults);
     let mut filled = base.clone();
     for def in typed {
+        // Leave calibration to the title unless explicitly set, including migrated raw_block.gamma.
+        if (def.section, def.key) == ("display", "gamma") {
+            continue;
+        }
         if filled.get(def.section, def.key).is_none()
             && let Some(value) = defaults.get(def.section, def.key)
         {
@@ -194,17 +198,13 @@ fn add_engine_keys(base: &LmbDoc, view: &mut LmbDocument) {
     let str = |s: &str| LmbValue::Str(s.to_owned());
     view.remove(GRAPHICS, "fg_backend");
     match token(base, GRAPHICS, "fg_backend").as_deref() {
-        Some("dlss_streamline") => {
+        Some("dlss_streamline" | "skodar") => {
             view.set(GRAPHICS, "frame_generator", str("dlss"));
             view.set(GRAPHICS, "streamline", str("on"));
         }
         Some("dlss_ngx") => {
             view.set(GRAPHICS, "frame_generator", str("dlss"));
             view.set(GRAPHICS, "streamline", str("off"));
-        }
-        Some("skodar") => {
-            view.set(GRAPHICS, "frame_generator", str("skodar"));
-            view.set(GRAPHICS, "streamline", str("skodar"));
         }
         Some(backend @ ("fsr" | "xess" | "mvfg" | "off")) => {
             view.set(GRAPHICS, "frame_generator", str(backend))
@@ -276,6 +276,13 @@ fn engine_game_value(key: &str, value: &core::LmbValue) -> Option<LmbValue> {
 mod tests {
     use super::*;
     use crate::settings::lmb_config::set_game_setting;
+
+    #[test]
+    fn retired_skodar_backend_uses_streamline_dlss() {
+        let view = load("[graphics]\nfg_backend = 'skodar'\n");
+        assert_eq!(view.get_str(GRAPHICS, "frame_generator").as_deref(), Some("dlss"));
+        assert_eq!(view.get_str(GRAPHICS, "streamline").as_deref(), Some("on"));
+    }
 
     const CANONICAL: &str = r#"[meta]
 profile = "custom"

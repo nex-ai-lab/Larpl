@@ -8,6 +8,7 @@ use super::host::Stage;
 
 pub(crate) struct Twin {
     pub(crate) pso: ID3D12PipelineState,
+    pub(crate) first_bind: super::first_bind::FirstBind,
     pub(crate) assumptions: ConstAssumptions,
 }
 
@@ -28,7 +29,7 @@ impl Candidate {
     }
 
     pub(crate) fn finish(self, pso: ID3D12PipelineState) -> Twin {
-        Twin { pso, assumptions: self.assumptions }
+        Twin { pso, first_bind: Default::default(), assumptions: self.assumptions }
     }
 }
 
@@ -55,6 +56,12 @@ fn precompiled(stage: &Stage, bytecode: &[u8], assumptions: &ConstAssumptions) -
     Some(code)
 }
 
+#[cfg(not(feature = "runtime-shader-compiler"))]
+fn specialize(_stage: &Stage, _base: &larp_shader::emit::HostShader, _bytecode: &[u8], _assumptions: &ConstAssumptions) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(feature = "runtime-shader-compiler")]
 fn specialize(stage: &Stage, base: &larp_shader::emit::HostShader, bytecode: &[u8], assumptions: &ConstAssumptions) -> Option<Vec<u8>> {
     use larp_shader::emit::{self, ConstAssumption, ConstKind};
     let input = &stage.shader.container;
@@ -82,8 +89,10 @@ fn specialize(stage: &Stage, base: &larp_shader::emit::HostShader, bytecode: &[u
     Some(candidate.dxil)
 }
 
+#[cfg(any(test, feature = "runtime-shader-compiler"))]
 type AbiField = (&'static str, fn(&larp_shader::emit::HostShader, &larp_shader::emit::HostShader) -> bool);
 
+#[cfg(any(test, feature = "runtime-shader-compiler"))]
 const ABI_FIELDS: [AbiField; 13] = [
     ("stage", |a, b| a.stage == b.stage),
     ("user_data", |a, b| a.user_data == b.user_data),
@@ -100,10 +109,12 @@ const ABI_FIELDS: [AbiField; 13] = [
     ("slot_views", |a, b| a.slot_views == b.slot_views),
 ];
 
+#[cfg(any(test, feature = "runtime-shader-compiler"))]
 pub(super) fn abi_difference(a: &larp_shader::emit::HostShader, b: &larp_shader::emit::HostShader) -> Option<&'static str> {
     ABI_FIELDS.iter().find(|(_, same)| !same(a, b)).map(|(name, _)| *name)
 }
 
+#[cfg(any(test, feature = "runtime-shader-compiler"))]
 pub(super) fn abi_matches(a: &larp_shader::emit::HostShader, b: &larp_shader::emit::HostShader) -> bool {
     abi_difference(a, b).is_none()
 }
@@ -125,70 +136,12 @@ pub(crate) fn load_compute(stage: &Stage, bytecode: &[u8], device: &ID3D12Device
 #[cfg(test)]
 mod abi_tests {
     use super::{abi_difference, abi_matches};
-    use larp_shader::emit::{HostShader, PromoCbv, RrRaw, StaticView, UserData};
+    use larp_shader::emit::{HostShader, PromoCbv, StaticView, UserData};
     use larp_shader::resource::RootIndexedView;
     use larp_shader::{HwStage, RootType};
 
     fn stock() -> HostShader {
         crate::shader_cache::title_numbered(HwStage::Cs)
-    }
-
-    const KEEP_MASKS: [u16; 5] = [0x444, 0x244, 0x144, 0x744, 0x440];
-
-    const CORPUS: &str = "shader-db/corpus-full-26k";
-
-    fn corpus_dir(named: Option<std::path::PathBuf>, from: &std::path::Path) -> Result<std::path::PathBuf, String> {
-        named
-            .or_else(|| from.ancestors().map(|above| above.join(CORPUS)).find(|dir| dir.is_dir()))
-            .filter(|dir| dir.is_dir())
-            .ok_or_else(|| format!("no title corpus: set LARP_CORPUS_DXBC_DIR (no {CORPUS} above {})", from.display()))
-    }
-
-    fn title_program(hash: u64) -> Vec<u8> {
-        let named = std::env::var_os("LARP_CORPUS_DXBC_DIR").map(std::path::PathBuf::from);
-        let dir = corpus_dir(named, &std::env::current_dir().unwrap()).unwrap();
-        let bytes = std::fs::read(dir.join(format!("{hash:016x}.dxbc"))).unwrap();
-        assert_eq!(&blake3::hash(&bytes).as_bytes()[..8], &hash.to_be_bytes());
-        bytes
-    }
-
-    #[test]
-    fn rr_raw_corpus_test_fails_without_its_directory() {
-        let nowhere = std::env::temp_dir().join("larp-no-corpus-above-here");
-        assert!(corpus_dir(None, &nowhere).is_err(), "none named and none above the directory");
-        let here = std::env::current_dir().unwrap();
-        assert!(corpus_dir(Some(nowhere.join("missing")), &here).is_err(), "a named directory that is missing is not replaced by a found one");
-        assert_eq!(corpus_dir(Some(std::env::temp_dir()), &nowhere), Ok(std::env::temp_dir()), "the control: a named directory that exists");
-    }
-
-    fn as_the_shipping_host() {
-        larp_shader::emit::set_host_nvidia(true);
-        larp_shader::emit::set_host_nvidia_windows(true);
-        larp_shader::emit::set_host_max_wave(32);
-        larp_shader::emit::set_host_native_16bit(true);
-    }
-
-    #[test]
-    fn rr_raw_siblings_match_the_stock_abi_for_every_keep_mask() {
-        as_the_shipping_host();
-        let mut compared = Vec::new();
-        for hash in crate::rrraw::state::PROGRAMS {
-            let bytes = title_program(hash);
-            let stock = larp_shader::emit::translate(&bytes).unwrap();
-            for keep in KEEP_MASKS {
-                let sibling = larp_shader::emit::translate_rr_raw(&bytes, RrRaw { keep }).unwrap();
-                assert_eq!(abi_difference(&stock, &sibling), None, "{hash:016x} keep {keep:03x}");
-                assert!(abi_matches(&stock, &sibling), "{hash:016x} keep {keep:03x}");
-                assert_ne!(sibling.dxil, stock.dxil, "{hash:016x} keep {keep:03x} must not be the stock program");
-                compared.push((hash, keep));
-            }
-            let mut reads_a_new_word = larp_shader::emit::translate_rr_raw(&bytes, RrRaw::default()).unwrap();
-            reads_a_new_word.user_data.push(UserData { index: 0x7f, slot: 1, root: RootType::Constants, dword: 2, sparse: 0 });
-            assert_eq!(abi_difference(&stock, &reads_a_new_word), Some("user_data"), "{hash:016x}");
-            assert!(!abi_matches(&stock, &reads_a_new_word), "{hash:016x}");
-        }
-        assert_eq!(compared.len(), 25);
-        eprintln!("rr_raw abi: {} sibling and keep pairs compared against stock", compared.len());
     }
 
     fn changed() -> Vec<(&'static str, HostShader)> {

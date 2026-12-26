@@ -52,7 +52,29 @@ fn switch(name: &str) -> bool {
 
 static MODE: OnceLock<Option<Mode>> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static TEST_MODE: Cell<Option<Mode>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn harvesting_here(work: impl FnOnce()) {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_MODE.set(None);
+        }
+    }
+    TEST_MODE.set(Mode::from_switches(true, true));
+    let _restore = Restore;
+    work();
+}
+
 fn mode() -> Option<Mode> {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MODE.get() {
+        return Some(mode);
+    }
     *MODE.get_or_init(|| Mode::from_switches(switch("LARP_UMA_HARVEST"), switch("LARP_WRITE_WINDOW_CHECK")))
 }
 
@@ -368,6 +390,11 @@ pub(crate) fn window_opened() {
     WINDOWS.with(|w| w.set(w.get().saturating_add(1)));
 }
 
+#[cfg(test)]
+pub(crate) fn windows_open_here() -> u32 {
+    WINDOWS.with(Cell::get)
+}
+
 fn close_window() {
     WINDOWS.with(|w| w.set(w.get().saturating_sub(1)));
 }
@@ -478,7 +505,7 @@ fn rearm(reg: &Registry, at: usize, len: usize) {
 }
 
 /// Records every CPU touch of `[at, at + len)`, a reserve-only range with no pages behind it
-/// (`crate::reverse_va` GPU-only pins at `CPU_VA == GPU_VA`): the fault is noted and passed on, never resumed here.
+/// The fault is noted and passed on.
 pub fn register_range(at: usize, len: usize, tag: u32) -> bool {
     if !on() {
         return false;

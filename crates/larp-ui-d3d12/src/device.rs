@@ -42,7 +42,7 @@ pub struct EngineDevice {
     pub debug_route: Option<&'static str>,
 }
 
-pub const AGILITY_SDK_VERSION: u32 = 620;
+pub const AGILITY_SDK_VERSION: u32 = 621;
 
 enum DebugRoute {
     AgilityFactory(ID3D12DeviceFactory),

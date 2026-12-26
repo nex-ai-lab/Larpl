@@ -35,6 +35,11 @@ const ENGINE_FREE_RVA: usize = 0x4d9_c130;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
+#[inline]
+pub(crate) fn set_image_base(base: usize) {
+    IMAGE_BASE.store(base, std::sync::atomic::Ordering::Release);
+}
+
 pub(crate) const STREAM_FIND_OR_CREATE_SLOT_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
     0x48, 0x83, 0xec, 0x48,

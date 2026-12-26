@@ -201,31 +201,6 @@ pub(crate) fn shown(at: usize, len: usize) -> bool {
     true
 }
 
-/// Views covering `[at, at + len)` in address order as `(section_handle,
-/// section_offset, title_addr, bytes)`, merging adjacent runs of the same
-/// section. Returns `false` if any byte is uncovered.
-pub(crate) fn runs(at: usize, len: usize, out: &mut Vec<(usize, u64, usize, usize)>) -> bool {
-    out.clear();
-    let v = views();
-    let end = at.saturating_add(len);
-    let mut a = at;
-    while a < end {
-        let Some((&base, &(bytes, section, offset))) =
-            v.views.range(..=a).next_back().filter(|(base, view)| *base + view.0 > a)
-        else {
-            return false;
-        };
-        let b = end.min(base + bytes);
-        let off = offset + (a - base) as u64;
-        match out.last_mut() {
-            Some(last) if last.0 == section && last.1 + last.3 as u64 == off => last.3 += b - a,
-            _ => out.push((section, off, a, b - a)),
-        }
-        a = b;
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

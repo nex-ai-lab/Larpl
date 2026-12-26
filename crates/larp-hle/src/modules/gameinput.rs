@@ -30,14 +30,15 @@ mod feel;
 pub(crate) use feel::ps5_feel_choice;
 pub mod mouse;
 mod overlay;
-mod haptics;
+pub mod haptics;
 
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 mod taps;
-mod playstation;
+pub mod playstation;
+pub mod prompted;
 mod ps5_trigger;
-pub(super) mod script;
+pub mod script;
 mod sdl;
 mod stats;
 mod touchpad;
@@ -134,7 +135,7 @@ pub fn shutdown() {
 }
 
 #[cfg(windows)]
-fn install_console_ctrl_handler() {
+pub fn install_console_ctrl_handler() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -443,7 +444,7 @@ pub(crate) fn late_stick() -> ([f64; 2], u64) {
 
 pub(crate) fn late_stick_age(time: u64) -> u64 { now().saturating_sub(time) }
 
-pub(crate) fn start_late_stick() {
+pub fn start_late_stick() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
         let started = std::thread::Builder::new().name("larp-late-look".into()).spawn(|| {
@@ -721,16 +722,100 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The settings menu's share of a poll (`crate::settings`): the actions
+/// held on the host's pads and keyboard. While the menu takes the input
+/// the title gets pads at rest and no keys.
 #[inline(never)]
-fn overlay_input(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>) -> bool {
-    overlay::frame(pads, keys);
-    crate::settings::first_person_key(first_person_held(keys));
-    larp_gpu::overlay::ingame::is_open()
+fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState], overlay: bool) -> bool {
+    use crate::settings as menu;
+    let held = menu_held(pads, keys, overlay, menu::legacy_open());
+    let pad_pressed = pads.iter().flatten().any(PadState::pressed);
+    if pad_pressed || !keys.is_empty() {
+        menu::from_pad(pad_pressed && keys.is_empty());
+    }
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let anything = !keys.is_empty() || pad_pressed;
+    menu::input_with_keys(held, anything, &raw_vks)
 }
 
-fn first_person_held(keys: &[KeyState]) -> bool {
-    const F7: u8 = 0x76;
-    keys.iter().any(|k| k.virtual_key == F7)
+#[inline(never)]
+fn overlay_input(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>) -> bool {
+    let (overlay, handed_reads) = overlay::frame(pads, keys);
+    let reads = (pads as &_, keys.as_slice());
+    let host = handed_reads.as_ref().map_or(reads, |(pads, keys)| (pads, keys.as_slice()));
+    let (menu_pads, menu_keys) = menu_reads(handed_reads.is_some(), host, reads);
+    menu_input(menu_pads, menu_keys, overlay) || larp_gpu::overlay::ingame::is_open()
+}
+
+fn menu_held(pads: &[Option<PadState>; PADS], keys: &[KeyState], overlay: bool, legacy_open: bool) -> u32 {
+    use crate::settings as menu;
+    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
+    // Q and E (the tabs of the new look), Space and F (back to the default:
+    // the row, the tab).
+    const KEYS: [(u8, u32); 16] = [
+        (0x79, menu::TOGGLE),
+        (0x76, menu::FIRST_PERSON),
+        (0x26, menu::UP),
+        (0x28, menu::DOWN),
+        (0x25, menu::LEFT),
+        (0x27, menu::RIGHT),
+        (0x0D, menu::CONFIRM),
+        (0x1B, menu::BACK),
+        (0x09, menu::NEXT_PAGE),
+        (0x21, menu::PREV_PAGE),
+        (0x22, menu::NEXT_PAGE),
+        (0x51, menu::PREV_PAGE),
+        (0x45, menu::NEXT_PAGE),
+        (0x20, menu::RESET),
+        (0x46, menu::RESET_ALL),
+        (0x4D, menu::SWITCH_LOOK),
+    ];
+    const BUTTONS: [(u32, u32); 10] = [
+        (UP, menu::UP),
+        (DOWN, menu::DOWN),
+        (LEFT, menu::LEFT),
+        (RIGHT, menu::RIGHT),
+        (A, menu::CONFIRM),
+        (B, menu::BACK),
+        (LEFT_SHOULDER, menu::PREV_PAGE),
+        (RIGHT_SHOULDER, menu::NEXT_PAGE),
+        (X, menu::RESET),
+        (Y, menu::RESET_ALL),
+    ];
+    let mut held = KEYS
+        .iter()
+        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
+        .fold(0, |all, (_, action)| all | action);
+    let chord = larp_gpu::overlay::ingame::chord_enabled();
+    for pad in pads.iter().flatten() {
+        // Controller toggle for the F10 settings menu (Issue #32):
+        // View + Menu (Back+Start / Create+Options) or LB + RB + View.
+        const CHORD_VIEW_MENU: u32 = VIEW | MENU;
+        const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
+        if chord
+            && ((pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
+                || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW)
+        {
+            held |= menu::TOGGLE;
+        }
+        held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
+        // The left stick as a d-pad.
+        for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
+            if on {
+                held |= action;
+            }
+        }
+    }
+    if (overlay || larp_gpu::overlay::ingame::bench()) && !legacy_open {
+        held &= !menu::TOGGLE;
+    }
+    held
+}
+
+type Reads<'a> = (&'a [Option<PadState>; PADS], &'a [KeyState]);
+
+fn menu_reads<'a>(handed: bool, host: Reads<'a>, left: Reads<'a>) -> Reads<'a> {
+    if handed { host } else { left }
 }
 
 #[repr(C)]
@@ -1138,6 +1223,7 @@ impl Hub {
         self.deliver(replaced);
         let isolated = script::host_input_isolated();
         let menu_enter = isolated && larp_gpu::menu_accept_window() && host_menu_enter_pressed();
+        let native_kbm = !isolated && mouse::native_kbm_active();
         let truekeys = !isolated && mouse::truekeys_active();
         let mnk_disabled = mouse::live_disabled_by_user();
         let events = self.state().poll_with_mode(
@@ -1149,6 +1235,7 @@ impl Hub {
             menu_enter,
             mnk_disabled,
             truekeys,
+            native_kbm,
         );
         stats::polled();
         self.deliver(events);
@@ -1237,7 +1324,7 @@ impl State {
         menu_enter: bool,
         mnk_disabled: bool,
     ) -> Vec<Event> {
-        self.poll_with_mode(devices, pads, keys, blocked, isolated, menu_enter, mnk_disabled, false)
+        self.poll_with_mode(devices, pads, keys, blocked, isolated, menu_enter, mnk_disabled, false, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1252,7 +1339,10 @@ impl State {
         menu_enter: bool,
         mnk_disabled: bool,
         truekeys: bool,
+        native_kbm: bool,
     ) -> Vec<Event> {
+        let truekeys = truekeys || native_kbm;
+        let mnk_disabled = mnk_disabled || native_kbm;
         let now = now();
         let mut events = Vec::new();
         if blocked {
@@ -3091,7 +3181,7 @@ mod bench_lock_tests {
             running: Vec::new(),
             prev_vks: Vec::new(),
         };
-        let _ = stock.poll_with_mode(&devices, [None; PADS], held.clone(), false, false, false, false, false);
+        let _ = stock.poll_with_mode(&devices, [None; PADS], held.clone(), false, false, false, false, false, false);
         assert_eq!(
             stock.slots[KEYBOARD].history.back().map(|r| &r.value),
             Some(&Value::Keys(vec![mk_key(b'W')])),
@@ -3109,7 +3199,7 @@ mod bench_lock_tests {
             running: Vec::new(),
             prev_vks: Vec::new(),
         };
-        let _ = tk_on.poll_with_mode(&devices, [None; PADS], held.clone(), false, false, false, false, true);
+        let _ = tk_on.poll_with_mode(&devices, [None; PADS], held.clone(), false, false, false, false, true, false);
         assert_eq!(
             tk_on.slots[KEYBOARD].history.back().map(|r| &r.value),
             Some(&Value::Keys(held.clone())),
@@ -3127,7 +3217,7 @@ mod bench_lock_tests {
             running: Vec::new(),
             prev_vks: Vec::new(),
         };
-        let _ = tk_off.poll_with_mode(&devices, [None; PADS], held.clone(), false, false, false, true, true);
+        let _ = tk_off.poll_with_mode(&devices, [None; PADS], held.clone(), false, false, false, true, true, false);
         assert_eq!(
             tk_off.slots[FALLBACK].history.back().map(|r| &r.value),
             Some(&Value::Pad(PadState::default())),
@@ -3139,5 +3229,63 @@ mod bench_lock_tests {
             "TrueKeys with M&K OFF must pass W, E, Tab, F unstripped to title keyboard (#117)"
         );
         assert!(!tk_off.mapped);
+    }
+
+    #[test]
+    fn a_native_kbm_mod_gets_the_keyboard_and_physical_pads_without_virtual_presses() {
+        const CHILD: &str = "LARP_TEST_NATIVE_KBM_POLL";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
+        let held: Vec<_> = [b'W', b'R', 0x20, b'E']
+            .map(|virtual_key| KeyState { scan_code: 0, code_point: 0, virtual_key, dead_key: false })
+            .into();
+        let physical = PadState { buttons: B | LEFT_SHOULDER, left_x: 0.5, right_trigger: 0.75, ..PadState::default() };
+        let run = |pad: Option<PadState>, truekeys: bool, native_kbm: bool| {
+            mouse::set_captured_for_test(true);
+            mouse::feed_mouse_for_test(true, 40);
+            let mut state = State {
+                mapped: true,
+                taps: Default::default(),
+                slots: Default::default(),
+                callbacks: Vec::new(),
+                pending: Vec::new(),
+                running: Vec::new(),
+                prev_vks: Vec::new(),
+            };
+            let mut pads = [None; PADS];
+            pads[0] = pad;
+            let _ = state.poll_with_mode(
+                &devices, pads, held.clone(), false, false, false, false, truekeys, native_kbm,
+            );
+            let read = |slot: usize| &state.slots[slot].history.back().unwrap().value;
+            match (read(if pad.is_some() { 0 } else { FALLBACK }), read(KEYBOARD)) {
+                (Value::Pad(pad), Value::Keys(keys)) => (*pad, keys.clone(), mouse::mouse_captured()),
+                _ => panic!("one pad reading and one keyboard reading"),
+            }
+        };
+
+        for truekeys in [false, true] {
+            assert_eq!(run(Some(physical), truekeys, true), (physical, held.clone(), false));
+            assert_eq!(run(None, truekeys, true), (PadState::default(), held.clone(), false));
+        }
+
+        let (stand_in, title_keys, captured) = run(None, false, false);
+        assert!(captured);
+        assert_ne!(stand_in.buttons, 0);
+        assert_eq!(stand_in.left_y, 1.0);
+        assert!(title_keys.len() < held.len());
     }
 }

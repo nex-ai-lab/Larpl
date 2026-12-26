@@ -356,6 +356,25 @@ fn native_fence_wait_skips_stores_after_its_producer_frontier() {
 }
 
 #[test]
+fn native_fence_wait_sees_a_later_store_on_a_reused_fence_behind_an_earlier_one() {
+    use crate::host::{FenceFallback, wait_test_support::{LineStep::{Flight, Store}, signal_after_steps}};
+    let target = fence();
+    let others = [fence(), fence()];
+    let [x, y] = others.each_ref().map(|other| crate::fence::gpu_address(other.0) as usize);
+    for (producer, other, mark, foreign) in [(GRAPHICS, COMPUTE, 7, 9), (COMPUTE, GRAPHICS, 9, 8)] {
+        let mut marks = [0; 2];
+        marks[producer] = mark;
+        let steps = [Flight(producer, mark), Flight(other, foreign), Store(x), Flight(producer, mark), Store(y)];
+        for landing in [false, true] {
+            let blocker = if landing { FenceFallback::InHand } else { FenceFallback::PriorStore };
+            assert_eq!(signal_after_steps(target.0, landing, &steps, marks), (None, Some(blocker)), "queue {producer}");
+            let without_y = &steps[..steps.len() - 1];
+            assert_eq!(signal_after_steps(target.0, landing, without_y, marks), (Some(marks), None), "queue {producer}");
+        }
+    }
+}
+
+#[test]
 fn native_fence_wait_write_guards_are_independent() {
     use crate::host::wait_test_support::write_marks;
     let target = fence();
@@ -543,7 +562,11 @@ fn native_fence_wait_reverse_and_shared_queue() {
         let before = queue_state(host, dest);
         signal(&producer, &target, 7);
         wait(&consumer, &target, 7);
-        submit(&consumer, &list(kind, false));
+        let work = list(kind, false);
+        let recorded = super::host_list(work.0).unwrap();
+        recorded.list();
+        recorded.mark_work();
+        submit(&consumer, &work);
         release_held(false, Releaser::Fence);
         let after = queue_state(host, dest);
         if crate::perf_flags::native_fence_wait() {

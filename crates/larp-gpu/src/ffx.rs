@@ -1,7 +1,7 @@
 //! AMD's FidelityFX runtime on the host: the loader
 //! `amd_fidelityfx_loader_dx12.dll` and the effect libraries beside it
 //! (`amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`),
-//! from the folder `LARP_FSR_PATH` names. FSR upscaling ([`crate::dlss`])
+//! from the folder `LARP_FSR_PATH` names. FSR upscaling ([`crate::fsr`])
 //! and FSR frame generation ([`crate::dlssfg`]) call it through [`api`].
 //!
 //! The runtime is loaded and called by function pointer, not linked:
@@ -25,6 +25,7 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, ID3D12Device, ID3D12Resource};
 use windows::core::Interface;
 
 /// `ffxReturnCode_t` values (`FfxApiReturnCodes`).
@@ -48,9 +49,11 @@ pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
 pub const DISPATCH_UPSCALE: u64 = 0x0001_0001;
+pub const QUERY_UPSCALE_RENDER_RESOLUTION: u64 = 0x0001_0003;
 pub const QUERY_UPSCALE_JITTER_PHASE_COUNT: u64 = 0x0001_0004;
 pub const QUERY_UPSCALE_JITTER_OFFSET: u64 = 0x0001_0005;
 pub const QUERY_UPSCALE_GPU_MEMORY: u64 = 0x0001_0008;
+pub const QUERY_UPSCALE_GPU_MEMORY_V2: u64 = 0x0001_0009;
 pub const CREATE_UPSCALE_VERSION: u64 = 0x0001_000B;
 pub const CREATE_FRAMEGENERATION: u64 = 0x0002_0001;
 pub const CONFIGURE_FRAMEGENERATION: u64 = 0x0002_0002;
@@ -66,33 +69,6 @@ pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
-
-/// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
-/// barriers give them (`ffxGetDX12StateFromResourceState`). FSR historically
-/// uses the known bits. Optional inputs need a checked source layout.
-pub(crate) fn legacy_state(state: u32) -> u32 {
-    const MAP: [(u32, u32); 9] = [
-        (STATE_UNORDERED_ACCESS, 0x8),
-        (STATE_COMPUTE_READ, 0x40),
-        (1 << 3, 0x80),   // pixel read
-        (1 << 4, 0x800),  // copy source
-        (1 << 5, 0x400),  // copy destination
-        (1 << 6, 0x200),  // indirect argument
-        (1 << 8, 0x4),    // render target
-        (1 << 9, 0x10),   // depth attachment
-        (1 << 0, 0),      // common
-    ];
-    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
-}
-
-/// A texture may combine read states, but a write layout stands alone.
-/// Neither an unsupported bit nor an empty state means COMMON (bit 0).
-pub(crate) fn texture_legacy_state(state: u32) -> Option<u32> {
-    const READS: u32 = STATE_PIXEL_COMPUTE_READ | (1 << 4);
-    const SINGLE: u32 = (1 << 0) | STATE_UNORDERED_ACCESS | (1 << 5) | (1 << 8) | (1 << 9);
-    let readable = state != 0 && state & !READS == 0;
-    (readable || (state.is_power_of_two() && state & SINGLE != 0)).then(|| legacy_state(state))
-}
 
 /// `FfxApiResourceDescription`.
 #[repr(C)]
@@ -177,14 +153,18 @@ pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMA
 
 /// `ffxApiGetResourceDX12`: a texture of the host device in `state`, as a
 /// description names it.
-pub fn resource(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> Resource {
+pub fn resource(texture: &ID3D12Resource, state: u32) -> Resource {
+    // SAFETY: a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    resource_from_desc(texture, &desc, state)
+}
+
+pub(crate) fn resource_from_desc(texture: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC, state: u32) -> Resource {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
     use windows::Win32::Graphics::Dxgi::Common::*;
-    // SAFETY: a live resource.
-    let desc = unsafe { texture.GetDesc() };
     /// `FfxApiResourceUsage`.
     const DEPTH_TARGET: u32 = 1 << 2;
     const STENCIL_TARGET: u32 = 1 << 5;
@@ -245,6 +225,63 @@ pub struct BackendDx12 {
     pub device: *mut c_void,
 }
 
+#[repr(C)]
+pub(crate) struct UpscaleRenderResolutionQuery {
+    pub header: Header,
+    pub display: [u32; 2],
+    pub quality: u32,
+    pub width: *mut u32,
+    pub height: *mut u32,
+}
+
+#[repr(C)]
+pub(crate) struct UpscaleJitterPhaseQuery {
+    pub header: Header,
+    pub render_width: u32,
+    pub display_width: u32,
+    pub count: *mut i32,
+}
+
+#[repr(C)]
+pub(crate) struct UpscaleJitterOffsetQuery {
+    pub header: Header,
+    pub index: i32,
+    pub phases: i32,
+    pub x: *mut f32,
+    pub y: *mut f32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct EffectMemoryUsage {
+    pub total: u64,
+    pub aliasable: u64,
+}
+
+#[repr(C)]
+pub(crate) struct UpscaleMemoryQuery {
+    pub header: Header,
+    pub usage: *mut EffectMemoryUsage,
+}
+
+#[repr(C)]
+pub(crate) struct UpscaleMemoryQueryV2 {
+    pub header: Header,
+    pub device: *mut c_void,
+    pub max_render: [u32; 2],
+    pub display: [u32; 2],
+    pub flags: u32,
+    pub usage: *mut EffectMemoryUsage,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<UpscaleRenderResolutionQuery>() == 48);
+    assert!(std::mem::size_of::<UpscaleJitterPhaseQuery>() == 32);
+    assert!(std::mem::size_of::<UpscaleJitterOffsetQuery>() == 40);
+    assert!(std::mem::size_of::<UpscaleMemoryQuery>() == 24);
+    assert!(std::mem::size_of::<UpscaleMemoryQueryV2>() == 56);
+};
+
 /// `ffxQueryDescGetVersions`.
 #[repr(C)]
 struct GetVersions {
@@ -303,11 +340,11 @@ impl Library {
     }
 }
 
-static API: [OnceLock<Api>; 2] = [const { OnceLock::new() }; 2];
+static API: [OnceLock<Result<Api, String>>; 2] = [const { OnceLock::new() }; 2];
 
 /// The runtime, once [`prepare`] loaded it.
 pub fn api(library: Library) -> Option<&'static Api> {
-    API[library.index()].get()
+    API[library.index()].get()?.as_ref().ok()
 }
 
 /// Whether the host device is removed. The runtime is then not called: its
@@ -320,7 +357,11 @@ pub fn device_removed() -> bool {
 /// A [`BackendDx12`] for the host device; `None` before the device is made.
 pub fn backend() -> Option<BackendDx12> {
     let host = crate::host::host()?;
-    Some(BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: host.device.as_raw() })
+    Some(backend_for_device(&host.device))
+}
+
+pub(crate) fn backend_for_device(device: &ID3D12Device) -> BackendDx12 {
+    BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: device.as_raw() }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -339,12 +380,17 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 /// The versions the runtime offers on the host device for an effect,
 /// newest first as the runtime lists them: (id, name).
 pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
-    let (Some(api), Some(host)) = (api(library), crate::host::host()) else { return Vec::new() };
+    let Some(host) = crate::host::host() else { return Vec::new() };
+    versions_for_device(library, create_desc_type, &host.device)
+}
+
+pub(crate) fn versions_for_device(library: Library, create_desc_type: u64, device: &ID3D12Device) -> Vec<(u64, String)> {
+    let Some(api) = api(library) else { return Vec::new() };
     let mut count = 0u64;
     let mut q = GetVersions {
         header: Header::new(QUERY_GET_VERSIONS),
         create_desc_type,
-        device: host.device.as_raw(),
+        device: device.as_raw(),
         count: &mut count,
         ids: std::ptr::null_mut(),
         names: std::ptr::null_mut(),
@@ -449,8 +495,31 @@ fn library_path(library: Library) -> Result<String, String> {
 }
 
 fn load(library: Library) -> Result<String, String> {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
+    let path = library_path(library)?;
+    load_api(library)?;
+    let names = |kind| {
+        let v: Vec<String> = versions(library, kind).into_iter().map(|(_, name)| name).collect();
+        if v.is_empty() { "none".to_owned() } else { v.join(", ") }
+    };
+    let upscaler = names(CREATE_UPSCALE);
+    match library {
+        Library::Amd => {
+            let framegeneration = names(CREATE_FRAMEGENERATION);
+            Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+        }
+        Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+    }
+}
+
+/// Loads the runtime without consulting the host device singleton.
+pub(crate) fn load_api(library: Library) -> Result<&'static Api, String> {
+    let loaded = API[library.index()].get_or_init(|| load_exports(library));
+    loaded.as_ref().map_err(Clone::clone)
+}
+
+fn load_exports(library: Library) -> Result<Api, String> {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     let path = library_path(library)?;
     if !std::path::Path::new(&path).is_file() {
         return Err(format!("no {path}"));
@@ -480,43 +549,12 @@ fn load(library: Library) -> Result<String, String> {
             dispatch: std::mem::transmute::<usize, Dispatch>(dispatch),
         }
     };
-    let _ = API[library.index()].set(api);
-    let names = |kind| {
-        let v: Vec<String> = versions(library, kind).into_iter().map(|(_, name)| name).collect();
-        if v.is_empty() { "none".to_owned() } else { v.join(", ") }
-    };
-    let upscaler = names(CREATE_UPSCALE);
-    match library {
-        Library::Amd => {
-            let framegeneration = names(CREATE_FRAMEGENERATION);
-            Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
-        }
-        // (DittoSR lists no frame generation versions: its own context is
-        // made where its ini has `frame_gen=1`.)
-        Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
-    }
+    Ok(api)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{STATE_COMPUTE_READ, STATE_PIXEL_COMPUTE_READ, STATE_UNORDERED_ACCESS, attempts, texture_legacy_state};
-
-    #[test]
-    fn texture_legacy_state_validates_read_masks_and_single_write_states() {
-        assert_eq!(texture_legacy_state(1 << 0), Some(0)); // COMMON
-        assert_eq!(texture_legacy_state(STATE_UNORDERED_ACCESS), Some(0x8));
-        assert_eq!(texture_legacy_state(STATE_COMPUTE_READ), Some(0x40));
-        assert_eq!(texture_legacy_state(STATE_PIXEL_COMPUTE_READ), Some(0xC0));
-        assert_eq!(texture_legacy_state(STATE_COMPUTE_READ | (1 << 4)), Some(0x840));
-        assert_eq!(texture_legacy_state(1 << 5), Some(0x400)); // copy dest
-        assert_eq!(texture_legacy_state(1 << 8), Some(0x4));   // render target
-        assert_eq!(texture_legacy_state(1 << 9), Some(0x10));  // depth
-
-        // Reject empty, unsupported bits (indirect arg, unknown high bit), and mixed write+read.
-        for bad in [0, 1 << 6, 1 << 7, 0x8000_0004, STATE_UNORDERED_ACCESS | STATE_COMPUTE_READ, (1 << 0) | STATE_COMPUTE_READ] {
-            assert_eq!(texture_legacy_state(bad), None, "state={bad:#x}");
-        }
-    }
+    use super::attempts;
 
     #[test]
     fn attempts_falls_back_from_default_or_asked_to_3x_providers() {

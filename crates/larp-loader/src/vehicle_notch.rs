@@ -51,8 +51,8 @@ type Get = extern "system" fn(usize, *mut [usize; 2], *const [u8; 4]) -> u64;
 type IsType = extern "system" fn(usize, u32) -> u8;
 type SetKey = extern "system" fn(usize, u32);
 
-static BASE: AtomicUsize = AtomicUsize::new(0);
-static LOG: AtomicUsize = AtomicUsize::new(0);
+pub static BASE: AtomicUsize = AtomicUsize::new(0);
+pub static LOG: AtomicUsize = AtomicUsize::new(0);
 /// Whether a PlayStation pad is currently active (or forced on). When false,
 /// [`producer`] leaves the Xbox producer's output untouched.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -119,7 +119,7 @@ fn at<T>(offset: usize) -> T {
     unsafe { std::mem::transmute_copy(&addr) }
 }
 
-extern "system" fn producer(owner: usize, player: usize) -> u8 {
+pub extern "system" fn producer(owner: usize, player: usize) -> u8 {
     let original: Producer = at(PRODUCER);
     let result = original(owner, player);
     if ACTIVE.load(Ordering::Relaxed) {

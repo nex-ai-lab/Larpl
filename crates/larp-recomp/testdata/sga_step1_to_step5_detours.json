@@ -1,0 +1,832 @@
+[
+  {
+    "rva": "0x33cc0",
+    "expected_prologue_hex": "4157415641554154565755534883ec4848895424384989ce",
+    "hal_export_name": "nvi_sga_bind_draw_vertex_streams_33cc0"
+  },
+  {
+    "rva": "0x4d9efd0",
+    "expected_prologue_hex": "4157415641554154565755534883ec28807a0b004c89c648",
+    "hal_export_name": "nvi_sga_fill_gfx_tables_4d9efd0"
+  },
+  {
+    "rva": "0x4da8bd0",
+    "expected_prologue_hex": "4157415641554154565755534883ec28410fb6284c89c648",
+    "hal_export_name": "nvi_sga_bind_shader_params_4da8bd0"
+  },
+  {
+    "rva": "0x4da9ec0",
+    "expected_prologue_hex": "56574883ec284889cee8420b0e00bf40db0000666666662e",
+    "hal_export_name": "nvi_sga_clear_bound_slots_4da9ec0"
+  },
+  {
+    "rva": "0x4eec8e0",
+    "expected_prologue_hex": "4157415641554154565755534883ec28807a0b004c8da900",
+    "hal_export_name": "nvi_sga_fill_cmp_tables_4eec8e0"
+  },
+  {
+    "rva": "0x4fd2b50",
+    "expected_prologue_hex": "4883ec284d85c074448b024983c018ba100a00004d8b08c4",
+    "hal_export_name": "nvi_sga_copy_srv_gated_4fd2b50"
+  },
+  {
+    "rva": "0x4fd2bf0",
+    "expected_prologue_hex": "4883ec28498d40384d85c04c8d05964961024c0f45c0b810",
+    "hal_export_name": "nvi_sga_copy_cbv_gated_4fd2bf0"
+  },
+  {
+    "rva": "0x4fd2c60",
+    "expected_prologue_hex": "4883ec284d85c074448b024983c018ba100a00004d8b08c4",
+    "hal_export_name": "nvi_sga_copy_uav_gated_4fd2c60"
+  },
+  {
+    "rva": "0x32130",
+    "expected_prologue_hex": "4157415641554154565755534883ec38488ba92823010048",
+    "hal_export_name": "nvi_sga_flush_gfx_root_args_32130"
+  },
+  {
+    "rva": "0x32520",
+    "expected_prologue_hex": "4157415641554154565755534881ec180300004c8bb1c827",
+    "hal_export_name": "nvi_sga_flush_gfx_state_32520"
+  },
+  {
+    "rva": "0x56a20",
+    "expected_prologue_hex": "4157415641554154565755534883ec284c8bb1c827010044",
+    "hal_export_name": "nvi_sga_dispatch_gfx_list_56a20"
+  },
+  {
+    "rva": "0x575f0",
+    "expected_prologue_hex": "564883ec20c5f857c0c5fc2981e0790400488b81c8270100",
+    "hal_export_name": "nvi_sga_reapply_cached_state_575f0"
+  },
+  {
+    "rva": "0x94360",
+    "expected_prologue_hex": "415741565657534883ec40488bb9482301004489c64889d3",
+    "hal_export_name": "nvi_sga_indirect_dispatch_cmp_item_94360"
+  },
+  {
+    "rva": "0xbfa70",
+    "expected_prologue_hex": "4157415641554154565755534883ec38488bb9c827010045",
+    "hal_export_name": "nvi_sga_draw_bfa70"
+  },
+  {
+    "rva": "0x13e340",
+    "expected_prologue_hex": "4157415641545657534883ec284c8bb1482301004489ce44",
+    "hal_export_name": "nvi_sga_dispatch_cmp_list_13e340"
+  },
+  {
+    "rva": "0x274750",
+    "expected_prologue_hex": "4157415641554154565755534883ec384c8bb1c827010044",
+    "hal_export_name": "nvi_sga_draw_indexed_single_274750"
+  },
+  {
+    "rva": "0x248c140",
+    "expected_prologue_hex": "564883ec20483991287a0400743b488991287a04004889ce",
+    "hal_export_name": "nvi_sga_set_cached_resource_248c140"
+  },
+  {
+    "rva": "0x248c2a0",
+    "expected_prologue_hex": "4157415641554154565755534883ec38488bb9c827010048",
+    "hal_export_name": "nvi_sga_flush_cmp_state_gfx_list_248c2a0"
+  },
+  {
+    "rva": "0x248c6b0",
+    "expected_prologue_hex": "4157415641554154565755534883ec38488bb94823010048",
+    "hal_export_name": "nvi_sga_flush_cmp_state_cmp_list_248c6b0"
+  },
+  {
+    "rva": "0x248ca90",
+    "expected_prologue_hex": "41574156415541545657534883ec40488bb9c82701004489",
+    "hal_export_name": "nvi_sga_indirect_dispatch_item_248ca90"
+  },
+  {
+    "rva": "0x248cbe0",
+    "expected_prologue_hex": "41574156415541545657534883ec40488bb9c82701004489",
+    "hal_export_name": "nvi_sga_indirect_dispatch_heap_248cbe0"
+  },
+  {
+    "rva": "0x248cd20",
+    "expected_prologue_hex": "41565657534883ec38488bb9482301004889d64889cb4885",
+    "hal_export_name": "nvi_sga_indirect_dispatch_cmp_heap_248cd20"
+  },
+  {
+    "rva": "0x248ce00",
+    "expected_prologue_hex": "4157415641554154565755534883ec384c8bb1c827010044",
+    "hal_export_name": "nvi_sga_draw_indexed_248ce00"
+  },
+  {
+    "rva": "0x248d000",
+    "expected_prologue_hex": "41574156415541545657534883ec40488bb9c82701004489",
+    "hal_export_name": "nvi_sga_indirect_draw_item_248d000"
+  },
+  {
+    "rva": "0x248d1b0",
+    "expected_prologue_hex": "4157415641545657534883ec38488bb9c82701004889d648",
+    "hal_export_name": "nvi_sga_indirect_draw_heap_248d1b0"
+  },
+  {
+    "rva": "0x248d350",
+    "expected_prologue_hex": "41574156415541545657534883ec40488bb9c82701004489",
+    "hal_export_name": "nvi_sga_indirect_draw_indexed_item_248d350"
+  },
+  {
+    "rva": "0x248d500",
+    "expected_prologue_hex": "4157415641545657534883ec38488bb9c82701004889d648",
+    "hal_export_name": "nvi_sga_indirect_draw_indexed_heap_248d500"
+  },
+  {
+    "rva": "0x4e33e10",
+    "expected_prologue_hex": "41574156415541545657534883ec40488bb9c82701004489",
+    "hal_export_name": "nvi_sga_indirect_mesh_item_4e33e10"
+  },
+  {
+    "rva": "0x555e640",
+    "expected_prologue_hex": "41565657534883ec28c4e27959412089d64889cf48b80000",
+    "hal_export_name": "nvi_sga_dispatch_mesh_555e640"
+  },
+  {
+    "rva": "0x555e800",
+    "expected_prologue_hex": "4157415641545657534883ec38488bb9c82701004889d648",
+    "hal_export_name": "nvi_sga_indirect_mesh_heap_555e800"
+  },
+  {
+    "rva": "0x7270",
+    "expected_prologue_hex": "5657534883ec204889cee891cde204488b5e484885db0f84",
+    "hal_export_name": "nvi_sga_close_gfx_list_7270"
+  },
+  {
+    "rva": "0x10e0b0",
+    "expected_prologue_hex": "5657534883ec204889cee8d180c904488b5e484885db0f84",
+    "hal_export_name": "nvi_sga_close_cmp_list_10e0b0"
+  },
+  {
+    "rva": "0x2474cc0",
+    "expected_prologue_hex": "564883ec20488b014531c04531c9ff905804000089c189c6",
+    "hal_export_name": "nvi_sga_reset_list_2474cc0"
+  },
+  {
+    "rva": "0x248c230",
+    "expected_prologue_hex": "41565657534883ec28488b99c82701004889d7488db18027",
+    "hal_export_name": "nvi_sga_copy_whole_resource_248c230"
+  },
+  {
+    "rva": "0x320e0",
+    "expected_prologue_hex": "564883ec204889ce488b49484885c9750c4889f1e8376315",
+    "hal_export_name": "nvi_sga_flush_gfx_barriers_320e0"
+  },
+  {
+    "rva": "0x4da61b0",
+    "expected_prologue_hex": "564883ec204889ce488b49484885c974338b96a0b1010048",
+    "hal_export_name": "nvi_sga_flush_cmp_barriers_4da61b0"
+  },
+  {
+    "rva": "0x2474c50",
+    "expected_prologue_hex": "41565657534883ec28448b7120488b41084889cf4883c118",
+    "hal_export_name": "nvi_sga_list_ring_take_2474c50"
+  },
+  {
+    "rva": "0x2474be0",
+    "expected_prologue_hex": "5657534883ec204c8b49104531c049ba00000000ffffffff",
+    "hal_export_name": "nvi_sga_list_pool_pop_2474be0"
+  },
+  {
+    "rva": "0x188430",
+    "expected_prologue_hex": "41565657534883ec284c8b71084889cf488db180d8feff4d",
+    "hal_export_name": "nvi_sga_ensure_gfx_list_188430"
+  },
+  {
+    "rva": "0x2474a90",
+    "expected_prologue_hex": "41565657534883ec284c8b71084889cf488db100ddfeff4d",
+    "hal_export_name": "nvi_sga_ensure_cmp_list_2474a90"
+  },
+  {
+    "rva": "0x4e4ca80",
+    "expected_prologue_hex": "564883ec30488b41484885c0743e80b915fbffff03743548",
+    "hal_export_name": "nvi_sga_gfx_set_heaps_4e4ca80"
+  },
+  {
+    "rva": "0x4e89d80",
+    "expected_prologue_hex": "564883ec30488b41484885c0752ec5f857c0c5fc118100fa",
+    "hal_export_name": "nvi_sga_cmp_set_heaps_4e89d80"
+  },
+  {
+    "rva": "0x2484aa0",
+    "expected_prologue_hex": "564883ec204489c0448b05512516054889d64881c180d8fe",
+    "hal_export_name": "nvi_sga_gfx_table_alloc_2484aa0"
+  },
+  {
+    "rva": "0x248ca60",
+    "expected_prologue_hex": "564883ec204489c0448b0591a515054889d64881c100ddfe",
+    "hal_export_name": "nvi_sga_cmp_table_alloc_248ca60"
+  },
+  {
+    "rva": "0x248c1b0",
+    "expected_prologue_hex": "56574883ec383991307a0400746389d04889cf89d189d681",
+    "hal_export_name": "nvi_sga_set_packed_state_248c1b0"
+  },
+  {
+    "rva": "0x1560960",
+    "expected_prologue_hex": "564883ec304889ce488b89c82701004885c9742d488b0148",
+    "hal_export_name": "nvi_sga_pipeline_sync_1560960"
+  },
+  {
+    "rva": "0x2481aa0",
+    "expected_prologue_hex": "5657534881eca00000004889ce0fb6493a83f9027528c746",
+    "hal_export_name": "nvi_sga_query_create_2481aa0"
+  },
+  {
+    "rva": "0x1cf3280",
+    "expected_prologue_hex": "415741564154565755534883ec50448bbc24b00000004889",
+    "hal_export_name": "nvi_sga_heap_wrapper_create_1cf3280"
+  },
+  {
+    "rva": "0x5cabb00",
+    "expected_prologue_hex": "56574883ec284889cf488b0df0e1aa024889d631d2488b01",
+    "hal_export_name": "nvi_sga_main_heap_create_5cabb00"
+  },
+  {
+    "rva": "0x1c744f0",
+    "expected_prologue_hex": "565755534883ec384889cec601004883c12031d2e8f70000",
+    "hal_export_name": "nvi_sga_gfx_buffer_init_1c744f0"
+  },
+  {
+    "rva": "0x1f75f60",
+    "expected_prologue_hex": "565755534883ec3888114889ce4883c120ba02000000e885",
+    "hal_export_name": "nvi_sga_cmp_buffer_init_1f75f60"
+  },
+  {
+    "rva": "0x161d080",
+    "expected_prologue_hex": "56574883ec28488b024489c64889cf4889d14c8d05bf35bc",
+    "hal_export_name": "nvi_sga_allocator_create_161d080"
+  },
+  {
+    "rva": "0x1d0b2b0",
+    "expected_prologue_hex": "56574883ec38488d7c243048c70700000000e859d30d0348",
+    "hal_export_name": "nvi_sga_fence_create_1d0b2b0"
+  },
+  {
+    "rva": "0x164ee0",
+    "expected_prologue_hex": "564883ec204c89c64989d04889ca488b0d0b4e5f084989f1",
+    "hal_export_name": "nvi_sga_desc_create_srv_164ee0"
+  },
+  {
+    "rva": "0x16475f0",
+    "expected_prologue_hex": "564883ec304989d14889ca488b0dfe2611074c89c6488b01",
+    "hal_export_name": "nvi_sga_desc_create_uav_16475f0"
+  },
+  {
+    "rva": "0x12b9800",
+    "expected_prologue_hex": "564883ec204889d64889ca488b0dee044a074989f0488b01",
+    "hal_export_name": "nvi_sga_desc_create_sampler_12b9800"
+  },
+  {
+    "rva": "0x4ecc830",
+    "expected_prologue_hex": "4883ec284989c985d275228b05bfa77102498d4401ff4983",
+    "hal_export_name": "nvi_sga_desc_publish_record_4ecc830"
+  },
+  {
+    "rva": "0xcc2960",
+    "expected_prologue_hex": "5657534883ec40488d5c24204889cf4889d64889d9e8e600",
+    "hal_export_name": "nvi_sga_rtv_create_cc2960"
+  },
+  {
+    "rva": "0x14a6940",
+    "expected_prologue_hex": "5657534883ec40488d5c24284889cf4889d64889d9e8d600",
+    "hal_export_name": "nvi_sga_dsv_create_14a6940"
+  },
+  {
+    "rva": "0x4da8e70",
+    "expected_prologue_hex": "41565657534883ec380fb7fa89d6488b942480000000c1ef",
+    "hal_export_name": "nvi_sga_gfx_cbv_slot_from_address_4da8e70"
+  },
+  {
+    "rva": "0x4e6d0a0",
+    "expected_prologue_hex": "41565657534883ec380fb7fa89d6488b942480000000c1ef",
+    "hal_export_name": "nvi_sga_cmp_cbv_slot_from_address_4e6d0a0"
+  },
+  {
+    "rva": "0x4da8e40",
+    "expected_prologue_hex": "4883ec284c89c04c8b05f26283024c894c24204429c04189",
+    "hal_export_name": "nvi_sga_gfx_cbv_slot_from_ring_address_4da8e40"
+  },
+  {
+    "rva": "0x4e6cdf0",
+    "expected_prologue_hex": "4883ec284c89c04c8b05422377024c894c24204429c04189",
+    "hal_export_name": "nvi_sga_cmp_cbv_slot_from_ring_address_4e6cdf0"
+  },
+  {
+    "rva": "0x4d9f510",
+    "expected_prologue_hex": "4157415641545657534883ec384c89cb4c8da180d8feff4d",
+    "hal_export_name": "nvi_sga_gfx_cbv_slot_from_data_4d9f510"
+  },
+  {
+    "rva": "0x4eeccb0",
+    "expected_prologue_hex": "4157415641545657534883ec384c89ce4c8da100ddfeff4c",
+    "hal_export_name": "nvi_sga_cmp_cbv_slot_from_data_4eeccb0"
+  },
+  {
+    "rva": "0x555eb70",
+    "expected_prologue_hex": "564883ec3089d04889ca488b4928837a080074104489c241",
+    "hal_export_name": "nvi_sga_desc_texture_srv_set_min_mip_555eb70"
+  },
+  {
+    "rva": "0x4ecc800",
+    "expected_prologue_hex": "564883ec204c89c64989d04889ca488b0debd488034989f1",
+    "hal_export_name": "nvi_sga_desc_create_placed_srv_4ecc800"
+  },
+  {
+    "rva": "0x4d9dce0",
+    "expected_prologue_hex": "41574156415541545657534881eca0000000c5fb120586e3",
+    "hal_export_name": "nvi_sga_gfx_srv_slot_buffer_at_address_4d9dce0"
+  },
+  {
+    "rva": "0x4e32500",
+    "expected_prologue_hex": "41574156415541545657534881eca0000000c5fb1205669b",
+    "hal_export_name": "nvi_sga_cmp_srv_slot_buffer_at_address_4e32500"
+  },
+  {
+    "rva": "0xa71de0",
+    "expected_prologue_hex": "41574156565755534881ec98000000408aac24f80000004c",
+    "hal_export_name": "nvi_sga_gfx_uav_slot_buffer_at_address_a71de0"
+  },
+  {
+    "rva": "0x511f160",
+    "expected_prologue_hex": "415741564154565755534881eca0000000448ab424080100",
+    "hal_export_name": "nvi_sga_cmp_uav_slot_buffer_at_address_511f160"
+  },
+  {
+    "rva": "0x4d9f200",
+    "expected_prologue_hex": "4157415641545657534881ec980000004d89ce4c8db980d8",
+    "hal_export_name": "nvi_sga_gfx_srv_slot_from_data_4d9f200"
+  },
+  {
+    "rva": "0x4eecb40",
+    "expected_prologue_hex": "4157415641545657534881ec980000004d89ce4c8da100dd",
+    "hal_export_name": "nvi_sga_cmp_srv_slot_from_data_4eecb40"
+  },
+  {
+    "rva": "0x6dc20",
+    "expected_prologue_hex": "41574156565755534881ec980000000fb7410c0fb7690e48",
+    "hal_export_name": "nvi_sga_gbuf_create_resource_6dc20"
+  },
+  {
+    "rva": "0x4e31bb0",
+    "expected_prologue_hex": "41565657534881eca80000004889d78b05676ffd0165488b",
+    "hal_export_name": "nvi_sga_table_slot_raw_buffer_at_address_4e31bb0"
+  },
+  {
+    "rva": "0x6ebaa0",
+    "expected_prologue_hex": "4157415641554154565755534883ec58448bbc24c0000000",
+    "hal_export_name": "nvi_sga_gbuf_new_rw_6ebaa0"
+  },
+  {
+    "rva": "0x517a290",
+    "expected_prologue_hex": "4157415641554154565755534883ec284883b9b026010000",
+    "hal_export_name": "nvi_sga_gfx_transient_vb_alloc_bind_517a290"
+  },
+  {
+    "rva": "0x55ac240",
+    "expected_prologue_hex": "565753488b0596b203024c8b0d97b203024531c041bbffff",
+    "hal_export_name": "nvi_sga_desc_view_pool_alloc_slot_55ac240"
+  },
+  {
+    "rva": "0x524dab0",
+    "expected_prologue_hex": "41574156565755534883ec284889d64889cfe8290100008b",
+    "hal_export_name": "nvi_sga_gbuf_ring_lock_read_wrapper_524dab0"
+  },
+  {
+    "rva": "0x4fd2940",
+    "expected_prologue_hex": "4883ec28e837000000488b0d80b1e4044839c1770f488b15",
+    "hal_export_name": "nvi_sga_tex_cpu_address_of_4fd2940"
+  },
+  {
+    "rva": "0xb96f50",
+    "expected_prologue_hex": "41565657534881eca80000004c8b49084c89c64889cf4d85",
+    "hal_export_name": "nvi_sga_gbuf_staged_lock_wrapper_b96f50"
+  },
+  {
+    "rva": "0x4e8aa10",
+    "expected_prologue_hex": "488d41404c8d91c03900004c8d89405500004c8d81006200",
+    "hal_export_name": "nvi_sga_context_state_reset_4e8aa10"
+  },
+  {
+    "rva": "0x4f55040",
+    "expected_prologue_hex": "5657534883ec20807a3a0274464889cf488b4a404489c048",
+    "hal_export_name": "nvi_sga_gfx_begin_query_4f55040"
+  },
+  {
+    "rva": "0x2482ae0",
+    "expected_prologue_hex": "565755534883ec28807a3a024489c64889d34889cf756148",
+    "hal_export_name": "nvi_sga_gfx_end_query_2482ae0"
+  },
+  {
+    "rva": "0x2484330",
+    "expected_prologue_hex": "4157415641545657534883ec38807a3a020f841501000048",
+    "hal_export_name": "nvi_sga_gfx_resolve_query_data_2484330"
+  },
+  {
+    "rva": "0x2484ad0",
+    "expected_prologue_hex": "5657534883ec304889cf488b49484c89c64885c975124889",
+    "hal_export_name": "nvi_sga_gfx_wait_value64_2484ad0"
+  },
+  {
+    "rva": "0x248ff40",
+    "expected_prologue_hex": "5657534883ec304889cf488b49484c89c64885c975124889",
+    "hal_export_name": "nvi_sga_cmp_wait_value64_248ff40"
+  },
+  {
+    "rva": "0x4ed4670",
+    "expected_prologue_hex": "56574883ec28488b794889d64885ff74318b89c4f90100e8",
+    "hal_export_name": "nvi_sga_gfx_write_value32_4ed4670"
+  },
+  {
+    "rva": "0x248ffd0",
+    "expected_prologue_hex": "5657534883ec304889cf8b89c4f9010089d683f9ff7512e8",
+    "hal_export_name": "nvi_sga_cmp_write_value32_248ffd0"
+  },
+  {
+    "rva": "0x6c6630",
+    "expected_prologue_hex": "56574883ec284889d74889cee8cfd97604488b4e484885c9",
+    "hal_export_name": "nvi_sga_gfx_write_fence64_6c6630"
+  },
+  {
+    "rva": "0x7d2150",
+    "expected_prologue_hex": "56574883ec284889d74889cee82f405d04488b4e484885c9",
+    "hal_export_name": "nvi_sga_cmp_write_fence64_7d2150"
+  },
+  {
+    "rva": "0x555e570",
+    "expected_prologue_hex": "5657534883ec208b1d3b0c0802ba6400000041b810000000",
+    "hal_export_name": "nvi_sga_gfx_alloc_bind_root_srv_100_555e570"
+  },
+  {
+    "rva": "0x1a0e040",
+    "expected_prologue_hex": "4156565755534883ec20b88000000031d24889cf31f64531",
+    "hal_export_name": "nvi_sga_desc_table_aligned_slot_count_1a0e040"
+  },
+  {
+    "rva": "0xf9f00",
+    "expected_prologue_hex": "41574156415456575553448b0d6b4251074883c20f48c1ea",
+    "hal_export_name": "nvi_sga_slab_bitmap_alloc_f9f00"
+  },
+  {
+    "rva": "0x343e80",
+    "expected_prologue_hex": "4157415641554154565755534883ec488b5a204c8b62108b",
+    "hal_export_name": "nvi_sga_tex_alloc_info_343e80"
+  },
+  {
+    "rva": "0x34beb0",
+    "expected_prologue_hex": "4157415641554154565755534883ec684989cc4889d14489",
+    "hal_export_name": "nvi_sga_tex_create_or_reuse_34beb0"
+  },
+  {
+    "rva": "0xb18dc0",
+    "expected_prologue_hex": "4883ec288b152e716a064885d275054883c428c3488d0d25",
+    "hal_export_name": "nvi_sga_xmem_unmap_scatter_batch_b18dc0"
+  },
+  {
+    "rva": "0xbfae70",
+    "expected_prologue_hex": "564883ec204889ce31c931d2e83feb3c044889c14889f248",
+    "hal_export_name": "nvi_sga_heap0_free_bfae70"
+  },
+  {
+    "rva": "0xc4b030",
+    "expected_prologue_hex": "41574156565755534883ec280fb6420683f8030f849c0200",
+    "hal_export_name": "nvi_sga_build_tex_res_desc1_c4b030"
+  },
+  {
+    "rva": "0x16f7100",
+    "expected_prologue_hex": "4157415641554154565755534881ec88000000c4c17c1001",
+    "hal_export_name": "nvi_sga_xg_copy_subresources_16f7100"
+  },
+  {
+    "rva": "0x1b4d9f0",
+    "expected_prologue_hex": "56534883ec28488d052b6ea5054889ce89d3488981982101",
+    "hal_export_name": "nvi_sga_gfx_ctx_begin_frame_1b4d9f0"
+  },
+  {
+    "rva": "0x2215fd0",
+    "expected_prologue_hex": "4881ec18010000e8249dd20385c07501ccc5f857c0488d94",
+    "hal_export_name": "nvi_sga_xmem_trim_working_set_2215fd0"
+  },
+  {
+    "rva": "0x2216390",
+    "expected_prologue_hex": "4883ec284889ca41b92100000031c941b800204020c74424",
+    "hal_export_name": "nvi_sga_xmem_reserve_gpu_2m_2216390"
+  },
+  {
+    "rva": "0x2216940",
+    "expected_prologue_hex": "41565657534883ec284889ce488d0d65faf904e8e8e1defd",
+    "hal_export_name": "nvi_sga_xmem_map_paged_pool_slot_2216940"
+  },
+  {
+    "rva": "0x221ad20",
+    "expected_prologue_hex": "56574883ec284889cf4889d631c9b202e88becda024889c1",
+    "hal_export_name": "nvi_sga_heap2_alloc_221ad20"
+  },
+  {
+    "rva": "0x2472ef0",
+    "expected_prologue_hex": "564883ec204889ce31c9b202e8bf6ab5024889c14889f248",
+    "hal_export_name": "nvi_sga_heap2_free_2472ef0"
+  },
+  {
+    "rva": "0x2473090",
+    "expected_prologue_hex": "415741565657534883ec20e820010000488b35d9c0160548",
+    "hal_export_name": "nvi_sga_low4g_unmap_regions_2473090"
+  },
+  {
+    "rva": "0x2474500",
+    "expected_prologue_hex": "56574881ec98000000488d0dc8321705c6050931170501e8",
+    "hal_export_name": "nvi_sga_device_oom_dump_2474500"
+  },
+  {
+    "rva": "0x24746d0",
+    "expected_prologue_hex": "56574883ec284889d64889cf31c931d2e8db52b5024889c1",
+    "hal_export_name": "nvi_sga_heap0_alloc_24746d0"
+  },
+  {
+    "rva": "0x247ab10",
+    "expected_prologue_hex": "56574883ec284889cee8827100000fb67e0281ffff000000",
+    "hal_export_name": "nvi_sga_frame_interval_configure_247ab10"
+  },
+  {
+    "rva": "0x247fc40",
+    "expected_prologue_hex": "56574883ec684889ce31c0488d4c2438488d5424204c8d44",
+    "hal_export_name": "nvi_sga_create_empty_root_sig_247fc40"
+  },
+  {
+    "rva": "0x24826a0",
+    "expected_prologue_hex": "5657534881ec80010000448b05dfcb15054c8d1528f34004",
+    "hal_export_name": "nvi_sga_frame_statistics_poll_24826a0"
+  },
+  {
+    "rva": "0x2484180",
+    "expected_prologue_hex": "5657534883ec30488b0d6a5e2d06488d7c24288b3513f64b",
+    "hal_export_name": "nvi_sga_frame_begin_freq_and_markers_2484180"
+  },
+  {
+    "rva": "0x4ecc940",
+    "expected_prologue_hex": "41574156565755534883ec280fb6420685c00f8431020000",
+    "hal_export_name": "nvi_sga_build_tex_res_desc_4ecc940"
+  },
+  {
+    "rva": "0x4ee2a00",
+    "expected_prologue_hex": "555657534883ec38488d6c2430b81a0200004c89ce41b91d",
+    "hal_export_name": "nvi_sga_rt_prebuild_info_4ee2a00"
+  },
+  {
+    "rva": "0x4fb0200",
+    "expected_prologue_hex": "41565657534883ec388b359d35990583c6fd483971087717",
+    "hal_export_name": "nvi_sga_deferred_free_enqueue_4fb0200"
+  },
+  {
+    "rva": "0x2474660",
+    "expected_prologue_hex": "4883ec284c8d442420498910ba01000000e86ab6ac034885",
+    "hal_export_name": "nvi_sga_xmem_map_single_page_2474660"
+  },
+  {
+    "rva": "0x5eb1fa0",
+    "expected_prologue_hex": "4883ec284889ca41b92300000031c941b800204020c74424",
+    "hal_export_name": "nvi_sga_xmem_alloc_gpu_va_region_5eb1fa0"
+  },
+  {
+    "rva": "0x5ba6c10",
+    "expected_prologue_hex": "564883ec30ba0000400141b98101000031c941b800304020",
+    "hal_export_name": "nvi_sga_init_sga_scratch_pool_20mb_5ba6c10"
+  },
+  {
+    "rva": "0x2481c30",
+    "expected_prologue_hex": "4883ec28e85714ffff488d0da8d41505c60599d4150500e8",
+    "hal_export_name": "nvi_sga_ring_and_region_shutdown_reset_2481c30"
+  },
+  {
+    "rva": "0x43ae950",
+    "expected_prologue_hex": "564883ec2080b9c804000001751e488b81880400004889ce",
+    "hal_export_name": "nvi_sga_sga_aux_heap_shutdown_43ae950"
+  },
+  {
+    "rva": "0x2472e80",
+    "expected_prologue_hex": "56574883ec284889ce482b3528c31605488b3d39c3160548",
+    "hal_export_name": "nvi_sga_ring_check_and_release_ptr_2472e80"
+  },
+  {
+    "rva": "0x1d6e620",
+    "expected_prologue_hex": "56534883ec284c89c689d34889ca41b98101000031c941b8",
+    "hal_export_name": "nvi_sga_xmem_alloc_primary_and_opt_secondary_1d6e620"
+  },
+  {
+    "rva": "0x24731c0",
+    "expected_prologue_hex": "564883ec200fb7352abf160589f083e0fb6689051ebf1605",
+    "hal_export_name": "nvi_sga_ring_buffer_release_resources_24731c0"
+  },
+  {
+    "rva": "0x50b8970",
+    "expected_prologue_hex": "415741565657534883ec20488b59084881c100ddfeff4c89",
+    "hal_export_name": "nvi_sga_cmp_ring_acquire_page_50b8970"
+  },
+  {
+    "rva": "0x4d9f450",
+    "expected_prologue_hex": "415741565657534883ec30488db180d8feff4989ce4489c7",
+    "hal_export_name": "nvi_sga_gfx_ring_alloc_slow_4d9f450"
+  },
+  {
+    "rva": "0x4e9b480",
+    "expected_prologue_hex": "415741565657534883ec20488b59084881c180d8feff4c89",
+    "hal_export_name": "nvi_sga_gfx_ring_acquire_page_4e9b480"
+  },
+  {
+    "rva": "0x5b52510",
+    "expected_prologue_hex": "564883ec204889cec681c804000000e81c2c52fa84c0b818",
+    "hal_export_name": "nvi_sga_sga_aux_heap_init_5b52510"
+  },
+  {
+    "rva": "0x24845b0",
+    "expected_prologue_hex": "4883ec3883e10f488d15f29e1505488d0cc9c1e1048b4411",
+    "hal_export_name": "nvi_sga_frame_wait_event_sync_24845b0"
+  },
+  {
+    "rva": "0x2480050",
+    "expected_prologue_hex": "56574883ec384889cf488d4c24304c89c6488911e8a7d4a7",
+    "hal_export_name": "nvi_sga_pipeline_library_load_218_2480050"
+  },
+  {
+    "rva": "0x56ac100",
+    "expected_prologue_hex": "5657534883ec604889cb488b0d972ff3014889d7b2014c89",
+    "hal_export_name": "nvi_sga_bvh_get_prebuild_info_56ac100"
+  },
+  {
+    "rva": "0x1a0dc40",
+    "expected_prologue_hex": "5657534883ec700fafca488b9c24b0000000488bbc24b800",
+    "hal_export_name": "nvi_sga_buffer_get_alloc_info_1a0dc40"
+  },
+  {
+    "rva": "0x247ac20",
+    "expected_prologue_hex": "5657534883ec204489c048890d8745160589159145160544",
+    "hal_export_name": "nvi_sga_ring_page_table_init_247ac20"
+  },
+  {
+    "rva": "0x2475030",
+    "expected_prologue_hex": "564883ec20c4e27d5905caa016054889ce31c0c5f1efc9c5",
+    "hal_export_name": "nvi_sga_gfx_ctx_teardown_reset_2475030"
+  },
+  {
+    "rva": "0x24753f0",
+    "expected_prologue_hex": "564883ec20c4e27d59050a9d16054889ce31c0c5f1efc9c5",
+    "hal_export_name": "nvi_sga_cmp_ctx_teardown_reset_24753f0"
+  },
+  {
+    "rva": "0xbd96a0",
+    "expected_prologue_hex": "4157415641554154565755534883ec584585c90f84f40000",
+    "hal_export_name": "nvi_sga_cmp_bvh_copy_batch_uav_barrier_bd96a0"
+  },
+  {
+    "rva": "0x24908f0",
+    "expected_prologue_hex": "4157415641554154565755534883ec584585c90f84f40000",
+    "hal_export_name": "nvi_sga_gfx_bvh_copy_batch_uav_barrier_24908f0"
+  },
+  {
+    "rva": "0x979c40",
+    "expected_prologue_hex": "4157415656575553b8981b0000e8eed4cc044829c4488d7c",
+    "hal_export_name": "nvi_sga_tex_init_xg_layout_979c40"
+  },
+  {
+    "rva": "0x28f0610",
+    "expected_prologue_hex": "5657534883ec504889cee8f1000000488d7c2438488d5c24",
+    "hal_export_name": "nvi_sga_fsr_query_vram_usage_28f0610"
+  },
+  {
+    "rva": "0x2678250",
+    "expected_prologue_hex": "4883ec288b15ee601305488b0db7601305e80a347d028b15",
+    "hal_export_name": "nvi_sga_xmem_cache_writeback_gpu_pools_2678250"
+  },
+  {
+    "rva": "0x2490080",
+    "expected_prologue_hex": "4883ec28e89788d8ffe862b3ffffe8ed9dffff488b0d5e9f",
+    "hal_export_name": "nvi_sga_gfx_device_flush_and_suspend_2490080"
+  },
+  {
+    "rva": "0x28ef470",
+    "expected_prologue_hex": "564883ec204889cee883250000488b8eb80000004885c974",
+    "hal_export_name": "nvi_sga_fsr_destroy_context_28ef470"
+  },
+  {
+    "rva": "0x28ef560",
+    "expected_prologue_hex": "4157415641545657534883ec5848631d9c17920780b94901",
+    "hal_export_name": "nvi_sga_fsr_update_jitter_28ef560"
+  },
+  {
+    "rva": "0x3441f0",
+    "expected_prologue_hex": "41574156565755534881ec6801000031f6f6410c100f8477",
+    "hal_export_name": "nvi_sga_tex_build_subresource_tile_info_3441f0"
+  },
+  {
+    "rva": "0x2481ca0",
+    "expected_prologue_hex": "5556574883ec20488d6c2420488b0d4d802d064c8d45f0c6",
+    "hal_export_name": "nvi_sga_display_query_120hz_support_2481ca0"
+  },
+  {
+    "rva": "0x1d6bdf0",
+    "expected_prologue_hex": "5657534883ec204883b990040000000f8559020000c78198",
+    "hal_export_name": "nvi_sga_xmem_page_pair_pool_init_1d6bdf0"
+  },
+  {
+    "rva": "0x28ef1d0",
+    "expected_prologue_hex": "41565657534881ecd80000004889cec78108010000000000",
+    "hal_export_name": "nvi_sga_fsr_init_context_28ef1d0"
+  },
+  {
+    "rva": "0xea6c60",
+    "expected_prologue_hex": "4157415641554154565755534881ece80300008bbc245004",
+    "hal_export_name": "nvi_sga_rtas_rehydrate_batched_a_ea6c60"
+  },
+  {
+    "rva": "0x2490a20",
+    "expected_prologue_hex": "4157415641554154565755534881ece80300008bbc245004",
+    "hal_export_name": "nvi_sga_rtas_rehydrate_batched_b_2490a20"
+  },
+  {
+    "rva": "0x22163d0",
+    "expected_prologue_hex": "56574881ecc8000000c5797fb424b0000000c5797fac24a0",
+    "hal_export_name": "nvi_sga_phys_page_pool_init_22163d0"
+  },
+  {
+    "rva": "0x55ac630",
+    "expected_prologue_hex": "5541574156415541545657534883ec68488d6c2460c745a8",
+    "hal_export_name": "nvi_sga_root_sig_unpack_and_serialize_55ac630"
+  },
+  {
+    "rva": "0x2479f40",
+    "expected_prologue_hex": "4157415641554154565755534881ecb80a00004c894c2438",
+    "hal_export_name": "nvi_sga_pso_cache_lookup_or_clone_2479f40"
+  },
+  {
+    "rva": "0xfe4e50",
+    "expected_prologue_hex": "5541574156415541545657534881ec98000000488dac2480",
+    "hal_export_name": "nvi_sga_rtas_build_batched_fe4e50"
+  },
+  {
+    "rva": "0x24774c0",
+    "expected_prologue_hex": "4157415641554154565755534881ecc8000000c5f829b424",
+    "hal_export_name": "nvi_sga_pso_batch_compile_job_24774c0"
+  },
+  {
+    "rva": "0x2481e90",
+    "expected_prologue_hex": "415741564155415456575553b8a8190000e89a521c034829",
+    "hal_export_name": "nvi_sga_submit_present_worker_2481e90"
+  },
+  {
+    "rva": "0x2490110",
+    "expected_prologue_hex": "5541574156415541545657534881ec98000000488dac2480",
+    "hal_export_name": "nvi_sga_rtas_build_batched_gfx_2490110"
+  },
+  {
+    "rva": "0xf2c470",
+    "expected_prologue_hex": "5541574156415541545657534883ec68488d6c24608b7918",
+    "hal_export_name": "nvi_sga_pager_commit_scatter_and_tiles_f2c470"
+  },
+  {
+    "rva": "0x4f4210",
+    "expected_prologue_hex": "4157415641554154565755534881ec88010000c5f97fbc24",
+    "hal_export_name": "nvi_sga_copy_texture_regions_4f4210"
+  },
+  {
+    "rva": "0x28ef700",
+    "expected_prologue_hex": "4157415641554154565755534881ec78030000c578298424",
+    "hal_export_name": "nvi_sga_fsr_dispatch_28ef700"
+  },
+  {
+    "rva": "0x248d810",
+    "expected_prologue_hex": "56574883ec28e8d54ca203488b0596614b08488338000f95",
+    "hal_export_name": "nvi_sga_swapchain_hdr_rebuild_if_changed_248d810"
+  },
+  {
+    "rva": "0x247fd30",
+    "expected_prologue_hex": "41574156565753b880200300e8ff731c034829c4c5f857c0",
+    "hal_export_name": "nvi_sga_pso_create_compute_cached_247fd30"
+  },
+  {
+    "rva": "0xfa09f0",
+    "expected_prologue_hex": "4157415641554154565755534883ec38813a44584243b802",
+    "hal_export_name": "nvi_sga_root_sig_create_from_dxbc_cached_fa09f0"
+  },
+  {
+    "rva": "0x5121980",
+    "expected_prologue_hex": "41574156415456575553b8a01b0000e8ac5752004829c444",
+    "hal_export_name": "nvi_sga_tex_get_plane_layout_cached_5121980"
+  },
+  {
+    "rva": "0x75480",
+    "expected_prologue_hex": "4157415641554154565755534881ecb80000004889ce8b49",
+    "hal_export_name": "nvi_sga_rtas_prepare_prebuild_inputs_75480"
+  },
+  {
+    "rva": "0x193de10",
+    "expected_prologue_hex": "415741564154565755534881ece00000000fb7690e4889d7",
+    "hal_export_name": "nvi_sga_tex_create_d3d_resource_193de10"
+  },
+  {
+    "rva": "0x50a5eb0",
+    "expected_prologue_hex": "4157415641554154565755534881ecf8000000448ba98c26",
+    "hal_export_name": "nvi_sga_gctx_clear_bound_targets_50a5eb0"
+  }
+]

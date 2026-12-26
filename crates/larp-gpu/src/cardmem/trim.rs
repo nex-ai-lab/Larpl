@@ -10,6 +10,7 @@
 //! LMB's `cardmem`, `host::retire`, `resource`, `shadow`, `mips`, `texheap`,
 //! and `heaps` internals.
 
+pub(crate) mod calm;
 pub(crate) mod rules;
 #[cfg(test)]
 mod tests;
@@ -151,7 +152,6 @@ impl Tick {
         self.gone.iter().map(|g| g[1]).fold(0u64, u64::saturating_add)
     }
 
-    #[cfg(test)]
     pub(crate) fn total_objects(&self) -> u64 {
         self.gone.iter().map(|g| g[0]).fold(0u64, u64::saturating_add)
     }
@@ -458,6 +458,7 @@ impl Sources for Live {
 
 #[derive(Default)]
 struct Said {
+    kept_mips: calm::KeptMips,
     ticks: u64,
     totals: [[u64; 2]; 3],
     made: [u64; 2],
@@ -508,7 +509,11 @@ fn live_tick(at_once: bool, said: &mut Said) {
     let (tick, stretch) = {
         let mut state = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut sources = Live { raise_priority: true };
-        let tick = step(&mut state, load, &mut sources, at_once, back);
+        let mut tick = step(&mut state, load, &mut sources, at_once, back);
+        if state.tier == Tier::Calm && load.is_some_and(|l| l.budget != 0 && rules::goal(&l, Tier::Calm) == 0) {
+            said.kept_mips.sweep(&mut tick, &mut sources, began);
+            state.second[0] = state.second[0].saturating_add(tick.total_objects());
+        }
         (tick, state.stretch())
     };
     record_tick(&tick, stretch, at_once, began.elapsed().as_micros() as u64);

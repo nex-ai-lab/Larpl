@@ -20,6 +20,7 @@ impl std::fmt::Display for GameStart {
 enum CliAction {
     Gui,
     HardwareJson,
+    NativePreflightJson,
     Play {
         hardware: Option<String>,
         profile: Option<String>,
@@ -51,6 +52,7 @@ fn parse_cli_args(args: &[&str]) -> Result<CliAction> {
     }
     match args {
         ["--hardware-json"] => return Ok(CliAction::HardwareJson),
+        ["--native-preflight-json"] => return Ok(CliAction::NativePreflightJson),
         ["--self-test", "--fixture", "v0.6.0", "--no-spawn"] | ["--self-test"] => {
             return Ok(CliAction::SelfTest);
         }
@@ -166,10 +168,11 @@ fn self_test() -> Result<()> {
     );
     ensure!(legacy::identify(legacy::V06, "larp.exe", "fork").is_none());
     ensure!(
-        legacy::check_engine_version("v0.8.0").native_series() == Some((0, 8))
+        legacy::check_engine_version("v0.9.0").native_series() == Some((0, 9))
+            && legacy::load_for("v0.9.0").is_ok()
             && legacy::load_for("v0.8.0").is_ok()
             && legacy::load_for("v0.7.0").is_ok()
-            && legacy::load_for("v0.9.0").is_err()
+            && legacy::load_for("v0.10.0").is_err()
     );
     let mut v = Values::from([
         ("frame_generator".into(), "skodar".into()),
@@ -212,7 +215,7 @@ fn self_test() -> Result<()> {
     let args = launch::args(&dir.join(&l.plan.title), "series-x", &Map::new())?;
     ensure!(args[0] == "run" && args[2] == "--execute");
     println!(
-        "PASS v0.8.0 runtimes=0.8,0.7,0.6 semver=unlocked rules={} undo=ok cap144=14468us migration=ok decline=20 matrix=24 spawn=0",
+        "PASS v0.9.0 runtimes=0.9,0.8,0.7,0.6 semver=unlocked rules={} undo=ok cap144=14468us migration=ok decline=20 matrix=24 spawn=0",
         l.rules.rules.len()
     );
     Ok(())
@@ -226,7 +229,7 @@ fn report_test(root: &Path) -> Result<()> {
     if !p.try_exists()? {
         atomic(
             &p,
-            b"fg_boot base=69 path=C:\\Users\\PRIVACY_CANARY\\Game\nexit 0x887A0006\n",
+            b"fg_boot base=69 path=R:\\Fixture\\PRIVACY_CANARY\\Game\nexit 0x887A0006\n",
         )?
     }
     let hw = discover::hardware();
@@ -247,6 +250,129 @@ fn report_test(root: &Path) -> Result<()> {
     );
     Ok(())
 }
+fn native_preflight_json(
+    report: larp_launcher::native_preflight::NativePreflightReport,
+) -> serde_json::Value {
+    use larp_launcher::native_preflight::D3d12Runtime;
+
+    let caps = report.capabilities;
+    let gpu = caps.gpu.as_ref();
+    let agility_version = match caps.d3d12 {
+        D3d12Runtime::Agility { sdk_version } => Some(sdk_version),
+        _ => None,
+    };
+    serde_json::json!({
+        "shader_model": gpu.map(|gpu| gpu.shader_model),
+        "resource_binding_tier": gpu.map(|gpu| gpu.resource_binding_tier),
+        "direct_heap_indexing": gpu.map(|gpu| gpu.direct_heap_indexing),
+        "cbv_srv_uav_heap_cap": gpu.map(|gpu| gpu.shader_visible_views),
+        "sampler_heap_cap": gpu.map(|gpu| gpu.shader_visible_samplers),
+        "gpu_upload_heap_supported": gpu.map(|gpu| gpu.gpu_upload_heap),
+        "agility_loaded": agility_version.is_some(),
+        "agility_version": agility_version,
+        "avx2_v3": caps.cpu.avx2 && caps.cpu.fma && caps.cpu.bmi2
+            && caps.cpu.other_missing_v3_features.is_empty(),
+        "windows_build": caps.windows,
+        "filesystem": caps.install.file_system,
+        "free_bytes": caps.install.free_bytes,
+        "checks": report.checks,
+    })
+}
+
+#[cfg(any(windows, test))]
+fn claim_gui<T>(guard: T, already_open: bool, focus_existing: impl FnOnce()) -> Option<T> {
+    if already_open {
+        focus_existing();
+        None
+    } else {
+        Some(guard)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn take_over_window<T>(
+    exit_limit: std::time::Duration,
+    claim_limit: std::time::Duration,
+    previous_exits: impl FnOnce(std::time::Duration) -> Result<bool>,
+    mut claim: impl FnMut() -> Result<Option<T>>,
+) -> Result<T> {
+    ensure!(
+        previous_exits(exit_limit)?,
+        "The previous launcher window is still finishing its work. Wait for it to close, then open the launcher again"
+    );
+    let deadline = std::time::Instant::now() + claim_limit;
+    loop {
+        if let Some(claimed) = claim()? {
+            return Ok(claimed);
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "Another launcher window is still open. Close it, then open the launcher again"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_restarted_launcher_takes_over_only_after_the_old_one_let_go() -> Result<()> {
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    let second = Duration::from_secs(1);
+    let window = Arc::new(Mutex::new(()));
+    let (held, locked) = mpsc::channel();
+    let (exit, exited) = mpsc::channel();
+    let parent_gone = Arc::new(AtomicBool::new(false));
+    let (slot, gone) = (window.clone(), parent_gone.clone());
+    let parent = std::thread::spawn(move || {
+        let guard = slot.lock().unwrap();
+        held.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        gone.store(true, Ordering::SeqCst);
+        exit.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        drop(guard);
+    });
+    locked.recv()?;
+    let mut refused = 0;
+    let guard = take_over_window(
+        30 * second,
+        30 * second,
+        |limit| Ok(exited.recv_timeout(limit).is_ok()),
+        || {
+            assert!(parent_gone.load(Ordering::SeqCst));
+            let claimed = window.try_lock().ok();
+            refused += usize::from(claimed.is_none());
+            Ok(claimed)
+        },
+    )?;
+    assert!(refused > 0);
+    drop(guard);
+    parent.join().unwrap();
+
+    let busy = take_over_window(second, second, |_| Ok(false), || Ok(Some(())));
+    assert!(busy.unwrap_err().to_string().contains("still finishing"));
+    let short = Duration::from_millis(120);
+    let taken = take_over_window(short, short, |_| Ok(true), || Ok(None::<()>));
+    assert!(taken.unwrap_err().to_string().contains("still open"));
+    Ok(())
+}
+
+#[test]
+fn second_gui_focuses_the_first_without_retaining_another_guard() {
+    let mut focused = 0;
+    assert_eq!(claim_gui(1, false, || focused += 1), Some(1));
+    assert_eq!(focused, 0);
+    assert_eq!(claim_gui(2, true, || focused += 1), None);
+    assert_eq!(focused, 1);
+}
+
 fn run() -> Result<()> {
     let exe = env::current_exe()?;
     let root = exe.parent().context("launcher path")?;
@@ -263,12 +389,33 @@ fn run() -> Result<()> {
     let action = parse_cli_args(&refs)?;
     if !matches!(
         action,
-        CliAction::GrantLargePages { .. } | CliAction::FixPagefile
+        CliAction::GrantLargePages { .. } | CliAction::FixPagefile | CliAction::NativePreflightJson
     ) && larp_launcher::updater::resume_update(root)?
     {
         return Ok(());
     }
     match action {
+        CliAction::NativePreflightJson => {
+            use larp_launcher::native_preflight::{
+                NativePreflightPolicy, NativeProbeRequest, SystemCapabilityProbe,
+                run_native_preflight,
+            };
+            let request = NativeProbeRequest {
+                source_dir: root,
+                install_dir: root,
+                adapter_luid: None,
+            };
+            let report = run_native_preflight(
+                &SystemCapabilityProbe,
+                &request,
+                &NativePreflightPolicy::default(),
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&native_preflight_json(report))?
+            );
+            Ok(())
+        }
         CliAction::HardwareJson => {
             println!("{}", serde_json::to_string(&discover::hardware())?);
             Ok(())
@@ -277,12 +424,23 @@ fn run() -> Result<()> {
             hardware,
             profile,
             force_v3,
-        } => std::process::exit(launch::play_with_options(
-            root,
-            hardware.as_deref(),
-            profile.as_deref(),
-            force_v3,
-        )?),
+        } => {
+            match launch::play_with_options(root, hardware.as_deref(), profile.as_deref(), force_v3)
+            {
+                Ok(code) => std::process::exit(code),
+                #[cfg(windows)]
+                Err(e)
+                    if launch::asks_for_game_folder(
+                        &e,
+                        env::var_os("LMB_LAUNCHER_PARENT").is_some(),
+                    ) =>
+                {
+                    launch::log_failure(root, &format!("{e:#}"))?;
+                    window::run(root)
+                }
+                Err(e) => Err(e),
+            }
+        }
         CliAction::SelfTest => self_test(),
         CliAction::SteamTest(dir) => {
             let id = steam_shortcut::fixture(&std::path::absolute(dir)?)?;
@@ -494,6 +652,76 @@ mod cli_tests {
         );
         assert!(parse_cli_args(&["--check-update", "--channel"]).is_err());
         assert!(parse_cli_args(&["--check-update", "--bogus"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_preflight_cli_serializes_the_capability_checks() -> Result<()> {
+        use larp_launcher::native_preflight::{
+            CpuCapabilities, D3d12Runtime, FileSystem, GpuCapabilities, NativeCapabilities,
+            NativePreflightPolicy, PackGpuMatch, VolumeCapabilities, WindowsBuild,
+        };
+
+        assert_eq!(
+            parse_cli_args(&["--native-preflight-json"])?,
+            CliAction::NativePreflightJson
+        );
+        assert!(parse_cli_args(&["--native-preflight-json", "--play"]).is_err());
+        let volume = VolumeCapabilities {
+            free_bytes: Some(100 << 30),
+            file_system: FileSystem::Ntfs,
+            nvme: Some(true),
+        };
+        let json = native_preflight_json(NativePreflightPolicy::default().evaluate(
+            NativeCapabilities {
+                windows: Some(WindowsBuild {
+                    build: 26100,
+                    revision: 1234,
+                }),
+                gpu: Some(GpuCapabilities {
+                    shader_model: 0x66,
+                    resource_binding_tier: 3,
+                    direct_heap_indexing: true,
+                    enhanced_barriers: true,
+                    gpu_upload_heap: true,
+                    shader_visible_views: 1_000_000,
+                    shader_visible_samplers: 2048,
+                    ..Default::default()
+                }),
+                d3d12: D3d12Runtime::Agility { sdk_version: 621 },
+                cpu: CpuCapabilities {
+                    avx2: true,
+                    fma: true,
+                    bmi2: true,
+                    ..Default::default()
+                },
+                source: volume.clone(),
+                install: volume,
+                dstorage: None,
+                dstoragecore: None,
+                d3d12core: None,
+                pack_gpu_match: PackGpuMatch::Absent,
+            },
+        ));
+        assert_eq!(json["shader_model"], 0x66);
+        assert_eq!(json["resource_binding_tier"], 3);
+        assert_eq!(json["direct_heap_indexing"], true);
+        assert_eq!(json["cbv_srv_uav_heap_cap"], 1_000_000);
+        assert_eq!(json["sampler_heap_cap"], 2048);
+        assert_eq!(json["gpu_upload_heap_supported"], true);
+        assert_eq!(json["agility_loaded"], true);
+        assert_eq!(json["agility_version"], 621);
+        assert_eq!(json["avx2_v3"], true);
+        assert_eq!(json["windows_build"]["build"], 26100);
+        assert_eq!(json["filesystem"], "Ntfs");
+        assert_eq!(json["free_bytes"], 100_u64 << 30);
+        assert!(
+            json["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|check| { check["id"] == "native.bindless" && check["severity"] == "Pass" })
+        );
         Ok(())
     }
 

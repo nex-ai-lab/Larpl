@@ -196,6 +196,12 @@ impl Set {
     }
 
     fn intersect(self, other: Self) -> Self {
+        if self.len == 0 || other.len == 0 {
+            return Self::EMPTY;
+        }
+        if self == other {
+            return self;
+        }
         let mut out = Self::EMPTY;
         for &id in self.as_slice() {
             if other.contains(id) {
@@ -247,6 +253,8 @@ impl Facts {
 fn join(a: Option<Facts>, b: Facts) -> Facts {
     match a {
         None => b,
+        Some(a) if !a.known() => a,
+        Some(_) if !b.known() => b,
         Some(a) => Facts {
             t: a.t.intersect(b.t),
             f: a.f.intersect(b.f),
@@ -330,7 +338,7 @@ fn implied_cond(m: &Module, c: V, d: &Facts, plan: super::hot4k::Plan) -> Option
             }
         }
     }
-    if implied_true(&m.insts, c, &d.t, 8) {
+    if d.t.len != 0 && implied_true(&m.insts, c, &d.t, 8) {
         Some(true)
     } else if implied_false(m, c, d, 8) {
         Some(false)
@@ -341,11 +349,15 @@ fn implied_cond(m: &Module, c: V, d: &Facts, plan: super::hot4k::Plan) -> Option
 
 /// `c` itself first (a set that is full keeps it), then its leaves.
 fn atoms(insts: &Insts, c: V, bin: Bin) -> Set {
+    let V::Inst(id) = c else {
+        return Set::EMPTY;
+    };
     let mut s = Set::EMPTY;
-    if let V::Inst(id) = c {
-        s.insert(id);
+    s.insert(id);
+    if matches!(insts[id as usize].op, Op::Bin(op, ..) if op == bin) {
+        s = s.union(Set::leaves(insts, c, bin));
     }
-    s.union(Set::leaves(insts, c, bin))
+    s
 }
 
 fn arm_true(insts: &Insts, d: Facts, c: V) -> Facts {
@@ -396,16 +408,29 @@ fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool
 
 impl Module {
     /// Monotone guarded-demand simplification over `select` chains and `and` guards.
-    pub(super) fn simplify_guarded_uses(&mut self, plan: super::hot4k::Plan) -> bool {
+    pub(super) fn simplify_guarded_uses(
+        &mut self,
+        plan: super::hot4k::Plan,
+        tree: &mut Option<Tree>,
+    ) -> bool {
         let ext = lane_demand_of(self);
-        self.simplify_guarded_uses_with(ext, plan)
+        self.simplify_guarded_uses_with(ext, plan, tree)
     }
 
-    fn simplify_guarded_uses_with(&mut self, ext: LaneDemand, plan: super::hot4k::Plan) -> bool {
+    fn simplify_guarded_uses_with(
+        &mut self,
+        ext: LaneDemand,
+        plan: super::hot4k::Plan,
+        tree: &mut Option<Tree>,
+    ) -> bool {
         if self.blocks.is_empty() || self.insts.is_empty() {
             return false;
         }
-        let tree = self.dominator_tree();
+        #[cfg(test)]
+        if super::FRESH_TREES.get() {
+            *tree = None;
+        }
+        let tree = tree.get_or_insert_with(|| self.dominator_tree());
         let effects = self.effects();
         let mut def_block = vec![usize::MAX; self.insts.len()];
         for &b in &tree.order {
@@ -425,6 +450,9 @@ impl Module {
             if let V::Inst(idx) = v {
                 let u = idx as usize;
                 if def_block[u] != usize::MAX {
+                    if demand[u].is_some_and(|old| !old.known()) {
+                        return;
+                    }
                     let merged = join(demand[u], d);
                     if Some(merged) != demand[u] {
                         demand[u] = Some(merged);
@@ -438,7 +466,7 @@ impl Module {
         };
 
         for &b in &tree.order {
-            let seed = if ext.control { path_facts(self, &tree, b) } else { Facts::NONE };
+            let seed = if ext.control { path_facts(self, tree, b) } else { Facts::NONE };
             for &i in &self.blocks[b].body {
                 if self.has_effect(&effects, i) {
                     push(&mut demand, &mut in_work, &mut work, V::Inst(i), seed);
@@ -455,8 +483,10 @@ impl Module {
             if let Some((a, b)) = is_i1_and(self, i) {
                 let (first, second) = if a <= b { (a, b) } else { (b, a) };
                 push(&mut demand, &mut in_work, &mut work, first, d);
-                let sd = arm_true(&self.insts, d, first);
-                push(&mut demand, &mut in_work, &mut work, second, sd);
+                if matches!(second, V::Inst(_)) {
+                    let sd = arm_true(&self.insts, d, first);
+                    push(&mut demand, &mut in_work, &mut work, second, sd);
+                }
                 continue;
             }
             match &self.insts[i as usize].op {
@@ -470,10 +500,14 @@ impl Module {
                         push(&mut demand, &mut in_work, &mut work, c, cd);
                     } else {
                         push(&mut demand, &mut in_work, &mut work, c, d);
-                        let td = arm_true(&self.insts, d, c);
-                        let fd = arm_false(&self.insts, d, c);
-                        push(&mut demand, &mut in_work, &mut work, t, td);
-                        push(&mut demand, &mut in_work, &mut work, f, fd);
+                        if matches!(t, V::Inst(_)) {
+                            let td = arm_true(&self.insts, d, c);
+                            push(&mut demand, &mut in_work, &mut work, t, td);
+                        }
+                        if matches!(f, V::Inst(_)) {
+                            let fd = arm_false(&self.insts, d, c);
+                            push(&mut demand, &mut in_work, &mut work, f, fd);
+                        }
                     }
                 }
                 Op::Phi(inc) => {
@@ -487,26 +521,32 @@ impl Module {
                     }
                 }
                 op => {
-                    let sample = ext.samples && is_lod_sample(self, i);
-                    let prop = if sample
-                        || can_propagate(self, &self.funcs, &effects, i)
-                        || (ext.control && self.has_effect(&effects, i))
-                    {
-                        d
+                    if !d.known() {
+                        for_each_operand(op, |v| {
+                            push(&mut demand, &mut in_work, &mut work, v, Facts::NONE);
+                        });
                     } else {
-                        Facts::NONE
-                    };
-                    for_each_operand(op, |v| {
-                        let vd = if sample && !is_f32(self, v) { Facts::NONE } else { prop };
-                        push(&mut demand, &mut in_work, &mut work, v, vd);
-                    });
+                        let sample = ext.samples && is_lod_sample(self, i);
+                        let prop = if sample
+                            || can_propagate(self, &self.funcs, &effects, i)
+                            || (ext.control && self.has_effect(&effects, i))
+                        {
+                            d
+                        } else {
+                            Facts::NONE
+                        };
+                        for_each_operand(op, |v| {
+                            let vd = if sample && !is_f32(self, v) { Facts::NONE } else { prop };
+                            push(&mut demand, &mut in_work, &mut work, v, vd);
+                        });
+                    }
                 }
             }
         }
 
         let (true_k, false_k) = (self.bool(true), self.bool(false));
         let subst = |m: &Module, mut v: V, d: &Facts| -> V {
-            if !d.known() {
+            if !matches!(v, V::Inst(_)) || !d.known() {
                 return v;
             }
             while let V::Inst(s) = v
@@ -530,6 +570,9 @@ impl Module {
             for n in 0..self.blocks[b].phis.len() {
                 let p = self.blocks[b].phis[n];
                 let Some(d) = demand[p as usize] else { continue };
+                if !d.known() {
+                    continue;
+                }
                 let pd = Facts {
                     t: d.t.filter_dom(&def_block, &tree.idom, b),
                     f: d.f.filter_dom(&def_block, &tree.idom, b),
@@ -554,6 +597,7 @@ impl Module {
             }
         }
 
+        let mut operands = Vec::new();
         for &b in tree.order.iter().rev() {
             for n in (0..self.blocks[b].body.len()).rev() {
                 let i = self.blocks[b].body[n];
@@ -610,18 +654,22 @@ impl Module {
                         {
                             continue;
                         }
-                        let mut op = self.insts[i as usize].op.clone();
+                        operands.clear();
                         let mut inst_changed = false;
-                        map_operands(&mut op, |v| {
-                            if sample && !is_f32(self, v) {
-                                return v;
-                            }
-                            let nv = subst(self, v, &d);
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            let nv = if sample && !is_f32(self, v) {
+                                v
+                            } else {
+                                subst(self, v, &d)
+                            };
                             inst_changed |= nv != v;
-                            nv
+                            operands.push(nv);
                         });
                         if inst_changed {
-                            self.insts[i as usize].op = op;
+                            let mut replacements = operands.iter().copied();
+                            map_operands(&mut self.insts[i as usize].op, |_| {
+                                replacements.next().unwrap()
+                            });
                             changed = true;
                         }
                     }
@@ -1117,7 +1165,7 @@ mod tests {
         let before = build().0.m;
         let (after, marks) = build();
         let mut after = after.m;
-        after.simplify_guarded_uses_with(ext, super::super::hot4k::Plan::Stock);
+        after.simplify_guarded_uses_with(ext, super::super::hot4k::Plan::Stock, &mut None);
         let mut inputs = vec![0u32; loads as usize];
         for n in 0..GRID.len().pow(loads) {
             let mut digits = n;
@@ -1504,7 +1552,9 @@ mod tests {
         let (mut s, _) = branch_arms();
         s.m.lane_pairs = true;
         let _program = crate::emit::by_hash::enter_hash(hash);
-        crate::emit::with_lane_guard_demand(true, || s.m.simplify_guarded_uses(super::super::hot4k::Plan::Stock));
+        crate::emit::with_lane_guard_demand(true, || {
+            s.m.simplify_guarded_uses(super::super::hot4k::Plan::Stock, &mut None)
+        });
         stored(&s.m, 1)
     }
 

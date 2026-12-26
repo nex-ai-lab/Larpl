@@ -32,6 +32,11 @@ const MURMUR3_PTR_CS_RVA: usize = 0x98c_1878;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
+#[inline]
+pub(crate) fn set_image_base(base: usize) {
+    IMAGE_BASE.store(base, std::sync::atomic::Ordering::Release);
+}
+
 pub(crate) const LOOKUP_SHADER_PARAM_PROLOGUE: &[u8] = &[
     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x66, 0x85, 0xd2,
     0x74, 0x44, 0x0f, 0xb7, 0xda, 0x44, 0x89, 0xc6, 0x48, 0x89, 0xcf, 0x45,
@@ -158,193 +163,131 @@ fn murmur3_fmix32(mut h: u32) -> u32 {
 /// and returns `1` as soon as a valid entry (`(packed_key & 3) == 0` and
 /// `val != u32::MAX`) is found.
 ///
-/// Uses AVX-512 (8 pairs / 64 B per step, fault-suppressing masked tail) or
-/// AVX2 (4 pairs / 32 B per step) with next-entry prefetch.
-#[allow(clippy::incompatible_msrv)]
 pub extern "win64" fn recomp_lookup_shader_param(
     array: *const *const *const u8,
     count: u16,
     key: u32,
 ) -> u8 {
-    if count == 0 {
-        return 0;
-    }
     let needle = key & 0x3fff_ffff;
     // SAFETY: `array` holds `count` valid double-indirected parameter tables.
     unsafe {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("avx512f") {
-                return lookup_shader_param_avx512(array, usize::from(count), needle);
+        for i in 0..usize::from(count) {
+            let obj = *(*array.add(i));
+            let table = (obj.add(0xc98) as *const *const u8).read().add(8);
+            let n = usize::from(table.add(3).read());
+            if n == 0 {
+                continue;
             }
-            if std::arch::is_x86_feature_detected!("avx2") {
-                return lookup_shader_param_avx2(array, usize::from(count), needle);
-            }
-        }
-        lookup_shader_param_scalar(array, usize::from(count), needle)
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-#[allow(clippy::incompatible_msrv)]
-unsafe fn lookup_shader_param_avx512(
-    array: *const *const *const u8,
-    count: usize,
-    needle: u32,
-) -> u8 {
-    use std::arch::x86_64::{
-        _MM_HINT_T0, __m512i, _mm_prefetch, _mm512_loadu_si512, _mm512_mask_cmpeq_epi32_mask,
-        _mm512_maskz_loadu_epi32, _mm512_set1_epi32, _mm512_srli_epi32,
-    };
-
-    let needle_vec = _mm512_set1_epi32(needle as i32);
-    for i in 0..count {
-        if i + 1 < count {
-            let next_slot = unsafe { *array.add(i + 1) };
-            _mm_prefetch(next_slot as *const i8, _MM_HINT_T0);
-        }
-        let obj = unsafe { *(*array.add(i)) };
-        let table = unsafe { (obj.add(0xc98) as *const *const u8).read().add(8) };
-        let n = unsafe { table.add(3).read() } as usize;
-        if n == 0 {
-            continue;
-        }
-        let off = unsafe { (table.add(0x0e) as *const u16).read() } as usize;
-        let pairs = unsafe { table.add(off) as *const u32 };
-
-        let mut j = 0usize;
-        let mut terminated = false;
-        while j + 8 <= n {
-            let base = unsafe { pairs.add(j * 2) };
-            if j + 16 <= n {
-                unsafe { _mm_prefetch(base.add(16) as *const i8, _MM_HINT_T0) };
-            }
-            let v = unsafe { _mm512_loadu_si512(base as *const __m512i) };
-            let shifted = _mm512_srli_epi32::<2>(v);
-            let m = _mm512_mask_cmpeq_epi32_mask(0x5555, shifted, needle_vec);
-            if m != 0 {
-                let lane = m.trailing_zeros() as usize;
-                let packed = unsafe { base.add(lane).read() };
-                if (packed & 3) == 0 && unsafe { base.add(lane + 1).read() } != u32::MAX {
-                    return 1;
-                }
-                terminated = true;
-                break;
-            }
-            j += 8;
-        }
-
-        if !terminated && j < n {
-            let rem = n - j;
-            let elem_mask = ((1u32 << (rem * 2)) - 1) as u16;
-            let key_lanes = elem_mask & 0x5555;
-            let base = unsafe { pairs.add(j * 2) };
-            let v = unsafe { _mm512_maskz_loadu_epi32(elem_mask, base as *const i32) };
-            let shifted = _mm512_srli_epi32::<2>(v);
-            let m = _mm512_mask_cmpeq_epi32_mask(key_lanes, shifted, needle_vec);
-            if m != 0 {
-                let lane = m.trailing_zeros() as usize;
-                let packed = unsafe { base.add(lane).read() };
-                if (packed & 3) == 0 && unsafe { base.add(lane + 1).read() } != u32::MAX {
-                    return 1;
-                }
-            }
-        }
-    }
-    0
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn lookup_shader_param_avx2(
-    array: *const *const *const u8,
-    count: usize,
-    needle: u32,
-) -> u8 {
-    use std::arch::x86_64::{
-        _MM_HINT_T0, __m256i, _mm_prefetch, _mm256_castsi256_ps, _mm256_cmpeq_epi32,
-        _mm256_loadu_si256, _mm256_movemask_ps, _mm256_set1_epi32, _mm256_srli_epi32,
-    };
-
-    let needle_vec = _mm256_set1_epi32(needle as i32);
-    for i in 0..count {
-        if i + 1 < count {
-            let next_slot = unsafe { *array.add(i + 1) };
-            _mm_prefetch(next_slot as *const i8, _MM_HINT_T0);
-        }
-        let obj = unsafe { *(*array.add(i)) };
-        let table = unsafe { (obj.add(0xc98) as *const *const u8).read().add(8) };
-        let n = unsafe { table.add(3).read() } as usize;
-        if n == 0 {
-            continue;
-        }
-        let off = unsafe { (table.add(0x0e) as *const u16).read() } as usize;
-        let pairs = unsafe { table.add(off) as *const u32 };
-
-        let mut j = 0usize;
-        let mut terminated = false;
-        while j + 4 <= n {
-            let base = unsafe { pairs.add(j * 2) };
-            let v = unsafe { _mm256_loadu_si256(base as *const __m256i) };
-            let shifted = _mm256_srli_epi32::<2>(v);
-            let m = (_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
-                shifted, needle_vec,
-            ))) as u32)
-                & 0x55;
-            if m != 0 {
-                let lane = m.trailing_zeros() as usize;
-                let packed = unsafe { base.add(lane).read() };
-                if (packed & 3) == 0 && unsafe { base.add(lane + 1).read() } != u32::MAX {
-                    return 1;
-                }
-                terminated = true;
-                break;
-            }
-            j += 4;
-        }
-
-        if !terminated {
-            while j < n {
-                let packed = unsafe { pairs.add(j * 2).read() };
-                if (packed >> 2) == needle {
-                    if (packed & 3) == 0 && unsafe { pairs.add(j * 2 + 1).read() } != u32::MAX {
+            let off = usize::from((table.add(0x0e) as *const u16).read_unaligned());
+            let pairs = table.add(off) as *const u32;
+            for j in 0..n {
+                let pair = pairs.add(j * 2);
+                let packed = pair.read_unaligned();
+                if packed >> 2 == needle {
+                    if packed & 3 == 0 && pair.add(1).read_unaligned() != u32::MAX {
                         return 1;
                     }
                     break;
                 }
-                j += 1;
             }
         }
     }
     0
 }
 
-unsafe fn lookup_shader_param_scalar(
+#[cfg(target_arch = "x86_64")]
+const PAGE_BYTES: usize = 4096;
+#[cfg(target_arch = "x86_64")]
+const SHADER_PARAM_PAIR_BYTES: usize = 8;
+#[cfg(target_arch = "x86_64")]
+const SHADER_PARAM_LANES: u32 = 8;
+#[cfg(target_arch = "x86_64")]
+const SHADER_PARAM_BLOCK_BYTES: usize = SHADER_PARAM_PAIR_BYTES * SHADER_PARAM_LANES as usize;
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn block_load_may_leave_array_page(pairs: usize, remaining: u32) -> bool {
+    remaining < SHADER_PARAM_LANES && pairs % PAGE_BYTES > PAGE_BYTES - SHADER_PARAM_BLOCK_BYTES
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,bmi2")]
+unsafe fn shader_param_matches(
+    block: *const u8,
+    key_bits: std::arch::x86_64::__m256i,
+    needle: std::arch::x86_64::__m256i,
+) -> u32 {
+    use std::arch::x86_64::{
+        _mm256_and_si256, _mm256_castps_si256, _mm256_castsi256_ps, _mm256_cmpeq_epi32,
+        _mm256_loadu_ps, _mm256_movemask_ps, _mm256_permute4x64_epi64, _mm256_shuffle_ps,
+    };
+
+    unsafe {
+        let low = _mm256_loadu_ps(block.cast());
+        let high = _mm256_loadu_ps(block.add(SHADER_PARAM_BLOCK_BYTES / 2).cast());
+        let keys = _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(low, high));
+        let keys = _mm256_and_si256(_mm256_permute4x64_epi64::<0xd8>(keys), key_bits);
+        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(keys, needle))) as u32
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
+pub(crate) unsafe extern "win64" fn recomp_lookup_shader_param_avx2(
     array: *const *const *const u8,
-    count: usize,
-    needle: u32,
+    count: u16,
+    key: u32,
 ) -> u8 {
-    for i in 0..count {
-        let obj = unsafe { *(*array.add(i)) };
-        let table = unsafe { (obj.add(0xc98) as *const *const u8).read().add(8) };
-        let n = unsafe { table.add(3).read() } as usize;
-        if n == 0 {
-            continue;
-        }
-        let off = unsafe { (table.add(0x0e) as *const u16).read() } as usize;
-        let pairs = unsafe { table.add(off) as *const u32 };
-        for j in 0..n {
-            let packed = unsafe { pairs.add(j * 2).read() };
-            if (packed >> 2) == needle {
-                if (packed & 3) == 0 && unsafe { pairs.add(j * 2 + 1).read() } != u32::MAX {
-                    return 1;
+    use std::arch::x86_64::{_bzhi_u32, _mm256_set1_epi32};
+
+    unsafe {
+        let key_bits = _mm256_set1_epi32(!3);
+        let needle = _mm256_set1_epi32((key << 2) as i32);
+        for i in 0..usize::from(count) {
+            let table = array.add(i).read().read().add(0xc98).cast::<*const u8>().read().add(8);
+            let mut remaining = u32::from(table.add(3).read());
+            if remaining == 0 {
+                continue;
+            }
+            let mut pairs = table.add(usize::from(table.add(0x0e).cast::<u16>().read_unaligned()));
+            loop {
+                let matches = if block_load_may_leave_array_page(pairs as usize, remaining) {
+                    let before = SHADER_PARAM_LANES - remaining;
+                    let block = pairs.sub(before as usize * SHADER_PARAM_PAIR_BYTES);
+                    shader_param_matches(block, key_bits, needle) >> before
+                } else {
+                    _bzhi_u32(shader_param_matches(pairs, key_bits, needle), remaining)
+                };
+                if matches != 0 {
+                    let pair = pairs.add(matches.trailing_zeros() as usize * SHADER_PARAM_PAIR_BYTES);
+                    if pair.read() & 3 == 0 && pair.add(4).cast::<u32>().read_unaligned() != u32::MAX {
+                        return 1;
+                    }
+                    break;
                 }
-                break;
+                if remaining <= SHADER_PARAM_LANES {
+                    break;
+                }
+                remaining -= SHADER_PARAM_LANES;
+                pairs = pairs.add(SHADER_PARAM_BLOCK_BYTES);
             }
         }
     }
     0
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn shader_param_simd_supported() -> bool {
+    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("bmi2")
+}
+
+pub(crate) fn lookup_shader_param_entry() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if shader_param_simd_supported() {
+        return recomp_lookup_shader_param_avx2 as *const () as usize;
+    }
+    recomp_lookup_shader_param as *const () as usize
 }
 
 /// Replaces `FUN_140047dc0`: open-addressed power-of-two `u32 -> u32` lookup
@@ -534,6 +477,43 @@ unsafe fn open_hash_probe_scalar(
     }
 }
 
+#[inline(always)]
+unsafe fn chained_table_probe_u32(map: *const u8, key: u32) -> Option<u32> {
+    unsafe {
+        let table_desc = (map.add(0x18) as *const u64).read_unaligned();
+        if table_desc >> 32 != 0 {
+            let cap = table_desc as u32;
+            if cap == 0 || key == u32::MAX {
+                return None;
+            }
+            let entries = (map.add(0x20) as *const *const u64).read();
+            let mask = cap - 1;
+            let mut idx = key & mask;
+            loop {
+                let pair = entries.add(idx as usize).read_unaligned();
+                let candidate = pair as u32;
+                if candidate == key {
+                    return Some((pair >> 32) as u32);
+                }
+                if candidate == u32::MAX {
+                    return None;
+                }
+                idx = idx.wrapping_add(1) & mask;
+            }
+        }
+
+        let count = u32::from((map.add(0x6c) as *const u16).read());
+        if count == 1 {
+            let matched = key == 0 || {
+                let inner = (map.add(0x28) as *const *const u8).read();
+                (inner.add(0x1c) as *const u32).read() == key
+            };
+            return matched.then_some(0);
+        }
+        (count > key).then_some(key)
+    }
+}
+
 /// Replacement for `HASH_FindNextPrimeTableSize` (`+0x00f6200`, 840 xrefs).
 /// Binary-searches the 61-element prime table instead of scanning linearly.
 pub extern "win64" fn recomp_find_next_prime(min_size: u32) -> u32 {
@@ -636,8 +616,7 @@ pub extern "win64" fn recomp_lookup_global_chained_u64(key: u64) -> usize {
 }
 
 /// Replacement for `HASH_FindKeyInChainedTables` (`+0x00746e0`, 675 xrefs):
-/// walks chained open-addressed sub-tables calling Rust `recomp_open_hash_lookup_u32`
-/// directly.
+/// walks chained open-addressed sub-tables using the inlined probe.
 pub extern "win64" fn recomp_find_key_in_chained_tables(
     container: *const u8,
     key: u32,
@@ -653,8 +632,7 @@ pub extern "win64" fn recomp_find_key_in_chained_tables(
         let mut acc = 0u32;
         for i in 0..(count as usize) {
             let tbl = tables.add(i).read();
-            let mut local = 0u32;
-            if recomp_open_hash_lookup_u32(tbl, key, &mut local) != 0 {
+            if let Some(local) = chained_table_probe_u32(tbl, key) {
                 out_idx.write(acc.wrapping_add(local));
                 return 1;
             }
@@ -708,7 +686,7 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             name: "vic_LookupShaderParamSet",
             offset: LOOKUP_SHADER_PARAM_RVA,
             prologue: LOOKUP_SHADER_PARAM_PROLOGUE,
-            replacement: recomp_lookup_shader_param as *const () as usize,
+            replacement: lookup_shader_param_entry(),
         },
         FunctionTarget {
             name: "vic_OpenHashLookupU32",
@@ -787,8 +765,293 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
 }
 
 #[cfg(test)]
+pub(crate) mod shader_param_fixture {
+    const OBJECT_WORDS: usize = 0xca0 / 8;
+    const HEADER_BYTES: usize = 0x18;
+
+    pub(crate) type Pair = [u32; 2];
+
+    pub(crate) fn next_random(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    pub(crate) unsafe fn write_table(header: usize, pairs_at: usize, pairs: &[Pair]) {
+        unsafe {
+            ((header + 0xb) as *mut u8).write(pairs.len().try_into().unwrap());
+            ((header + 0x16) as *mut u16).write((pairs_at - header - 8).try_into().unwrap());
+            for (slot, &pair) in pairs.iter().enumerate() {
+                (pairs_at as *mut Pair).add(slot).write_unaligned(pair);
+            }
+        }
+    }
+
+    pub(crate) struct ParamTables {
+        entries: Vec<*const *const u8>,
+        _objects: Vec<Box<*const u8>>,
+        _storage: Vec<Vec<u64>>,
+    }
+
+    impl ParamTables {
+        pub(crate) fn at_headers(headers: &[usize]) -> Self {
+            let mut tables = Self { entries: Vec::new(), _objects: Vec::new(), _storage: Vec::new() };
+            for &header in headers {
+                tables.push(header);
+            }
+            tables
+        }
+
+        pub(crate) fn new(contents: &[Vec<Pair>], skew: usize) -> Self {
+            let mut tables = Self::at_headers(&[]);
+            for pairs in contents {
+                let mut block = vec![0u64; (HEADER_BYTES + skew + pairs.len() * 8).div_ceil(8)];
+                let header = block.as_mut_ptr() as usize;
+                unsafe { write_table(header, header + HEADER_BYTES + skew, pairs) };
+                tables._storage.push(block);
+                tables.push(header);
+            }
+            tables
+        }
+
+        fn push(&mut self, header: usize) {
+            let mut object = vec![0u64; OBJECT_WORDS];
+            object[0xc98 / 8] = header as u64;
+            let object_ptr = Box::new(object.as_ptr().cast::<u8>());
+            self.entries.push(&*object_ptr);
+            self._objects.push(object_ptr);
+            self._storage.push(object);
+        }
+
+        pub(crate) fn array(&self) -> *const *const *const u8 {
+            self.entries.as_ptr()
+        }
+
+        pub(crate) fn count(&self) -> u16 {
+            self.entries.len().try_into().unwrap()
+        }
+    }
+
+    pub(crate) fn random_case(random: &mut u64) -> (Vec<Vec<Pair>>, usize, u32) {
+        let mut below = |n: u64| next_random(random) % n;
+        let key = below(1 << 32) as u32;
+        let near_keys = below(3) == 0;
+        let tables = (0..below(6))
+            .map(|_| {
+                (0..[below(34), below(9), 255 - below(3)][[0, 0, 0, 1, 1, 1, 1, 2][below(8) as usize]])
+                    .map(|_| {
+                        let stored = match below(if near_keys { 6 } else { 40 }) {
+                            0 => key << 2,
+                            1 => key << 2 | below(4) as u32,
+                            _ => below(1 << 32) as u32,
+                        };
+                        [stored, if below(4) == 0 { u32::MAX } else { below(1 << 32) as u32 }]
+                    })
+                    .collect()
+            })
+            .collect();
+        (tables, below(9) as usize, key)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "x86_64")]
+    use super::shader_param_fixture::{Pair, ParamTables, random_case};
+
+    #[cfg(target_arch = "x86_64")]
+    fn expected_presence(tables: &[Vec<Pair>], key: u32) -> u8 {
+        tables
+            .iter()
+            .filter_map(|pairs| pairs.iter().find(|pair| pair[0] >> 2 == key & 0x3fff_ffff))
+            .any(|pair| pair[0] & 3 == 0 && pair[1] != u32::MAX)
+            .into()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn check_lookup(tables: &ParamTables, key: u32, expected: u8, case: &dyn Fn() -> String) {
+        assert_eq!(recomp_lookup_shader_param(tables.array(), tables.count(), key), expected, "scalar {}", case());
+        if shader_param_simd_supported() {
+            let found = unsafe { recomp_lookup_shader_param_avx2(tables.array(), tables.count(), key) };
+            assert_eq!(found, expected, "avx2 {}", case());
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn lookup_shader_param_entry_is_the_simd_body_on_capable_hosts() {
+        let simd = recomp_lookup_shader_param_avx2 as *const () as usize;
+        assert_eq!(lookup_shader_param_entry() == simd, shader_param_simd_supported());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn lookup_shader_param_simd_never_reads_the_array_for_zero_tables() {
+        if shader_param_simd_supported() {
+            assert_eq!(unsafe { recomp_lookup_shader_param_avx2(std::ptr::null(), 0, 7) }, 0);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn lookup_shader_param_bodies_agree_on_random_tables() {
+        let mut random = 0x9e37_79b9_7f4a_7c15;
+        let mut outcomes = [0usize; 2];
+        for trial in 0..200_000 {
+            let (contents, skew, key) = random_case(&mut random);
+            let expected = expected_presence(&contents, key);
+            outcomes[usize::from(expected)] += 1;
+            check_lookup(&ParamTables::new(&contents, skew), key, expected, &|| format!("trial {trial} key {key:#x} {contents:x?}"));
+        }
+        assert!(outcomes.iter().all(|&n| n > 10_000), "{outcomes:?}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn lookup_shader_param_stops_at_the_first_duplicate_in_every_lane() {
+        const KEY: u32 = 0x1234_5678;
+        for count in 1..=33usize {
+            for first in 0..count {
+                for (flags, value) in [(0, 5), (0, u32::MAX), (1, 5), (2, 5), (3, 5)] {
+                    let mut pairs: Vec<Pair> = (0..count as u32).map(|j| [(KEY + 1 + j) << 2, j]).collect();
+                    for pair in &mut pairs[first..] {
+                        *pair = [KEY << 2, 9];
+                    }
+                    pairs[first] = [KEY << 2 | flags, value];
+                    let expected = u8::from(flags == 0 && value != u32::MAX);
+                    let case = || format!("count {count} first {first} flags {flags} value {value:#x}");
+                    check_lookup(&ParamTables::new(&[pairs.clone()], 0), KEY, expected, &case);
+                    check_lookup(&ParamTables::new(&[pairs, vec![[KEY << 2, 1]]], 0), KEY | 0xc000_0000, 1, &case);
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    mod guarded {
+        use super::*;
+        use crate::lookup::shader_param_fixture::write_table;
+
+        unsafe extern "C" {
+            fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, off: isize) -> usize;
+            fn mprotect(addr: usize, len: usize, prot: i32) -> i32;
+            fn munmap(addr: usize, len: usize) -> i32;
+            fn fork() -> i32;
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            fn _exit(status: i32) -> !;
+        }
+
+        const PAGES: usize = 5;
+        const SIGSEGV: i32 = 11;
+
+        struct GuardedPairs {
+            base: usize,
+        }
+
+        impl GuardedPairs {
+            fn new() -> Self {
+                let base = unsafe { mmap(0, PAGES * PAGE_BYTES, 3, 0x22, -1, 0) };
+                assert_ne!(base as isize, -1);
+                let pairs = Self { base };
+                for guard in [pairs.first() - PAGE_BYTES, pairs.end()] {
+                    assert_eq!(unsafe { mprotect(guard, PAGE_BYTES, 0) }, 0);
+                }
+                pairs
+            }
+
+            fn first(&self) -> usize {
+                self.base + 2 * PAGE_BYTES
+            }
+
+            fn end(&self) -> usize {
+                self.first() + 2 * PAGE_BYTES
+            }
+        }
+
+        impl Drop for GuardedPairs {
+            fn drop(&mut self) {
+                unsafe { munmap(self.base, PAGES * PAGE_BYTES) };
+            }
+        }
+
+        fn signal_from_block_load(at: usize) -> i32 {
+            unsafe {
+                let child = fork();
+                assert!(child >= 0);
+                if child == 0 {
+                    let zero = std::arch::x86_64::_mm256_setzero_si256();
+                    std::hint::black_box(shader_param_matches(at as *const u8, zero, zero));
+                    _exit(0);
+                }
+                let mut status = 0;
+                assert_eq!(waitpid(child, &mut status, 0), child);
+                status & 0x7f
+            }
+        }
+
+        #[test]
+        fn a_block_load_past_either_end_faults() {
+            if !shader_param_simd_supported() {
+                return;
+            }
+            let memory = GuardedPairs::new();
+            assert_eq!(signal_from_block_load(memory.end() - 64), 0);
+            assert_eq!(signal_from_block_load(memory.first()), 0);
+            for overrun in 1..=64 {
+                assert_eq!(signal_from_block_load(memory.end() - 64 + overrun), SIGSEGV, "{overrun}");
+                assert_eq!(signal_from_block_load(memory.first() - overrun), SIGSEGV, "{overrun}");
+            }
+        }
+
+        #[test]
+        fn lookup_shader_param_stays_on_the_pages_its_pairs_reach() {
+            const KEY: u32 = 0x0abc_def1;
+            let memory = GuardedPairs::new();
+            let middle = memory.first() + PAGE_BYTES;
+            for count in 0..=33usize {
+                let bytes = count * 8;
+                let mut placements: Vec<usize> = (0..=80).map(|offset| memory.first() + offset).collect();
+                placements.extend((0..=80).map(|slack| memory.end() - bytes - slack));
+                placements.extend((0..=bytes + 72).map(|k| middle - k));
+                for pairs_at in placements {
+                    let misses: Vec<Pair> = (0..count as u32).map(|j| [(KEY + 1 + j) << 2 | j & 3, j]).collect();
+                    unsafe { write_table(memory.base, pairs_at, &misses) };
+                    let tables = ParamTables::at_headers(&[memory.base]);
+                    let place = pairs_at - memory.first();
+                    check_lookup(&tables, KEY, 0, &|| format!("miss count {count} at {place:#x}"));
+                    for lane in 0..count {
+                        let slot = unsafe { (pairs_at as *mut Pair).add(lane) };
+                        for (pair, expected) in [([KEY << 2, 3], 1), ([KEY << 2 | 1, 3], 0), ([KEY << 2, u32::MAX], 0)] {
+                            unsafe { slot.write_unaligned(pair) };
+                            check_lookup(&tables, KEY, expected, &|| format!("{pair:x?} lane {lane} count {count} at {place:#x}"));
+                        }
+                        unsafe { slot.write_unaligned(misses[lane]) };
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn lookup_shader_param_ignores_matches_outside_its_pairs() {
+            const KEY: u32 = 0x2863_ee2e;
+            let memory = GuardedPairs::new();
+            for bytes_at in (memory.first()..memory.end()).step_by(8) {
+                unsafe { (bytes_at as *mut Pair).write([KEY << 2, 1]) };
+            }
+            for count in 0..=33usize {
+                for k in 0..=count * 8 + 72 {
+                    let pairs_at = memory.first() + PAGE_BYTES - (k & !7);
+                    let saved: Vec<Pair> = vec![[KEY << 2, 1]; count];
+                    let misses: Vec<Pair> = (0..count as u32).map(|j| [(KEY ^ (j + 1)) << 2, j]).collect();
+                    unsafe { write_table(memory.base, pairs_at, &misses) };
+                    check_lookup(&ParamTables::at_headers(&[memory.base]), KEY, 0, &|| format!("count {count} k {k}"));
+                    unsafe { write_table(memory.base, pairs_at, &saved) };
+                }
+            }
+        }
+    }
 
     #[test]
     fn lookup_shader_param_matches_inlined_table_semantics() {

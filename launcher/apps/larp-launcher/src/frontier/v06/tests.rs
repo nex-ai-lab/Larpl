@@ -393,7 +393,7 @@ fn v06_pins_are_version_and_leaf_specific() -> Result<()> {
             assert_eq!(legacy::load_for(tag)?.index.release, legacy::V06);
         }
         for other in [
-            "v0.5.3", "v0.5.1", "v0.60", "v0.9.0", "v0.6.1.0", "v0.6.2.0", "v0.6.3.0",
+            "v0.5.3", "v0.5.1", "v0.60", "v0.10.0", "v0.6.1.0", "v0.6.2.0", "v0.6.3.0",
         ] {
             assert_eq!(legacy::identify(other, leaf, sha), None);
         }
@@ -486,7 +486,13 @@ fn cinematic_to_ps5_resets_interval() -> Result<()> {
 #[test]
 fn runtime_keyset_and_nullable_tune() -> Result<()> {
     let l = legacy::load_for(legacy::V06)?;
-    assert_eq!(l.plan.inherit.len(), 107);
+    assert_eq!(l.plan.inherit.len(), 106);
+    assert!(
+        !l.plan
+            .inherit
+            .iter()
+            .any(|key| { larp_settings::lmb_config::is_retired_ownership_override(key) })
+    );
     assert!(l.plan.inherit.iter().any(|k| k == SHADER_REPLACE));
     assert!(!l.plan.paths.contains_key(SHADER_REPLACE));
     assert_eq!(l.plan.options["shader_replace"][0], "auto");

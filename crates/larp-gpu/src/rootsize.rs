@@ -138,8 +138,7 @@ pub fn hooked() {
 }
 
 /// Whether the setters are replaced.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn is_hooked() -> bool {
+pub fn is_hooked() -> bool {
     HOOKED.load(Relaxed)
 }
 

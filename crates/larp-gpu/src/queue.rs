@@ -42,6 +42,7 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
 #[derive(Default)]
 struct Holding {
+    sending: bool,
     items: Vec<Held>,
     /// A Wait can drain before ExecuteCommandLists arrives. Keep the
     /// componentwise maximum until the next run, including across signals
@@ -51,7 +52,7 @@ struct Holding {
 
 impl Holding {
     fn can_submit_directly(&self) -> bool {
-        self.items.is_empty() && self.pending_behind == [0; 2]
+        !self.sending && self.items.is_empty() && self.pending_behind == [0; 2]
     }
 }
 
@@ -86,21 +87,6 @@ pub(crate) fn may_have_waiting() -> bool {
     !WAITING.try_lock().is_ok_and(|waiting| waiting.is_empty())
 }
 
-/// One pass of [`release_held`] at a time. A queue's own submissions keep
-/// their order without it: a pass holds the queue's `held` lock from
-/// taking a submission off its front until the submission is sent, so a
-/// second pass cannot send the one behind it first. What it orders is the
-/// pass's last word, [`STANDS_AT_VALUE`]: each pass says whether a queue
-/// is left standing at an unmet memory value, and with two passes at once
-/// an older pass's "no" could land after a newer pass's "yes", and the
-/// watcher ([`watch_values`]) would sleep while a queue stands at the gate.
-/// It is held for the whole pass, waits for the card included, and is not
-/// narrowed: every wait for the card inside a pass is also under the host's
-/// submission lock (a submission sent or waited for, a settle for a value
-/// wait), which any caller that could send work needs as well, so a
-/// narrower lock would free no one to send. It also keeps a queue from
-/// being freed while a pass reads it from its copy of [`WAITING`]
-/// ([`release`]).
 static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Set when a speculative `release_held(false, _)` sees `RELEASING` busy and
 /// returns without blocking; the current holder re-checks after its pass.
@@ -429,7 +415,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> Option<[u64; 2]> {
         return Some([0; 2]);
     }
     let mut held = lock(&queue(this).held);
-    if held.items.is_empty() {
+    if !held.sending && held.items.is_empty() {
         return Some(held.pending_behind);
     }
     held.items.push(what());
@@ -450,6 +436,21 @@ fn resolve_held_fence_wait(native_flag: bool, all: bool, late: bool) -> bool {
     (native_flag || all) && late
 }
 
+fn independent(lists: &[crate::list::Detached], order: &[usize]) -> bool {
+    !order.is_empty() && !lists.is_empty() && lists.iter().all(|list| list.host().independent_run())
+}
+
+fn join_ready(lists: &mut Vec<crate::list::Detached>, order: &mut Vec<usize>, held: &mut Vec<Held>) {
+    while let Some(Held::Run(next, indices)) = held.first()
+        && order.len().saturating_add(indices.len()) <= 64
+        && independent(next, indices)
+    {
+        let Held::Run(next, indices) = held.remove(0) else { unreachable!() };
+        crate::host::submit_batch::append_run(lists, order, next, indices);
+        crate::host::RUNS_JOINED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[inline(never)]
 fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
@@ -465,8 +466,8 @@ fn drain_held(all: bool) {
             // ([`release`]).
             let queue = unsafe { &*(q as *const Queue) };
             let mut holding = lock(&queue.held);
-            let Holding { items: held, pending_behind } = &mut *holding;
             loop {
+                let Holding { items: held, pending_behind, sending } = &mut *holding;
                 let met = match held.first_mut() {
                     None => break,
                     Some(Held::Wait(fence, value, fallback, _)) if crate::fence::value(fence.as_this()) < *value => {
@@ -526,7 +527,7 @@ fn drain_held(all: bool) {
                             }
                         }
                     }
-                    Held::Run(lists, order) => {
+                    Held::Run(mut lists, mut order) => {
                         let after = std::mem::take(pending_behind);
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
@@ -553,6 +554,16 @@ fn drain_held(all: bool) {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
                         }
+                        let target = crate::queues::for_kind(queue.kind);
+                        if matches!(held.first(), Some(Held::Run(..)))
+                            && after == [0; 2] && !all
+                            && crate::host::host().is_some_and(|host| host.batch_ready(target))
+                            && independent(&lists, &order)
+                        {
+                            join_ready(&mut lists, &mut order, held);
+                        }
+                        *sending = true;
+                        drop(holding);
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
@@ -577,6 +588,8 @@ fn drain_held(all: bool) {
                                 crate::list::recycle(lists, &order);
                             }
                         }
+                        holding = lock(&queue.held);
+                        holding.sending = false;
                         if all {
                             #[cfg(feature = "diagnostics")]
                             crate::copystat::add(crate::copystat::C::Forced, 1);
@@ -599,7 +612,7 @@ fn drain_held(all: bool) {
                 }
                 moved = true;
             }
-            if held.is_empty() {
+            if holding.items.is_empty() {
                 lock(&WAITING).retain(|&w| w != q);
             }
         }
@@ -1009,7 +1022,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
         let behind = {
             let mut held = lock(&queue(this).held);
-            let behind = !held.items.is_empty() || now < value;
+            let behind = held.sending || !held.items.is_empty() || now < value;
             if behind {
                 held.items.push(Held::Wait(
                     crate::fence::FenceRef::retain(fence),
@@ -1157,11 +1170,6 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-#[cfg(test)]
-pub(crate) fn record_present_for_test() {
-    FRAMES.fetch_add(1, Ordering::Relaxed);
-}
-
 /// The plane the others are laid over: the first in the HDR10 colour space
 /// that has a resource, else the first plane.
 ///
@@ -1236,6 +1244,7 @@ extern "system" fn present(
     if frame == 1 {
         larp_core::large_pages::log_guest_startup();
     }
+    #[cfg(feature = "runtime-shader-compiler")]
     if frame.is_power_of_two() && crate::untile_sw4kb::enabled() {
         crate::untile_sw4kb::log_counts();
     }
@@ -1634,5 +1643,72 @@ mod tests {
         assert!(resolve_held_fence_wait(false, true, true));
         assert!(resolve_held_fence_wait(true, true, true));
         assert!(!resolve_held_fence_wait(false, true, false));
+    }
+}
+
+#[cfg(test)]
+mod ordered_batch_tests {
+    use super::*;
+
+    fn state_run() -> crate::list::Detached {
+        let list = crate::host::host().unwrap().new_closed_list().unwrap();
+        list.begin_title();
+        unsafe { list.resource_free_commands().OMSetStencilRef(2) };
+        list.mark_dispatch_without_resources();
+        list.close();
+        list.detached();
+        crate::list::Detached::own(Box::new(list))
+    }
+
+    #[test]
+    fn consecutive_runs_stop_at_producer_signal_and_consumer_wait() {
+        let mut fence = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+        let mut lists = vec![state_run()];
+        let mut order = vec![0, 0];
+        let mut held = vec![
+            Held::Run(vec![state_run()], vec![0]),
+            Held::Signal(crate::fence::FenceRef::retain(fence), 7),
+            Held::Wait(crate::fence::FenceRef::retain(fence), 7, None, None),
+            Held::Run(vec![state_run()], vec![0]),
+        ];
+        crate::object::release(fence);
+        join_ready(&mut lists, &mut order, &mut held);
+        assert_eq!(order, [0, 0, 1]);
+        assert!(matches!(&held[..], [Held::Signal(_, 7), Held::Wait(_, 7, ..), Held::Run(..)]));
+        let Held::Signal(producer, value) = held.remove(0) else { unreachable!() };
+        join_ready(&mut lists, &mut order, &mut held);
+        assert_eq!(order, [0, 0, 1]);
+        let Held::Wait(consumer, expected, ..) = &held[0] else { unreachable!() };
+        assert!(crate::fence::value(consumer.as_this()) < *expected);
+        crate::fence::set(producer.as_this(), value);
+        assert_eq!(crate::fence::value(consumer.as_this()), *expected);
+        let waiting = Holding { pending_behind: [7, 0], ..Default::default() };
+        assert!(!waiting.can_submit_directly());
+        assert!(!Holding { sending: true, ..Default::default() }.can_submit_directly());
+    }
+
+    #[test]
+    fn common_decay_copy_overlap_and_empty_marks_are_boundaries() {
+        let mut lists = vec![state_run()];
+        let mut order = vec![0];
+        let mut left = [0u8; 32];
+        for case in 0..3 {
+            let list = crate::host::host().unwrap().new_closed_list().unwrap();
+            list.begin_title();
+            unsafe { list.resource_free_commands().OMSetStencilRef(2) };
+            list.mark_dispatch_without_resources();
+            match case {
+                0 => crate::barriers::sync_wait(&list),
+                1 => list.defer_copy(left.as_mut_ptr(), left.as_ptr().wrapping_add(4), 12, crate::host::StepFrom::CopyResource),
+                _ => list.end_at_write(),
+            }
+            list.close();
+            list.detached();
+            let mut held = vec![Held::Run(vec![crate::list::Detached::own(Box::new(list))], vec![0])];
+            join_ready(&mut lists, &mut order, &mut held);
+            assert_eq!(held.len(), 1);
+            assert_eq!(order, [0]);
+        }
     }
 }

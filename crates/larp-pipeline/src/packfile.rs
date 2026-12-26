@@ -54,6 +54,9 @@ const WRITER_BATCH_BYTES: usize = 4 << 20;
 /// Compaction incomplete sentinel filename inside a staging generation dir.
 const COMPACT_INCOMPLETE: &str = ".compact.incomplete";
 const ROOM_POLL: Duration = Duration::from_millis(10);
+/// The waits before a blocked removal of a merged shard is tried again ([`remove_shard`]).
+const REMOVE_RETRIES: [Duration; 4] =
+    [Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(40), Duration::from_millis(80)];
 
 static WAITING_PUTS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
@@ -2051,7 +2054,32 @@ fn list_shards(root: &Path, name: &str, shards: &mut Vec<PathBuf>) -> io::Result
     Ok(())
 }
 
+/// Removes a merged shard. Another process may have it open for a moment (a virus scan, an
+/// indexer), and a shard left behind makes the store read-only, so a blocked removal is tried again.
+///
+/// The waits add up to 150 ms per blocked shard, and an open can meet several: one that clears
+/// in time is merged and the next is tried, while the first that stays blocked ends the merging
+/// (it and every later shard are kept). An open thus waits at most 150 ms per shard it merges,
+/// plus 150 ms for the shard that stays blocked.
 fn remove_shard(path: &Path) -> io::Result<()> {
+    for wait in REMOVE_RETRIES {
+        match try_remove_shard(path) {
+            Err(err) if is_blocked(&err) => thread::sleep(wait),
+            done => return done,
+        }
+    }
+    try_remove_shard(path)
+}
+
+/// Whether another process may be what keeps a file from being removed.
+fn is_blocked(err: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    err.kind() == io::ErrorKind::PermissionDenied
+        || cfg!(windows) && matches!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION))
+}
+
+fn try_remove_shard(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     faults::check_remove(path)?;
     match std::fs::remove_file(path) {
@@ -2460,7 +2488,7 @@ mod faults {
         static MERGE_PEAK: Cell<usize> = const { Cell::new(0) };
         static EVENTS: RefCell<Option<Vec<&'static str>>> = const { RefCell::new(None) };
         static LISTING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-        static REMOVE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static REMOVE: RefCell<Vec<(PathBuf, usize)>> = const { RefCell::new(Vec::new()) };
         static UNPUBLISHED: RefCell<Option<Box<dyn FnMut(&Path)>>> = const { RefCell::new(None) };
     }
 
@@ -2469,7 +2497,15 @@ mod faults {
     }
 
     pub(super) fn fail_removes_of(path: &Path) {
-        REMOVE.with(|r| *r.borrow_mut() = Some(path.to_path_buf()));
+        fail_next_removes_of(path, usize::MAX);
+    }
+
+    pub(super) fn fail_next_removes_of(path: &Path, times: usize) {
+        REMOVE.with(|r| {
+            let mut r = r.borrow_mut();
+            r.retain(|(of, _)| of != path);
+            r.push((path.to_path_buf(), times));
+        });
     }
 
     pub(super) fn on_shard_unpublished(look: impl FnMut(&Path) + 'static) {
@@ -2484,7 +2520,14 @@ mod faults {
     }
 
     pub(super) fn check_remove(path: &Path) -> io::Result<()> {
-        if REMOVE.with(|r| r.borrow().as_deref() == Some(path)) {
+        let fails = REMOVE.with(|r| match r.borrow_mut().iter_mut().find(|(of, _)| of == path) {
+            Some((_, left)) if *left > 0 => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        });
+        if fails {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected remove failure"));
         }
         Ok(())
@@ -2532,7 +2575,7 @@ mod faults {
         MERGE_PEAK.with(|p| p.set(0));
         EVENTS.with(|e| *e.borrow_mut() = None);
         LISTING.with(|l| *l.borrow_mut() = None);
-        REMOVE.with(|r| *r.borrow_mut() = None);
+        REMOVE.with(|r| r.borrow_mut().clear());
         UNPUBLISHED.with(|u| *u.borrow_mut() = None);
     }
 
@@ -3895,6 +3938,89 @@ mod tests {
         drop(store);
         assert!(!first.exists() && !second.exists());
         assert!(PackfileStore::open(&dir.0, "blobs", sc).unwrap().get(&key(7)).is_none());
+    }
+
+    #[test]
+    fn a_shard_whose_removal_is_blocked_for_a_moment_is_merged_and_its_store_writes() {
+        faults::clear();
+        let dir = TempDir::new("shard-unlink-retry");
+        let sc = scope("shard-unlink-retry");
+        let shard = {
+            let mut shard = PackfileShardWriter::create_tagged(&dir.0, "blobs", sc, "a").unwrap();
+            shard.append(key(7), b"put-in-a").unwrap();
+            shard.finish().unwrap()
+        };
+
+        faults::fail_next_removes_of(&shard, REMOVE_RETRIES.len());
+        let store = PackfileStore::open(&dir.0, "blobs", sc).unwrap();
+        faults::clear();
+        assert!(!store.is_read_only());
+        assert!(!store.open_stats().unlink_failed);
+        assert_eq!(store.open_stats().merged_shards, 1);
+        assert!(!shard.exists());
+        assert_eq!(store.get(&key(7)).unwrap(), b"put-in-a");
+        store.put(key(8), b"after".to_vec()).unwrap();
+        store.flush().unwrap();
+        drop(store);
+        assert_eq!(PackfileStore::open(&dir.0, "blobs", sc).unwrap().get(&key(8)).unwrap(), b"after");
+    }
+
+    #[test]
+    fn a_shard_that_clears_in_time_is_merged_and_the_first_that_stays_blocked_keeps_the_rest() {
+        faults::clear();
+        let dir = TempDir::new("shard-unlink-mixed");
+        let sc = scope("shard-unlink-mixed");
+        let shards: Vec<PathBuf> = ["a", "b", "c"]
+            .into_iter()
+            .zip([7, 8, 9])
+            .map(|(tag, k)| {
+                let mut shard = PackfileShardWriter::create_tagged(&dir.0, "blobs", sc, tag).unwrap();
+                shard.append(key(k), tag.as_bytes()).unwrap();
+                shard.finish().unwrap()
+            })
+            .collect();
+
+        // The first clears on its last try, the second never: the third is not tried.
+        faults::fail_next_removes_of(&shards[0], REMOVE_RETRIES.len());
+        faults::fail_removes_of(&shards[1]);
+        let store = PackfileStore::open(&dir.0, "blobs", sc).unwrap();
+        faults::clear();
+        assert_eq!(store.open_stats().merged_shards, 1);
+        assert_eq!(store.open_stats().kept_shards, 2);
+        assert!(store.open_stats().unlink_failed);
+        assert!(store.is_read_only());
+        assert!(!shards[0].exists());
+        assert!(shards[1].exists() && shards[2].exists());
+        assert_eq!(store.get(&key(7)).unwrap(), b"a");
+        assert!(store.get(&key(8)).is_none());
+        assert!(store.get(&key(9)).is_none());
+        drop(store);
+
+        // Once nothing holds them, the next open merges the rest.
+        let store = PackfileStore::open(&dir.0, "blobs", sc).unwrap();
+        assert_eq!(store.open_stats().merged_shards, 2);
+        assert!(!store.is_read_only());
+        assert_eq!(store.get(&key(8)).unwrap(), b"b");
+        assert_eq!(store.get(&key(9)).unwrap(), b"c");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_file_another_process_holds_counts_as_blocked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ: u32 = 1;
+
+        let dir = TempDir::new("shard-blocked");
+        let path = dir.0.join("held.bin");
+        std::fs::write(&path, b"held").unwrap();
+        let held = OpenOptions::new().read(true).share_mode(SHARE_READ).open(&path).unwrap();
+        assert!(is_blocked(&std::fs::remove_file(&path).unwrap_err()));
+        drop(held);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!is_blocked(&std::fs::remove_file(&path).unwrap_err()));
+        for (code, blocked) in [(5, true), (32, true), (33, true), (23, false), (112, false)] {
+            assert_eq!(is_blocked(&io::Error::from_raw_os_error(code)), blocked, "{code}");
+        }
     }
 
     #[test]

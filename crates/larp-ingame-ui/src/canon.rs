@@ -10,6 +10,9 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::FrameGen => Some(&Canon { section: "graphics", key: "fg_multiplier", tokens: &["off", "2x", "3x", "4x", "5x", "6x"] }),
         SettingId::Reflex => Some(&Canon { section: "graphics", key: "latency_mode", tokens: &["off", "reflex", "reflex_boost", "frame_warp"] }),
         SettingId::RtQuality => Some(&Canon { section: "graphics", key: "rt_ultra", tokens: &["off", "crisp", "max", "auto", "raw", "rr"] }),
+        SettingId::PathTracing => Some(&Canon { section: "graphics", key: "path_tracing", tokens: &["off", "lite", "full"] }),
+        SettingId::StandaloneRtao => Some(&Canon { section: "graphics", key: "standalone_rtao", tokens: &["off", "on"] }),
+        SettingId::RtDistantFull => Some(&Canon { section: "graphics", key: "rt_distant_full", tokens: &["off", "on"] }),
         SettingId::Refresh => Some(&Canon { section: "display", key: "frame_rate", tokens: &["0", "30", "40", "60", "120", "240"] }),
         SettingId::Hdr => Some(&Canon { section: "display", key: "hdr", tokens: &["off", "on"] }),
         SettingId::HdrPeak => Some(&Canon { section: "display", key: "hdr_peak_nits", tokens: &["400", "500", "600", "700", "800", "900", "1000", "1100", "1200", "1300", "1400", "1500", "1600", "1700", "1800", "1900", "2000", "2100", "2200", "2300", "2400", "2500", "2600", "2700", "2800", "2900", "3000", "3100", "3200", "3300", "3400", "3500", "3600", "3700", "3800", "3900", "4000", "4100", "4200", "4300", "4400", "4500", "4600", "4700", "4800", "4900", "5000", "5100", "5200", "5300", "5400", "5500", "5600", "5700", "5800", "5900", "6000", "6100", "6200", "6300", "6400", "6500", "6600", "6700", "6800", "6900", "7000", "7100", "7200", "7300", "7400", "7500", "7600", "7700", "7800", "7900", "8000", "8100", "8200", "8300", "8400", "8500", "8600", "8700", "8800", "8900", "9000", "9100", "9200", "9300", "9400", "9500", "9600", "9700", "9800", "9900", "10000", "0"] }),
@@ -45,13 +48,14 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::Achievements => Some(&Canon { section: "achievements", key: "enabled", tokens: &["off", "on"] }),
         SettingId::AimVignette => Some(&Canon { section: "graphics", key: "aim_vignette", tokens: &["off", "on"] }),
         SettingId::PerfOverlayStyle => Some(&Canon { section: "ui", key: "perf_overlay_style", tokens: &["modern", "classic"] }),
+        SettingId::OverlayStyle => Some(&Canon { section: "ui", key: "overlay_style", tokens: &["modern", "classic"] }),
         SettingId::PerfCorner => Some(&Canon { section: "ui", key: "panel_corner", tokens: &["top-right", "top-center", "top-left", "bottom-right", "bottom-left"] }),
         SettingId::ShaderToast => Some(&Canon { section: "ui", key: "shader_toast", tokens: &["off", "on"] }),
         SettingId::WeatherFix => Some(&Canon { section: "graphics", key: "weather_fix", tokens: &["off", "on"] }),
         SettingId::RainFix => Some(&Canon { section: "graphics", key: "rain_fix", tokens: &["off", "on"] }),
         SettingId::FirstPersonFov => Some(&Canon { section: "controls", key: "first_person_fov", tokens: &["0", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99", "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110", "111", "112", "113", "114", "115", "116", "117", "118", "119", "120"] }),
         SettingId::MixedInput => Some(&Canon { section: "controls", key: "mixed_input", tokens: &["off", "on"] }),
-        SettingId::FgCamera => Some(&Canon { section: "graphics", key: "fg_camera", tokens: &["projection", "synced", "real"] }),
+        SettingId::FgCamera => Some(&Canon { section: "graphics", key: "fg_camera", tokens: &["projection", "real"] }),
         SettingId::StreamlineFg => Some(&Canon { section: "graphics", key: "fg_backend", tokens: &["auto", "off", "dlss_streamline", "dlss_ngx", "fsr", "xess", "mvfg"] }),
         SettingId::TextureBias => Some(&Canon { section: "graphics", key: "texture_bias", tokens: &["auto", "0", "0.25", "0.5", "0.75", "1", "1.25", "1.5", "2"] }),
         SettingId::ViewDistance => Some(&Canon { section: "graphics", key: "view_distance", tokens: &["0.75", "1", "1.25", "1.5"] }),
@@ -60,8 +64,8 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::Aniso16 => Some(&Canon { section: "graphics", key: "aniso_16", tokens: &["off", "on"] }),
         SettingId::HairTileShadows => Some(&Canon { section: "graphics", key: "hair_tile_shadows", tokens: &["off", "on"] }),
         SettingId::TreeTessellation => Some(&Canon { section: "graphics", key: "tree_tessellation", tokens: &["off", "on"] }),
-        SettingId::RrRtBlend => Some(&Canon { section: "graphics", key: "rr_rt_blend", tokens: &["off"] }),
         SettingId::DirectionalShadowQuality => Some(&Canon { section: "graphics", key: "directional_shadow_quality", tokens: &["default", "low", "medium", "high", "ultra"] }),
+        SettingId::SunShadowSharpness => Some(&Canon { section: "graphics", key: "sun_shadow_sharpness", tokens: &["100", "150", "200", "300", "400", "500", "700", "1000", "2000"] }),
         SettingId::LocalShadowQuality => Some(&Canon { section: "graphics", key: "local_shadow_quality", tokens: &["default", "low", "medium", "high", "ultra"] }),
         SettingId::VolumetricsQuality => Some(&Canon { section: "graphics", key: "volumetrics_quality", tokens: &["default", "low", "medium", "high", "ultra"] }),
         SettingId::ReflectionQuality => Some(&Canon { section: "graphics", key: "reflection_quality", tokens: &["default", "low", "medium", "high", "ultra"] }),
@@ -94,6 +98,7 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::FrameWarpWithFg => Some(&Canon { section: "graphics", key: "frame_warp_with_fg", tokens: &["off", "on"] }),
         SettingId::MfgUnlocker => Some(&Canon { section: "graphics", key: "mfg_unlocker", tokens: &["auto", "off"] }),
         SettingId::WaterDisturberOrder => Some(&Canon { section: "graphics", key: "water_disturber_order", tokens: &["off", "on"] }),
+        SettingId::LegacyAudioClamp => Some(&Canon { section: "audio", key: "legacy_audio_clamp", tokens: &["off", "on"] }),
         SettingId::RawAmbientLightingQuality => Some(&Canon { section: "raw_block", key: "ambient_lighting_quality", tokens: &["", "low", "medium", "high", "ultra"] }),
         SettingId::RawDesiredFps => Some(&Canon { section: "raw_block", key: "desired_fps", tokens: &["", "30", "40", "60"] }),
         SettingId::RawGlobalIlluminationQuality => Some(&Canon { section: "raw_block", key: "global_illumination_quality", tokens: &["", "low", "medium", "high", "ultra"] }),
@@ -171,7 +176,6 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::RawTimecycleQuality => Some(&Canon { section: "raw_block", key: "timecycle_quality", tokens: &["", "low", "medium", "high", "ultra"] }),
         SettingId::RawManualMipBias => Some(&Canon { section: "raw_block", key: "manual_mip_bias", tokens: &["", "-2", "-1", "-0.5", "0", "0.5", "1"] }),
         SettingId::MotionBlurScale => Some(&Canon { section: "graphics", key: "motion_blur_scale", tokens: &["0.25", "0.5", "0.75", "1", "1.5", "2"] }),
-        SettingId::RrRaw => Some(&Canon { section: "graphics", key: "rr_raw", tokens: &["off", "on"] }),
         SettingId::GraphicsPreset => Some(&Canon { section: "meta", key: "profile", tokens: &["custom", "ps5_pro", "series_x", "series_s", "low_spec_8gb", "high_end_pc", "", "", "", ""] }),
         _ => None,
     }
@@ -271,7 +275,7 @@ mod tests {
         }
         assert_eq!(SettingId::GraphicsPreset.spec().options, PRESET_CHOICES);
         assert_eq!(PRESET_CHOICES.len(), 1 + BUILTIN_PRESETS.len() + SAVED_PRESET_SLOTS);
-        assert_eq!(SettingId::GraphicsPreset.spec().when, When::Start);
+        assert_eq!(SettingId::GraphicsPreset.spec().when, When::Reset);
         assert_eq!(SettingId::MotionBlur.canon().map(|c| c.key), Some("motion_blur"));
     }
 
@@ -324,7 +328,12 @@ mod tests {
             assert_eq!(canon.tokens[0], "", "{id:?}");
             assert!(canon.tokens[1..].iter().eq(raw.choices.iter().map(|c| &c.text)), "{id:?}");
             assert!(canon.tokens[1..].iter().all(|t| raw.accepts(t)), "{id:?}");
-            assert_eq!((spec.home, spec.advanced, spec.when, spec.default), (Tab::Experimental, true, When::Start, 0), "{id:?}");
+            let want_when = match raw.when {
+                larp_settings_core::registry::When::Live => When::Now,
+                larp_settings_core::registry::When::FrameReset => When::Reset,
+                larp_settings_core::registry::When::Restart => When::Start,
+            };
+            assert_eq!((spec.home, spec.advanced, spec.when, spec.default), (Tab::Experimental, true, want_when, 0), "{id:?}");
         }
     }
 

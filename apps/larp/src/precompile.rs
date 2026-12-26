@@ -163,20 +163,26 @@ pub(crate) fn run(args: &Args) -> Result<()> {
 }
 
 pub(crate) fn default_split(logical: usize, ram_gib: Option<u64>) -> (usize, usize) {
-    match ram_gib {
-        Some(ram) if ram <= 16 => (2, 4),
-        Some(ram) if ram <= 24 => (3, 4),
-        _ => {
-            let procs = (logical / 4).clamp(2, 8);
-            (procs, (logical / procs).clamp(2, 4))
-        }
-    }
+    let logical = logical.max(1);
+    let (max_procs, max_total) = match ram_gib {
+        Some(ram) if ram <= 8 => (1, 6),
+        Some(ram) if ram <= 16 => (2, 12),
+        Some(ram) if ram <= 24 => (3, 18),
+        _ => (8, 32),
+    };
+    let total = logical.min(max_total);
+    let min_procs = if total >= 4 && max_procs >= 2 { 2 } else { 1 };
+    let procs = total.div_ceil(4).clamp(min_procs, max_procs).min(total);
+    let threads = (total / procs).max(1);
+    (procs, threads)
 }
 
 pub(crate) fn translate_threads(logical: usize, ram_gib: Option<u64>) -> usize {
+    let logical = logical.max(1);
     match ram_gib {
-        Some(ram) if ram <= 16 => logical.min(8),
-        Some(ram) if ram <= 24 => logical.min(12),
+        Some(ram) if ram <= 8 => logical.min(6),
+        Some(ram) if ram <= 16 => logical.min(12),
+        Some(ram) if ram <= 24 => logical.min(18),
         _ => logical,
     }
 }
@@ -1260,13 +1266,29 @@ mod tests {
 
     #[test]
     fn default_split_follows_ram_then_cores() {
-        assert_eq!(default_split(16, Some(16)), (2, 4));
-        assert_eq!(default_split(32, Some(24)), (3, 4));
+        assert_eq!(default_split(4, Some(8)), (1, 4));
+        assert_eq!(default_split(4, Some(16)), (2, 2));
+        assert_eq!(default_split(6, Some(16)), (2, 3));
+        assert_eq!(default_split(8, Some(16)), (2, 4));
+        assert_eq!(default_split(12, Some(16)), (2, 6));
+        assert_eq!(default_split(16, Some(16)), (2, 6));
+        assert_eq!(default_split(24, Some(24)), (3, 6));
+        assert_eq!(default_split(32, Some(24)), (3, 6));
         assert_eq!(default_split(32, Some(64)), (8, 4));
         assert_eq!(default_split(16, Some(32)), (4, 4));
         assert_eq!(default_split(4, None), (2, 2));
         assert_eq!(default_split(64, Some(128)), (8, 4));
         assert_eq!(default_split(12, Some(32)), (3, 4));
+        for logical in [1usize, 2, 4, 6, 8, 12, 16, 24, 32, 64] {
+            for ram in [Some(8), Some(16), Some(24), Some(32), Some(64), None] {
+                let (procs, threads) = default_split(logical, ram);
+                assert!(procs >= 1 && threads >= 1);
+                assert!(
+                    procs * threads <= logical,
+                    "oversubscribed {logical}T / {ram:?}GB with ({procs}, {threads})"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1587,9 +1609,10 @@ mod tests {
 
     #[test]
     fn parent_translation_threads_follow_ram() {
-        assert_eq!(translate_threads(32, Some(16)), 8);
+        assert_eq!(translate_threads(32, Some(8)), 6);
+        assert_eq!(translate_threads(32, Some(16)), 12);
         assert_eq!(translate_threads(4, Some(16)), 4);
-        assert_eq!(translate_threads(32, Some(24)), 12);
+        assert_eq!(translate_threads(32, Some(24)), 18);
         assert_eq!(translate_threads(32, Some(64)), 32);
         assert_eq!(translate_threads(6, None), 6);
     }

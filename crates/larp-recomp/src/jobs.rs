@@ -26,6 +26,11 @@ const DEP_RING_FLUSH_RVA: usize = 0x0b8_39c0;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
+#[inline]
+pub(crate) fn set_image_base(base: usize) {
+    IMAGE_BASE.store(base, std::sync::atomic::Ordering::Release);
+}
+
 pub(crate) const ALLOC_DEPENDENCY_SLOT_RING_PROLOGUE: &[u8] = &[
     0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x0f, 0xb7, 0x35, 0x62, 0xb7,
     0x09, 0x02, 0x66, 0x8b,

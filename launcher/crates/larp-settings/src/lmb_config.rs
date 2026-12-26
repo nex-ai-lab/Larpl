@@ -78,8 +78,6 @@ pub fn normalize_ui_half(raw: &str) -> String {
     }
 }
 
-pub const ADDON_ULTIMATE_EDITION: &str = "9PN4LLBR8RCH";
-pub const ADDON_VICE_CITY_PACK: &str = "9PLVSSH8849X";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TomlValue {
@@ -97,6 +95,8 @@ pub struct MetaConfig {
     pub console: String,
     pub game_dir: String,
     pub setup_done: bool,
+    #[serde(default)]
+    pub smart_prewarm_offered: bool,
     pub cache_dir: String,
     pub shader_replace_version: String,
     pub cache_epoch: String,
@@ -114,6 +114,7 @@ impl Default for MetaConfig {
             console: "series-x".into(),
             game_dir: String::new(),
             setup_done: false,
+            smart_prewarm_offered: false,
             cache_dir: String::new(),
             shader_replace_version: String::new(),
             cache_epoch: String::new(),
@@ -196,6 +197,10 @@ impl DisplayConfig {
     }
 }
 
+fn default_compile_speed() -> String {
+    "auto".into()
+}
+
 fn default_sharpen_mode() -> String {
     "cas".into()
 }
@@ -241,6 +246,8 @@ pub struct GraphicsConfig {
     pub ui_half: String,
     pub low_memory: String,
     pub prewarm_tier: String,
+    #[serde(default = "default_compile_speed")]
+    pub compile_speed: String,
     pub vram_limit: String,
     pub shader_replace: String,
     pub stream_budget: u32,
@@ -286,7 +293,8 @@ impl Default for GraphicsConfig {
             water_disturber_order: true,
             ui_half: "default".into(),
             low_memory: "auto".into(),
-            prewarm_tier: "full".into(),
+            prewarm_tier: "smart".into(),
+            compile_speed: default_compile_speed(),
             vram_limit: "off".into(),
             shader_replace: "auto".into(),
             stream_budget: 0,
@@ -395,15 +403,19 @@ impl ControlsConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct AddonsConfig {
-    pub ultimate_edition: bool,
-    pub vice_city_pack: bool,
-    pub extra_ids: Vec<String>,
-}
-
 fn default_perf_overlay_style() -> String {
     "modern".into()
+}
+
+fn default_overlay_style() -> String {
+    "modern".into()
+}
+
+pub fn normalize_overlay_style(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "classic" | "legacy" | "og" | "v0.6.3" | "v063" | "full" | "1" => "classic".into(),
+        _ => "modern".into(),
+    }
 }
 
 pub fn normalize_perf_overlay_style(raw: &str) -> String {
@@ -415,6 +427,7 @@ pub fn normalize_perf_overlay_style(raw: &str) -> String {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiConfig {
+    #[serde(default = "default_overlay_style")]
     pub overlay_style: String,
     pub perf_overlay: String,
     #[serde(default = "default_perf_overlay_style")]
@@ -435,7 +448,7 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            overlay_style: "quick".into(),
+            overlay_style: default_overlay_style(),
             perf_overlay: "mini".into(),
             perf_overlay_style: default_perf_overlay_style(),
             hud_specs: false,
@@ -588,7 +601,6 @@ pub struct LmbConfig {
     pub display: DisplayConfig,
     pub graphics: GraphicsConfig,
     pub controls: ControlsConfig,
-    pub addons: AddonsConfig,
     pub ui: UiConfig,
     #[serde(default)]
     pub launcher: LauncherConfig,
@@ -698,6 +710,9 @@ impl LmbConfig {
         write_str(out, "console", &copy.meta.console);
         write_str(out, "game_dir", &copy.meta.game_dir);
         write_bool(out, "setup_done", copy.meta.setup_done);
+        if copy.meta.smart_prewarm_offered {
+            write_bool(out, "smart_prewarm_offered", true);
+        }
         write_str(out, "cache_dir", &copy.meta.cache_dir);
         write_str(
             out,
@@ -790,6 +805,7 @@ impl LmbConfig {
         write_str(out, "ui_half", &copy.graphics.ui_half);
         write_str(out, "low_memory", &copy.graphics.low_memory);
         write_str(out, "prewarm_tier", &copy.graphics.prewarm_tier);
+        write_str(out, "compile_speed", &copy.graphics.compile_speed);
         write_str(out, "vram_limit", &copy.graphics.vram_limit);
         write_str(out, "shader_replace", &copy.graphics.shader_replace);
         write_u32(out, "stream_budget", copy.graphics.stream_budget);
@@ -843,16 +859,9 @@ impl LmbConfig {
             write_str(out, k, v);
         }
 
-        // [addons]
-        out.section("addons");
-        write_bool(out, "ultimate_edition", copy.addons.ultimate_edition);
-        write_bool(out, "vice_city_pack", copy.addons.vice_city_pack);
-        write_array(out, "extra_ids", &copy.addons.extra_ids);
-        write_extras(out, copy.extra_keys.get("addons"));
-
         // [ui]
         out.section("ui");
-        write_str(out, "overlay_style", &copy.ui.overlay_style);
+        write_str(out, "overlay_style", &normalize_overlay_style(&copy.ui.overlay_style));
         write_str(out, "perf_overlay", &copy.ui.perf_overlay);
         write_str(
             out,
@@ -939,7 +948,9 @@ impl LmbConfig {
         // [overrides]
         out.section("overrides");
         for (k, v) in &copy.overrides {
-            write_str(out, k, v);
+            if !is_retired_ownership_override(k) {
+                write_str(out, k, v);
+            }
         }
         const HELPFUL_OVERRIDES: &[(&str, &str)] = &[
             (
@@ -1295,29 +1306,6 @@ impl LmbConfig {
         }
     }
 
-    /// Compute deduplicated `LARP_OWNED` addon IDs from `[addons]`.
-    pub fn owned_addon_ids(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut push = |id: &str| {
-            let norm = id.trim().to_ascii_uppercase();
-            if !norm.is_empty() && norm != "NONE" && !out.contains(&norm) {
-                out.push(norm);
-            }
-        };
-        if self.addons.ultimate_edition {
-            push(ADDON_ULTIMATE_EDITION);
-        }
-        if self.addons.vice_city_pack {
-            push(ADDON_VICE_CITY_PACK);
-        }
-        for extra in &self.addons.extra_ids {
-            for part in extra.split(',') {
-                push(part);
-            }
-        }
-        out
-    }
-
     pub fn effective_console(&self) -> &str {
         if self.meta.console.eq_ignore_ascii_case("series-s") {
             "series-s"
@@ -1409,6 +1397,9 @@ impl LmbConfig {
     }
 
     fn apply_parsed_entry(&mut self, section: &str, key: &str, val: TomlValue) {
+        if is_retired_ownership_setting(section, key) {
+            return;
+        }
         let lower_key = key.to_ascii_lowercase();
         match section {
             "meta" => match lower_key.as_str() {
@@ -1435,6 +1426,11 @@ impl LmbConfig {
                 "setup_done" => {
                     if let Some(b) = as_bool(&val) {
                         self.meta.setup_done = b;
+                    }
+                }
+                "smart_prewarm_offered" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.meta.smart_prewarm_offered = b;
                     }
                 }
                 "cache_dir" => self.meta.cache_dir = as_string(&val),
@@ -1646,6 +1642,9 @@ impl LmbConfig {
                 "ui_half" => self.graphics.ui_half = normalize_ui_half(&as_string(&val)),
                 "low_memory" => self.graphics.low_memory = as_string(&val).to_ascii_lowercase(),
                 "prewarm_tier" => self.graphics.prewarm_tier = as_string(&val).to_ascii_lowercase(),
+                "compile_speed" => {
+                    self.graphics.compile_speed = as_string(&val).to_ascii_lowercase()
+                }
                 "vram_limit" => self.graphics.vram_limit = as_string(&val).to_ascii_lowercase(),
                 "shader_replace" => {
                     self.graphics.shader_replace = as_string(&val).to_ascii_lowercase()
@@ -1794,35 +1793,9 @@ impl LmbConfig {
             "controls.bindings" => {
                 self.controls.bindings.insert(key.into(), as_string(&val));
             }
-            "addons" => match lower_key.as_str() {
-                "ultimate_edition" => {
-                    if let Some(b) = as_bool(&val) {
-                        self.addons.ultimate_edition = b;
-                    }
-                }
-                "vice_city_pack" => {
-                    if let Some(b) = as_bool(&val) {
-                        self.addons.vice_city_pack = b;
-                    }
-                }
-                "extra_ids" => {
-                    self.addons.extra_ids = as_array(&val);
-                }
-                _ => {
-                    self.extra_keys
-                        .entry("addons".into())
-                        .or_default()
-                        .insert(key.into(), val);
-                }
-            },
             "ui" => match lower_key.as_str() {
                 "overlay_style" => {
-                    let s = as_string(&val).to_ascii_lowercase();
-                    self.ui.overlay_style = match s.as_str() {
-                        "quick" => "quick".into(),
-                        "full" | "classic" | "modern" => "full".into(),
-                        _ => s,
-                    };
+                    self.ui.overlay_style = normalize_overlay_style(&as_string(&val));
                 }
                 "perf_overlay" => {
                     let s = as_string(&val);
@@ -2023,6 +1996,36 @@ pub fn canonical_prompts(raw: &str) -> String {
         _ => return lowered,
     }
     .into()
+}
+
+// The legacy parser and hosted environment also accept data outside LmbDoc migration.
+pub fn is_retired_ownership_override(key: &str) -> bool {
+    key.trim().split_once('_').is_some_and(|(prefix, name)| {
+        prefix.eq_ignore_ascii_case("LARP") && name.eq_ignore_ascii_case("OWNED")
+    })
+}
+
+fn is_retired_ownership_setting(section: &str, key: &str) -> bool {
+    if section.eq_ignore_ascii_case("addons") || is_retired_ownership_override(key) {
+        return true;
+    }
+    let key = key.to_ascii_lowercase();
+    key.starts_with("dlc_")
+        || (["", "graphics", "graphics.game", "launcher"]
+            .iter()
+            .any(|name| section.eq_ignore_ascii_case(name))
+            && (matches!(
+                key.as_str(),
+                "ultimate_edition" | "addon_content_pack" | "extra_ids" | "owned_addons"
+            ) || is_former_content_pack_key(&key)))
+}
+
+fn is_former_content_pack_key(key: &str) -> bool {
+    key.len() == 14
+        && larp_settings_core::fnv1a_64_update(
+            larp_settings_core::FNV1A_64_OFFSET_BASIS,
+            key.as_bytes(),
+        ) == 0x8395_06fa_76ed_f6a6
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -2280,19 +2283,6 @@ fn as_string(v: &TomlValue) -> String {
     }
 }
 
-fn as_array(v: &TomlValue) -> Vec<String> {
-    match v {
-        TomlValue::Array(a) => a.clone(),
-        TomlValue::Str(s) if s.trim().is_empty() => Vec::new(),
-        TomlValue::Str(s) => s
-            .split(',')
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 fn format_key(k: &str) -> String {
     if !k.is_empty()
         && k.bytes()
@@ -2422,10 +2412,6 @@ fn write_f32(out: &mut ConfigOutput, k: &str, v: f32) {
     out.value(k, TomlValue::Float(f64::from(v)), true);
 }
 
-fn write_array(out: &mut ConfigOutput, k: &str, items: &[String]) {
-    out.value(k, TomlValue::Array(items.to_vec()), false);
-}
-
 fn write_extras(out: &mut ConfigOutput, extras: Option<&Map<TomlValue>>) {
     if let Some(extras) = extras {
         for (key, value) in extras {
@@ -2441,16 +2427,14 @@ mod tests {
     #[test]
     fn roundtrip_and_windows_paths() {
         let mut cfg = LmbConfig::default();
-        cfg.meta.game_dir = r"D:\Games\GTA6\Content".into();
+        cfg.meta.game_dir = r"D:\Games\Title\Content".into();
         cfg.meta.cache_dir = r"E:\Cache\v07".into();
         cfg.meta.setup_done = true;
-        cfg.addons.ultimate_edition = true;
-        cfg.addons.extra_ids = vec!["9PN4LLBR8RCH".into(), "ABCD1234".into()];
         cfg.overrides.insert("LARP_DEBUG".into(), "1".into());
         cfg.controls.bindings.insert("Y".into(), "F".into());
 
         let text = cfg.serialize();
-        assert!(text.contains(r"game_dir = 'D:\Games\GTA6\Content'"));
+        assert!(text.contains(r"game_dir = 'D:\Games\Title\Content'"));
         assert!(text.contains(r"cache_dir = 'E:\Cache\v07'"));
         assert!(text.contains("movies = \"intro\""));
 
@@ -2595,6 +2579,15 @@ my_list = [\"a\", \"b\"]\n";
     }
 
     #[test]
+    fn smart_prewarm_is_the_default_and_full_round_trips() {
+        assert_eq!(LmbConfig::parse("").unwrap().graphics.prewarm_tier, "smart");
+        let cfg = LmbConfig::parse("[graphics]\nprewarm_tier = \"full\"\n").unwrap();
+        assert_eq!(cfg.graphics.prewarm_tier, "full");
+        let saved = LmbConfig::parse(&cfg.serialize()).unwrap();
+        assert_eq!(saved.graphics.prewarm_tier, "full");
+    }
+
+    #[test]
     fn fresh_install_defaults_to_quality_upscaling() {
         let fresh = LmbConfig::default();
         assert_eq!(fresh.graphics.upscaler_mode, "quality");
@@ -2662,18 +2655,23 @@ my_list = [\"a\", \"b\"]\n";
     ];
 
     #[test]
-    fn ps5_pro_sets_expected_shadows_textures_volumetrics_and_keeps_the_risky_features_off() {
+    fn ps5_pro_applies_the_runtime_quality_settings() {
         use larp_settings_core::toml::LmbDoc;
         let mut cfg = LmbConfig::default();
         cfg.apply_profile("ps5-pro").unwrap();
         let game = |key: &str| cfg.graphics.game.get(key).map(String::as_str);
         assert_eq!(game("directional_shadow_quality"), Some("high"));
         assert_eq!(game("local_shadow_quality"), Some("medium"));
+        assert_eq!(game("weapon_max_texture_quality"), Some("high"));
+        assert_eq!(game("texture_streaming_quality"), Some("high"));
+        assert_eq!(game("reflection_quality"), Some("high"));
+        assert_eq!(game("volumetrics_quality"), Some("high"));
+        assert_eq!(game("water_quality"), Some("high"));
+        assert_eq!(game("desired_fps"), None);
+        assert_eq!(cfg.graphics.streamline, "auto");
         assert_eq!(game("ped_max_texture_quality"), Some("ultra"));
         assert_eq!(game("ped_prop_max_texture_quality"), Some("ultra"));
-        assert_eq!(game("weapon_max_texture_quality"), Some("high"));
         assert_eq!(game("max_tex_upgrades_per_frame"), Some("20"));
-        assert_eq!(game("volumetrics_quality"), Some("high"));
         assert_eq!(game("vrs_enabled"), Some("false"));
         assert_eq!(game("async_compute_enabled"), Some("false"));
         assert!(!cfg.graphics.tree_tessellation_enabled);
@@ -2773,13 +2771,14 @@ my_list = [\"a\", \"b\"]\n";
             );
         }
 
-        // PS5 Pro -> High End PC parity: all 11 RT/lighting keys remain at >= PS5 Pro quality.
+        // Switching to High-End PC applies its own lighting and ray tracing settings.
         let mut cfg = LmbConfig::default();
         cfg.apply_profile("ps5-pro").unwrap();
         cfg.apply_profile("high-end").unwrap();
         let doc = cfg.document();
         for (section, key, expected) in [
             ("raw_block", "lighting_quality", "ultra"),
+            ("raw_block", "particle_quality", "ultra"),
             ("raw_block", "rt_directional_shadows", "low"),
             ("raw_block", "rt_lod_light_shadows", "true"),
             ("raw_block", "rt_dynamic_shadows", "true"),
@@ -2787,7 +2786,7 @@ my_list = [\"a\", \"b\"]\n";
             ("graphics", "reflection_quality", "ultra"),
             ("raw_block", "mirror_quality", "ultra"),
             ("raw_block", "shadow_alpha_tinted_shadows", "true"),
-            ("raw_block", "map_msaa", "true"),
+            ("raw_block", "bvh_quality", "ultra+"),
             ("raw_block", "directional_screen_space_shadow_quality", "3"),
             ("raw_block", "decoration_resolution_shift", "0"),
         ] {
@@ -2799,11 +2798,11 @@ my_list = [\"a\", \"b\"]\n";
                 "High-End PC parity mismatch on [{section}] {key}"
             );
         }
+        assert_eq!(doc.get("raw_block", "map_msaa").and_then(|v| v.as_bool()), Some(true));
     }
 
     #[test]
     fn switching_presets_leaves_nothing_behind_from_the_previous_preset() {
-        use larp_settings_core::toml::LmbValue;
         for from in PRESET_NAMES {
             for to in PRESET_NAMES {
                 let mut want = LmbConfig::default();
@@ -2817,7 +2816,6 @@ my_list = [\"a\", \"b\"]\n";
                     doc.set("graphics", "lod_scale", "4");
                     doc.set("graphics", "view_distance", "1.5");
                     doc.set("graphics", "rt_ultra", "max");
-                    doc.set("graphics", "rr_raw", LmbValue::Bool(true));
                     doc.set("raw_block", "grass_lod", "ultra");
                     doc.set("raw_block", "alpha_transmission", "ultra");
                 });
@@ -2836,12 +2834,6 @@ my_list = [\"a\", \"b\"]\n";
                     doc.get("graphics", "view_distance").is_none(),
                     "{from} -> {to}"
                 );
-                let beer_rr = matches!(to, "ps5-pro" | "high-end").then_some(LmbValue::Bool(true));
-                assert_eq!(
-                    doc.get("graphics", "rr_raw"),
-                    beer_rr.as_ref(),
-                    "{from} -> {to}"
-                );
                 assert!(
                     doc.get("raw_block", "grass_lod").is_none(),
                     "{from} -> {to}"
@@ -2851,7 +2843,7 @@ my_list = [\"a\", \"b\"]\n";
     }
 
     #[test]
-    fn vodka_controls_preset_and_addons() {
+    fn vodka_controls_preset() {
         let mut cfg = LmbConfig::default();
         cfg.apply_controls_preset("vodka");
         assert_eq!(cfg.controls.preset, "vodka");
@@ -2934,20 +2926,12 @@ my_list = [\"a\", \"b\"]\n";
         assert_eq!(legacy_custom.controls.preset, "custom");
         assert_eq!(legacy_custom.controls.bindings_rev, CONTROLS_BINDINGS_REV);
         assert_eq!(legacy_custom.controls.bindings["jump"], "E");
-
-        cfg.addons.ultimate_edition = true;
-        cfg.addons.vice_city_pack = true;
-        cfg.addons.extra_ids = vec!["9pn4llbr8rch".into(), "EXTRA123".into()];
-        assert_eq!(
-            cfg.owned_addon_ids(),
-            vec!["9PN4LLBR8RCH", "9PLVSSH8849X", "EXTRA123"]
-        );
     }
 
     #[test]
     fn override_edits_replace_every_spelling_the_file_used() {
         use larp_settings_core::toml::LmbDoc;
-        let source = "[overrides]\nlarp_owned = \"9PN4LLBR8RCH\"\nLarp_Owned = \"NONE\"\nlarp_custom_flag = \"hello\"\nLARP_KEEP = \"1\"\n";
+        let source = "[overrides]\nlarp_example = \"original\"\nLarp_Example = \"NONE\"\nlarp_custom_flag = \"hello\"\nLARP_KEEP = \"1\"\n";
         let keys = |cfg: &LmbConfig| -> Vec<String> {
             LmbDoc::parse(&cfg.document().to_toml())
                 .section("overrides")
@@ -2957,31 +2941,36 @@ my_list = [\"a\", \"b\"]\n";
         let reload =
             |cfg: &LmbConfig| LmbConfig::from_document(LmbDoc::parse(&cfg.document().to_toml()));
         let loaded = LmbConfig::from_document(LmbDoc::parse(source));
-        assert_eq!(loaded.overrides["LARP_OWNED"], "9PN4LLBR8RCH");
+        assert_eq!(loaded.overrides["LARP_EXAMPLE"], "original");
         assert_eq!(
             keys(&loaded),
-            ["LARP_KEEP", "Larp_Owned", "larp_custom_flag", "larp_owned"],
+            [
+                "LARP_KEEP",
+                "Larp_Example",
+                "larp_custom_flag",
+                "larp_example"
+            ],
             "an untouched override keeps the spelling of its file"
         );
 
         let mut removed = loaded.clone();
-        removed.overrides.remove("LARP_OWNED");
+        removed.overrides.remove("LARP_EXAMPLE");
         assert_eq!(keys(&removed), ["LARP_KEEP", "larp_custom_flag"]);
-        assert!(!reload(&removed).overrides.contains_key("LARP_OWNED"));
+        assert!(!reload(&removed).overrides.contains_key("LARP_EXAMPLE"));
 
         let mut updated = loaded.clone();
         updated
             .overrides
-            .insert("LARP_OWNED".into(), "9PLVSSH8849X".into());
+            .insert("LARP_EXAMPLE".into(), "updated".into());
         updated
             .overrides
             .insert("LARP_CUSTOM_FLAG".into(), "bye".into());
         assert_eq!(
             keys(&updated),
-            ["LARP_CUSTOM_FLAG", "LARP_KEEP", "LARP_OWNED"]
+            ["LARP_CUSTOM_FLAG", "LARP_EXAMPLE", "LARP_KEEP"]
         );
         let reloaded = reload(&updated);
-        assert_eq!(reloaded.overrides["LARP_OWNED"], "9PLVSSH8849X");
+        assert_eq!(reloaded.overrides["LARP_EXAMPLE"], "updated");
         assert_eq!(reloaded.overrides["LARP_CUSTOM_FLAG"], "bye");
         assert_eq!(reloaded.overrides["LARP_KEEP"], "1");
 
@@ -2992,7 +2981,7 @@ my_list = [\"a\", \"b\"]\n";
         mine.rebase_document(&loaded, &disk);
         assert_eq!(keys(&mine), ["LARP_KEEP", "larp_custom_flag"]);
         assert_eq!(mine.overrides["LARP_CUSTOM_FLAG"], "changed elsewhere");
-        assert!(!mine.overrides.contains_key("LARP_OWNED"));
+        assert!(!mine.overrides.contains_key("LARP_EXAMPLE"));
 
         let mut renamed = loaded.clone();
         renamed.overrides.remove("LARP_KEEP");
@@ -3036,6 +3025,36 @@ my_list = [\"a\", \"b\"]\n";
             assert_eq!(text.lines().filter(|l| *l == line).count(), 1, "{line}");
         }
         assert!(!text.contains("pad_chord = false"));
+    }
+
+    #[test]
+    fn the_f10_menu_style_defaults_to_modern_and_keeps_classic_across_a_round_trip() {
+        let def = LmbConfig::default();
+        assert_eq!(def.ui.overlay_style, "modern");
+        assert!(def.serialize().lines().any(|l| l == r#"overlay_style = "modern""#));
+        for (raw, expected) in [
+            ("modern", "modern"),
+            ("quick", "modern"),
+            ("v0.8", "modern"),
+            ("", "modern"),
+            ("bogus", "modern"),
+            ("classic", "classic"),
+            ("Classic", "classic"),
+            ("legacy", "classic"),
+            ("og", "classic"),
+            ("v0.6.3", "classic"),
+            ("full", "classic"),
+        ] {
+            let parsed = LmbConfig::parse(&format!("[ui]\noverlay_style = \"{raw}\"\n")).unwrap();
+            assert_eq!(parsed.ui.overlay_style, expected, "{raw:?}");
+            let text = parsed.serialize();
+            let line = format!(r#"overlay_style = "{expected}""#);
+            assert_eq!(text.lines().filter(|l| *l == line).count(), 1, "{raw:?}");
+            assert_eq!(LmbConfig::parse(&text).unwrap().ui.overlay_style, expected, "{raw:?}");
+        }
+        let mut hand_set = LmbConfig::default();
+        hand_set.ui.overlay_style = "Legacy".into();
+        assert!(hand_set.serialize().lines().any(|l| l == r#"overlay_style = "classic""#));
     }
 
     #[test]

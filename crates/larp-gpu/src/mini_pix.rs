@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RANGE, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 use crate::burst_diff::json_escape;
 
@@ -38,6 +39,11 @@ static IN_WORLD_SINCE: OnceLock<Instant> = OnceLock::new();
 #[inline(always)]
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn set_active_for_test(active: bool) {
+    ACTIVE.store(active, Ordering::Release);
 }
 
 #[inline(always)]
@@ -106,6 +112,7 @@ pub(crate) enum StampProof {
     Fence(u64),
 }
 
+#[derive(Clone)]
 pub(crate) struct StampMeta {
     pub(crate) list_id: u64,
     pub(crate) freq: u64,
@@ -136,6 +143,107 @@ impl StampMeta {
     }
 }
 
+const MAX_CROSS_WAITS_PER_FRAME: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueueCalSample {
+    pub(crate) gpu_tick: u64,
+    pub(crate) cpu_qpc: u64,
+    pub(crate) gpu_freq: u64,
+    pub(crate) qpc_freq: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CrossWaitEvent {
+    pub(crate) waiter_fence: u64,
+    pub(crate) peer_fence: u64,
+    pub(crate) edge: &'static str,
+}
+
+pub(crate) fn gpu_tick_to_qpc_ns(gpu_tick: u64, cal: QueueCalSample) -> Option<i64> {
+    if cal.gpu_freq == 0 || cal.qpc_freq == 0 {
+        return None;
+    }
+    let base_qpc_ns = (cal.cpu_qpc as i128) * 1_000_000_000 / (cal.qpc_freq as i128);
+    let delta_gpu = (gpu_tick as i128) - (cal.gpu_tick as i128);
+    let delta_ns = delta_gpu * 1_000_000_000 / (cal.gpu_freq as i128);
+    Some((base_qpc_ns + delta_ns) as i64)
+}
+
+pub(crate) fn cal_drift_ms(before: QueueCalSample, after: QueueCalSample) -> f64 {
+    let (Some(pred), Some(actual)) = (
+        gpu_tick_to_qpc_ns(after.gpu_tick, before),
+        gpu_tick_to_qpc_ns(after.gpu_tick, after),
+    ) else {
+        return 0.0;
+    };
+    (actual - pred).unsigned_abs() as f64 / 1_000_000.0
+}
+
+pub(crate) fn merge_intervals(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    intervals.retain(|&(s, e)| e > s);
+    intervals.sort_unstable_by_key(|&(s, _)| s);
+    let mut out: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        if let Some(last) = out.last_mut()
+            && s <= last.1
+        {
+            if e > last.1 {
+                last.1 = e;
+            }
+        } else {
+            out.push((s, e));
+        }
+    }
+    out
+}
+
+pub(crate) fn compute_overlap_ms(gfx: &[(i64, i64)], cmp: &[(i64, i64)]) -> f64 {
+    let mg = merge_intervals(gfx.to_vec());
+    let mc = merge_intervals(cmp.to_vec());
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut overlap_ns: i128 = 0;
+    while i < mg.len() && j < mc.len() {
+        let s = mg[i].0.max(mc[j].0);
+        let e = mg[i].1.min(mc[j].1);
+        if e > s {
+            overlap_ns += (e - s) as i128;
+        }
+        if mg[i].1 < mc[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    overlap_ns as f64 / 1_000_000.0
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FrameOverlapStats {
+    pub(crate) compute_sent: u64,
+    pub(crate) compute_beside: u64,
+    pub(crate) direct_sent: u64,
+    pub(crate) direct_beside: u64,
+    pub(crate) gfx_waits_on_compute: Vec<CrossWaitEvent>,
+    pub(crate) compute_waits_on_gfx: Vec<CrossWaitEvent>,
+    pub(crate) gfx_waits_dropped: u64,
+    pub(crate) compute_waits_dropped: u64,
+}
+
+fn push_wait_event(list: &mut Vec<CrossWaitEvent>, dropped: &mut u64, ev: CrossWaitEvent) {
+    if list.len() < MAX_CROSS_WAITS_PER_FRAME {
+        list.push(ev);
+    } else {
+        *dropped += 1;
+    }
+}
+
+fn sample_queue_cal(queue: usize) -> Option<QueueCalSample> {
+    let (gpu_tick, cpu_qpc, gpu_freq) = crate::host::capture_queue_calibration(queue)?;
+    let qpc_freq = crate::host::capture_qpc_freq();
+    Some(QueueCalSample { gpu_tick, cpu_qpc, gpu_freq, qpc_freq })
+}
+
 fn mark_sent(stamp: &mut StampMeta, list_id: u64, queue: usize, fence: u64, frequency: u64) -> bool {
     if stamp.list_id != list_id || stamp.proof != StampProof::Unsent {
         return false;
@@ -160,9 +268,16 @@ pub(crate) struct SubRecord {
     pub(crate) f: u32,
     pub(crate) sub_ord: u64,
     pub(crate) queue: &'static str,
+    pub(crate) q: u8,
+    pub(crate) fence: u64,
     pub(crate) list_id: u64,
-    pub(crate) cpu_prep_us: u64,
+    pub(crate) open_to_close_us: u64,
+    pub(crate) dispatch_host_us: u64,
     pub(crate) gpu_us: Option<f64>,
+    pub(crate) raw_t0: Option<u64>,
+    pub(crate) raw_t1: Option<u64>,
+    pub(crate) qpc_start_ns: Option<i64>,
+    pub(crate) qpc_end_ns: Option<i64>,
     pub(crate) draws: u32,
     pub(crate) dispatches: u32,
     pub(crate) indirects: u32,
@@ -196,6 +311,18 @@ pub(crate) enum OpKind {
         la: u32,
         site: &'static str,
         deep: bool,
+    },
+    Upscaler {
+        backend: &'static str,
+        render_wh: [u32; 2],
+        out_wh: [u32; 2],
+        gpu_us: Option<f64>,
+    },
+    Copy {
+        dst_addr: u64,
+        src_addr: u64,
+        len: u64,
+        site: &'static str,
     },
     Refresh {
         copy_id: u64,
@@ -250,7 +377,7 @@ pub(crate) struct MiniPixAnomalies {
     pub(crate) refresh_after_cull_overlaps: Vec<String>,
     pub(crate) depth_copy_unrestored: Vec<String>,
     pub(crate) seq_invalidation_storms: Vec<String>,
-    pub(crate) max_gpu_passes_top10: Vec<(u32, u64, f64, u64)>, // (frame, sub_ord, gpu_us, cpu_prep_us)
+    pub(crate) max_gpu_passes_top10: Vec<(u32, u64, f64, u64)>, // (frame, sub_ord, gpu_us, open_to_close_us)
     /// PSO hashes or frames implicated in any anomaly (used to filter `gpu/snapshots/`).
     pub(crate) flagged_psos: HashSet<String>,
     pub(crate) flagged_frames: HashSet<u32>,
@@ -303,6 +430,61 @@ pub(crate) struct MiniPixOutput {
     pub(crate) frames_captured: u32,
 }
 
+#[derive(Clone, Copy)]
+enum StampTarget {
+    Submission(usize),
+    Upscaler { sub: usize, op: usize },
+}
+
+impl StampTarget {
+    fn submission(self) -> usize {
+        match self {
+            Self::Submission(sub) | Self::Upscaler { sub, .. } => sub,
+        }
+    }
+
+    fn readback_offset(self) -> usize {
+        match self {
+            Self::Submission(_) => crate::host::STAMPS as usize * 8,
+            Self::Upscaler { .. } => 0,
+        }
+    }
+
+    fn write(
+        self,
+        subs: &mut [SubRecord],
+        ops: &mut [RecordedOp],
+        t0: u64,
+        t1: u64,
+        us: f64,
+        cal: Option<QueueCalSample>,
+    ) {
+        match self {
+            Self::Submission(sub) => {
+                let s = &mut subs[sub];
+                s.gpu_us = Some(us);
+                s.raw_t0 = Some(t0);
+                s.raw_t1 = Some(t1);
+                if let Some(cal) = cal {
+                    s.qpc_start_ns = gpu_tick_to_qpc_ns(t0, cal);
+                    s.qpc_end_ns = gpu_tick_to_qpc_ns(t1, cal);
+                }
+            }
+            Self::Upscaler { op, .. } => {
+                if let OpKind::Upscaler { gpu_us, .. } = &mut ops[op].kind {
+                    *gpu_us = Some(us);
+                }
+            }
+        }
+    }
+}
+
+struct CapturedStamp {
+    target: StampTarget,
+    stamp: PendingGpuStamp,
+    _lease: Option<Arc<OpStampLease>>,
+}
+
 #[derive(Default)]
 struct Session {
     done: bool,
@@ -311,7 +493,7 @@ struct Session {
     frame_buf_seq_start: u64,
     frames: Vec<FrameRecord>,
     subs: Vec<SubRecord>,
-    pending_stamps: Vec<(usize, PendingGpuStamp)>, // (sub_index, stamp)
+    pending_stamps: Vec<CapturedStamp>,
     ops: Vec<RecordedOp>,
     ops_per_frame: [usize; 4],
     resources: HashMap<u64, ResDictEntry>,
@@ -320,6 +502,9 @@ struct Session {
     staged_snapshots: Vec<StagedSnapshot>,
     staged_bytes: usize,
     total_pass_breaks: PassBreakCounts,
+    cal_start: [Option<QueueCalSample>; 2],
+    cal_end: [Option<QueueCalSample>; 2],
+    overlap_stats: [FrameOverlapStats; 4],
 }
 
 static SESSION: OnceLock<(Mutex<Session>, Condvar)> = OnceLock::new();
@@ -328,9 +513,14 @@ fn session_pair() -> &'static (Mutex<Session>, Condvar) {
     SESSION.get_or_init(|| (Mutex::new(Session::default()), Condvar::new()))
 }
 
+struct ListOp {
+    kind: OpKind,
+    readback: Option<Weak<OpStampLease>>,
+}
+
 thread_local! {
     /// Per-thread lock-free op buffer keyed by `list_id`, flushed on `HostList::close()`.
-    static TL_LIST_OPS: RefCell<HashMap<u64, Vec<OpKind>>> = RefCell::new(HashMap::new());
+    static TL_LIST_OPS: RefCell<HashMap<u64, Vec<ListOp>>> = RefCell::new(HashMap::new());
 }
 
 /// Arms the 4-frame Mini-PIX recorder (called from `bug_bundle::request()`).
@@ -344,6 +534,10 @@ pub(crate) fn arm() {
     s.frame_seq_start = crate::descriptor::stage::seq();
     s.frame_buf_seq_start = crate::descriptor::stage::buffer_seq();
     s.last_present = Some(Instant::now());
+    s.cal_start = [
+        sample_queue_cal(crate::queues::GRAPHICS),
+        sample_queue_cal(crate::queues::COMPUTE),
+    ];
     CURRENT_FRAME_IDX.store(0, Ordering::Release);
     NEXT_SUB_ORD.store(1, Ordering::Release);
     ACTIVE.store(true, Ordering::Release);
@@ -363,6 +557,11 @@ pub(crate) fn disarm() {
 /// Records an operation into the current thread's lock-free list buffer.
 #[inline]
 pub(crate) fn push_list_op(list_id: u64, op: OpKind) {
+    push_stamped_op(list_id, op, None);
+}
+
+#[inline]
+fn push_stamped_op(list_id: u64, kind: OpKind, readback: Option<Weak<OpStampLease>>) {
     if !active() {
         return;
     }
@@ -370,9 +569,133 @@ pub(crate) fn push_list_op(list_id: u64, op: OpKind) {
         let mut map = map.borrow_mut();
         let vec = map.entry(list_id).or_default();
         if vec.len() < 4096 {
-            vec.push(op);
+            vec.push(ListOp { kind, readback });
         }
     });
+}
+
+struct OpStampPair {
+    heap: ID3D12QueryHeap,
+    readback: ID3D12Resource,
+}
+
+struct OpStampLease(Arc<OpStampPair>);
+
+/// Both the recording and capture retain a lease. The slot cannot be reused
+/// until the list retires and the sampler reads or discards its result. Each
+/// checkout has a unique lease so a stale weak reference cannot read new data.
+#[cold]
+fn lease_op_stamp() -> Option<Arc<OpStampLease>> {
+    static POOL: Mutex<Vec<Arc<OpStampPair>>> = Mutex::new(Vec::new());
+    let device = &crate::host::host()?.device;
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    checkout_op_stamp(&mut pool, device)
+}
+
+fn checkout_op_stamp(pool: &mut Vec<Arc<OpStampPair>>, device: &ID3D12Device) -> Option<Arc<OpStampLease>> {
+    if let Some(pair) = pool.iter().find(|pair| Arc::strong_count(pair) == 1) {
+        return Some(Arc::new(OpStampLease(Arc::clone(pair))));
+    }
+    const MAX_PAIRS: usize = 32;
+    if pool.len() >= MAX_PAIRS {
+        return None;
+    }
+    let pair = Arc::new(op_stamp_resources(device)?);
+    pool.push(Arc::clone(&pair));
+    Some(Arc::new(OpStampLease(pair)))
+}
+
+fn op_stamp_resources(device: &ID3D12Device) -> Option<OpStampPair> {
+    let mut heap = None;
+    let mut readback = None;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 16,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    // SAFETY: the descriptions request a two-timestamp heap and a readback buffer.
+    unsafe {
+        device.CreateQueryHeap(
+            &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 },
+            &mut heap,
+        ).ok()?;
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut readback,
+        ).ok()?;
+    }
+    Some(OpStampPair { heap: heap?, readback: readback? })
+}
+
+fn bracket<T>(mut write_timestamp: impl FnMut(u32), record: impl FnOnce() -> T) -> T {
+    write_timestamp(0);
+    let result = record();
+    write_timestamp(1);
+    result
+}
+
+/// Times the commands issued by an upscaler or sharpener. Call inside the
+/// open list's recording scope, after any resource preparation.
+#[inline]
+pub(crate) fn record_upscaler<T>(
+    list: &crate::host::HostList,
+    backend: &'static str,
+    render_wh: [u32; 2],
+    out_wh: [u32; 2],
+    record: impl FnOnce() -> T,
+) -> T {
+    if !active() {
+        return record();
+    }
+
+    let (result, readback) = if let Some(lease) = lease_op_stamp() {
+        list.hold(Box::new(Arc::clone(&lease)));
+        let l = list.list();
+        let pair = &lease.0;
+        let result = bracket(
+            |slot| unsafe { l.EndQuery(&pair.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot) },
+            record,
+        );
+        unsafe { l.ResolveQueryData(&pair.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &pair.readback, 0) };
+        (result, Some(Arc::downgrade(&lease)))
+    } else {
+        (record(), None)
+    };
+
+    push_stamped_op(list.id(), OpKind::Upscaler { backend, render_wh, out_wh, gpu_us: None }, readback);
+    result
+}
+
+#[cfg(all(test, feature = "runtime-shader-compiler"))]
+pub(crate) fn list_ops_during(list_id: u64, record: impl FnOnce()) -> Vec<OpKind> {
+    let before = TL_LIST_OPS.with(|map| map.borrow().get(&list_id).map_or(0, Vec::len));
+    ACTIVE.store(true, Ordering::Relaxed);
+    record();
+    ACTIVE.store(false, Ordering::Relaxed);
+    let ops = TL_LIST_OPS.with(|map| map.borrow_mut().remove(&list_id)).unwrap_or_default();
+    ops.into_iter().skip(before).map(|op| op.kind).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn global_barriers_during(record: impl FnOnce()) -> Vec<[u32; 4]> {
+    arm();
+    record();
+    disarm();
+    let session = session_pair().0.lock().unwrap_or_else(|e| e.into_inner());
+    let global = |op: &RecordedOp| match op.kind {
+        OpKind::Barrier { sb, sa, ab, aa, site: "global", .. } => Some([sb, sa, ab, aa]),
+        _ => None,
+    };
+    session.ops.iter().filter_map(global).collect()
 }
 
 /// Records a global/off-list event (e.g., `stage::invalidate` / `placed_mip_changed` or `Step::Refresh`).
@@ -456,13 +779,18 @@ pub(crate) fn stage_buffer_snapshot(
     });
 }
 
+pub(crate) fn has_ops(list_id: u64) -> bool {
+    TL_LIST_OPS.with(|map| map.borrow().contains_key(&list_id))
+}
+
 /// Flushes a closed `HostList`'s thread-local operations + metadata + optional lazy GPU timestamp.
 #[cold]
 #[inline(never)]
 pub(crate) fn flush_list(
     list_id: u64,
     queue: &'static str,
-    cpu_prep_us: u64,
+    open_to_close_us: u64,
+    dispatch_host_us: u64,
     stamp: Option<PendingGpuStamp>,
 ) -> u64 {
     let ops = TL_LIST_OPS.with(|map| map.borrow_mut().remove(&list_id)).unwrap_or_default();
@@ -484,8 +812,9 @@ pub(crate) fn flush_list(
     let (lock, _) = session_pair();
     let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
     let fi = f as usize;
+    let sub_idx = s.subs.len();
 
-    for (idx, mut op) in ops.into_iter().enumerate() {
+    for (idx, ListOp { kind: mut op, readback }) in ops.into_iter().enumerate() {
         match &mut op {
             OpKind::Draw { k, heap_uavs, .. } => {
                 match *k {
@@ -510,6 +839,9 @@ pub(crate) fn flush_list(
             OpKind::Barrier { .. } => {
                 pass_breaks.barrier += 1;
             }
+            OpKind::Copy { .. } => {
+                pass_breaks.copy += 1;
+            }
             OpKind::Refresh { copy_id, len, who, overlapped_writer_sub, .. } => {
                 pass_breaks.copy += 1;
                 refresh_bytes += *len;
@@ -520,10 +852,25 @@ pub(crate) fn flush_list(
                     *overlapped_writer_sub = Some(ws);
                 }
             }
-            OpKind::Invalidate { .. } | OpKind::FgInputs { .. } => {}
+            OpKind::Invalidate { .. } | OpKind::FgInputs { .. } | OpKind::Upscaler { .. } => {}
         }
         if s.ops_per_frame[fi] < MAX_OPS_PER_FRAME {
             s.ops_per_frame[fi] += 1;
+            if let Some(readback) = readback.and_then(|readback| readback.upgrade()) {
+                let target = StampTarget::Upscaler { sub: sub_idx, op: s.ops.len() };
+                let meta = stamp.as_ref().map(|st| st.meta.clone()).unwrap_or_else(|| StampMeta {
+                    list_id,
+                    freq: 0,
+                    queue: crate::queues::GRAPHICS,
+                    // The per-op buffer is unique to this recording.
+                    recording: Arc::new(AtomicU64::new(0)),
+                    generation: 0,
+                    proof: StampProof::Unsent,
+                });
+                let stamp = PendingGpuStamp { readback: readback.0.readback.clone(), meta };
+                s.pending_stamps.push(CapturedStamp { target, stamp, _lease: Some(readback) });
+                STAMPS_WAITING.fetch_add(1, Ordering::Relaxed);
+            }
             s.ops.push(RecordedOp {
                 f,
                 sub_ord,
@@ -538,14 +885,20 @@ pub(crate) fn flush_list(
     s.total_pass_breaks.targets += pass_breaks.targets;
     s.total_pass_breaks.dispatch += pass_breaks.dispatch;
 
-    let sub_idx = s.subs.len();
     s.subs.push(SubRecord {
         f,
         sub_ord,
         queue,
+        q: if queue == "compute" { 1 } else { 0 },
+        fence: 0,
         list_id,
-        cpu_prep_us,
+        open_to_close_us,
+        dispatch_host_us,
         gpu_us: None,
+        raw_t0: None,
+        raw_t1: None,
+        qpc_start_ns: None,
+        qpc_end_ns: None,
         draws,
         dispatches,
         indirects,
@@ -554,7 +907,7 @@ pub(crate) fn flush_list(
         refresh_by_who,
     });
     if let Some(st) = stamp {
-        s.pending_stamps.push((sub_idx, st));
+        s.pending_stamps.push(CapturedStamp { target: StampTarget::Submission(sub_idx), stamp: st, _lease: None });
         STAMPS_WAITING.fetch_add(1, Ordering::Relaxed);
     }
     sub_ord
@@ -571,10 +924,60 @@ pub(crate) fn stamp_sent(id: u64, fence: crate::host::QueueFence) {
     let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
     let freq = crate::host::capture_timestamp_freq(fence.queue);
     let Session { pending_stamps, subs, .. } = &mut *s;
-    for (idx, stamp) in pending_stamps {
+    for CapturedStamp { target, stamp, .. } in pending_stamps {
         if mark_sent(&mut stamp.meta, id, fence.queue, fence.value, freq) {
-            subs[*idx].queue = if fence.queue == crate::queues::GRAPHICS { "graphics" } else { "compute" };
+            let sub = &mut subs[target.submission()];
+            sub.queue = if fence.queue == crate::queues::GRAPHICS { "graphics" } else { "compute" };
+            sub.q = fence.queue as u8;
+            sub.fence = fence.value;
         }
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn record_queue_submit(queue: usize, beside: bool) {
+    if !active() {
+        return;
+    }
+    let f = current_frame_index();
+    if f >= MINI_PIX_FRAMES {
+        return;
+    }
+    let (lock, _) = session_pair();
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let st = &mut s.overlap_stats[f as usize];
+    if queue == crate::queues::COMPUTE {
+        st.compute_sent += 1;
+        if beside {
+            st.compute_beside += 1;
+        }
+    } else {
+        st.direct_sent += 1;
+        if beside {
+            st.direct_beside += 1;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn record_cross_wait(queue: usize, waiter_fence: u64, peer_fence: u64, edge: &'static str) {
+    if !active() {
+        return;
+    }
+    let f = current_frame_index();
+    if f >= MINI_PIX_FRAMES {
+        return;
+    }
+    let (lock, _) = session_pair();
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let st = &mut s.overlap_stats[f as usize];
+    let ev = CrossWaitEvent { waiter_fence, peer_fence, edge };
+    if queue == crate::queues::GRAPHICS {
+        push_wait_event(&mut st.gfx_waits_on_compute, &mut st.gfx_waits_dropped, ev);
+    } else {
+        push_wait_event(&mut st.compute_waits_on_gfx, &mut st.compute_waits_dropped, ev);
     }
 }
 
@@ -592,17 +995,15 @@ fn take_reopened(list_id: u64) {
     let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut i = 0;
     while i < s.pending_stamps.len() {
-        if s.pending_stamps[i].1.meta.list_id != list_id {
+        if s.pending_stamps[i].stamp.meta.list_id != list_id {
             i += 1;
             continue;
         }
-        let (sub_idx, stamp) = s.pending_stamps.swap_remove(i);
+        let captured = s.pending_stamps.swap_remove(i);
         STAMPS_WAITING.fetch_sub(1, Ordering::Relaxed);
-        if let Some(us) = stamp.meta.sample(crate::host::capture_completed(stamp.meta.queue), || read_stamp_pair(&stamp.readback))
-            && let Some(sub) = s.subs.get_mut(sub_idx)
-        {
-            sub.gpu_us = Some(us);
-        }
+        let qcal = s.cal_start.get(captured.stamp.meta.queue).copied().flatten();
+        let Session { subs, ops, .. } = &mut *s;
+        apply_gpu_stamp(subs, ops, &captured, qcal);
     }
 }
 
@@ -684,47 +1085,80 @@ pub(crate) fn wait_and_finalize(
         let (guard, _) = cv.wait_timeout(s, rem).unwrap_or_else(|e| e.into_inner());
         s = guard;
     }
-    let taken = std::mem::take(&mut *s);
+    let mut taken = std::mem::take(&mut *s);
     STAMPS_WAITING.store(0, Ordering::Relaxed);
     drop(s);
+    taken.cal_end = [
+        sample_queue_cal(crate::queues::GRAPHICS),
+        sample_queue_cal(crate::queues::COMPUTE),
+    ];
+    let cal_for_resolve = [
+        taken.cal_start[0].or(taken.cal_end[0]),
+        taken.cal_start[1].or(taken.cal_end[1]),
+    ];
+    let cal_uncertainty_ms = [0usize, 1usize]
+        .into_iter()
+        .filter_map(|q| Some(cal_drift_ms(taken.cal_start[q]?, taken.cal_end[q]?)))
+        .fold(0.0f64, f64::max);
 
-    // Resolve lazy GPU timestamps asynchronously (non-blocking wait up to 250 ms for in-flight lists).
     let mut subs = taken.subs;
-    resolve_gpu_stamps(&mut subs, taken.pending_stamps);
+    let mut ops = taken.ops;
+    resolve_gpu_stamps(&mut subs, &mut ops, taken.pending_stamps, cal_for_resolve);
 
-    build_output(
+    build_output_with_overlap(
         taken.frames,
         subs,
-        taken.ops,
+        ops,
         taken.resources,
         taken.staged_snapshots,
         taken.total_pass_breaks,
         burst_flicker_frames,
+        &taken.overlap_stats,
+        cal_uncertainty_ms,
     )
 }
 
-fn resolve_gpu_stamps(subs: &mut [SubRecord], pending: Vec<(usize, PendingGpuStamp)>) {
+fn resolve_gpu_stamps(
+    subs: &mut [SubRecord],
+    ops: &mut [RecordedOp],
+    pending: Vec<CapturedStamp>,
+    cals: [Option<QueueCalSample>; 2],
+) {
     if pending.is_empty() {
         return;
     }
     let deadline = Instant::now() + Duration::from_millis(250);
-    for (sub_idx, stamp) in pending {
+    for captured in pending {
+        let stamp = &captured.stamp;
         if let StampProof::Fence(fence) = stamp.meta.proof {
             while crate::host::capture_completed(stamp.meta.queue) < fence && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        if let Some(us) = stamp.meta.sample(crate::host::capture_completed(stamp.meta.queue), || read_stamp_pair(&stamp.readback))
-            && let Some(sub) = subs.get_mut(sub_idx)
-        {
-            sub.gpu_us = Some(us);
-        }
+        let qcal = cals.get(stamp.meta.queue).copied().flatten();
+        apply_gpu_stamp(subs, ops, &captured, qcal);
     }
 }
 
-fn read_stamp_pair(readback: &ID3D12Resource) -> Option<(u64, u64)> {
+fn apply_gpu_stamp(
+    subs: &mut [SubRecord],
+    ops: &mut [RecordedOp],
+    captured: &CapturedStamp,
+    cal: Option<QueueCalSample>,
+) {
+    let CapturedStamp { target, stamp, .. } = captured;
+    let mut pair = None;
+    if let Some(us) = stamp.meta.sample(crate::host::capture_completed(stamp.meta.queue), || {
+        pair = read_stamp_pair(&stamp.readback, target.readback_offset());
+        pair
+    }) && let Some((t0, t1)) = pair
+    {
+        target.write(subs, ops, t0, t1, us, cal);
+    }
+}
+
+fn read_stamp_pair(readback: &ID3D12Resource, offset: usize) -> Option<(u64, u64)> {
     let mut data = std::ptr::null_mut();
-    let offset = crate::host::STAMPS as usize * 8;
     let range = D3D12_RANGE { Begin: offset, End: offset + 16 };
     // SAFETY: readback buffer resolved by the finished command list with 2 u64 timestamps.
     unsafe {
@@ -739,6 +1173,7 @@ fn read_stamp_pair(readback: &ID3D12Resource) -> Option<(u64, u64)> {
     }
 }
 
+#[cfg(test)]
 fn build_output(
     frames: Vec<FrameRecord>,
     subs: Vec<SubRecord>,
@@ -747,6 +1182,32 @@ fn build_output(
     staged_snapshots: Vec<StagedSnapshot>,
     total_pass_breaks: PassBreakCounts,
     burst_flicker_frames: &[usize],
+) -> MiniPixOutput {
+    let empty_stats: [FrameOverlapStats; 4] = Default::default();
+    build_output_with_overlap(
+        frames,
+        subs,
+        ops,
+        resources,
+        staged_snapshots,
+        total_pass_breaks,
+        burst_flicker_frames,
+        &empty_stats,
+        0.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_output_with_overlap(
+    frames: Vec<FrameRecord>,
+    subs: Vec<SubRecord>,
+    ops: Vec<RecordedOp>,
+    resources: HashMap<u64, ResDictEntry>,
+    staged_snapshots: Vec<StagedSnapshot>,
+    total_pass_breaks: PassBreakCounts,
+    burst_flicker_frames: &[usize],
+    overlap_stats: &[FrameOverlapStats; 4],
+    cal_uncertainty_ms: f64,
 ) -> MiniPixOutput {
     // 1. Build deduplicated dictionaries for PSOs and resources.
     let mut pso_ids: HashMap<PsoDictEntry, u32> = HashMap::new();
@@ -804,6 +1265,11 @@ fn build_output(
             }
             OpKind::Barrier { res_addr, .. } => {
                 let _ = get_res_id(*res_addr, "tex");
+                op_pso_ids.push(None);
+            }
+            OpKind::Copy { dst_addr, src_addr, .. } => {
+                let _ = get_res_id(*dst_addr, "buf");
+                let _ = get_res_id(*src_addr, "buf");
                 op_pso_ids.push(None);
             }
             OpKind::FgInputs { depth, mv, hudless, .. } => {
@@ -901,19 +1367,92 @@ fn build_output(
         );
     }
 
+    let fmt_wait_list = |waits: &[CrossWaitEvent]| -> String {
+        let mut out = String::from("[");
+        for (i, w) in waits.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"waiter_fence\":{},\"peer_fence\":{},\"edge\":\"{}\"}}",
+                w.waiter_fence, w.peer_fence, w.edge
+            );
+        }
+        out.push(']');
+        out
+    };
+    for fr in &frames {
+        let fi = (fr.f as usize).min(3);
+        let mut gfx_iv = Vec::new();
+        let mut cmp_iv = Vec::new();
+        for sub in subs.iter().filter(|s| s.f == fr.f) {
+            if let (Some(s0), Some(s1)) = (sub.qpc_start_ns, sub.qpc_end_ns) {
+                if sub.q == 1 {
+                    cmp_iv.push((s0, s1));
+                } else {
+                    gfx_iv.push((s0, s1));
+                }
+            }
+        }
+        let overlap_ms = compute_overlap_ms(&gfx_iv, &cmp_iv);
+        let st = &overlap_stats[fi];
+        let g_first = st.gfx_waits_on_compute.first().map_or_else(
+            || "null".to_owned(),
+            |w| format!("{{\"waiter_fence\":{},\"peer_fence\":{},\"fence\":{},\"edge\":\"{}\"}}", w.waiter_fence, w.peer_fence, w.peer_fence, w.edge),
+        );
+        let c_first = st.compute_waits_on_gfx.first().map_or_else(
+            || "null".to_owned(),
+            |w| format!("{{\"waiter_fence\":{},\"peer_fence\":{},\"fence\":{},\"edge\":\"{}\"}}", w.waiter_fence, w.peer_fence, w.peer_fence, w.edge),
+        );
+        let g_waits = fmt_wait_list(&st.gfx_waits_on_compute);
+        let c_waits = fmt_wait_list(&st.compute_waits_on_gfx);
+        let _ = writeln!(
+            jsonl,
+            "{{\"t\":\"overlap\",\"f\":{},\"compute_overlap_ms\":{overlap_ms:.4},\"cal_uncertainty_ms\":{cal_uncertainty_ms:.4},\"gfx_intervals\":{},\"cmp_intervals\":{},\"compute_sent\":{},\"compute_beside\":{},\"direct_sent\":{},\"direct_beside\":{},\"gfx_waits_dropped\":{},\"compute_waits_dropped\":{},\"first_gfx_wait_on_compute\":{g_first},\"first_compute_wait_on_gfx\":{c_first},\"gfx_waits_on_compute\":{g_waits},\"compute_waits_on_gfx\":{c_waits}}}",
+            fr.f,
+            gfx_iv.len(),
+            cmp_iv.len(),
+            st.compute_sent,
+            st.compute_beside,
+            st.direct_sent,
+            st.direct_beside,
+            st.gfx_waits_dropped,
+            st.compute_waits_dropped,
+        );
+        if st.compute_sent > 0 || overlap_ms > 0.0 || !st.gfx_waits_on_compute.is_empty() || !st.compute_waits_on_gfx.is_empty() {
+            tracing::info!(
+                "mini-pix overlap f={}: compute_overlap_ms={overlap_ms:.4} cal_uncertainty_ms={cal_uncertainty_ms:.4} compute_sent={} compute_beside={} direct_beside={} gfx_waits={} cmp_waits={}",
+                fr.f,
+                st.compute_sent,
+                st.compute_beside,
+                st.direct_beside,
+                st.gfx_waits_on_compute.len(),
+                st.compute_waits_on_gfx.len(),
+            );
+        }
+    }
+
     // Submission / pass lines ("t":"sub")
     for sub in &subs {
         let gpu_str = sub
             .gpu_us
             .map_or_else(|| "null".to_owned(), |us| format!("{us:.2}"));
+        let raw_t0_str = sub.raw_t0.map_or_else(|| "null".to_owned(), |v| v.to_string());
+        let raw_t1_str = sub.raw_t1.map_or_else(|| "null".to_owned(), |v| v.to_string());
+        let qpc_s_str = sub.qpc_start_ns.map_or_else(|| "null".to_owned(), |v| v.to_string());
+        let qpc_e_str = sub.qpc_end_ns.map_or_else(|| "null".to_owned(), |v| v.to_string());
         let _ = write!(
             jsonl,
-            "{{\"t\":\"sub\",\"f\":{},\"sub_ord\":{},\"queue\":\"{}\",\"list_id\":{},\"cpu_prep_us\":{},\"gpu_us\":{gpu_str},\"draws\":{},\"dispatches\":{},\"indirects\":{},\"pass_breaks\":{{\"barrier\":{},\"copy\":{},\"targets\":{},\"dispatch\":{}}},\"refresh_kb\":{},\"refresh_by_who\":{{",
+            "{{\"t\":\"sub\",\"f\":{},\"sub_ord\":{},\"queue\":\"{}\",\"q\":{},\"fence\":{},\"list_id\":{},\"open_to_close_us\":{},\"dispatch_host_us\":{},\"gpu_us\":{gpu_str},\"raw_t0\":{raw_t0_str},\"raw_t1\":{raw_t1_str},\"qpc_start_ns\":{qpc_s_str},\"qpc_end_ns\":{qpc_e_str},\"draws\":{},\"dispatches\":{},\"indirects\":{},\"pass_breaks\":{{\"barrier\":{},\"copy\":{},\"targets\":{},\"dispatch\":{}}},\"refresh_kb\":{},\"refresh_by_who\":{{",
             sub.f,
             sub.sub_ord,
             sub.queue,
+            sub.q,
+            sub.fence,
             sub.list_id,
-            sub.cpu_prep_us,
+            sub.open_to_close_us,
+            sub.dispatch_host_us,
             sub.draws,
             sub.dispatches,
             sub.indirects,
@@ -933,6 +1472,7 @@ fn build_output(
     }
 
     // Compact op stream ("t":"op")
+    let mut bg_by_sub: HashMap<u64, u32> = HashMap::new();
     for (idx, op) in ops.iter().enumerate() {
         match &op.kind {
             OpKind::Draw {
@@ -949,9 +1489,10 @@ fn build_output(
                 ..
             } => {
                 let pid = op_pso_ids[idx].unwrap_or(0);
+                let bg = bg_by_sub.get(&op.sub_ord).copied().unwrap_or(0);
                 let _ = write!(
                     jsonl,
-                    "{{\"t\":\"op\",\"f\":{},\"s\":{},\"i\":{},\"k\":\"{k}\",\"p\":{pid},\"g\":[{},{},{}]",
+                    "{{\"t\":\"op\",\"f\":{},\"s\":{},\"i\":{},\"k\":\"{k}\",\"p\":{pid},\"bg\":{bg},\"g\":[{},{},{}]",
                     op.f, op.sub_ord, op.seq_in_sub, grid[0], grid[1], grid[2]
                 );
                 if !rt.is_empty() {
@@ -996,13 +1537,37 @@ fn build_output(
                 }
                 let _ = writeln!(jsonl, "}}");
             }
+            OpKind::Copy { dst_addr, src_addr, len, site } => {
+                let (dst, src) =
+                    (res_ids.get(dst_addr).copied().unwrap_or(0), res_ids.get(src_addr).copied().unwrap_or(0));
+                let _ = writeln!(
+                    jsonl,
+                    "{{\"t\":\"op\",\"f\":{},\"s\":{},\"i\":{},\"k\":\"cp\",\"dst\":{dst},\"src\":{src},\"len\":{len},\"site\":\"{site}\"}}",
+                    op.f, op.sub_ord, op.seq_in_sub
+                );
+            }
             OpKind::Barrier { res_addr, sb, sa, ab, aa, lb, la, site, deep } => {
+                let group = bg_by_sub.entry(op.sub_ord).or_default();
+                let bg = *group;
+                *group += 1;
                 let rid = res_ids.get(res_addr).copied().unwrap_or(0);
                 let _ = writeln!(
                     jsonl,
-                    "{{\"t\":\"op\",\"f\":{},\"s\":{},\"i\":{},\"k\":\"bar\",\"res\":{rid},\"sb\":{sb},\"sa\":{sa},\"ab\":{ab},\"aa\":{aa},\"lb\":{lb},\"la\":{la},\"site\":\"{site}\",\"deep\":{deep}}}",
+                    "{{\"t\":\"op\",\"f\":{},\"s\":{},\"i\":{},\"k\":\"bar\",\"bg\":{bg},\"res\":{rid},\"sb\":{sb},\"sa\":{sa},\"ab\":{ab},\"aa\":{aa},\"lb\":{lb},\"la\":{la},\"site\":\"{site}\",\"deep\":{deep}}}",
                     op.f, op.sub_ord, op.seq_in_sub
                 );
+            }
+            OpKind::Upscaler { backend, render_wh, out_wh, gpu_us } => {
+                let bg = bg_by_sub.get(&op.sub_ord).copied().unwrap_or(0);
+                let _ = write!(
+                    jsonl,
+                    "{{\"t\":\"op\",\"f\":{},\"s\":{},\"i\":{},\"k\":\"upscale\",\"backend\":\"{}\",\"bg\":{bg},\"render_wh\":[{},{}],\"out_wh\":[{},{}]",
+                    op.f, op.sub_ord, op.seq_in_sub, json_escape(backend), render_wh[0], render_wh[1], out_wh[0], out_wh[1],
+                );
+                if let Some(us) = gpu_us {
+                    let _ = write!(jsonl, ",\"gpu_us\":{us:.3}");
+                }
+                let _ = writeln!(jsonl, "}}");
             }
             OpKind::Refresh {
                 copy_id,
@@ -1062,7 +1627,7 @@ fn build_output(
         if i > 0 {
             jsonl.push(',');
         }
-        let _ = write!(jsonl, "{{\"f\":{f},\"sub_ord\":{s},\"gpu_us\":{g:.2},\"cpu_prep_us\":{c}}}");
+        let _ = write!(jsonl, "{{\"f\":{f},\"sub_ord\":{s},\"gpu_us\":{g:.2},\"open_to_close_us\":{c}}}");
     }
     let _ = writeln!(jsonl, "]}}");
 
@@ -1100,6 +1665,10 @@ fn auto_dump_config(dir: Option<String>, after_s: Option<String>, min_draws: Opt
         after_s: after_s.and_then(|v| v.trim().parse().ok()).filter(|v: &f64| v.is_finite() && *v >= 0.0).unwrap_or(28.0),
         min_draws: min_draws.and_then(|v| v.trim().parse().ok()).unwrap_or(500),
     })
+}
+
+fn clock_start() -> Option<Instant> {
+    if crate::host::bench_director_active() { crate::host::gameplay_t0_instant() } else { IN_WORLD_SINCE.get().copied() }
 }
 
 #[inline]
@@ -1144,7 +1713,7 @@ fn poll_auto_dump_waiting() {
         }
         return;
     }
-    let due = IN_WORLD_SINCE.get().is_some_and(|since| since.elapsed().as_secs_f64() >= cfg.after_s);
+    let due = clock_start().is_some_and(|since| since.elapsed().as_secs_f64() >= cfg.after_s);
     if !due || active() || AUTO_DUMP_STATE.compare_exchange(2, 3, Ordering::AcqRel, Ordering::Relaxed).is_err() {
         return;
     }
@@ -1251,10 +1820,17 @@ fn request_anomaly_dump_waiting(reason: &'static str) {
 
 fn periodic_due(periodic: Periodic, after_s: f64, now: Instant) -> bool {
     match periodic {
-        Periodic::AfterStart => IN_WORLD_SINCE.get().is_some_and(|since| now.duration_since(*since).as_secs_f64() >= after_s),
+        Periodic::AfterStart => clock_start().is_some_and(|since| now.duration_since(since).as_secs_f64() >= after_s),
         Periodic::At(at) => now >= at,
         Periodic::Off => false,
     }
+}
+
+fn next_periodic(now: Instant, every_s: Option<f64>) -> Periodic {
+    every_s
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .and_then(|interval| now.checked_add(interval))
+        .map_or(Periodic::Off, Periodic::At)
 }
 
 struct BurstMeta {
@@ -1290,7 +1866,7 @@ fn poll_bursts(cfg: &'static AutoDumpConfig, bursts: &BurstConfig, draws: u64) {
         book.last_anomaly = Some(now);
         reason
     } else if periodic_due(book.periodic, cfg.after_s, now) {
-        book.periodic = bursts.every_s.map_or(Periodic::Off, |every_s| Periodic::At(now + Duration::from_secs_f64(every_s)));
+        book.periodic = next_periodic(now, bursts.every_s);
         "periodic"
     } else {
         return;
@@ -1358,9 +1934,9 @@ fn burst_index_json(metas: &[String]) -> String {
 fn anomalies_json(out: &MiniPixOutput) -> String {
     let a = &out.anomalies;
     let mut json = format!("{{\"frames_captured\":{},\"any_triggered\":{},\"max_gpu_passes_top10\":[", out.frames_captured, a.any_triggered());
-    for (i, (frame, sub_ord, gpu_us, cpu_prep_us)) in a.max_gpu_passes_top10.iter().enumerate() {
+    for (i, (frame, sub_ord, gpu_us, open_to_close_us)) in a.max_gpu_passes_top10.iter().enumerate() {
         let sep = if i > 0 { "," } else { "" };
-        let _ = write!(json, "{sep}{{\"frame\":{frame},\"sub_ord\":{sub_ord},\"gpu_us\":{gpu_us:.3},\"cpu_prep_us\":{cpu_prep_us}}}");
+        let _ = write!(json, "{sep}{{\"frame\":{frame},\"sub_ord\":{sub_ord},\"gpu_us\":{gpu_us:.3},\"open_to_close_us\":{open_to_close_us}}}");
     }
     json.push(']');
     let mut flagged_psos: Vec<String> = a.flagged_psos.iter().cloned().collect();
@@ -1390,6 +1966,15 @@ fn write_str_array(out: &mut String, key: &str, items: &[String]) {
         let _ = write!(out, "\"{}\"", json_escape(item));
     }
     out.push(']');
+}
+
+fn dipped_frames(counts: &[u32], min_peak: u32) -> Vec<u32> {
+    let mut peak = 0;
+    let dipped = |(&count, frame): (&u32, u32)| {
+        peak = peak.max(count);
+        (peak >= min_peak && count.saturating_mul(2) < peak).then_some(frame)
+    };
+    counts.iter().zip(0..).filter_map(dipped).collect()
 }
 
 fn detect_anomalies(
@@ -1473,9 +2058,8 @@ fn detect_anomalies(
     // Detect sharp draw dips & indirect dips across captured frames (>=2 frames).
     if num_frames >= 2 {
         for (&pid, counts) in &draw_counts {
-            let max_c = counts[..num_frames].iter().copied().max().unwrap_or(0);
-            let min_c = counts[..num_frames].iter().copied().min().unwrap_or(0);
-            if max_c >= 4 && min_c * 2 < max_c {
+            let dipped = dipped_frames(&counts[..num_frames], 4);
+            if !dipped.is_empty() {
                 let pso = &pso_list[pid as usize];
                 anom.draw_dips.push(format!(
                     "pso={} counts={:?}",
@@ -1483,17 +2067,12 @@ fn detect_anomalies(
                     &counts[..num_frames]
                 ));
                 anom.flagged_psos.insert(pso.hash_128.clone());
-                for (f, &c) in counts[..num_frames].iter().enumerate() {
-                    if c == min_c {
-                        anom.flagged_frames.insert(f as u32);
-                    }
-                }
+                anom.flagged_frames.extend(dipped);
             }
         }
         for (&pid, counts) in &ind_counts {
-            let max_c = counts[..num_frames].iter().copied().max().unwrap_or(0);
-            let min_c = counts[..num_frames].iter().copied().min().unwrap_or(0);
-            if max_c >= 2 && min_c * 2 < max_c {
+            let dipped = dipped_frames(&counts[..num_frames], 2);
+            if !dipped.is_empty() {
                 let pso = &pso_list[pid as usize];
                 anom.indirect_dips.push(format!(
                     "pso={} counts={:?}",
@@ -1501,11 +2080,7 @@ fn detect_anomalies(
                     &counts[..num_frames]
                 ));
                 anom.flagged_psos.insert(pso.hash_128.clone());
-                for (f, &c) in counts[..num_frames].iter().enumerate() {
-                    if c == min_c {
-                        anom.flagged_frames.insert(f as u32);
-                    }
-                }
+                anom.flagged_frames.extend(dipped);
             }
         }
         // Null CBV / table slot flip: null on some active frames of this PSO, non-null on others.
@@ -1551,7 +2126,7 @@ fn detect_anomalies(
     // Top 10 slowest passes by GPU time (falling back to CPU prep time if GPU stamps unavailable).
     let mut ranked: Vec<(u32, u64, f64, u64)> = subs
         .iter()
-        .map(|sub| (sub.f, sub.sub_ord, sub.gpu_us.unwrap_or(0.0), sub.cpu_prep_us))
+        .map(|sub| (sub.f, sub.sub_ord, sub.gpu_us.unwrap_or(0.0), sub.open_to_close_us))
         .collect();
     ranked.sort_by(|a, b| {
         b.2.total_cmp(&a.2)
@@ -1624,6 +2199,88 @@ fn collect_triggered_snapshots(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upscaler_timestamps_bracket_only_the_dispatch() {
+        let events = RefCell::new(vec!["prepare"]);
+        let result = bracket(
+            |slot| events.borrow_mut().push(if slot == 0 { "start" } else { "end" }),
+            || {
+                events.borrow_mut().push("dispatch");
+                17
+            },
+        );
+        events.borrow_mut().push("restore");
+        assert_eq!(result, 17);
+        assert_eq!(events.into_inner(), ["prepare", "start", "dispatch", "end", "restore"]);
+    }
+
+    #[test]
+    fn upscaler_pool_recycles_only_after_recording_and_sampler_release() {
+        let Some(device) = crate::fsr::test_pc_device() else {
+            eprintln!("skip: no D3D12 adapter available");
+            return;
+        };
+        let mut pool = Vec::new();
+        let first = checkout_op_stamp(&mut pool, &device).unwrap();
+        let first_pair = Arc::as_ptr(&first.0);
+        let stale = Arc::downgrade(&first);
+        let sampler = Arc::clone(&first);
+        drop(first);
+        let second = checkout_op_stamp(&mut pool, &device).unwrap();
+        assert_ne!(Arc::as_ptr(&second.0), first_pair);
+        drop(sampler);
+        let reused = checkout_op_stamp(&mut pool, &device).unwrap();
+        assert_eq!(Arc::as_ptr(&reused.0), first_pair);
+        assert!(stale.upgrade().is_none());
+        assert_eq!(pool.len(), 2);
+    }
+
+    #[test]
+    fn upscaler_serialization_uses_only_its_fenced_timestamp_pair() {
+        let barrier = |seq_in_sub| RecordedOp {
+            f: 0,
+            sub_ord: 7,
+            seq_in_sub,
+            kind: OpKind::Barrier { res_addr: 0, sb: 0, sa: 0, ab: 0, aa: 0, lb: 0, la: 0, site: "tex", deep: false },
+        };
+        let mut op = [barrier(0), RecordedOp {
+            f: 0,
+            sub_ord: 7,
+            seq_in_sub: 1,
+            kind: OpKind::Upscaler {
+                backend: "fsr",
+                render_wh: [1920, 1080],
+                out_wh: [3840, 2160],
+                gpu_us: None,
+            },
+        }, barrier(2)];
+        let mut stamp = StampMeta {
+            list_id: 42,
+            freq: 0,
+            queue: crate::queues::GRAPHICS,
+            recording: Arc::new(AtomicU64::new(4)),
+            generation: 4,
+            proof: StampProof::Unsent,
+        };
+        assert!(mark_sent(&mut stamp, 42, crate::queues::GRAPHICS, 12, 1_000_000));
+        assert_eq!(stamp.sample(11, || panic!("unfinished fence")), None);
+        assert_eq!(stamp.sample(12, || Some((987, 130))), None);
+
+        let target = StampTarget::Upscaler { sub: 0, op: 1 };
+        assert_eq!(target.readback_offset(), 0);
+        let us = stamp.sample(12, || Some((130, 987))).unwrap();
+        target.write(&mut [], &mut op, 130, 987, us, None);
+        let out = build_output(
+            vec![], vec![], Vec::from(op), HashMap::new(), vec![], PassBreakCounts::default(), &[],
+        );
+        assert!(out.frame_graph_jsonl.contains(r#""i":0,"k":"bar","bg":0"#));
+        assert!(out.frame_graph_jsonl.contains(r#""i":2,"k":"bar","bg":1"#));
+        assert!(out.frame_graph_jsonl.contains(
+            r#""k":"upscale","backend":"fsr","bg":1,"render_wh":[1920,1080],"out_wh":[3840,2160],"gpu_us":857.000"#,
+        ));
+    }
+
 
     fn recording(list_id: u64, counter: &Arc<AtomicU64>) -> StampMeta {
         StampMeta {
@@ -1705,14 +2362,18 @@ mod tests {
         ];
         let subs = vec![
             SubRecord {
-                f: 0, sub_ord: 1, queue: "graphics", list_id: 11, cpu_prep_us: 320,
-                gpu_us: Some(1450.5), draws: 6, dispatches: 1, indirects: 2,
+                f: 0, sub_ord: 1, queue: "graphics", q: 0, fence: 1, list_id: 11,
+                open_to_close_us: 320, dispatch_host_us: 45,
+                gpu_us: Some(1450.5), raw_t0: None, raw_t1: None, qpc_start_ns: None, qpc_end_ns: None,
+                draws: 6, dispatches: 1, indirects: 2,
                 pass_breaks: PassBreakCounts { barrier: 2, copy: 1, targets: 1, dispatch: 1 },
                 refresh_kb: 64, refresh_by_who: BTreeMap::from([("indirect".into(), 1)]),
             },
             SubRecord {
-                f: 1, sub_ord: 2, queue: "graphics", list_id: 12, cpu_prep_us: 900,
-                gpu_us: Some(4200.0), draws: 1, dispatches: 1, indirects: 0,
+                f: 1, sub_ord: 2, queue: "graphics", q: 0, fence: 2, list_id: 12,
+                open_to_close_us: 900, dispatch_host_us: 120,
+                gpu_us: Some(4200.0), raw_t0: None, raw_t1: None, qpc_start_ns: None, qpc_end_ns: None,
+                draws: 1, dispatches: 1, indirects: 0,
                 pass_breaks: PassBreakCounts { barrier: 3, copy: 2, targets: 0, dispatch: 1 },
                 refresh_kb: 128, refresh_by_who: BTreeMap::from([("draw".into(), 1)]),
             },
@@ -1845,6 +2506,8 @@ mod tests {
             .env_remove("LARP_MINI_PIX_MAX_DUMPS")
             .env_remove("LARP_MINI_PIX_ON_ANOMALY")
             .env_remove("LARP_MINI_PIX_COOLDOWN_S")
+            .env_remove("LARP_BENCH_DIRECTOR")
+            .env_remove("LARP_BENCH_ROUTE")
             .env("LARP_MINI_PIX_AFTER_S", "0")
             .env("LARP_MINI_PIX_MIN_DRAWS", "0")
             .envs(knobs.iter().copied());
@@ -1878,6 +2541,117 @@ mod tests {
         }
     }
 
+    fn draw_ops_per_frame(k: &'static str, counts: &[u32]) -> MiniPixAnomalies {
+        let frames = (0..).zip(counts).map(|(f, _)| FrameRecord {
+            f, qpc: 0, dt_ms: 16.6, render_wh: [64, 64], out_wh: [64, 64],
+            fg_backend: "none".into(), fg_gen_each: 0, fg_active: false, present_slot: None,
+            seq_start: 0, seq_end: 0, seq_bumps: 0, buf_seq_bumps: 0,
+        }).collect();
+        let pso = test_pso("aaaabbbbccccdddd", None, "ready");
+        let draw = |f: u32, seq: u32| RecordedOp {
+            f, sub_ord: u64::from(f), seq_in_sub: seq,
+            kind: OpKind::Draw {
+                k, pso: pso.clone(), grid: [1, 1, 1], rt: vec![], ds: None,
+                ind_buf: None, ind_cnt: 0, ind_clamped: false, ind_dropped: false,
+                null_slots: vec![], heap_uavs: vec![],
+            },
+        };
+        let ops = (0..).zip(counts).flat_map(|(f, &n)| (0..n).map(move |seq| (f, seq))).map(|(f, seq)| draw(f, seq)).collect();
+        build_output(frames, vec![], ops, HashMap::new(), vec![], PassBreakCounts::default(), &[]).anomalies
+    }
+
+    #[test]
+    fn a_pipeline_that_only_gains_draws_is_no_dip() {
+        for counts in [[0, 0, 5, 5], [0, 0, 6, 6], [0, 0, 16, 16], [0, 5, 5, 5], [0, 0, 0, 9], [0, 0, 2, 10], [5, 5, 5, 5]] {
+            let found = draw_ops_per_frame("di", &counts);
+            assert!(!found.any_triggered(), "{counts:?}: {:?}", found.draw_dips);
+            assert!(found.flagged_psos.is_empty() && found.flagged_frames.is_empty(), "{counts:?}");
+        }
+    }
+
+    #[test]
+    fn a_pipeline_that_loses_draws_it_had_is_a_dip_in_the_low_frames() {
+        for (counts, low) in [
+            ([5, 5, 0, 5], vec![2]),
+            ([16, 16, 0, 0], vec![2, 3]),
+            ([16, 4, 16, 16], vec![1]),
+            ([0, 8, 0, 8], vec![2]),
+            ([0, 0, 16, 7], vec![3]),
+        ] {
+            let found = draw_ops_per_frame("di", &counts);
+            assert_eq!(found.draw_dips, [format!("pso=aaaabbbbccccdddd counts={counts:?}")]);
+            assert_eq!(found.flagged_frames, HashSet::from_iter(low), "{counts:?}");
+        }
+        assert!(draw_ops_per_frame("di", &[16, 8, 16, 16]).draw_dips.is_empty());
+        assert!(draw_ops_per_frame("di", &[3, 0, 3, 3]).draw_dips.is_empty());
+    }
+
+    #[test]
+    fn indirect_ramp_in_and_half_peak_do_not_flag_frames() {
+        for counts in [[0, 0, 2, 2], [2, 1, 2, 2]] {
+            let found = draw_ops_per_frame("ei", &counts);
+            assert!(!found.any_triggered(), "{counts:?}: {:?}", found.indirect_dips);
+            assert!(found.flagged_psos.is_empty() && found.flagged_frames.is_empty(), "{counts:?}");
+        }
+    }
+
+    #[test]
+    fn indirect_drop_flags_only_the_frame_after_the_peak() {
+        let counts = [0, 2, 0, 2];
+        let found = draw_ops_per_frame("ei", &counts);
+        assert_eq!(found.indirect_dips, [format!("pso=aaaabbbbccccdddd counts={counts:?}")]);
+        assert_eq!(found.flagged_frames, HashSet::from([2]));
+    }
+
+    #[test]
+    fn an_unrepresentable_periodic_interval_stops_periodic_dumps() {
+        let now = Instant::now();
+        assert!(matches!(next_periodic(now, Some(f64::MAX)), Periodic::Off));
+        assert!(matches!(next_periodic(now, Some(60.0)), Periodic::At(at) if at == now + Duration::from_secs(60)));
+    }
+
+    fn arms_only_after_gameplay_t0() {
+        let boot = Instant::now();
+        while boot.elapsed() < Duration::from_millis(1500) {
+            poll_auto_dump();
+            assert!(!active(), "armed before gameplay T0");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(IN_WORLD_SINCE.get().is_some_and(|since| since.elapsed() >= Duration::from_secs(1)));
+        crate::host::latch_gameplay_t0_now();
+        let t0 = Instant::now();
+        while !active() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "never armed after gameplay T0");
+            poll_auto_dump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(t0.elapsed() >= Duration::from_millis(950), "armed {:?} after gameplay T0", t0.elapsed());
+    }
+
+    #[test]
+    fn under_the_bench_director_the_dump_delay_counts_from_gameplay_t0() {
+        let dir = std::env::temp_dir().join(format!("larp-minipix-director-{}", std::process::id()));
+        let knobs = [("LARP_BENCH_DIRECTOR", "v4"), ("LARP_MINI_PIX_AFTER_S", "1")];
+        if auto_dump_child_with("under_the_bench_director_the_dump_delay_counts_from_gameplay_t0", Some(&dir), &knobs) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        arms_only_after_gameplay_t0();
+        assert_eq!(AUTO_DUMP_STATE.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn under_the_bench_director_periodic_bursts_start_from_gameplay_t0() {
+        let dir = std::env::temp_dir().join(format!("larp-minipix-director-bursts-{}", std::process::id()));
+        let knobs = [("LARP_BENCH_DIRECTOR", "v4"), ("LARP_MINI_PIX_AFTER_S", "1"), ("LARP_MINI_PIX_EVERY_S", "60")];
+        if auto_dump_child_with("under_the_bench_director_periodic_bursts_start_from_gameplay_t0", Some(&dir), &knobs) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        arms_only_after_gameplay_t0();
+        assert!(matches!(burst_book().periodic, Periodic::At(_)));
+    }
+
     #[test]
     fn anomalies_json_lists_every_detector_and_the_slowest_passes() {
         let mut anomalies = MiniPixAnomalies::default();
@@ -1896,8 +2670,8 @@ mod tests {
             anomalies_json(&out),
             concat!(
                 "{\"frames_captured\":4,\"any_triggered\":true,\"max_gpu_passes_top10\":[",
-                "{\"frame\":2,\"sub_ord\":17,\"gpu_us\":812.250,\"cpu_prep_us\":40},",
-                "{\"frame\":0,\"sub_ord\":3,\"gpu_us\":90.000,\"cpu_prep_us\":7}],",
+                "{\"frame\":2,\"sub_ord\":17,\"gpu_us\":812.250,\"open_to_close_us\":40},",
+                "{\"frame\":0,\"sub_ord\":3,\"gpu_us\":90.000,\"open_to_close_us\":7}],",
                 "\"draw_dips\":[\"pso \\\"a\\\" 10->2\"],\"indirect_dips\":[],\"pso_compiling_drops\":[],",
                 "\"null_cbv_flips\":[],\"refresh_after_cull_overlaps\":[],\"depth_copy_unrestored\":[],",
                 "\"seq_invalidation_storms\":[\"f1 +80\"],\"flagged_psos\":[\"aaaa\",\"bbbb\"]}"
@@ -2125,5 +2899,61 @@ mod tests {
         }
         assert!(BURSTS.get().is_some_and(Option::is_none));
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn overlap_interval_union_intersection_math() {
+        assert_eq!(compute_overlap_ms(&[(0, 1_000_000)], &[(2_000_000, 3_000_000)]), 0.0);
+        assert_eq!(compute_overlap_ms(&[(0, 1_000_000)], &[(1_000_000, 2_000_000)]), 0.0);
+        let partial = compute_overlap_ms(&[(0, 3_000_000)], &[(2_000_000, 5_000_000)]);
+        assert!((partial - 1.0).abs() < 1e-9, "{partial}");
+        let nested = compute_overlap_ms(
+            &[(0, 3_000_000), (1_000_000, 4_000_000), (5_000_000, 8_000_000)],
+            &[(1_000_000, 6_000_000), (2_000_000, 3_000_000)],
+        );
+        assert!((nested - 4.0).abs() < 1e-9, "{nested}");
+    }
+
+    #[test]
+    fn calibration_converts_distinct_queue_frequencies_to_common_qpc_ns() {
+        let cal_g = QueueCalSample { gpu_tick: 1_000, cpu_qpc: 100, gpu_freq: 1_000_000_000, qpc_freq: 10_000_000 };
+        let cal_c = QueueCalSample { gpu_tick: 500, cpu_qpc: 100, gpu_freq: 500_000_000, qpc_freq: 10_000_000 };
+        let gs = gpu_tick_to_qpc_ns(1_000 + 1_000_000, cal_g).unwrap();
+        let cs = gpu_tick_to_qpc_ns(500 + 500_000, cal_c).unwrap();
+        assert_eq!(gs, cs);
+        assert_eq!(gs, 10_000 + 1_000_000);
+        let cal_after = QueueCalSample { gpu_tick: 1_000_001_000, cpu_qpc: 10_000_100 + 2_000, gpu_freq: 1_000_000_000, qpc_freq: 10_000_000 };
+        let drift = cal_drift_ms(cal_g, cal_after);
+        assert!((drift - 0.2).abs() < 1e-6, "{drift}");
+    }
+
+    #[test]
+    fn overlap_records_every_wait_event_with_distinct_edges_and_open_to_close_rename() {
+        let mut st = FrameOverlapStats::default();
+        push_wait_event(&mut st.gfx_waits_on_compute, &mut st.gfx_waits_dropped, CrossWaitEvent { waiter_fence: 10, peer_fence: 4, edge: "untold" });
+        push_wait_event(&mut st.gfx_waits_on_compute, &mut st.gfx_waits_dropped, CrossWaitEvent { waiter_fence: 11, peer_fence: 5, edge: "send_readback" });
+        push_wait_event(&mut st.compute_waits_on_gfx, &mut st.compute_waits_dropped, CrossWaitEvent { waiter_fence: 6, peer_fence: 9, edge: "behind_fetch" });
+        let frames = vec![FrameRecord {
+            f: 0, qpc: 1, dt_ms: 16.6, render_wh: [64, 64], out_wh: [64, 64],
+            fg_backend: "none".into(), fg_gen_each: 0, fg_active: false, present_slot: None,
+            seq_start: 0, seq_end: 0, seq_bumps: 0, buf_seq_bumps: 0,
+        }];
+        let subs = vec![SubRecord {
+            f: 0, sub_ord: 1, queue: "compute", q: 1, fence: 6, list_id: 99,
+            open_to_close_us: 1500, dispatch_host_us: 230,
+            gpu_us: Some(200.0), raw_t0: Some(10), raw_t1: Some(210),
+            qpc_start_ns: Some(1000), qpc_end_ns: Some(2000),
+            draws: 0, dispatches: 10, indirects: 0,
+            pass_breaks: PassBreakCounts::default(), refresh_kb: 0, refresh_by_who: BTreeMap::new(),
+        }];
+        let stats: [FrameOverlapStats; 4] = [st, FrameOverlapStats::default(), FrameOverlapStats::default(), FrameOverlapStats::default()];
+        let out = build_output_with_overlap(frames, subs, vec![], HashMap::new(), vec![], PassBreakCounts::default(), &[], &stats, 0.05);
+        assert!(out.frame_graph_jsonl.contains("\"edge\":\"untold\""));
+        assert!(out.frame_graph_jsonl.contains("\"edge\":\"send_readback\""));
+        assert!(out.frame_graph_jsonl.contains("\"edge\":\"behind_fetch\""));
+        assert!(out.frame_graph_jsonl.contains("\"waiter_fence\":11,\"peer_fence\":5"));
+        assert!(out.frame_graph_jsonl.contains("\"open_to_close_us\":1500,\"dispatch_host_us\":230"));
+        assert!(!out.frame_graph_jsonl.contains("\"cpu_prep_us\""));
+        assert!(!out.frame_graph_jsonl.contains("\"unknown_bindless\""));
     }
 }

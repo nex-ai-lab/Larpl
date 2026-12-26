@@ -1,6 +1,6 @@
 //! Background release update checker (dynamic `winhttp.dll` FFI, zero new crates)
 //! and atomic staged zip updater with mandatory `SHA256SUMS.txt` verification,
-//! GTA HUB split-part reassembly, Windows `.old` self-replace + rollback, and
+//! split-part reassembly, Windows `.old` self-replace + rollback, and
 //! strict preservation of user files (`lmb.toml`, `saves/`, `data/`, `mods/`,
 //! `mfg/`, `bin/mfg/`, `bin/dlssnr/`, `logs/`, and shader caches), pre-update
 //! `lmb.toml` backup snapshots, and user-initiated rollback to the previous version.
@@ -11,14 +11,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Seek, SeekFrom};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU8, Ordering},
+};
+
+#[cfg(windows)]
+mod winhttp;
 
 /// Primary GitHub Releases API endpoint (all releases; drafts ignored).
 pub const DEFAULT_RELEASE_API: &str =
     "https://api.github.com/repos/larp-more-better/larp-more-better/releases";
-/// Automatic fallback GTA HUB Gitea Releases API endpoint.
-pub const DEFAULT_FALLBACK_RELEASE_API: &str =
-    "https://git.gtahub.st/api/v1/repos/larp-more-better/larp-more-better/releases";
+/// Optional release mirror for distributor builds.
+pub const DEFAULT_FALLBACK_RELEASE_API: Option<&str> = option_env!("LARP_FALLBACK_RELEASE_API");
 /// Default web releases page used for Release Notes fallback.
 pub const DEFAULT_RELEASES_PAGE: &str =
     "https://github.com/larp-more-better/larp-more-better/releases";
@@ -29,6 +34,8 @@ const MAX_SUMS_BYTES: usize = 2 << 20;
 const MAX_DOWNLOAD_BYTES: usize = 2 << 30;
 const MAX_ENTRY_BYTES: u64 = 512 << 20;
 const MAX_TOTAL_EXTRACTED_BYTES: u64 = 3 << 30;
+const STREAM_CHUNK_BYTES: usize = 64 << 10;
+const PART_PREFIX: &str = ".update-download-";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -168,9 +175,24 @@ pub enum UpdateStatus {
     Skipped(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PostUpdateAction {
+    ReconvertPePreservingPacks,
+    InvalidateShaders,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatePlan {
+    pub post_update_actions: Vec<PostUpdateAction>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateApplyReport {
     pub files_updated: usize,
+    #[serde(default)]
+    pub plan: UpdatePlan,
+    #[serde(default)]
+    pub rollback_snapshot_pending: bool,
     pub awaiting_exit: bool,
     #[serde(default)]
     pub relaunch_exe: Option<PathBuf>,
@@ -319,10 +341,13 @@ pub struct CliUpdateCheckOutput {
     pub detail: Option<String>,
 }
 
-/// Resolve the currently installed version from `bin/version.json`, falling back
-/// to the compiled launcher crate version (`env!("CARGO_PKG_VERSION")`).
+/// Use the package version for update checks, including before native setup.
 pub fn installed_version(root: &Path) -> String {
-    if let Ok(manifest) = crate::discover::read_version_manifest(root) {
+    if let Some(version) = read_version_from_json(&root.join(crate::native_setup::RELEASE_MANIFEST))
+    {
+        return version;
+    }
+    if let Ok(manifest) = crate::discover::read_hosted_version_manifest(root) {
         let v = manifest.version.trim();
         if !v.is_empty() {
             return v.to_string();
@@ -349,6 +374,60 @@ pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     Some(va.cmp(&vb))
 }
 
+const RUNNING: u8 = 0;
+const CANCELED: u8 = 1;
+const COMMITTED: u8 = 2;
+
+/// Shared stop signal for a running update, checked on every chunk read.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(Arc<AtomicU8>);
+
+impl CancelToken {
+    fn settle(&self, outcome: u8) -> bool {
+        let settled = self
+            .0
+            .compare_exchange(RUNNING, outcome, Ordering::SeqCst, Ordering::SeqCst);
+        settled.is_ok() || settled == Err(outcome)
+    }
+
+    /// Requests a stop. Returns false once the update is already changing installed files.
+    pub fn cancel(&self) -> bool {
+        self.settle(CANCELED)
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == CANCELED
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        self.0.load(Ordering::SeqCst) != COMMITTED
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(!self.is_canceled(), "Update canceled");
+        Ok(())
+    }
+
+    /// Marks the point where installed files start changing. Fails if the update was canceled.
+    pub fn commit(&self) -> Result<()> {
+        ensure!(self.settle(COMMITTED), "Update canceled");
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResponseHead {
+    pub status: u32,
+    pub content_length: Option<u64>,
+    pub content_range: Option<String>,
+}
+
+/// Receives a response as it arrives. An error from either method stops the transfer.
+pub trait ResponseSink {
+    fn head(&mut self, head: &ResponseHead) -> Result<()>;
+    fn chunk(&mut self, bytes: &[u8]) -> Result<()>;
+}
+
 pub trait HttpClient {
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>>;
 
@@ -361,17 +440,63 @@ pub trait HttpClient {
         self.get_bytes(url, max_bytes)
     }
 
-    fn get_bytes_with_progress(
+    fn stream(
         &self,
         url: &str,
         max_bytes: usize,
         headers: &[(&str, &str)],
-        on_progress: &mut dyn FnMut(u64, Option<u64>),
-    ) -> Result<Vec<u8>> {
+        sink: &mut dyn ResponseSink,
+        cancel: &CancelToken,
+    ) -> Result<()> {
+        cancel.check()?;
         let bytes = self.get_bytes_with_headers(url, max_bytes, headers)?;
-        let len = bytes.len() as u64;
-        on_progress(len, Some(len));
-        Ok(bytes)
+        sink.head(&ResponseHead {
+            status: 200,
+            content_length: Some(bytes.len() as u64),
+            content_range: None,
+        })?;
+        bytes
+            .chunks(STREAM_CHUNK_BYTES)
+            .try_for_each(|chunk| sink.chunk(chunk))
+    }
+}
+
+struct BytesSink {
+    max_bytes: usize,
+    out: Vec<u8>,
+}
+
+impl BytesSink {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            out: Vec::new(),
+        }
+    }
+}
+
+impl ResponseSink for BytesSink {
+    fn head(&mut self, head: &ResponseHead) -> Result<()> {
+        ensure!(head.status == 200, "HTTP {}", head.status);
+        if let Some(length) = head.content_length {
+            ensure!(
+                length <= self.max_bytes as u64,
+                "Download exceeded limit ({} bytes)",
+                self.max_bytes
+            );
+            self.out.reserve(length.min(64 << 20) as usize);
+        }
+        Ok(())
+    }
+
+    fn chunk(&mut self, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            self.out.len().saturating_add(bytes.len()) <= self.max_bytes,
+            "Download exceeded limit ({} bytes)",
+            self.max_bytes
+        );
+        self.out.extend_from_slice(bytes);
+        Ok(())
     }
 }
 
@@ -389,337 +514,68 @@ impl HttpClient for WinHttpClient {
         max_bytes: usize,
         headers: &[(&str, &str)],
     ) -> Result<Vec<u8>> {
-        self.get_bytes_with_progress(url, max_bytes, headers, &mut |_, _| {})
+        let mut sink = BytesSink::new(max_bytes);
+        self.stream(url, max_bytes, headers, &mut sink, &CancelToken::default())?;
+        Ok(sink.out)
     }
 
-    fn get_bytes_with_progress(
+    fn stream(
         &self,
         url: &str,
         max_bytes: usize,
         headers: &[(&str, &str)],
-        on_progress: &mut dyn FnMut(u64, Option<u64>),
-    ) -> Result<Vec<u8>> {
+        sink: &mut dyn ResponseSink,
+        cancel: &CancelToken,
+    ) -> Result<()> {
         #[cfg(windows)]
         {
-            winhttp_get(url, max_bytes, headers, on_progress)
+            winhttp_stream(url, max_bytes, headers, sink, cancel)
         }
         #[cfg(not(windows))]
         {
-            let _ = (url, max_bytes, headers, on_progress);
+            let _ = (url, max_bytes, headers, sink, cancel);
             bail!("WinHTTP transport is only available on Windows")
         }
     }
 }
 
 #[cfg(windows)]
-fn winhttp_get(
+fn winhttp_stream(
     url: &str,
     max_bytes: usize,
     headers: &[(&str, &str)],
-    on_progress: &mut dyn FnMut(u64, Option<u64>),
-) -> Result<Vec<u8>> {
-    use std::ffi::c_void;
-    use windows::{
-        Win32::{
-            Foundation::FreeLibrary,
-            System::LibraryLoader::{GetProcAddress, LoadLibraryW},
-        },
-        core::{PCSTR, w},
-    };
-
-    type HInternet = *mut c_void;
-    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
-    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
-    const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
-    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
-    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
-
-    #[repr(C)]
-    struct UrlComponents {
-        dw_struct_size: u32,
-        lpsz_scheme: *mut u16,
-        dw_scheme_length: u32,
-        n_scheme: i32,
-        lpsz_host_name: *mut u16,
-        dw_host_name_length: u32,
-        n_port: u16,
-        lpsz_user_name: *mut u16,
-        dw_user_name_length: u32,
-        lpsz_password: *mut u16,
-        dw_password_length: u32,
-        lpsz_url_path: *mut u16,
-        dw_url_path_length: u32,
-        lpsz_extra_info: *mut u16,
-        dw_extra_info_length: u32,
-    }
-
-    type FnOpen =
-        unsafe extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> HInternet;
-    type FnSetTimeouts = unsafe extern "system" fn(HInternet, i32, i32, i32, i32) -> i32;
-    type FnConnect = unsafe extern "system" fn(HInternet, *const u16, u16, u32) -> HInternet;
-    type FnOpenRequest = unsafe extern "system" fn(
-        HInternet,
-        *const u16,
-        *const u16,
-        *const u16,
-        *const u16,
-        *const *const u16,
-        u32,
-    ) -> HInternet;
-    type FnSendRequest = unsafe extern "system" fn(
-        HInternet,
-        *const u16,
-        u32,
-        *const c_void,
-        u32,
-        u32,
-        usize,
-    ) -> i32;
-    type FnReceiveResponse = unsafe extern "system" fn(HInternet, *mut c_void) -> i32;
-    type FnQueryHeaders = unsafe extern "system" fn(
-        HInternet,
-        u32,
-        *const u16,
-        *mut c_void,
-        *mut u32,
-        *mut u32,
-    ) -> i32;
-    type FnQueryDataAvailable = unsafe extern "system" fn(HInternet, *mut u32) -> i32;
-    type FnReadData = unsafe extern "system" fn(HInternet, *mut c_void, u32, *mut u32) -> i32;
-    type FnCloseHandle = unsafe extern "system" fn(HInternet) -> i32;
-    type FnCrackUrl = unsafe extern "system" fn(*const u16, u32, u32, *mut UrlComponents) -> i32;
-
+    sink: &mut dyn ResponseSink,
+    cancel: &CancelToken,
+) -> Result<()> {
     ensure!(
         url.starts_with("https://"),
         "Updater only permits HTTPS URLs"
     );
-
-    unsafe {
-        let hmod = LoadLibraryW(w!("winhttp.dll")).context("Failed to load winhttp.dll")?;
-        struct LibGuard(windows::Win32::Foundation::HMODULE);
-        impl Drop for LibGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = FreeLibrary(self.0);
-                }
-            }
+    // Short timeouts (5s connect / 10s read) for metadata checks so startup never hangs;
+    // longer read timeout for large binary downloads.
+    let timeouts = if max_bytes <= MAX_API_BYTES {
+        winhttp::Timeouts {
+            resolve_ms: 5_000,
+            connect_ms: 5_000,
+            send_ms: 8_000,
+            receive_ms: 10_000,
         }
-        let _lib = LibGuard(hmod);
-
-        macro_rules! sym {
-            ($name:literal, $ty:ty) => {{
-                let f = GetProcAddress(hmod, PCSTR(concat!($name, "\0").as_ptr()))
-                    .with_context(|| format!("Missing WinHTTP symbol {}", $name))?;
-                std::mem::transmute::<_, $ty>(f)
-            }};
+    } else {
+        winhttp::Timeouts {
+            resolve_ms: 5_000,
+            connect_ms: 10_000,
+            send_ms: 15_000,
+            receive_ms: 60_000,
         }
-
-        let p_open: FnOpen = sym!("WinHttpOpen", FnOpen);
-        let p_timeouts: FnSetTimeouts = sym!("WinHttpSetTimeouts", FnSetTimeouts);
-        let p_connect: FnConnect = sym!("WinHttpConnect", FnConnect);
-        let p_open_req: FnOpenRequest = sym!("WinHttpOpenRequest", FnOpenRequest);
-        let p_send: FnSendRequest = sym!("WinHttpSendRequest", FnSendRequest);
-        let p_recv: FnReceiveResponse = sym!("WinHttpReceiveResponse", FnReceiveResponse);
-        let p_headers: FnQueryHeaders = sym!("WinHttpQueryHeaders", FnQueryHeaders);
-        let p_avail: FnQueryDataAvailable = sym!("WinHttpQueryDataAvailable", FnQueryDataAvailable);
-        let p_read: FnReadData = sym!("WinHttpReadData", FnReadData);
-        let p_close: FnCloseHandle = sym!("WinHttpCloseHandle", FnCloseHandle);
-        let p_crack: FnCrackUrl = sym!("WinHttpCrackUrl", FnCrackUrl);
-
-        struct HandleGuard(HInternet, FnCloseHandle);
-        impl Drop for HandleGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    unsafe {
-                        (self.1)(self.0);
-                    }
-                }
-            }
-        }
-
-        let url_w: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
-        let mut host_buf = vec![0u16; 512];
-        let mut path_buf = vec![0u16; 4096];
-        let mut extra_buf = vec![0u16; 4096];
-        let mut comp = UrlComponents {
-            dw_struct_size: std::mem::size_of::<UrlComponents>() as u32,
-            lpsz_scheme: std::ptr::null_mut(),
-            dw_scheme_length: 0,
-            n_scheme: 0,
-            lpsz_host_name: host_buf.as_mut_ptr(),
-            dw_host_name_length: host_buf.len() as u32,
-            n_port: 0,
-            lpsz_user_name: std::ptr::null_mut(),
-            dw_user_name_length: 0,
-            lpsz_password: std::ptr::null_mut(),
-            dw_password_length: 0,
-            lpsz_url_path: path_buf.as_mut_ptr(),
-            dw_url_path_length: path_buf.len() as u32,
-            lpsz_extra_info: extra_buf.as_mut_ptr(),
-            dw_extra_info_length: extra_buf.len() as u32,
-        };
-        ensure!(
-            p_crack(url_w.as_ptr(), 0, 0, &mut comp) != 0,
-            "WinHttpCrackUrl failed"
-        );
-        host_buf.truncate(comp.dw_host_name_length as usize);
-        let host_display = String::from_utf16_lossy(&host_buf);
-        host_buf.push(0);
-        let mut full_path = path_buf[..comp.dw_url_path_length as usize].to_vec();
-        full_path.extend_from_slice(&extra_buf[..comp.dw_extra_info_length as usize]);
-        if full_path.is_empty() {
-            full_path.push(b'/' as u16);
-        }
-        full_path.push(0);
-
-        let ua_str = format!("LMB-Launcher/{}\0", env!("CARGO_PKG_VERSION"));
-        let ua: Vec<u16> = ua_str.encode_utf16().collect();
-        let h_session = p_open(
-            ua.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-        );
-        ensure!(!h_session.is_null(), "WinHttpOpen failed");
-        let _g_session = HandleGuard(h_session, p_close);
-        // Short timeouts (5s connect / 10s read) for metadata checks so startup never hangs;
-        // longer read timeout for large binary downloads.
-        let (resolve_ms, connect_ms, send_ms, recv_ms) = if max_bytes <= MAX_API_BYTES {
-            (5_000, 5_000, 8_000, 10_000)
-        } else {
-            (5_000, 10_000, 15_000, 60_000)
-        };
-        let _ = p_timeouts(h_session, resolve_ms, connect_ms, send_ms, recv_ms);
-
-        let port = if comp.n_port == 0 { 443 } else { comp.n_port };
-        let h_conn = p_connect(h_session, host_buf.as_ptr(), port, 0);
-        ensure!(
-            !h_conn.is_null(),
-            "WinHttpConnect failed for {host_display}"
-        );
-        let _g_conn = HandleGuard(h_conn, p_close);
-
-        let verb: Vec<u16> = "GET\0".encode_utf16().collect();
-        let h_req = p_open_req(
-            h_conn,
-            verb.as_ptr(),
-            full_path.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        );
-        ensure!(!h_req.is_null(), "WinHttpOpenRequest failed");
-        let _g_req = HandleGuard(h_req, p_close);
-
-        let header_block: Vec<u16> = if headers.is_empty() {
-            Vec::new()
-        } else {
-            let mut joined = String::new();
-            for (k, v) in headers {
-                joined.push_str(k);
-                joined.push_str(": ");
-                joined.push_str(v);
-                joined.push_str("\r\n");
-            }
-            joined.encode_utf16().chain(Some(0)).collect()
-        };
-        let (hdr_ptr, hdr_len) = if header_block.is_empty() {
-            (std::ptr::null(), 0u32)
-        } else {
-            (header_block.as_ptr(), (header_block.len() - 1) as u32)
-        };
-        ensure!(
-            p_send(h_req, hdr_ptr, hdr_len, std::ptr::null(), 0, 0, 0) != 0,
-            "WinHttpSendRequest failed for {host_display}"
-        );
-        ensure!(
-            p_recv(h_req, std::ptr::null_mut()) != 0,
-            "WinHttpReceiveResponse failed for {host_display}"
-        );
-
-        let mut status: u32 = 0;
-        let mut status_len = std::mem::size_of::<u32>() as u32;
-        ensure!(
-            p_headers(
-                h_req,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                std::ptr::null(),
-                (&mut status as *mut u32).cast(),
-                &mut status_len,
-                std::ptr::null_mut(),
-            ) != 0,
-            "WinHttpQueryHeaders failed"
-        );
-        ensure!(status == 200, "HTTP {status} from {host_display}");
-
-        let mut content_length: Option<u64> = None;
-        let mut cl_buf = [0u16; 32];
-        let mut cl_bytes = (cl_buf.len() * std::mem::size_of::<u16>()) as u32;
-        if p_headers(
-            h_req,
-            WINHTTP_QUERY_CONTENT_LENGTH,
-            std::ptr::null(),
-            cl_buf.as_mut_ptr().cast(),
-            &mut cl_bytes,
-            std::ptr::null_mut(),
-        ) != 0
-        {
-            let units = (cl_bytes as usize) / std::mem::size_of::<u16>();
-            if let Ok(parsed) = String::from_utf16_lossy(&cl_buf[..units])
-                .trim()
-                .parse::<u64>()
-            {
-                ensure!(
-                    parsed as usize <= max_bytes,
-                    "Download exceeded limit ({max_bytes} bytes)"
-                );
-                content_length = Some(parsed);
-            }
-        }
-
-        let mut out = match content_length {
-            Some(cl) if (cl as usize) <= (64 << 20) => Vec::with_capacity(cl as usize),
-            _ => Vec::new(),
-        };
-        on_progress(0, content_length);
-        loop {
-            let mut avail: u32 = 0;
-            ensure!(
-                p_avail(h_req, &mut avail) != 0,
-                "WinHttpQueryDataAvailable failed"
-            );
-            if avail == 0 {
-                break;
-            }
-            let to_read = (avail as usize).min(65536);
-            ensure!(
-                out.len().saturating_add(to_read) <= max_bytes,
-                "Download exceeded limit ({max_bytes} bytes)"
-            );
-            let mut chunk = vec![0u8; to_read];
-            let mut got: u32 = 0;
-            ensure!(
-                p_read(h_req, chunk.as_mut_ptr().cast(), to_read as u32, &mut got) != 0,
-                "WinHttpReadData failed"
-            );
-            if got == 0 {
-                break;
-            }
-            out.extend_from_slice(&chunk[..got as usize]);
-            on_progress(out.len() as u64, content_length);
-        }
-        Ok(out)
-    }
+    };
+    let target = winhttp::Target::parse(url)?;
+    winhttp::stream(&target, &timeouts, headers, sink, cancel)
 }
 
 fn source_label(url: &str) -> String {
     let lower = url.to_ascii_lowercase();
     if lower.contains("api.github.com") || lower.contains("github.com") {
         "github".into()
-    } else if lower.contains("git.gtahub.st") || lower.contains("gtahub.st") {
-        "gtahub".into()
     } else {
         url.strip_prefix("https://")
             .unwrap_or(url)
@@ -1171,7 +1027,7 @@ pub fn run_cli_check(
     let status = check_for_updates_with_options(
         &installed,
         DEFAULT_RELEASE_API,
-        Some(DEFAULT_FALLBACK_RELEASE_API),
+        DEFAULT_FALLBACK_RELEASE_API,
         &opts,
         client,
     )?;
@@ -1219,35 +1075,411 @@ pub fn run_cli_check(
 }
 
 fn map_idle_error(err: anyhow::Error) -> anyhow::Error {
-    let msg = format!("{err:#}");
-    if msg.contains("game already running") {
-        anyhow::anyhow!("Close GTA VI before applying the update")
+    if err.is::<crate::launch::GameRunning>() {
+        anyhow::anyhow!("Close the game before applying the update")
     } else {
         err
     }
 }
 
-/// Refuse to update while `larp.exe` / `larp-znver5.exe` / `larp-alderlake.exe` is running.
+/// A persistent file whose OS lock is held by setup and update jobs.
+pub const NATIVE_SETUP_LOCK: &str = "moonshot-setup.lock";
+const LEGACY_SETUP_LOCK: &str = ".moonshot-setup.lock";
+
+pub(crate) fn lock_native_setup_for_update(root: &Path) -> Result<fs::File> {
+    lock(root, NATIVE_SETUP_LOCK)
+        .context("Wait for game setup to finish before updating or rolling back")
+}
+
+pub(crate) fn is_hosted_game_exe(name: &std::ffi::OsStr) -> bool {
+    if crate::native_setup::is_package_tool(name) {
+        return false;
+    }
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    name.starts_with("larp")
+        && name.ends_with(".exe")
+        && !name.starts_with("larp-launcher")
+        && !name.starts_with("larp_launcher")
+}
+
+fn is_update_game_exe(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case(crate::native_setup::LEGACY.exe) || is_hosted_game_exe(name)
+}
+
+fn ensure_game_process_idle(
+    name: &std::ffi::OsStr,
+    first_arg: Option<&std::ffi::OsStr>,
+) -> Result<()> {
+    let read_only_query = is_hosted_game_exe(name)
+        && first_arg.is_some_and(|arg| arg == "nv-profile" || arg == "cpu-variant");
+    ensure!(
+        !is_update_game_exe(name) || read_only_query,
+        "Close {} before updating or rolling back",
+        name.to_string_lossy()
+    );
+    Ok(())
+}
+
 pub fn ensure_idle_for_update(root: &Path) -> Result<()> {
+    let setup = lock_native_setup_for_update(root)?;
+    let result = ensure_game_and_setup_marker_idle(root);
+    let _ = setup.unlock();
+    result
+}
+
+pub(crate) fn ensure_no_legacy_setup_marker(root: &Path) -> Result<()> {
+    let path = inside(root, Path::new(NATIVE_SETUP_LOCK))?;
+    match fs::metadata(path) {
+        Ok(metadata) => ensure!(
+            metadata.len() == 0,
+            "Wait for game setup to finish before updating or rolling back"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_game_and_setup_marker_idle(root: &Path) -> Result<()> {
+    ensure_no_legacy_setup_marker(root)?;
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let candidates: Vec<_> = system
+        .processes()
+        .values()
+        .filter(|process| {
+            process.pid().as_u32() != std::process::id() && is_update_game_exe(process.name())
+        })
+        .map(|process| process.pid())
+        .collect();
+    if !candidates.is_empty() {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&candidates),
+            true,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        );
+    }
+    for pid in candidates {
+        if let Some(process) = system.process(pid) {
+            ensure_game_process_idle(
+                process.name(),
+                process.cmd().get(1).map(|arg| arg.as_os_str()),
+            )?;
+        }
+    }
     crate::launch::ensure_idle(root).map_err(map_idle_error)
 }
 
-/// Download a release archive (single `.zip` or GTA HUB `.zip.001`/`.zip.002`/`.zip.003` split parts)
-/// into a temporary file under `root`, and MANDATORILY verify its SHA-256 against
-/// `SHA256SUMS.txt` (and/or inline release digest) BEFORE returning.
-/// On any mismatch or corruption, the temp file is automatically deleted.
+/// A download in progress, kept beside the install so an interrupted update can resume.
+pub struct PartialDownload {
+    path: PathBuf,
+    file: fs::File,
+}
+
+impl PartialDownload {
+    fn open(root: &Path, digest: &str) -> Result<Self> {
+        let key = digest.get(..16).context("Invalid SHA-256 digest")?;
+        let name = format!("{PART_PREFIX}{key}.part");
+        let path = inside(root, Path::new(&name))?;
+        remove_partial_downloads(root, Some(&name));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .context("Cannot create the update download file")?;
+        file.try_lock()
+            .context("The previous download is still stopping. Try again in a moment.")?;
+        Ok(Self { path, file })
+    }
+
+    fn discard(self) {
+        let _ = self.file.set_len(0);
+    }
+}
+
+impl Drop for PartialDownload {
+    fn drop(&mut self) {
+        let empty = self.file.metadata().is_ok_and(|meta| meta.len() == 0);
+        if empty {
+            let _ = fs::remove_file(&self.path);
+        }
+        let _ = self.file.unlock();
+    }
+}
+
+fn remove_partial_downloads(root: &Path, keep: Option<&str>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        let stale = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with(PART_PREFIX) && name.ends_with(".part") && keep != Some(name)
+            });
+        if !stale || clean(&path).is_err() || !path.is_file() {
+            continue;
+        }
+        let Ok(file) = fs::OpenOptions::new().write(true).open(&path) else {
+            continue;
+        };
+        if file.try_lock().is_ok() {
+            let _ = fs::remove_file(&path);
+            let _ = file.unlock();
+        }
+    }
+}
+
+/// Removes interrupted downloads that no longer match an available update.
+pub fn discard_partial_downloads(root: &Path) {
+    remove_partial_downloads(root, None);
+}
+
+struct Segment<'a> {
+    name: &'a str,
+    url: &'a str,
+    start: u64,
+    size: Option<u64>,
+    sha256: Option<&'a str>,
+    last: bool,
+}
+
+impl Segment<'_> {
+    fn resumable(&self, file_len: u64) -> u64 {
+        let existing = file_len.saturating_sub(self.start);
+        match self.size {
+            Some(size) if self.last && existing > size => 0,
+            Some(size) => existing.min(size),
+            None if self.last => existing,
+            None => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentRange {
+    Bytes {
+        first: u64,
+        end: u64,
+        total: Option<u64>,
+    },
+    Unsatisfied {
+        total: u64,
+    },
+}
+
+fn parse_content_range(raw: &str) -> Option<ContentRange> {
+    let number = |text: &str| -> Option<u64> {
+        let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        digits.then(|| text.parse().ok()).flatten()
+    };
+    let (range, total) = raw.trim().strip_prefix("bytes ")?.trim().split_once('/')?;
+    if range == "*" {
+        return Some(ContentRange::Unsatisfied {
+            total: number(total)?,
+        });
+    }
+    let (first, last) = range.split_once('-')?;
+    let (first, end) = (number(first)?, number(last)?.checked_add(1)?);
+    let total = match total {
+        "*" => None,
+        total => Some(number(total)?),
+    };
+    (first < end && total.is_none_or(|total| end <= total)).then_some(ContentRange::Bytes {
+        first,
+        end,
+        total,
+    })
+}
+
+struct PartSink<'a> {
+    file: &'a mut fs::File,
+    start: u64,
+    offset: u64,
+    done: u64,
+    total: Option<u64>,
+    already_complete: bool,
+    range_rejected: bool,
+    cancel: &'a CancelToken,
+    on_progress: &'a mut dyn FnMut(u64, Option<u64>),
+}
+
+impl ResponseSink for PartSink<'_> {
+    fn head(&mut self, head: &ResponseHead) -> Result<()> {
+        self.cancel.check()?;
+        let range = head.content_range.as_deref().and_then(parse_content_range);
+        let expected_end = |end: u64| {
+            head.content_length
+                .is_none_or(|length| self.offset.checked_add(length) == Some(end))
+        };
+        match (head.status, range) {
+            (200, _) => {
+                self.done = 0;
+                self.total = head.content_length;
+                self.file.set_len(self.start)?;
+            }
+            (206, Some(ContentRange::Bytes { first, end, total }))
+                if self.offset > 0 && first == self.offset && expected_end(end) =>
+            {
+                self.done = self.offset;
+                self.total = total.or(Some(end));
+            }
+            (416, Some(ContentRange::Unsatisfied { total }))
+                if self.offset > 0 && total == self.offset =>
+            {
+                self.done = self.offset;
+                self.total = Some(total);
+                self.already_complete = true;
+            }
+            (206 | 416, _) => {
+                self.range_rejected = true;
+                bail!("The server could not resume the download");
+            }
+            (status, _) => bail!("HTTP {status}"),
+        }
+        ensure!(
+            self.total
+                .is_none_or(|total| total <= MAX_DOWNLOAD_BYTES as u64),
+            "Download exceeded limit ({MAX_DOWNLOAD_BYTES} bytes)"
+        );
+        self.file.seek(SeekFrom::Start(self.start + self.done))?;
+        (self.on_progress)(self.done, self.total);
+        Ok(())
+    }
+
+    fn chunk(&mut self, bytes: &[u8]) -> Result<()> {
+        self.cancel.check()?;
+        if self.already_complete {
+            return Ok(());
+        }
+        let done = self
+            .done
+            .checked_add(bytes.len() as u64)
+            .filter(|done| *done <= MAX_DOWNLOAD_BYTES as u64)
+            .with_context(|| format!("Download exceeded limit ({MAX_DOWNLOAD_BYTES} bytes)"))?;
+        ensure!(
+            self.total.is_none_or(|total| done <= total),
+            "The server sent more than it announced"
+        );
+        self.file.write_all(bytes)?;
+        self.done = done;
+        (self.on_progress)(self.done, self.total);
+        Ok(())
+    }
+}
+
+fn download_segment(
+    client: &dyn HttpClient,
+    segment: &Segment,
+    file: &mut fs::File,
+    mut offset: u64,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<u64> {
+    loop {
+        cancel.check()?;
+        let range = format!("bytes={offset}-");
+        let headers = [("Range", range.as_str())];
+        let headers = if offset > 0 { &headers[..] } else { &[] };
+        let mut sink = PartSink {
+            file,
+            start: segment.start,
+            offset,
+            done: 0,
+            total: None,
+            already_complete: false,
+            range_rejected: false,
+            cancel,
+            on_progress,
+        };
+        let outcome = client.stream(segment.url, MAX_DOWNLOAD_BYTES, headers, &mut sink, cancel);
+        let (done, total, rejected) = (sink.done, sink.total, sink.range_rejected);
+        if rejected && offset > 0 {
+            offset = 0;
+            continue;
+        }
+        outcome.with_context(|| format!("Failed to download {}", segment.name))?;
+        ensure!(
+            total.is_none_or(|total| total == done),
+            "The download of {} stopped early. Update again to resume it.",
+            segment.name
+        );
+        return Ok(done);
+    }
+}
+
+fn fetch_segment(
+    client: &dyn HttpClient,
+    segment: &Segment,
+    file: &mut fs::File,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(UpdateStage, u64, Option<u64>),
+) -> Result<u64> {
+    let mut have = segment.resumable(file.metadata()?.len());
+    loop {
+        let resumed = have > 0;
+        let done = if resumed && segment.size == Some(have) {
+            have
+        } else {
+            let mut downloading = |done, total| on_progress(UpdateStage::Downloading, done, total);
+            download_segment(client, segment, file, have, cancel, &mut downloading)?
+        };
+        let Some(expected) = segment.sha256 else {
+            return Ok(done);
+        };
+        on_progress(UpdateStage::Verifying, done, Some(done));
+        let actual = hash_range(file, segment.start, done, cancel)?;
+        if actual.eq_ignore_ascii_case(expected) {
+            return Ok(done);
+        }
+        if resumed {
+            have = 0;
+            continue;
+        }
+        file.set_len(0)?;
+        bail!(
+            "Update SHA-256 mismatch for {}: expected {expected}, got {actual}",
+            segment.name
+        );
+    }
+}
+
+fn matching_digest(
+    sums: Option<&BTreeMap<String, String>>,
+    name: &str,
+    inline: Option<&str>,
+) -> Result<Option<String>> {
+    let listed = sums.and_then(|sums| lookup_sha256(sums, name));
+    if let (Some(listed), Some(inline)) = (listed.as_deref(), inline) {
+        ensure!(
+            listed.eq_ignore_ascii_case(inline),
+            "Conflicting SHA-256 digests between SHA256SUMS.txt and release API for {name}"
+        );
+    }
+    Ok(listed.or_else(|| inline.map(str::to_owned)))
+}
+
+/// Streams a release archive (one `.zip` or its split parts) into a resumable `.part` file under
+/// `root` and verifies its full SHA-256 before returning it. A canceled or interrupted download
+/// keeps the `.part` file; a digest mismatch deletes it.
 pub fn download_and_verify_release(
     root: &Path,
     info: &ReleaseInfo,
     client: &dyn HttpClient,
     progress: Option<&Arc<Mutex<UpdateProgress>>>,
-) -> Result<(tempfile::NamedTempFile, String)> {
+    cancel: &CancelToken,
+) -> Result<(PartialDownload, String)> {
     ensure_idle_for_update(root)?;
     ensure!(
         info.has_download(),
         "Release {} has no downloadable Windows archive",
         info.tag
     );
+    cancel.check()?;
 
     set_progress(
         progress,
@@ -1258,184 +1490,114 @@ pub fn download_and_verify_release(
     );
     let sums = match &info.checksums_url {
         Some(url) => {
-            let bytes = client
-                .get_bytes(url, MAX_SUMS_BYTES)
+            let mut sink = BytesSink::new(MAX_SUMS_BYTES);
+            client
+                .stream(url, MAX_SUMS_BYTES, &[], &mut sink, cancel)
                 .context("Failed to download SHA256SUMS.txt for update verification")?;
-            let text = std::str::from_utf8(&bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
+            let text =
+                std::str::from_utf8(&sink.out).context("SHA256SUMS.txt is not valid UTF-8")?;
             Some(parse_sha256sums(text).context("Corrupt SHA256SUMS.txt")?)
         }
         None => None,
     };
 
-    let mut temp = tempfile::Builder::new()
-        .prefix(".update-download-")
-        .suffix(".zip.tmp")
-        .tempfile_in(root)?;
-
-    if !info.asset_parts.is_empty() {
-        let base_name = info
+    let single = [ReleaseAssetPart {
+        name: info
             .asset_name
-            .as_deref()
-            .context("Split release archive missing base filename")?;
-        let expected_combined = sums
-            .as_ref()
-            .and_then(|m| lookup_sha256(m, base_name))
-            .or_else(|| info.asset_sha256.clone());
-
-        if let (Some(from_sums), Some(inline)) = (
-            sums.as_ref().and_then(|m| lookup_sha256(m, base_name)),
-            info.asset_sha256.as_deref(),
-        ) {
-            ensure!(
-                from_sums.eq_ignore_ascii_case(inline),
-                "Conflicting SHA-256 digests between SHA256SUMS.txt and release API for {base_name}"
-            );
-        }
-
-        let mut per_part_expected: Vec<Option<String>> = Vec::with_capacity(info.asset_parts.len());
-        for part in &info.asset_parts {
-            let from_sums = sums.as_ref().and_then(|m| lookup_sha256(m, &part.name));
-            if let (Some(a), Some(b)) = (from_sums.as_deref(), part.sha256.as_deref()) {
-                ensure!(
-                    a.eq_ignore_ascii_case(b),
-                    "Conflicting SHA-256 digests for split part {}",
-                    part.name
-                );
-            }
-            per_part_expected.push(from_sums.or_else(|| part.sha256.clone()));
-        }
-        let all_parts_have_sha = per_part_expected.iter().all(|h| h.is_some());
-        ensure!(
-            expected_combined.is_some() || all_parts_have_sha,
-            "Update verification aborted: SHA256SUMS.txt is missing digests for split release {base_name}"
-        );
-
-        let mut combined_hasher = Sha256::new();
-        let mut cumulative_done: u64 = 0;
-        let total_known = info.total_bytes;
-
-        for (idx, part) in info.asset_parts.iter().enumerate() {
-            let mut on_part_progress = |part_done: u64, _part_total: Option<u64>| {
-                set_progress(
-                    progress,
-                    UpdateStage::Downloading,
-                    cumulative_done.saturating_add(part_done),
-                    total_known,
-                    format!(
-                        "Downloading part {}/{} ({})",
-                        idx + 1,
-                        info.asset_parts.len(),
-                        part.name
-                    ),
-                );
-            };
-            let part_bytes = client
-                .get_bytes_with_progress(&part.url, MAX_DOWNLOAD_BYTES, &[], &mut on_part_progress)
-                .with_context(|| format!("Failed to download split part {}", part.name))?;
-
-            set_progress(
-                progress,
-                UpdateStage::Verifying,
-                cumulative_done.saturating_add(part_bytes.len() as u64),
-                total_known,
-                format!("Verifying {}…", part.name),
-            );
-            if let Some(expected_part) = &per_part_expected[idx] {
-                let actual_part = format!("{:x}", Sha256::digest(&part_bytes));
-                ensure!(
-                    actual_part.eq_ignore_ascii_case(expected_part),
-                    "Update SHA-256 verification failed for {}: expected {expected_part}, got {actual_part}",
-                    part.name
-                );
-            }
-
-            combined_hasher.update(&part_bytes);
-            temp.write_all(&part_bytes)?;
-            cumulative_done = cumulative_done.saturating_add(part_bytes.len() as u64);
-        }
-
-        let combined_sha = format!("{:x}", combined_hasher.finalize());
-        if let Some(expected) = expected_combined {
-            ensure!(
-                combined_sha.eq_ignore_ascii_case(&expected),
-                "Reassembled update SHA-256 mismatch for {base_name}: expected {expected}, got {combined_sha}"
-            );
-        }
-        temp.as_file().sync_all()?;
-        return Ok((temp, combined_sha));
-    }
-
-    // Single-file `.zip` download with mandatory SHA-256 check.
-    let url = info
-        .asset_url
-        .as_deref()
-        .context("Release missing archive download URL")?;
-    let asset_name = info.asset_name.as_deref().unwrap_or("release.zip");
-    let from_sums = sums.as_ref().and_then(|m| lookup_sha256(m, asset_name));
-    if let (Some(a), Some(b)) = (from_sums.as_deref(), info.asset_sha256.as_deref()) {
-        ensure!(
-            a.eq_ignore_ascii_case(b),
-            "Conflicting SHA-256 digests between SHA256SUMS.txt and release API for {asset_name}"
-        );
-    }
-    let expected = from_sums
-        .or_else(|| info.asset_sha256.clone())
-        .with_context(|| {
-            format!(
-                "Update verification aborted: SHA256SUMS.txt is missing a SHA-256 digest for {asset_name}"
-            )
-        })?;
-
-    let mut on_progress = |done: u64, total: Option<u64>| {
-        set_progress(
-            progress,
-            UpdateStage::Downloading,
-            done,
-            total.or(info.total_bytes),
-            format!("Downloading {asset_name}…"),
-        );
+            .clone()
+            .unwrap_or_else(|| "release.zip".into()),
+        url: info.asset_url.clone().unwrap_or_default(),
+        size: info.total_bytes,
+        sha256: info.asset_sha256.clone(),
+    }];
+    let split = !info.asset_parts.is_empty();
+    let assets = if split {
+        &info.asset_parts
+    } else {
+        &single[..]
     };
-    let bytes = client
-        .get_bytes_with_progress(url, MAX_DOWNLOAD_BYTES, &[], &mut on_progress)
-        .with_context(|| format!("Failed to download {asset_name}"))?;
+    let archive_name = single[0].name.as_str();
+    let expected = matching_digest(sums.as_ref(), archive_name, info.asset_sha256.as_deref())?;
+    let digests = assets
+        .iter()
+        .map(|asset| matching_digest(sums.as_ref(), &asset.name, asset.sha256.as_deref()))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        expected.is_some() || digests.iter().all(Option::is_some),
+        "Update verification aborted: SHA256SUMS.txt is missing a SHA-256 digest for {archive_name}"
+    );
+    let identity = expected.clone().unwrap_or_else(|| {
+        let joined: Vec<_> = digests.iter().flatten().map(String::as_str).collect();
+        format!("{:x}", Sha256::digest(joined.join("\n")))
+    });
+
+    let mut part = PartialDownload::open(root, &identity)?;
+    let mut start = 0;
+    for (index, (asset, digest)) in assets.iter().zip(&digests).enumerate() {
+        let segment = Segment {
+            name: &asset.name,
+            url: &asset.url,
+            start,
+            size: asset.size,
+            sha256: digest.as_deref(),
+            last: index + 1 == assets.len(),
+        };
+        let mut report = |stage: UpdateStage, done: u64, total: Option<u64>| {
+            let total = if split {
+                info.total_bytes
+            } else {
+                total.or(info.total_bytes)
+            };
+            set_progress(progress, stage, start + done, total, asset.name.as_str());
+        };
+        start += fetch_segment(client, &segment, &mut part.file, cancel, &mut report)?;
+    }
+    part.file.set_len(start)?;
+    part.file.sync_all()?;
+    if !split && let Some(verified) = expected {
+        return Ok((part, verified));
+    }
 
     set_progress(
         progress,
         UpdateStage::Verifying,
-        bytes.len() as u64,
-        Some(bytes.len() as u64),
+        start,
+        Some(start),
         "Verifying SHA-256 checksum…",
     );
-    let actual = format!("{:x}", Sha256::digest(&bytes));
-    ensure!(
-        actual.eq_ignore_ascii_case(&expected),
-        "Update SHA-256 mismatch for {asset_name}: expected {expected}, got {actual}"
-    );
-
-    temp.write_all(&bytes)?;
-    temp.as_file().sync_all()?;
-    Ok((temp, actual))
+    let actual = hash_range(&mut part.file, 0, start, cancel)?;
+    if let Some(expected) = expected
+        && !actual.eq_ignore_ascii_case(&expected)
+    {
+        part.discard();
+        bail!("Update SHA-256 mismatch for {archive_name}: expected {expected}, got {actual}");
+    }
+    Ok((part, actual))
 }
 
-/// Download, verify `SHA256SUMS.txt`, extract safely, and atomically apply `info` to `root`.
+/// Downloads, verifies, extracts and applies `info` to `root`. `cancel` stops the download and
+/// verification; installed files are only touched after that point.
 pub fn download_and_apply_update(
     root: &Path,
     info: &ReleaseInfo,
     client: &dyn HttpClient,
     progress: Option<&Arc<Mutex<UpdateProgress>>>,
+    cancel: &CancelToken,
 ) -> Result<UpdateApplyReport> {
-    let (mut temp_zip, verified_sha) = download_and_verify_release(root, info, client, progress)?;
-    temp_zip.as_file_mut().seek(SeekFrom::Start(0))?;
+    let (mut part, verified_sha) =
+        download_and_verify_release(root, info, client, progress, cancel)?;
+    cancel.commit()?;
     let running = current_running_exe_in(root);
     let report = apply_staged_update_reader(
         root,
-        temp_zip.as_file_mut(),
+        &mut part.file,
         Some(&verified_sha),
         running.as_deref(),
         progress,
         replace_staged_file,
         replace_staged_file,
     )?;
+    part.discard();
     if report.awaiting_exit {
         set_progress(
             progress,
@@ -1448,7 +1610,21 @@ pub fn download_and_apply_update(
     Ok(report)
 }
 
-fn is_protected_user_path(rel: &Path) -> bool {
+fn is_converted_game_file(name: &str) -> bool {
+    crate::native_setup::GENERATIONS.into_iter().any(|names| {
+        [
+            names.exe,
+            names.game_dir,
+            names.manifest,
+            names.manifest_sha,
+        ]
+        .into_iter()
+        .any(|file| name.eq_ignore_ascii_case(file))
+            || name.eq_ignore_ascii_case(&format!("{}.sha256", names.manifest))
+    })
+}
+
+pub fn is_protected_user_path(rel: &Path) -> bool {
     for comp in rel.components() {
         let seg = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
         if seg == "achievements.json"
@@ -1470,12 +1646,20 @@ fn is_protected_user_path(rel: &Path) -> bool {
     if lower_first == "data"
         || lower_first == "saves"
         || lower_first == "lmb.toml"
+        || lower_first == "lmb.toml.bak"
         || lower_first == "settings-backup"
         || lower_first == "logs"
         || lower_first == "cache"
         || lower_first.starts_with("cache-")
         || lower_first == "mods"
         || lower_first == "mfg"
+        || is_converted_game_file(&lower_first)
+        || crate::migrate::HOSTED_MARKERS.contains(&lower_first.as_str())
+        || lower_first == "moonshot-setup.json"
+        || lower_first == NATIVE_SETUP_LOCK
+        || lower_first == LEGACY_SETUP_LOCK
+        || lower_first == "packs"
+        || lower_first == "shaders"
     {
         return true;
     }
@@ -1485,6 +1669,7 @@ fn is_protected_user_path(rel: &Path) -> bool {
         let child = second.as_os_str().to_string_lossy().to_ascii_lowercase();
         if child == "dlssnr"
             || child == "mfg"
+            || child == "sm86"
             || child.starts_with("xinput1_4.dll")
             || child.starts_with("vise")
             || child.starts_with("vicehook.dll")
@@ -1579,17 +1764,29 @@ fn replace_staged_file(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 fn hash_reader<R: std::io::Read + Seek>(reader: &mut R) -> Result<String> {
+    let digest = hash_range(reader, 0, u64::MAX, &CancelToken::default())?;
     reader.seek(SeekFrom::Start(0))?;
+    Ok(digest)
+}
+
+fn hash_range<R: std::io::Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    length: u64,
+    cancel: &CancelToken,
+) -> Result<String> {
+    reader.seek(SeekFrom::Start(start))?;
+    let mut reader = reader.take(length);
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     loop {
+        cancel.check()?;
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
     }
-    reader.seek(SeekFrom::Start(0))?;
     Ok(format!("{:x}", hasher.finalize()))
 }
 
@@ -1615,9 +1812,234 @@ pub fn apply_staged_update(
 }
 
 fn is_version_manifest_rel(rel: &Path) -> bool {
-    rel.to_string_lossy()
-        .replace('\\', "/")
-        .eq_ignore_ascii_case("bin/version.json")
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    rel.eq_ignore_ascii_case("bin/version.json")
+        || rel.eq_ignore_ascii_case(crate::native_setup::RELEASE_MANIFEST)
+}
+
+fn native_dll_key(rel: &Path) -> Option<(&'static str, &'static str)> {
+    use crate::native_setup::{GENERATIONS, TOOLS_DIR};
+
+    let name = rel.file_name()?;
+    let parent = rel.parent()?.as_os_str();
+    if !parent.is_empty()
+        && !parent.eq_ignore_ascii_case("bin")
+        && !parent.eq_ignore_ascii_case(TOOLS_DIR)
+    {
+        return None;
+    }
+    GENERATIONS
+        .into_iter()
+        .flat_map(|names| {
+            [
+                (names.runtime, "runtime_sha256"),
+                (names.znver5_runtime, "runtime_sha256"),
+                (names.hal, "hal_sha256"),
+            ]
+        })
+        .find(|(dll, _)| name.eq_ignore_ascii_case(dll))
+}
+
+fn update_metadata(path: &Path) -> Option<serde_json::Value> {
+    serde_json::from_slice(&read(path, 4 << 20).ok()?).ok()
+}
+
+fn metadata_version(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_u64()
+        .map(|version| version.to_string())
+        .or_else(|| {
+            let version = value.as_str()?.trim();
+            (!version.is_empty()).then(|| version.to_owned())
+        })
+}
+
+fn update_dll_hash(path: &Path) -> Result<Option<String>> {
+    match fs::File::open(path) {
+        Ok(mut file) => hash_reader(&mut file).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Hash {}", path.display())),
+    }
+}
+
+fn is_tools_dll(rel: &Path, name: &str) -> bool {
+    use crate::native_setup::TOOLS_DIR;
+
+    rel.parent()
+        .is_some_and(|parent| parent.as_os_str().eq_ignore_ascii_case(TOOLS_DIR))
+        && rel
+            .file_name()
+            .is_some_and(|leaf| leaf.eq_ignore_ascii_case(name))
+}
+
+fn is_tools_runtime(rel: &Path) -> bool {
+    crate::native_setup::GENERATIONS
+        .into_iter()
+        .flat_map(|names| [names.runtime, names.znver5_runtime])
+        .any(|name| is_tools_dll(rel, name))
+}
+
+fn retired_tools(root: &Path, files: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    use crate::native_setup::{GENERATIONS, RELEASE_MANIFEST, TOOLS_DIR};
+
+    let shipped = |name: &str| paths.iter().any(|rel| is_tools_dll(rel, name));
+    let manifest = update_metadata(&files.join(RELEASE_MANIFEST)).unwrap_or_default();
+    if let Some(listed) = manifest["files"].as_object() {
+        for name in GENERATIONS
+            .into_iter()
+            .flat_map(|names| [names.runtime, names.znver5_runtime])
+        {
+            let in_manifest = listed.keys().any(|file| {
+                native_dll_key(Path::new(&file.replace('\\', "/")))
+                    .is_some_and(|(dll, _)| dll == name)
+            });
+            ensure!(
+                in_manifest == shipped(name),
+                "This update's {RELEASE_MANIFEST} does not match the files in it ({name})"
+            );
+        }
+    }
+    let mut retired = Vec::new();
+    for names in GENERATIONS {
+        let replaced = shipped(names.converter)
+            .then(|| names.retired_by().package_tools())
+            .into_iter()
+            .flatten();
+        let optimized = shipped(names.runtime).then_some(names.znver5_runtime);
+        for name in replaced.chain(optimized).filter(|name| !shipped(name)) {
+            let tool = Path::new(TOOLS_DIR).join(name);
+            if inside(root, &tool)?.try_exists()? {
+                retired.push(tool);
+            }
+        }
+    }
+    Ok(retired)
+}
+
+/// `candidate` contains only staged files. A listed file absent from it represents
+/// removal. ABI metadata comes from `bin/version.json`.
+pub fn plan_native_update(root: &Path, candidate: &Path, paths: &[PathBuf]) -> Result<UpdatePlan> {
+    use crate::native_setup::{GENERATIONS, NativeNames, RuntimeVariant, SetupJournal, TOOLS_DIR};
+
+    let conversion = SetupJournal::load(root)
+        .ok()
+        .flatten()
+        .and_then(|journal| journal.conversion);
+    let installed_variant = conversion
+        .as_ref()
+        .map_or(RuntimeVariant::Generic, |key| key.runtime_variant);
+    let mut plan = UpdatePlan::default();
+    let installed_names = NativeNames::of_install(root);
+    let manifest_path = inside(root, Path::new(installed_names.manifest))?;
+    let has_manifest = manifest_path.try_exists()?;
+    let manifest = update_metadata(&manifest_path).unwrap_or_default();
+    let recorded = |name: &str, flat_key: &str| {
+        manifest["output_sha256"][name]
+            .as_str()
+            .or_else(|| manifest[flat_key].as_str())
+            .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+    };
+    let mut dll_changed = false;
+    let mut reconvert = false;
+    if paths.iter().any(|rel| is_tools_runtime(rel)) {
+        let supported = match installed_variant {
+            RuntimeVariant::Znver5 => RuntimeVariant::Znver5,
+            RuntimeVariant::Generic => RuntimeVariant::detect(),
+        };
+        let listed = |name: &str| paths.iter().any(|rel| is_tools_dll(rel, name));
+        let staged_tools = candidate.join(TOOLS_DIR);
+        let installed_tools = root.join(TOOLS_DIR);
+        let updated_names = NativeNames::shipped(|name| {
+            let from = if listed(name) {
+                &staged_tools
+            } else {
+                &installed_tools
+            };
+            from.join(name).is_file()
+        });
+        let selected = |updated: bool, supported: RuntimeVariant| {
+            let names = if updated {
+                updated_names
+            } else {
+                NativeNames::of_tools(&installed_tools)
+            };
+            let hash = |name: &str| {
+                let from = if updated && listed(name) {
+                    candidate
+                } else {
+                    root
+                };
+                update_dll_hash(&inside(from, &Path::new(TOOLS_DIR).join(name))?)
+            };
+            let generic = hash(names.runtime)?;
+            if supported == RuntimeVariant::Znver5
+                && generic.is_some()
+                && let Some(optimized) = hash(names.znver5_runtime)?
+            {
+                return Ok((RuntimeVariant::Znver5, Some(optimized)));
+            }
+            let generic = match generic {
+                Some(generic) => Some(generic),
+                None => update_dll_hash(&inside(root, Path::new(names.runtime))?)?,
+            };
+            anyhow::Ok((RuntimeVariant::Generic, generic))
+        };
+        let (_, installed) = selected(false, installed_variant)?;
+        let (variant, next) = selected(true, supported)?;
+        let converted = recorded(installed_names.runtime, "runtime_sha256")
+            .or_else(|| conversion.map(|key| key.runtime_sha256))
+            .or_else(|| installed.clone());
+        reconvert |= has_manifest && (variant != installed_variant || next != converted);
+        dll_changed |= next != installed;
+    }
+    for (rel, (_, flat_key)) in paths
+        .iter()
+        .filter(|rel| !is_tools_runtime(rel))
+        .filter_map(|path| Some((path, native_dll_key(path)?)))
+        .filter(|(_, (name, _))| {
+            GENERATIONS
+                .iter()
+                .all(|names| names.znver5_runtime != *name)
+        })
+    {
+        let installed = update_dll_hash(&inside(root, rel)?)?;
+        let next = update_dll_hash(&inside(candidate, rel)?)?;
+        let converted_name = if flat_key == "hal_sha256" {
+            installed_names.hal
+        } else {
+            installed_names.runtime
+        };
+        let converted = recorded(converted_name, flat_key).or_else(|| installed.clone());
+        reconvert |= has_manifest && next != converted;
+        dll_changed |= next != installed;
+    }
+    if reconvert {
+        plan.post_update_actions
+            .push(PostUpdateAction::ReconvertPePreservingPacks);
+    }
+    if let Some(rel) = paths.iter().find(|path| is_version_manifest_rel(path)) {
+        let old = update_metadata(&inside(root, rel)?).unwrap_or_default();
+        let new = update_metadata(&inside(candidate, rel)?).unwrap_or_default();
+        // Compare like-for-like versions. Older releases publish cache_epoch;
+        // the Native runtime can publish the ABI directly.
+        use crate::native_setup::SHADER_EPOCH_FIELD;
+
+        for key in [SHADER_EPOCH_FIELD, "shader_cache_abi", "cache_epoch"] {
+            if key != SHADER_EPOCH_FIELD && !dll_changed {
+                continue;
+            }
+            let before = metadata_version(&old[key]).or_else(|| metadata_version(&manifest[key]));
+            if let (Some(before), Some(after)) = (before, metadata_version(&new[key])) {
+                if before != after {
+                    plan.post_update_actions
+                        .push(PostUpdateAction::InvalidateShaders);
+                }
+                break;
+            }
+        }
+    }
+    Ok(plan)
 }
 
 fn apply_staged_update_reader<R, F, G>(
@@ -1684,11 +2106,20 @@ where
             }
         }
     }
-    let strip_prefix_dir =
-        (all_have_top && top_dirs.len() == 1).then(|| top_dirs.into_iter().next().unwrap());
+    let strip_prefix_dir = (all_have_top && top_dirs.len() == 1)
+        .then(|| top_dirs.into_iter().next().unwrap())
+        .filter(|top| {
+            !["bin", "tools", "D3D12", "streamline", "fsr"]
+                .iter()
+                .any(|dir| top.eq_ignore_ascii_case(dir))
+                && !is_protected_user_path(Path::new(top))
+        });
 
     let _lock = lock(root, ".launcher-start.lock")?;
-    ensure_idle_for_update(root)?;
+    let _setup = lock_native_setup_for_update(root)?;
+    ensure_game_and_setup_marker_idle(root)?;
+    let is_native =
+        crate::discover::launch_target(root) == crate::discover::LaunchTarget::NativeDirect;
     let pending = inside(root, Path::new(PENDING))?;
     ensure!(
         !pending.try_exists()?,
@@ -1724,6 +2155,10 @@ where
             Some(prefix) => raw.strip_prefix(prefix)?,
             None => raw.as_path(),
         };
+        let native_dll = is_native.then(|| native_dll_key(rel)).flatten();
+        let staged_dll =
+            native_dll.map(|(name, _)| Path::new(crate::native_setup::TOOLS_DIR).join(name));
+        let rel = staged_dll.as_deref().unwrap_or(rel);
         if is_protected_user_path(rel) {
             report
                 .preserved_paths
@@ -1753,12 +2188,15 @@ where
         paths.push(rel.to_owned());
     }
     ensure!(!paths.is_empty(), "No installable files");
+    let retired = retired_tools(root, &files, &paths)?;
+    paths.extend(retired.iter().cloned());
     paths.sort();
+    report.plan = plan_native_update(root, &files, &paths)?;
 
     // Determine whether one of the target files is the currently running launcher binary.
     let mut self_rel: Option<PathBuf> = None;
     for rel in &paths {
-        let dst = inside(root, rel)?;
+        let dst = update_target(root, rel)?;
         let is_self = running_exe.is_some_and(|run| paths_refer_to_same_file(&dst, run));
         if is_self {
             self_rel = Some(rel.clone());
@@ -1803,7 +2241,9 @@ where
 
     // Capture pre-update version metadata and snapshot `lmb.toml` before applying.
     let from_version = installed_version(root);
-    let to_version = read_version_from_json(&files.join("bin/version.json")).unwrap_or_default();
+    let to_version = read_version_from_json(&files.join(crate::native_setup::RELEASE_MANIFEST))
+        .or_else(|| read_version_from_json(&files.join("bin/version.json")))
+        .unwrap_or_default();
     let mut has_lmb_backup = false;
     let lmb_src = root.join("lmb.toml");
     if lmb_src.is_file() {
@@ -1822,14 +2262,16 @@ where
     // Back up EVERY existing target (including `self_rel`) into `stage/before/` before
     // promoting the stage to the crash-recoverable `.launcher-update` journal.
     for rel in &ordered_paths {
-        let dst = inside(root, rel)?;
+        let dst = update_target(root, rel)?;
         if dst.try_exists()? {
             let old = inside(&stage.path().join("before"), rel)?;
             fs::create_dir_all(old.parent().context("backup parent")?)?;
             fs::copy(&dst, &old)?;
             fs::OpenOptions::new().write(true).open(&old)?.sync_all()?;
-            let staged = inside(&files, rel)?;
-            fs::set_permissions(staged, dst.metadata()?.permissions())?;
+            if !retired.contains(rel) {
+                let staged = inside(&files, rel)?;
+                fs::set_permissions(staged, dst.metadata()?.permissions())?;
+            }
         }
     }
     let rollback_info = RollbackInfo {
@@ -1848,6 +2290,7 @@ where
         &serde_json::to_vec(&ordered_paths)?,
     )?;
     atomic(&stage.path().join("applying"), b"1")?;
+    ensure_game_and_setup_marker_idle(root)?;
     fs::rename(stage.path(), &pending)?;
     let _ = stage.keep();
 
@@ -1859,7 +2302,7 @@ where
     let swap_result: Result<()> = (|| {
         for rel in &ordered_paths {
             let src = inside(&pending_files, rel)?;
-            let dst = inside(root, rel)?;
+            let dst = update_target(root, rel)?;
             fs::create_dir_all(dst.parent().context("install folder")?)?;
             if self_rel.as_ref() == Some(rel) {
                 let old_exe = old_backup_path(&dst);
@@ -1870,12 +2313,15 @@ where
                 self_swap = Some((dst.clone(), old_exe.clone()));
                 install_fn(&src, &dst)
                     .with_context(|| format!("Install updated {}", dst.display()))?;
+            } else if retired.contains(rel) {
+                fs::remove_file(&dst).with_context(|| format!("Remove {}", dst.display()))?;
+                applied_non_self.push(rel.clone());
             } else {
                 install_fn(&src, &dst).with_context(|| format!("Replace {}", dst.display()))?;
                 applied_non_self.push(rel.clone());
             }
         }
-        Ok(())
+        atomic(&pending.join("committed"), b"1")
     })();
 
     if let Err(err) = swap_result {
@@ -1903,7 +2349,7 @@ where
         // Roll back every replaced non-self file and remove newly added files, tracking all errors.
         for rel in applied_non_self.iter().rev() {
             let step: Result<()> = (|| {
-                let dst = inside(root, rel)?;
+                let dst = update_target(root, rel)?;
                 let old = inside(&pending_before, rel)?;
                 if old.try_exists()? {
                     restore_from_backup(&old, &dst, &restore_fn)?;
@@ -1935,9 +2381,7 @@ where
         )));
     }
 
-    atomic(&pending.join("committed"), b"1")?;
-    preserve_rollback_point(root, &pending)?;
-
+    report.rollback_snapshot_pending = preserve_rollback_point(root, &pending).is_err();
     report.files_updated = ordered_paths.len();
     if let Some((dst, _)) = self_swap {
         report.awaiting_exit = true;
@@ -1984,6 +2428,8 @@ pub fn relaunch_launcher(exe: &Path) -> Result<()> {
         exe.display()
     );
     let mut cmd = std::process::Command::new(exe);
+    #[cfg(windows)]
+    cmd.env("LMB_GUI_RESTART_PID", std::process::id().to_string());
     if let Some(dir) = exe.parent() {
         cmd.current_dir(dir);
     }
@@ -2021,20 +2467,23 @@ fn backup_lmb_snapshot(root: &Path, lmb_src: &Path, tag: &str) -> Result<PathBuf
 }
 
 fn preserve_rollback_point(root: &Path, pending: &Path) -> Result<()> {
-    let _ = fs::remove_dir_all(pending.join("files"));
     let rollback_dir = inside(root, Path::new(ROLLBACK_DIR))?;
-    if rollback_dir.try_exists()? {
-        let stale = root.join(format!(".update-rollback-old-{}", nonce()));
-        if fs::rename(&rollback_dir, &stale).is_ok() {
-            let _ = fs::remove_dir_all(&stale);
-        } else {
-            let _ = fs::remove_dir_all(&rollback_dir);
-        }
+    let stale = root.join(format!(".update-rollback-old-{}", nonce()));
+    let had_previous = rollback_dir.try_exists()?;
+    if had_previous {
+        fs::rename(&rollback_dir, &stale).context("Retire previous rollback snapshot")?;
     }
-    if fs::rename(pending, &rollback_dir).is_err() {
-        let committed = root.join(format!(".update-complete-{}", nonce()));
-        fs::rename(pending, &committed)?;
-        let _ = fs::remove_dir_all(&committed);
+    if let Err(error) = fs::rename(pending, &rollback_dir) {
+        if had_previous {
+            fs::rename(&stale, &rollback_dir).with_context(|| {
+                format!("Keep previous rollback snapshot at {}", stale.display())
+            })?;
+        }
+        return Err(error).context("Retain committed update journal");
+    }
+    let _ = fs::remove_dir_all(rollback_dir.join("files"));
+    if had_previous {
+        let _ = fs::remove_dir_all(stale);
     }
     Ok(())
 }
@@ -2047,7 +2496,8 @@ pub fn available_rollback(root: &Path) -> Option<RollbackInfo> {
         return None;
     }
     let bytes = read(&dir.join("rollback.json"), 4 << 20).ok()?;
-    let info: RollbackInfo = serde_json::from_slice(&bytes).ok()?;
+    let mut info: RollbackInfo = serde_json::from_slice(&bytes).ok()?;
+    info.paths.retain(|path| !is_protected_user_path(path));
     if info.paths.is_empty() || info.paths.iter().any(|rel| validate_target(rel).is_err()) {
         return None;
     }
@@ -2072,7 +2522,8 @@ where
     F: Fn(&Path, &Path) -> std::io::Result<()>,
 {
     let _lock = lock(root, ".launcher-start.lock")?;
-    ensure_idle_for_update(root)?;
+    let _setup = lock_native_setup_for_update(root)?;
+    ensure_game_and_setup_marker_idle(root)?;
     let info =
         available_rollback(root).context("No previous update backup available to roll back")?;
     let rb_dir = inside(root, Path::new(ROLLBACK_DIR))?;
@@ -2081,7 +2532,7 @@ where
     let mut self_rel: Option<PathBuf> = None;
     for rel in &info.paths {
         validate_target(rel)?;
-        let dst = inside(root, rel)?;
+        let dst = update_target(root, rel)?;
         let is_self = running_exe.is_some_and(|run| paths_refer_to_same_file(&dst, run));
         if is_self {
             self_rel = Some(rel.clone());
@@ -2118,49 +2569,119 @@ where
 
     let mut report = UpdateApplyReport {
         rolled_back: true,
+        plan: plan_native_update(root, &before_dir, &ordered)?,
         ..Default::default()
     };
     let mut self_relaunch: Option<PathBuf> = None;
 
+    // Keep the current files until every reverse swap succeeds. The retained
+    // rollback point remains available if any file could not be restored.
+    let current = tempfile::Builder::new()
+        .prefix(".update-reverse-")
+        .tempdir_in(root)?;
     for rel in &ordered {
-        let dst = inside(root, rel)?;
-        let backup = inside(&before_dir, rel)?;
-        if self_rel.as_ref() == Some(rel) {
-            if backup.try_exists()? {
+        let dst = update_target(root, rel)?;
+        if dst.try_exists()? {
+            let saved = inside(current.path(), rel)?;
+            fs::create_dir_all(saved.parent().context("rollback backup parent")?)?;
+            fs::copy(&dst, &saved)?;
+            fs::OpenOptions::new().write(true).open(saved)?.sync_all()?;
+        }
+    }
+    let lmb_bak = rb_dir.join("lmb.toml.bak");
+    let restore_settings = restore_lmb && lmb_bak.is_file();
+    let lmb_dst = if restore_settings {
+        inside(root, Path::new("lmb.toml"))?
+    } else {
+        root.join("lmb.toml")
+    };
+    let previous_lmb = restore_settings
+        .then(|| read(&lmb_bak, 16 << 20))
+        .transpose()?;
+    let current_lmb = if restore_settings && lmb_dst.try_exists()? {
+        report.lmb_backup_path = backup_lmb_snapshot(root, &lmb_dst, "pre-rollback").ok();
+        Some(read(&lmb_dst, 16 << 20)?)
+    } else {
+        None
+    };
+    ensure_game_and_setup_marker_idle(root)?;
+    let retired = root.join(format!(".update-rollback-done-{}", nonce()));
+    let mut changed = Vec::new();
+    let mut settings_touched = false;
+    let restore_result: Result<()> = (|| {
+        for rel in &ordered {
+            let dst = update_target(root, rel)?;
+            let backup = inside(&before_dir, rel)?;
+            if self_rel.as_ref() == Some(rel) {
+                ensure!(
+                    backup.try_exists()?,
+                    "Cannot roll back a running launcher without a previous image"
+                );
                 let old_exe = old_backup_path(&dst);
                 restore_fn(&dst, &old_exe).with_context(|| {
                     format!("Back up current launcher to {}", old_exe.display())
                 })?;
+                changed.push(rel);
                 restore_from_backup(&backup, &dst, &restore_fn)?;
                 self_relaunch = Some(dst);
-            }
-        } else if backup.try_exists()? {
-            fs::create_dir_all(dst.parent().context("restore folder")?)?;
-            restore_from_backup(&backup, &dst, &restore_fn)?;
-        } else if dst.try_exists()? {
-            fs::remove_file(&dst)
-                .with_context(|| format!("Remove file added by update: {}", dst.display()))?;
-        }
-    }
-
-    let lmb_bak = rb_dir.join("lmb.toml.bak");
-    if restore_lmb && lmb_bak.is_file() {
-        let lmb_dst = inside(root, Path::new("lmb.toml"))?;
-        if lmb_dst.is_file() {
-            if let Ok(saved_cur) = backup_lmb_snapshot(root, &lmb_dst, "pre-rollback") {
-                report.lmb_backup_path = Some(saved_cur);
+            } else if backup.try_exists()? {
+                fs::create_dir_all(dst.parent().context("restore folder")?)?;
+                restore_from_backup(&backup, &dst, &restore_fn)?;
+                changed.push(rel);
+            } else if dst.try_exists()? {
+                fs::remove_file(&dst)
+                    .with_context(|| format!("Remove file added by update: {}", dst.display()))?;
+                changed.push(rel);
             }
         }
-        let bytes = read(&lmb_bak, 16 << 20)?;
-        atomic(&lmb_dst, &bytes)?;
+        if let Some(bytes) = previous_lmb {
+            settings_touched = true;
+            atomic(&lmb_dst, &bytes)?;
+        }
+        fs::rename(&rb_dir, &retired)?;
+        Ok(())
+    })();
+    if let Err(error) = restore_result {
+        let mut failures = Vec::new();
+        if settings_touched {
+            let result = match current_lmb {
+                Some(bytes) => atomic(&lmb_dst, &bytes),
+                None if lmb_dst.is_file() => fs::remove_file(&lmb_dst).map_err(Into::into),
+                None => Ok(()),
+            };
+            if let Err(error) = result {
+                failures.push(format!("lmb.toml: {error:#}"));
+            }
+        }
+        for rel in changed.into_iter().rev() {
+            let result: Result<()> = (|| {
+                let dst = update_target(root, rel)?;
+                if self_rel.as_ref() == Some(rel) {
+                    replace_staged_file(&old_backup_path(&dst), &dst)?;
+                } else {
+                    let saved = inside(current.path(), rel)?;
+                    if saved.try_exists()? {
+                        restore_from_backup(&saved, &dst, &replace_staged_file)?;
+                    } else {
+                        fs::remove_file(&dst)?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                failures.push(format!("{}: {error:#}", rel.display()));
+            }
+        }
+        if failures.is_empty() {
+            return Err(error.context("Rollback stopped. Current installation preserved"));
+        }
+        return Err(error.context(format!(
+            "Rollback recovery was incomplete ({}). Backups retained at {}",
+            failures.join(", "),
+            current.keep().display()
+        )));
     }
-
-    let retired = root.join(format!(".update-rollback-done-{}", nonce()));
-    if fs::rename(&rb_dir, &retired).is_ok() {
-        let _ = fs::remove_dir_all(&retired);
-    } else {
-        let _ = fs::remove_dir_all(&rb_dir);
-    }
+    let _ = fs::remove_dir_all(retired);
 
     report.files_updated = ordered.len();
     if let Some(exe) = self_relaunch {
@@ -2185,6 +2706,20 @@ fn validate_target(rel: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn update_target(root: &Path, rel: &Path) -> Result<PathBuf> {
+    validate_target(rel)?;
+    let dst = inside(root, rel)?;
+    if dst.try_exists()? {
+        let root = root.canonicalize()?;
+        let resolved = dst.canonicalize()?;
+        ensure!(
+            !is_protected_user_path(resolved.strip_prefix(root)?),
+            "Update target aliases a protected user file"
+        );
+    }
+    Ok(dst)
 }
 
 fn preflight_target(dst: &Path, running_image: bool) -> Result<()> {
@@ -2244,7 +2779,7 @@ fn retain_failed(root: &Path, pending: &Path) -> Result<PathBuf> {
 fn rollback(root: &Path, pending: &Path, paths: &[PathBuf]) -> Result<()> {
     for rel in paths.iter().rev() {
         let staged = inside(&pending.join("files"), rel)?;
-        let dst = inside(root, rel)?;
+        let dst = update_target(root, rel)?;
         let old = inside(&pending.join("before"), rel)?;
         let old_exe = old_backup_path(&dst);
         if staged.try_exists()?
@@ -2271,7 +2806,7 @@ fn install_files(
     install: impl Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<()> {
     for rel in paths {
-        let dst = inside(root, rel)?;
+        let dst = update_target(root, rel)?;
         preflight_target(&dst, false)?;
         if dst.try_exists()? {
             let old = inside(&pending.join("before"), rel)?;
@@ -2285,7 +2820,7 @@ fn install_files(
     atomic(&pending.join("applying"), b"1")?;
     for rel in paths {
         let src = inside(&pending.join("files"), rel)?;
-        let dst = inside(root, rel)?;
+        let dst = update_target(root, rel)?;
         fs::create_dir_all(dst.parent().context("install folder")?)?;
         install(&src, &dst).with_context(|| format!("Replace {}", dst.display()))?;
     }
@@ -2297,7 +2832,9 @@ fn finish_pending(root: &Path) -> Result<()> {
     if !pending.try_exists()? {
         return Ok(());
     }
-    let paths: Vec<PathBuf> = serde_json::from_slice(&read(&pending.join("plan.json"), 4 << 20)?)?;
+    let mut paths: Vec<PathBuf> =
+        serde_json::from_slice(&read(&pending.join("plan.json"), 4 << 20)?)?;
+    paths.retain(|path| !is_protected_user_path(path));
     for rel in &paths {
         validate_target(rel)?;
     }
@@ -2362,7 +2899,8 @@ pub fn finish_after_exit(root: &Path, parent: u32) -> Result<()> {
         }
     }
     let _lock = lock(root, ".launcher-start.lock")?;
-    ensure_idle_for_update(root)?;
+    let _setup = lock_native_setup_for_update(root)?;
+    ensure_game_and_setup_marker_idle(root)?;
     finish_pending(root)?;
     let launcher = root.join("larp-launcher.exe");
     if launcher.is_file() {
@@ -2378,7 +2916,8 @@ pub fn resume_update(root: &Path) -> Result<bool> {
         return Ok(false);
     }
     let _lock = lock(root, ".launcher-start.lock")?;
-    ensure_idle_for_update(root)?;
+    let _setup = lock_native_setup_for_update(root)?;
+    ensure_game_and_setup_marker_idle(root)?;
     #[cfg(windows)]
     start_update_helper(root)?;
     #[cfg(not(windows))]
@@ -2387,8 +2926,351 @@ pub fn resume_update(root: &Path) -> Result<bool> {
 }
 
 #[cfg(test)]
+mod download_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_update_and_rollback_preserve_user_generated_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        assert!(!is_protected_user_path(Path::new("bin/larp.exe")));
+        let protected = [
+            "larp.exe",
+            "larp-game-dir.txt",
+            "larp-manifest.json",
+            "larp-manifest.json.sha256",
+            "larp-manifest.sha256",
+            "larp-hosted-legacy.json",
+            "native-vi-hosted-legacy.json",
+            "Native-VI.exe",
+            "native-vi-game-dir.txt",
+            "native-vi-manifest.json",
+            "native-vi-manifest.json.sha256",
+            "native-vi-manifest.sha256",
+            "moonshot-setup.json",
+            "shaders/shaders.data",
+            "packs/nested/a.txp",
+            "packs/nvds.pack",
+            "packs/nvds.index",
+            "cache/shaders.bin",
+            "lmb.toml",
+            "saves/world.sav",
+            "data/local.dat",
+            "mods/mod.ini",
+            "mfg/user.ini",
+            "bin/mfg/user.ini",
+            "bin/dlssnr/config.ini",
+            "logs/play.log",
+        ];
+        for rel in protected {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, b"original")?;
+        }
+        fs::write(root.join("bin/launcher-data.json"), b"old release")?;
+        let paths: Vec<_> = protected
+            .into_iter()
+            .chain(["bin/launcher-data.json"])
+            .collect();
+        let report = apply_staged_update(root, &update_archive(&paths)?, None)?;
+        assert_eq!(report.files_updated, 1);
+        assert_eq!(report.preserved_paths.len(), protected.len());
+        assert_eq!(fs::read(root.join("bin/launcher-data.json"))?, b"new");
+        for rel in protected {
+            assert_eq!(fs::read(root.join(rel))?, b"original", "{rel}");
+        }
+        // Simulate a rollback snapshot written before these paths were protected.
+        let rb = root.join(ROLLBACK_DIR);
+        let mut info = available_rollback(root).unwrap();
+        info.paths.extend(
+            protected
+                .into_iter()
+                .filter(|rel| !rel.starts_with("cache/"))
+                .map(PathBuf::from),
+        );
+        fs::write(rb.join("rollback.json"), serde_json::to_vec(&info)?)?;
+        assert_eq!(rollback_previous_update(root, false)?.files_updated, 1);
+        assert_eq!(
+            fs::read(root.join("bin/launcher-data.json"))?,
+            b"old release"
+        );
+        for rel in protected {
+            assert_eq!(fs::read(root.join(rel))?, b"original", "{rel}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_and_hal_drift_preserve_packs_and_compare_explicit_abis() -> Result<()> {
+        let current = br#"{"version":"v0.8.3","shader_cache_abi":12}"#;
+        let new_same_abi = br#"{"version":"v0.8.4","shader_cache_abi":"12"}"#;
+        let new_other_abi = br#"{"version":"v0.8.4","shader_cache_abi":13}"#;
+        let new_unknown_abi = br#"{"version":"v0.8.4"}"#;
+        for (dll, key, converted) in
+            crate::native_setup::GENERATIONS
+                .into_iter()
+                .flat_map(|names| {
+                    [
+                        (names.runtime.to_owned(), "runtime_sha256", names.manifest),
+                        (format!("bin/{}", names.hal), "hal_sha256", names.manifest),
+                    ]
+                })
+        {
+            let dll = dll.as_str();
+            for (bytes, next, actions) in [
+                (b"old".as_slice(), new_same_abi.as_slice(), vec![]),
+                (
+                    b"new".as_slice(),
+                    new_same_abi.as_slice(),
+                    vec![PostUpdateAction::ReconvertPePreservingPacks],
+                ),
+                (
+                    b"new".as_slice(),
+                    new_unknown_abi.as_slice(),
+                    vec![PostUpdateAction::ReconvertPePreservingPacks],
+                ),
+                (
+                    b"new".as_slice(),
+                    new_other_abi.as_slice(),
+                    vec![
+                        PostUpdateAction::ReconvertPePreservingPacks,
+                        PostUpdateAction::InvalidateShaders,
+                    ],
+                ),
+            ] {
+                let dir = tempfile::tempdir()?;
+                let root = dir.path();
+                fs::create_dir(root.join("bin"))?;
+                fs::create_dir_all(root.join("packs/nested"))?;
+                fs::write(root.join("packs/nested/a.txp"), b"verified")?;
+                fs::write(root.join(dll), b"old")?;
+                fs::write(root.join("bin/version.json"), current)?;
+                let saved = serde_json::to_vec(
+                    &serde_json::json!({ key: format!("{:x}", Sha256::digest(b"old")) }),
+                )?;
+                fs::write(root.join(converted), &saved)?;
+                let archive = custom_archive(&[
+                    ("release/bin/version.json", next),
+                    (&format!("release/{dll}"), bytes),
+                    ("release/packs/nested/a.txp", b"unverified"),
+                ])?;
+                let report = apply_staged_update(root, &archive, None)?;
+                assert_eq!(report.plan.post_update_actions, actions);
+                assert_eq!(fs::read(root.join("packs/nested/a.txp"))?, b"verified");
+                let rollback = rollback_previous_update(root, false)?;
+                let expected = if next == new_other_abi.as_slice() {
+                    vec![PostUpdateAction::InvalidateShaders]
+                } else {
+                    vec![]
+                };
+                assert_eq!(rollback.plan.post_update_actions, expected);
+                assert_eq!(fs::read(root.join(dll))?, b"old");
+                assert_eq!(fs::read(root.join("packs/nested/a.txp"))?, b"verified");
+                assert_eq!(fs::read(root.join(converted))?, saved);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_plan_uses_the_converted_manifest_hash() -> Result<()> {
+        let install = tempfile::tempdir()?;
+        let candidate = tempfile::tempdir()?;
+        let rel = PathBuf::from("tools/native_vi_runtime.dll");
+        for path in [install.path(), candidate.path()] {
+            fs::create_dir(path.join("tools"))?;
+            fs::write(path.join(&rel), b"current")?;
+        }
+        for (recorded_bytes, expected) in [
+            (
+                b"sealed".as_slice(),
+                vec![PostUpdateAction::ReconvertPePreservingPacks],
+            ),
+            (b"current".as_slice(), vec![]),
+        ] {
+            fs::write(
+                install.path().join("native-vi-manifest.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "output_sha256": {
+                        "native_vi_runtime.dll": format!("{:X}", Sha256::digest(recorded_bytes)),
+                    },
+                }))?,
+            )?;
+            let plan =
+                plan_native_update(install.path(), candidate.path(), std::slice::from_ref(&rel))?;
+            assert_eq!(plan.post_update_actions, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_retired_runtime_comes_back_when_the_update_fails_or_is_interrupted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let generic = "tools/native_vi_runtime.dll";
+        let optimized = "tools/native_vi_runtime_znver5.dll";
+        fs::create_dir(root.join("tools"))?;
+        fs::write(root.join(generic), b"generic 1")?;
+        fs::write(root.join(optimized), b"optimized 1")?;
+        fs::write(
+            root.join("release-manifest.json"),
+            br#"{"version":"0.8.3"}"#,
+        )?;
+        let archive = custom_archive(&[
+            (generic, b"generic 2".as_slice()),
+            ("release-manifest.json", br#"{"version":"0.8.4"}"#),
+        ])?;
+        let unchanged = || -> Result<()> {
+            assert_eq!(fs::read(root.join(generic))?, b"generic 1");
+            assert_eq!(fs::read(root.join(optimized))?, b"optimized 1");
+            assert_eq!(installed_version(root), "0.8.3");
+            Ok(())
+        };
+        let retired_before_failure = std::cell::Cell::new(false);
+        let error = apply_staged_update_reader(
+            root,
+            &mut std::io::Cursor::new(&archive),
+            None,
+            None,
+            None,
+            |src, dst| {
+                if dst.ends_with("release-manifest.json") {
+                    retired_before_failure.set(!root.join(optimized).exists());
+                    return Err(std::io::Error::other("simulated failure"));
+                }
+                fs::rename(src, dst)
+            },
+            replace_staged_file,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("rolled back cleanly"));
+        assert!(retired_before_failure.get());
+        unchanged()?;
+
+        apply_staged_update(root, &archive, None)?;
+        assert!(!root.join(optimized).exists());
+        let pending = root.join(PENDING);
+        fs::rename(root.join(ROLLBACK_DIR), &pending)?;
+        fs::remove_file(pending.join("committed"))?;
+        fs::create_dir(pending.join("files"))?;
+        let recovered = finish_pending(root).unwrap_err();
+        assert!(format!("{recovered:#}").contains("Original installation preserved"));
+        unchanged()
+    }
+
+    #[test]
+    fn setup_marker_blocks_apply_and_rollback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let archive = update_archive(&["app.dat"])?;
+        fs::write(root.join("app.dat"), b"initial")?;
+        fs::write(root.join(NATIVE_SETUP_LOCK), b"setup in progress")?;
+        assert!(
+            format!(
+                "{:#}",
+                apply_staged_update(root, &archive, None).unwrap_err()
+            )
+            .contains("setup to finish")
+        );
+        assert_eq!(fs::read(root.join("app.dat"))?, b"initial");
+        fs::remove_file(root.join(NATIVE_SETUP_LOCK))?;
+        apply_staged_update(root, &archive, None)?;
+        fs::write(root.join(NATIVE_SETUP_LOCK), b"setup in progress")?;
+        assert!(
+            format!("{:#}", rollback_previous_update(root, false).unwrap_err())
+                .contains("setup to finish")
+        );
+        assert_eq!(fs::read(root.join("app.dat"))?, b"new");
+        assert!(available_rollback(root).is_some());
+        fs::remove_file(root.join(NATIVE_SETUP_LOCK))?;
+        rollback_previous_update(root, false)?;
+        assert_eq!(fs::read(root.join("app.dat"))?, b"initial");
+        Ok(())
+    }
+
+    #[test]
+    fn setup_file_lock_blocks_apply_and_rollback_while_held() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let archive = update_archive(&["app.dat"])?;
+        fs::write(root.join("app.dat"), b"initial")?;
+        let setup = lock(root, NATIVE_SETUP_LOCK)?;
+        assert!(apply_staged_update(root, &archive, None).is_err());
+        drop(setup);
+        assert!(root.join(NATIVE_SETUP_LOCK).is_file());
+        apply_staged_update(root, &archive, None)?;
+        let setup = lock(root, NATIVE_SETUP_LOCK)?;
+        assert!(rollback_previous_update(root, false).is_err());
+        drop(setup);
+        rollback_previous_update(root, false)?;
+        assert_eq!(fs::read(root.join("app.dat"))?, b"initial");
+        Ok(())
+    }
+
+    #[test]
+    fn running_game_processes_are_refused_and_read_only_queries_are_allowed() {
+        use std::ffi::OsStr;
+        for name in [
+            "Native-VI.exe",
+            "native-vi.EXE",
+            "larp.exe",
+            "larp-new-variant.exe",
+        ] {
+            assert!(
+                ensure_game_process_idle(OsStr::new(name), None).is_err(),
+                "{name}"
+            );
+        }
+        assert!(
+            ensure_game_process_idle(OsStr::new("Native-VI.exe"), Some(OsStr::new("cpu-variant")))
+                .is_err()
+        );
+        assert!(
+            ensure_game_process_idle(OsStr::new("larp.exe"), Some(OsStr::new("nv-profile")))
+                .is_ok()
+        );
+        assert!(
+            ensure_game_process_idle(OsStr::new("larp.exe"), Some(OsStr::new("cpu-variant")))
+                .is_ok()
+        );
+        assert!(ensure_game_process_idle(OsStr::new("larp-launcher.exe"), None).is_ok());
+        assert!(ensure_game_process_idle(OsStr::new("larp_launcher.exe"), None).is_ok());
+        for tool in [
+            "larp-convert.exe",
+            "larp-baker.exe",
+            "larp-shader-baker.exe",
+        ] {
+            assert!(
+                ensure_game_process_idle(OsStr::new(tool), None).is_ok(),
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_explicit_rollback_restores_current_release_and_remains_retriable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("a.dll"), b"previous a")?;
+        fs::write(root.join("b.dll"), b"previous b")?;
+        apply_staged_update(root, &update_archive(&["a.dll", "b.dll"])?, None)?;
+        let error = rollback_previous_update_with(root, false, None, |src, dst| {
+            if dst.ends_with("b.dll") {
+                return Err(std::io::Error::other("simulated blocked image"));
+            }
+            replace_staged_file(src, dst)
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("Current installation preserved"));
+        assert_eq!(fs::read(root.join("a.dll"))?, b"new");
+        assert_eq!(fs::read(root.join("b.dll"))?, b"new");
+        rollback_previous_update(root, false)?;
+        assert_eq!(fs::read(root.join("a.dll"))?, b"previous a");
+        assert_eq!(fs::read(root.join("b.dll"))?, b"previous b");
+        Ok(())
+    }
 
     struct MockHttp {
         responses: Map<Result<Vec<u8>, String>>,
@@ -2426,14 +3308,10 @@ mod tests {
     }
 
     #[test]
-    fn default_endpoints_target_github_primary_and_gtahub_fallback() {
+    fn default_endpoint_targets_github() {
         assert_eq!(
             DEFAULT_RELEASE_API,
             "https://api.github.com/repos/larp-more-better/larp-more-better/releases"
-        );
-        assert_eq!(
-            DEFAULT_FALLBACK_RELEASE_API,
-            "https://git.gtahub.st/api/v1/repos/larp-more-better/larp-more-better/releases"
         );
     }
 
@@ -2626,7 +3504,8 @@ mod tests {
     }
 
     #[test]
-    fn github_rate_limit_falls_back_to_gtahub_split_zip_and_reassembles() -> Result<()> {
+    fn github_rate_limit_falls_back_to_mirror_split_zip_and_reassembles() -> Result<()> {
+        const TEST_FALLBACK_RELEASE_API: &str = "https://mirror.example/api/v1/releases";
         let d = tempfile::tempdir()?;
         let root = d.path();
         fs::create_dir_all(root.join("bin/dlssnr"))?;
@@ -2667,18 +3546,18 @@ mod tests {
         );
 
         // Intentionally return parts out-of-order in JSON to verify numeric part sorting!
-        let gtahub_json = format!(
+        let mirror_json = format!(
             r###"[{{
                 "tag_name": "v0.7.1",
                 "draft": false,
                 "prerelease": false,
-                "html_url": "https://git.gtahub.st/larp-more-better/larp-more-better/releases/tag/v0.7.1",
+                "html_url": "https://mirror.example/larp-more-better/larp-more-better/releases/tag/v0.7.1",
                 "body": "## Highlights\n- Fixed shader stalls\n- Auto updater",
                 "assets": [
-                    {{"name": "LarpMoreBetter-v0.7.1.zip.003", "size": {}, "browser_download_url": "https://git.gtahub.st/dl/p3"}},
-                    {{"name": "LarpMoreBetter-v0.7.1.SHA256SUMS.txt", "browser_download_url": "https://git.gtahub.st/dl/sums"}},
-                    {{"name": "LarpMoreBetter-v0.7.1.zip.001", "size": {}, "browser_download_url": "https://git.gtahub.st/dl/p1"}},
-                    {{"name": "LarpMoreBetter-v0.7.1.zip.002", "size": {}, "browser_download_url": "https://git.gtahub.st/dl/p2"}}
+                    {{"name": "LarpMoreBetter-v0.7.1.zip.003", "size": {}, "browser_download_url": "https://mirror.example/dl/p3"}},
+                    {{"name": "LarpMoreBetter-v0.7.1.SHA256SUMS.txt", "browser_download_url": "https://mirror.example/dl/sums"}},
+                    {{"name": "LarpMoreBetter-v0.7.1.zip.001", "size": {}, "browser_download_url": "https://mirror.example/dl/p1"}},
+                    {{"name": "LarpMoreBetter-v0.7.1.zip.002", "size": {}, "browser_download_url": "https://mirror.example/dl/p2"}}
                 ]
             }}]"###,
             p3.len(),
@@ -2693,29 +3572,29 @@ mod tests {
                     Err("HTTP 403 from api.github.com".into()),
                 ),
                 (
-                    DEFAULT_FALLBACK_RELEASE_API.into(),
-                    Ok(gtahub_json.into_bytes()),
+                    TEST_FALLBACK_RELEASE_API.into(),
+                    Ok(mirror_json.into_bytes()),
                 ),
                 (
-                    "https://git.gtahub.st/dl/sums".into(),
+                    "https://mirror.example/dl/sums".into(),
                     Ok(sums_txt.into_bytes()),
                 ),
-                ("https://git.gtahub.st/dl/p1".into(), Ok(p1.clone())),
-                ("https://git.gtahub.st/dl/p2".into(), Ok(p2.clone())),
-                ("https://git.gtahub.st/dl/p3".into(), Ok(p3.clone())),
+                ("https://mirror.example/dl/p1".into(), Ok(p1.clone())),
+                ("https://mirror.example/dl/p2".into(), Ok(p2.clone())),
+                ("https://mirror.example/dl/p3".into(), Ok(p3.clone())),
             ]),
         };
 
         let status = check_for_updates(
             "v0.7.0",
             DEFAULT_RELEASE_API,
-            Some(DEFAULT_FALLBACK_RELEASE_API),
+            Some(TEST_FALLBACK_RELEASE_API),
             &client,
         )?;
         let UpdateStatus::UpdateAvailable(info) = status else {
             panic!("expected UpdateAvailable, got {status:?}");
         };
-        assert_eq!(info.source.as_deref(), Some("gtahub"));
+        assert_eq!(info.source.as_deref(), Some("mirror.example"));
         assert_eq!(
             info.asset_name.as_deref(),
             Some("LarpMoreBetter-v0.7.1.zip")
@@ -2732,7 +3611,7 @@ mod tests {
         let bad_client = MockHttp {
             responses: Map::from([
                 (
-                    "https://git.gtahub.st/dl/sums".into(),
+                    "https://mirror.example/dl/sums".into(),
                     Ok(format!(
                         "{sha_full}  LarpMoreBetter-v0.7.1.zip\n\
                          {sha_p1}  LarpMoreBetter-v0.7.1.zip.001\n\
@@ -2741,12 +3620,13 @@ mod tests {
                     )
                     .into_bytes()),
                 ),
-                ("https://git.gtahub.st/dl/p1".into(), Ok(p1)),
-                ("https://git.gtahub.st/dl/p2".into(), Ok(tampered_p2)),
-                ("https://git.gtahub.st/dl/p3".into(), Ok(p3)),
+                ("https://mirror.example/dl/p1".into(), Ok(p1)),
+                ("https://mirror.example/dl/p2".into(), Ok(tampered_p2)),
+                ("https://mirror.example/dl/p3".into(), Ok(p3)),
             ]),
         };
-        let err = download_and_apply_update(root, &info, &bad_client, None).unwrap_err();
+        let cancel = CancelToken::default();
+        let err = download_and_apply_update(root, &info, &bad_client, None, &cancel).unwrap_err();
         assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
         assert_eq!(
             fs::read_to_string(root.join("bin/version.json"))?,
@@ -2760,7 +3640,8 @@ mod tests {
 
         // Good download -> reassembles, verifies, extracts, preserves all user files!
         let prog = Arc::new(Mutex::new(UpdateProgress::default()));
-        let report = download_and_apply_update(root, &info, &client, Some(&prog))?;
+        let report =
+            download_and_apply_update(root, &info, &client, Some(&prog), &CancelToken::default())?;
         assert_eq!(report.files_updated, 2);
         assert_eq!(report.preserved_paths.len(), 4);
         assert_eq!(
@@ -2814,7 +3695,8 @@ mod tests {
                 ),
             ]),
         };
-        assert!(download_and_apply_update(root, &no_digest, &client, None).is_err());
+        let cancel = CancelToken::default();
+        assert!(download_and_apply_update(root, &no_digest, &client, None, &cancel).is_err());
         assert_eq!(
             fs::read_to_string(root.join("bin/version.json"))?,
             r#"{"version":"v0.7.0"}"#
@@ -2822,7 +3704,8 @@ mod tests {
 
         let mut corrupt_sums = no_digest.clone();
         corrupt_sums.checksums_url = Some("https://example.test/bad-sums.txt".into());
-        assert!(download_and_apply_update(root, &corrupt_sums, &client, None).is_err());
+        let cancel = CancelToken::default();
+        assert!(download_and_apply_update(root, &corrupt_sums, &client, None, &cancel).is_err());
         assert_eq!(
             fs::read_to_string(root.join("bin/version.json"))?,
             r#"{"version":"v0.7.0"}"#
@@ -3180,13 +4063,21 @@ mod tests {
     }
 
     #[test]
-    fn running_game_error_maps_to_clear_close_gta_vi_message() {
-        let mapped = map_idle_error(anyhow::anyhow!(
-            "game already running at this installation since 12345"
-        ));
+    fn running_game_error_maps_to_a_close_game_message() {
+        let running = crate::launch::GameRunning { since: Some(12345) };
+        for error in [
+            anyhow::Error::new(running),
+            anyhow::Error::new(running).context("Cannot apply the update"),
+        ] {
+            assert_eq!(
+                format!("{:#}", map_idle_error(error)),
+                "Close the game before applying the update"
+            );
+        }
+        let lookalike = anyhow::anyhow!("a different game already running elsewhere");
         assert_eq!(
-            format!("{mapped:#}"),
-            "Close GTA VI before applying the update"
+            format!("{:#}", map_idle_error(lookalike)),
+            "a different game already running elsewhere"
         );
     }
 
@@ -3227,6 +4118,44 @@ mod tests {
         let stable_out = run_cli_check(root, Some("stable"), &client)?;
         assert_eq!(stable_out.status, "up_to_date");
         assert_eq!(stable_out.channel, "stable");
+        Ok(())
+    }
+
+    #[test]
+    fn installed_moonshot_payload_is_not_offered_again_before_native_setup() -> Result<()> {
+        use crate::native_setup::{CONVERTER, NATIVE_EXE, RELEASE_MANIFEST, TOOLS_DIR};
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir(root.join("bin"))?;
+        fs::write(root.join("bin/larp.exe"), b"hosted fixture")?;
+        fs::write(root.join("bin/version.json"), br#"{"version":"0.8.1"}"#)?;
+        assert_eq!(installed_version(root), "0.8.1");
+
+        fs::create_dir(root.join(TOOLS_DIR))?;
+        fs::write(root.join(TOOLS_DIR).join(CONVERTER), b"tool fixture")?;
+        fs::write(root.join(RELEASE_MANIFEST), br#"{"version":"0.8.3"}"#)?;
+        assert!(!root.join(NATIVE_EXE).exists());
+        assert_eq!(installed_version(root), "0.8.3");
+        assert_eq!(
+            crate::discover::read_version_manifest(root)?.version,
+            "0.8.1"
+        );
+
+        let payload = br#"[{
+            "tag_name": "v0.8.3",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": "LarpMoreBetter-v0.8.3.zip", "browser_download_url": "https://example.test/moonshot.zip"}
+            ]
+        }]"#;
+        let client = MockHttp {
+            responses: Map::from([(DEFAULT_RELEASE_API.into(), Ok(payload.to_vec()))]),
+        };
+        let out = run_cli_check(root, Some("stable"), &client)?;
+        assert_eq!(out.status, "up_to_date");
+        assert_eq!(out.installed_version, "v0.8.3");
         Ok(())
     }
 
@@ -3362,6 +4291,56 @@ mod tests {
             zw.finish()?;
         }
         Ok(buf.into_inner())
+    }
+
+    #[test]
+    fn installed_sm86_files_survive_an_update() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let kept = [
+            "version.dll",
+            "dlssg_sm86.ini",
+            "dlssg_sm86/runtime/nvngx_dlssg.dll",
+        ];
+        for name in kept {
+            let path = root.join("bin/sm86").join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, b"user-sm86")?;
+        }
+        fs::write(root.join("bin/version.json"), br#"{"version":"v0.7.0"}"#)?;
+        let zip_bytes = make_zip(&[
+            (
+                "LarpMoreBetter-v0.7.1/bin/version.json",
+                br#"{"version":"v0.7.1"}"#.as_slice(),
+            ),
+            (
+                "LarpMoreBetter-v0.7.1/bin/sm86/version.dll",
+                b"WIPED".as_slice(),
+            ),
+            (
+                "LarpMoreBetter-v0.7.1/bin/SM86/dlssg_sm86.ini",
+                b"WIPED".as_slice(),
+            ),
+        ])?;
+        let report = apply_staged_update_reader(
+            root,
+            &mut std::io::Cursor::new(zip_bytes),
+            None,
+            None,
+            None,
+            replace_staged_file,
+            replace_staged_file,
+        )?;
+        assert_eq!((report.files_updated, report.preserved_paths.len()), (1, 2));
+        for name in kept {
+            assert_eq!(
+                fs::read(root.join("bin/sm86").join(name))?,
+                b"user-sm86",
+                "{name}"
+            );
+        }
+        assert!(!is_protected_user_path(Path::new("bin/sm86.dll")));
+        Ok(())
     }
 
     #[test]

@@ -1,0 +1,544 @@
+[
+  {
+    "rva": "0x3dc0a0",
+    "expected_prologue_hex": "56574883ec28488bb930010000",
+    "hal_export_name": "m6_volume_3dc0a0",
+    "abi": "win64",
+    "ret": "()",
+    "args": [
+      [
+        "owner",
+        "usize"
+      ]
+    ],
+    "arguments": [
+      {
+        "name": "owner",
+        "type": "usize",
+        "register": "RCX"
+      }
+    ],
+    "end_rva_exclusive": "0x3dc0ec",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x3dc0a6",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "return": "void",
+    "retail_sites": [
+      "0x3dc0bf"
+    ]
+  },
+  {
+    "rva": "0x3dc0bf",
+    "expected_prologue_hex": "e8ec19e704",
+    "hal_export_name": "m6_volume_copy_1f4c70",
+    "abi": "win64",
+    "ret": "u8",
+    "args": [
+      [
+        "dst",
+        "*mut u8"
+      ],
+      [
+        "record",
+        "usize"
+      ],
+      [
+        "len",
+        "usize"
+      ]
+    ],
+    "arguments": [
+      {
+        "name": "dst",
+        "type": "*mut u8",
+        "register": "RCX"
+      },
+      {
+        "name": "record",
+        "type": "usize",
+        "register": "RDX"
+      },
+      {
+        "name": "len",
+        "type": "usize",
+        "register": "R8"
+      }
+    ],
+    "end_rva_exclusive": "0x3dc0ec",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x3dc0c4",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "return": "uint8_t",
+    "retail_sites": [
+      "0x1f4c70"
+    ],
+    "parent_rva": "0x3dc0a0",
+    "kind": "call relay inside replaced body",
+    "call_patches": [
+      {
+        "name": "volume_record_arg",
+        "rva": "0x1f4c5c",
+        "expected_hex": "4c89f2",
+        "replacement_hex": "4889da"
+      },
+      {
+        "name": "volume_copy",
+        "rva": "0x1f4c70",
+        "expected_hex": "e8ebb8d405",
+        "replacement_hex": "e84a741e00"
+      }
+    ]
+  },
+  {
+    "rva": "0x3dc0cf",
+    "expected_prologue_hex": "81e1ff0f0000",
+    "hal_export_name": "m6_volume_close_1f4c78",
+    "abi": "win64",
+    "ret": "()",
+    "args": [
+      [
+        "record",
+        "usize"
+      ]
+    ],
+    "arguments": [
+      {
+        "name": "record",
+        "type": "usize",
+        "register": "RCX"
+      }
+    ],
+    "end_rva_exclusive": "0x3dc0ec",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x3dc0d5",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "return": "void",
+    "retail_sites": [
+      "0x1f4c57",
+      "0x1f4c78"
+    ],
+    "parent_rva": "0x3dc0a0",
+    "kind": "call relay inside replaced body",
+    "call_patches": [
+      {
+        "name": "volume_close",
+        "rva": "0x1f4c78",
+        "expected_hex": "e8535fc904",
+        "replacement_hex": "e852741e00"
+      }
+    ]
+  },
+  {
+    "rva": "0x51aab0",
+    "expected_prologue_hex": "564883ec60c5f857c0488d442420",
+    "hal_export_name": "m6_read_51aab0",
+    "abi": "win64",
+    "ret": "u64",
+    "args": [
+      [
+        "resource",
+        "usize"
+      ]
+    ],
+    "arguments": [
+      {
+        "name": "resource",
+        "type": "usize",
+        "register": "RCX"
+      }
+    ],
+    "end_rva_exclusive": "0x51ab04",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x51aab5",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "return": "uint64_t",
+    "retail_sites": [
+      "0x51aade",
+      "0x51aaef",
+      "0x51aaf2"
+    ]
+  },
+  {
+    "rva": "0x51aac7",
+    "expected_prologue_hex": "c5f8294020",
+    "hal_export_name": "m6_rows_3a08719",
+    "abi": "win64",
+    "ret": "u8",
+    "args": [
+      [
+        "record",
+        "usize"
+      ],
+      [
+        "owner",
+        "usize"
+      ]
+    ],
+    "arguments": [
+      {
+        "name": "record",
+        "type": "usize",
+        "register": "RCX"
+      },
+      {
+        "name": "owner",
+        "type": "usize",
+        "register": "RDX"
+      }
+    ],
+    "end_rva_exclusive": "0x51ab04",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x51aacc",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "return": "uint8_t",
+    "retail_sites": [
+      "0x3a07f30",
+      "0x3a08719",
+      "0x3a089a6"
+    ],
+    "parent_rva": "0x51aab0",
+    "kind": "call relay inside replaced body",
+    "call_patches": [
+      {
+        "name": "rows_and_resume_close_or_failure",
+        "rva": "0x3a08719",
+        "expected_hex": "e8728f710184c00f8485020000488b4424308b4c2438",
+        "replacement_hex": "4889f2e8a623b1fc84c00f8482020000e94502000090"
+      }
+    ]
+  },
+  {
+    "rva": "0x51aade",
+    "expected_prologue_hex": "e8ad6bc004",
+    "hal_export_name": "m6_snapshot_13a0dbd",
+    "abi": "win64",
+    "ret": "u8",
+    "args": [
+      [
+        "record",
+        "usize"
+      ]
+    ],
+    "arguments": [
+      {
+        "name": "record",
+        "type": "usize",
+        "register": "RCX"
+      }
+    ],
+    "end_rva_exclusive": "0x51ab04",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x51aae3",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "return": "uint8_t",
+    "retail_sites": [
+      "0x13a0840",
+      "0x13a0dbd",
+      "0x13a0dd5",
+      "0x13a0f8e",
+      "0x13a0e18"
+    ],
+    "parent_rva": "0x51aab0",
+    "kind": "call relay inside replaced body",
+    "call_patches": [
+      {
+        "name": "publish_snapshot_or_clear_then_resume",
+        "rva": "0x13a0dbd",
+        "expected_hex": "e8ce08d80384c00f84be010000488b4424408b0d73d37a05488984cb886d2500",
+        "replacement_hex": "e81c9d17ff84c00f845300000090909090909090909090909090909090909090"
+      }
+    ]
+  },
+  {
+    "rva": "0x51aaf2",
+    "expected_prologue_hex": "e8e9009704",
+    "hal_export_name": "m6_clear_15d673c",
+    "abi": "win64",
+    "ret": "()",
+    "args": [
+      [
+        "owner",
+        "usize"
+      ],
+      [
+        "index",
+        "u32"
+      ]
+    ],
+    "arguments": [
+      {
+        "name": "owner",
+        "type": "usize",
+        "register": "RCX"
+      },
+      {
+        "name": "index",
+        "type": "u32",
+        "register": "EDX"
+      }
+    ],
+    "end_rva_exclusive": "0x51ab04",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x51aaf7",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "return": "void",
+    "retail_sites": [
+      "0x15d673c"
+    ],
+    "parent_rva": "0x51aab0",
+    "kind": "call relay inside replaced body",
+    "call_patches": [
+      {
+        "name": "release_snapshot",
+        "rva": "0x15d673c",
+        "expected_hex": "48c784c1886d250000000000",
+        "replacement_hex": "89c2e8af43f4fe9090909090"
+      }
+    ]
+  },
+  {
+    "rva": "0xb9705f",
+    "expected_prologue_hex": "e92ca65804",
+    "hal_export_name": "m6_result_b9705f",
+    "abi": "win64",
+    "ret": "u8",
+    "args": [
+      [
+        "record",
+        "usize"
+      ],
+      [
+        "owner",
+        "usize"
+      ]
+    ],
+    "arguments": [
+      {
+        "name": "record",
+        "type": "usize",
+        "register": "RCX"
+      },
+      {
+        "name": "owner",
+        "type": "usize",
+        "register": "RDX"
+      }
+    ],
+    "end_rva_exclusive": "0xb97077",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0xb97064",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "return": "uint8_t",
+    "retail_sites": [
+      "0xb96b81",
+      "0xb96c1e",
+      "0xb96d51"
+    ],
+    "parent_rva": "0xb96f50",
+    "kind": "tail",
+    "call_patches": [
+      {
+        "name": "carry_result_wrapper",
+        "rva": "0xb97045",
+        "expected_hex": "c7463800000000",
+        "replacement_hex": "4889fa90909090"
+      }
+    ]
+  },
+  {
+    "rva": "0xb97080",
+    "expected_prologue_hex": "5657534881ecb00000004889cf",
+    "hal_export_name": "m6_close_b97080",
+    "abi": "win64",
+    "ret": "()",
+    "args": [
+      [
+        "wrapper",
+        "usize"
+      ],
+      [
+        "context",
+        "usize"
+      ],
+      [
+        "record",
+        "usize"
+      ]
+    ],
+    "arguments": [
+      {
+        "name": "wrapper",
+        "type": "usize",
+        "register": "RCX"
+      },
+      {
+        "name": "context",
+        "type": "usize",
+        "register": "RDX"
+      },
+      {
+        "name": "record",
+        "type": "usize",
+        "register": "R8"
+      }
+    ],
+    "end_rva_exclusive": "0xb971bc",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0xb9708a",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "return": "void",
+    "retail_sites": [
+      "0xb96bc5",
+      "0xb96caf",
+      "0xb96d8e",
+      "0x13a0e18",
+      "0x3a089a6"
+    ]
+  },
+  {
+    "rva": "0x15db7f0",
+    "expected_prologue_hex": "564883ec20488d05448c0105",
+    "hal_export_name": "m6_destroy_format_15db7f0",
+    "abi": "win64",
+    "ret": "()",
+    "args": [
+      [
+        "owner",
+        "usize"
+      ]
+    ],
+    "arguments": [
+      {
+        "name": "owner",
+        "type": "usize",
+        "register": "RCX"
+      }
+    ],
+    "end_rva_exclusive": "0x15db84a",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x15db7f5",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "return": "void",
+    "retail_sites": [
+      "0x43a4b7b",
+      "0x15db7fc",
+      "0x15db809",
+      "0x15db840"
+    ]
+  },
+  {
+    "rva": "0x1f79b60",
+    "expected_prologue_hex": "56574883ec284883b99000000000",
+    "hal_export_name": "m6_seed_1f79b60",
+    "abi": "win64",
+    "ret": "()",
+    "args": [
+      [
+        "owner",
+        "usize"
+      ]
+    ],
+    "arguments": [
+      {
+        "name": "owner",
+        "type": "usize",
+        "register": "RCX"
+      }
+    ],
+    "end_rva_exclusive": "0x1f79bd7",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x1f79b66",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "return": "void",
+    "retail_sites": [
+      "0x1db90c",
+      "0x1f79bca",
+      "0x1db925",
+      "0x1db92a"
+    ]
+  },
+  {
+    "rva": "0x33657f0",
+    "expected_prologue_hex": "56574883ec28488b35134cd305",
+    "hal_export_name": "m6_vfx_33657f0",
+    "abi": "win64",
+    "ret": "()",
+    "args": [],
+    "arguments": [],
+    "end_rva_exclusive": "0x33658f1",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x33657f6",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "return": "void",
+    "retail_sites": [
+      "0x3365807",
+      "0x33658a4",
+      "0x33658dc"
+    ]
+  },
+  {
+    "rva": "0x43a4ba0",
+    "expected_prologue_hex": "5657534883ec20488b8160010000",
+    "hal_export_name": "m6_format_43a4ba0",
+    "abi": "win64",
+    "ret": "u8",
+    "args": [
+      [
+        "owner",
+        "usize"
+      ],
+      [
+        "flags",
+        "u32"
+      ]
+    ],
+    "arguments": [
+      {
+        "name": "owner",
+        "type": "usize",
+        "register": "RCX"
+      },
+      {
+        "name": "flags",
+        "type": "u32",
+        "register": "EDX"
+      }
+    ],
+    "end_rva_exclusive": "0x43a4c51",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x43a4ba7",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "return": "uint8_t",
+    "retail_sites": [
+      "0x43a4bf1",
+      "0x43a4c42",
+      "0x15dbd00",
+      "0x15dbd20"
+    ]
+  },
+  {
+    "rva": "0x5f0b800",
+    "expected_prologue_hex": "564883ec20488b014889ceff5068",
+    "hal_export_name": "m6_end_format_5f0b800",
+    "abi": "win64",
+    "ret": "()",
+    "args": [
+      [
+        "owner",
+        "usize"
+      ]
+    ],
+    "arguments": [
+      {
+        "name": "owner",
+        "type": "usize",
+        "register": "RCX"
+      }
+    ],
+    "end_rva_exclusive": "0x5f0b842",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x5f0b805",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "return": "void"
+  }
+]

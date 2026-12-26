@@ -77,11 +77,11 @@ const CREATE_GROUP: usize = 0x180_e380;
 const CREATE_GROUP_PROLOGUE: [u8; 12] = [
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38,
 ];
-const ROUTE_TABLE: usize = 0x674_f470;
+pub const ROUTE_TABLE: usize = 0x674_f470;
 const ROUTE_FIRST: usize = 2;
 const ROUTE_SPEAKER: usize = 6;
 const ROUTE_HAPTICS: usize = 7;
-const ROUTE_NONE_TARGET: usize = 0x4de_7317;
+pub const ROUTE_NONE_TARGET: usize = 0x4de_7317;
 const ROUTE_HAPTICS_TARGET: usize = 0x4de_7344;
 const ROUTE_REWRITE: usize = 0x4de_69cf;
 const ROUTE_REWRITE_BYTES: [u8; 10] = [0xbf, 0x02, 0x00, 0x00, 0x00, 0xe9, 0xdf, 0xfd, 0xff, 0xff];
@@ -89,7 +89,7 @@ const ROUTE_REWRITE_NEXT: usize = 0x4de_67b8;
 const ROUTE6_BRANCH: usize = 0x4de_6bc0;
 const ROUTE6_BRANCH_BYTES: [u8; 6] = [0x0f, 0x84, 0xf6, 0x03, 0x00, 0x00];
 const ROUTE6_CASE: usize = 0x4de_6fbc;
-const SEND: usize = 0x4de_7800;
+pub const SEND: usize = 0x4de_7800;
 const SEND_PROLOGUE: [u8; 9] = [0x48, 0x83, 0xec, 0x48, 0x83, 0xf9, 0xff, 0x74, 0x43];
 const NO_GROUP: u32 = u32::MAX;
 const PAD_CHANNELS: u32 = 2;
@@ -123,41 +123,41 @@ const DEFAULT_GAIN_DB: f32 = 8.0;
 /// Safe clamp range for `LARP_HAPTICS_GAIN_DB` (dB).
 const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
 
-static IMAGE: AtomicUsize = AtomicUsize::new(0);
-static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
-static HOOKED: AtomicBool = AtomicBool::new(false);
+pub static IMAGE: AtomicUsize = AtomicUsize::new(0);
+pub static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
+pub static HOOKED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
-static GAIN: AtomicU32 = AtomicU32::new(0);
-static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
-static SPEAKER: AtomicBool = AtomicBool::new(true);
+pub static GAIN: AtomicU32 = AtomicU32::new(0);
+pub static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
+pub static SPEAKER: AtomicBool = AtomicBool::new(true);
 static PLAYING: AtomicBool = AtomicBool::new(false);
 static PAD_GROUP: AtomicUsize = AtomicUsize::new(0);
-static PAD_ROUTE: AtomicU32 = AtomicU32::new(NO_GROUP);
+pub static PAD_ROUTE: AtomicU32 = AtomicU32::new(NO_GROUP);
 static PAD_MANAGER: AtomicUsize = AtomicUsize::new(0);
 static PAD_DESCRIBED: AtomicBool = AtomicBool::new(false);
 static ROUTED: AtomicU32 = AtomicU32::new(0);
-static ROUTE_SLOT: AtomicUsize = AtomicUsize::new(0);
-static RADIO: AtomicBool = AtomicBool::new(true);
-static RADIO_SLOT: AtomicUsize = AtomicUsize::new(0);
+pub static ROUTE_SLOT: AtomicUsize = AtomicUsize::new(0);
+pub static RADIO: AtomicBool = AtomicBool::new(true);
+pub static RADIO_SLOT: AtomicUsize = AtomicUsize::new(0);
 static RADIO_GEN: AtomicU32 = AtomicU32::new(0);
 static RADIO_WAS_ON: AtomicBool = AtomicBool::new(false);
 static RADIO_SEEN: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
-static RADIO_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static RADIO_BASE: AtomicUsize = AtomicUsize::new(0);
+pub static RADIO_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+pub static RADIO_BASE: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HapticsSetting {
+pub enum HapticsSetting {
     Off,
     Auto,
     ForceOn,
 }
 
-fn parse_haptics_setting(raw: Option<&str>) -> HapticsSetting {
+pub fn parse_haptics_setting(raw: Option<&str>) -> HapticsSetting {
     let Some(val) = raw.map(str::trim) else {
         return HapticsSetting::Auto;
     };
@@ -311,8 +311,30 @@ fn speaker_gain_from_text(raw: Option<&str>) -> f32 {
     decibels_to_gain(raw, 0.0)
 }
 
+pub fn set_gain_db(raw: Option<&str>, ps5_gain: bool) {
+    let gain = decibels_to_gain(raw, default_gain_db(ps5_gain));
+    GAIN.store(gain.to_bits(), Ordering::Release);
+}
+
+pub fn set_speaker_gain_db(raw: Option<&str>) {
+    let gain = speaker_gain_from_text(raw);
+    SPEAKER_GAIN.store(gain.to_bits(), Ordering::Release);
+}
+
+pub fn set_speaker_enabled(on: bool) {
+    SPEAKER.store(on, Ordering::Release);
+    if !on {
+        clear_pending();
+    }
+}
+
+pub fn set_police_radio(on: bool) {
+    RADIO.store(on, Ordering::Release);
+    RADIO_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
 #[cfg(windows)]
-fn gain_from_env(ps5_gain: bool) -> f32 {
+pub fn gain_from_env(ps5_gain: bool) -> f32 {
     decibels_to_gain(
         std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref(),
         default_gain_db(ps5_gain),
@@ -320,7 +342,7 @@ fn gain_from_env(ps5_gain: bool) -> f32 {
 }
 
 #[cfg(windows)]
-fn speaker_gain_from_env() -> f32 {
+pub fn speaker_gain_from_env() -> f32 {
     speaker_gain_from_text(std::env::var("LARP_DS_SPEAKER_GAIN_DB").ok().as_deref())
 }
 
@@ -353,7 +375,7 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
 }
 
 /// In front of the mixer's per-group output step.
-unsafe extern "system" fn output_step(group: usize) -> usize {
+pub unsafe extern "system" fn output_step(group: usize) -> usize {
     if ACTIVE.load(Ordering::Relaxed) {
         let base = IMAGE.load(Ordering::Relaxed);
         unsafe {
@@ -448,7 +470,7 @@ unsafe fn take_mono(group: usize, ring: &mut Ring) {
 type CreateGroup = unsafe extern "system" fn(usize, *const u8, u32, u8, u8, i32) -> usize;
 type RegisterGroup = unsafe extern "system" fn(usize, usize) -> usize;
 
-unsafe extern "system" fn after_pad_haptics(manager: usize, group: usize) -> usize {
+pub unsafe extern "system" fn after_pad_haptics(manager: usize, group: usize) -> usize {
     let base = IMAGE.load(Ordering::Relaxed);
     unsafe {
         let register = std::mem::transmute::<usize, RegisterGroup>(base + REGISTER_GROUP);
@@ -509,7 +531,7 @@ fn should_hook_pad_speaker(speaker_enabled: bool) -> bool {
     speaker_enabled
 }
 
-pub(super) fn speaker_live() -> bool {
+pub fn speaker_live() -> bool {
     ACTIVE.load(Ordering::Relaxed)
         && PLAYING.load(Ordering::Relaxed)
         && SPEAKER.load(Ordering::Relaxed)
@@ -517,11 +539,11 @@ pub(super) fn speaker_live() -> bool {
         && PAD_ROUTE.load(Ordering::Acquire) != NO_GROUP
 }
 
-fn route_six() -> u32 {
+pub fn route_six() -> u32 {
     if speaker_live() { 6 } else { 2 }
 }
 
-fn radio_on() -> bool {
+pub fn radio_on() -> bool {
     RADIO.load(Ordering::Relaxed) && speaker_live()
 }
 
@@ -545,7 +567,7 @@ fn set_playing(playing: bool) {
     refresh_route_six();
 }
 
-extern "system" fn speaker_route(_engine: usize, _route: u32, _flag: u32) -> i32 {
+pub extern "system" fn speaker_route(_engine: usize, _route: u32, _flag: u32) -> i32 {
     if speaker_live() {
         ROUTED.fetch_add(1, Ordering::Relaxed);
         PAD_ROUTE.load(Ordering::Acquire) as i32
@@ -572,7 +594,7 @@ fn radio_needs_restart(seen: &mut Vec<(usize, u32)>, emitter: usize, generation:
     true
 }
 
-extern "system" fn radio_update(emitter: usize, a: usize, b: usize, c: usize) -> usize {
+pub extern "system" fn radio_update(emitter: usize, a: usize, b: usize, c: usize) -> usize {
     let generation = RADIO_GEN.load(Ordering::Relaxed);
     let restart = emitter != 0
         && radio_needs_restart(
@@ -2417,5 +2439,29 @@ mod tests {
         assert_eq!(out[5], 0.0);
         assert_eq!(out[2], 0.25);
         assert_eq!(out[3], -0.25);
+    }
+}
+
+#[cfg(windows)]
+pub fn prepare_mixer() -> Option<HapticsSetting> {
+    if yields_to_mod() { return None; }
+    let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
+    ENABLED.store(setting != HapticsSetting::Off, Ordering::Release);
+    if setting != HapticsSetting::ForceOn && super::playstation::mode() == super::playstation::Mode::Off {
+        return None;
+    }
+    LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
+    Some(setting)
+}
+
+#[cfg(windows)]
+pub fn mixer_ready(setting: HapticsSetting) {
+    HOOKED.store(true, Ordering::Release);
+    if setting == HapticsSetting::ForceOn || (setting != HapticsSetting::Off && super::playstation::present()) {
+        start_player();
+    } else {
+        tracing::info!(
+            "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects; LARP_DS_HAPTICS=0 disables)"
+        );
     }
 }

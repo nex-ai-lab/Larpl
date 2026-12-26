@@ -26,9 +26,9 @@
 //! (`State::table_lists`), which drops a draw that reads a table nothing
 //! described: there is no derivation from title memory to fall back on.
 
-use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// What describes a table bound by address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -197,6 +197,7 @@ struct Persistent {
     tables: Vec<Table>,
     layouts: Box<[u64]>,
     writes: Box<[AtomicU64]>,
+    pages: Box<[Option<Page>]>,
     /// The first table's start and the last one's end.
     low: u64,
     high: u64,
@@ -208,9 +209,170 @@ impl Persistent {
         let i = self.tables.partition_point(|t| t.start < table);
         self.tables.get(i).filter(|t| t.start == table).map(|t| t.index)
     }
+
+    #[inline]
+    fn met(&self, dst: u64, len: u64) -> impl Iterator<Item = &Table> {
+        let end = dst.saturating_add(len);
+        let tables = if end <= self.low || dst >= self.high { &[][..] } else { &self.tables[..] };
+        let from = tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+        tables[from..].iter().take_while(move |t| t.start < end).filter(move |t| t.end > dst)
+    }
+
+    fn page(&self, table: &Table) -> Option<&Page> {
+        self.pages.get(table.index as usize)?.as_ref()
+    }
+
+    fn close(&self, table: &Table) {
+        if let Some(page) = self.page(table)
+            && !joins_rewrite(table.index, page)
+        {
+            page.close();
+        }
+    }
 }
 
 static PERSISTENT: OnceLock<Persistent> = OnceLock::new();
+
+const ROW_WORDS: usize = 4;
+
+#[derive(Default)]
+struct Writers {
+    open: u32,
+    published: u64,
+}
+
+struct Page {
+    start: u64,
+    published: AtomicU64,
+    writers: Mutex<Writers>,
+    halves: [Box<[AtomicU64]>; 2],
+}
+
+impl Page {
+    fn new(start: u64, rows: usize) -> Self {
+        let half = || (0..rows * ROW_WORDS).map(|_| AtomicU64::new(0)).collect();
+        Self { start, published: AtomicU64::new(0), writers: Mutex::default(), halves: [half(), half()] }
+    }
+
+    fn open(&self) {
+        let mut writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+        writers.open += 1;
+        self.published.store(0, Release);
+    }
+
+    fn close(&self) {
+        let mut writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+        writers.open = writers.open.saturating_sub(1);
+        if writers.open == 0 {
+            self.publish(&mut writers);
+        }
+    }
+
+    fn publish(&self, writers: &mut Writers) {
+        self.published.store(0, Relaxed);
+        fence(std::sync::atomic::Ordering::SeqCst);
+        writers.published += 1;
+        for (row, words) in self.halves[(writers.published & 1) as usize].chunks_exact(ROW_WORDS).enumerate() {
+            let record: [u32; 8] = crate::descriptor::read_record(self.start + 32 * row as u64);
+            for (to, pair) in words.iter().zip(record.as_chunks::<2>().0) {
+                to.store(u64::from(pair[0]) | u64::from(pair[1]) << 32, Relaxed);
+            }
+        }
+        self.published.store(writers.published, Release);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Snapshot {
+    page: &'static Page,
+    pub(crate) published: u64,
+}
+
+impl Snapshot {
+    #[inline]
+    pub(crate) fn row(&self, row: u32) -> Option<[u32; 8]> {
+        let at = row as usize * ROW_WORDS;
+        let words = self.page.halves[(self.published & 1) as usize].get(at..at + ROW_WORDS)?;
+        let mut record = [0; 8];
+        for (pair, word) in record.as_chunks_mut::<2>().0.iter_mut().zip(words) {
+            let word = word.load(Relaxed);
+            *pair = [word as u32, (word >> 32) as u32];
+        }
+        Some(record)
+    }
+
+    #[inline]
+    pub(crate) fn stands(&self) -> bool {
+        fence(Acquire);
+        self.page.published.load(Acquire) == self.published
+    }
+}
+
+#[inline]
+pub(crate) fn snapshot(i: u32) -> Option<Snapshot> {
+    let page = PERSISTENT.get()?.pages.get(i as usize)?.as_ref()?;
+    let published = page.published.load(Acquire);
+    (published != 0).then_some(Snapshot { page, published })
+}
+
+/// The row already published for a persistent title root table.
+pub(crate) fn published_row(table: u64, row: u32) -> Option<[u32; 8]> {
+    let published = snapshot(PERSISTENT.get()?.at(table)?)?;
+    let words = published.row(row)?;
+    published.stands().then_some(words)
+}
+
+#[derive(Default)]
+struct Rewrite {
+    depth: u32,
+    opened: Vec<u32>,
+}
+
+thread_local! {
+    static REWRITE: RefCell<Rewrite> = const { RefCell::new(Rewrite { depth: 0, opened: Vec::new() }) };
+}
+
+/// Encloses one rewrite of the title's persistent tables on this thread. Each table it writes has no snapshot until
+/// the outermost of them drops, which publishes the table whole.
+pub struct Rewriting(());
+
+/// Begins a [`Rewriting`] of whatever persistent tables this thread writes next.
+pub fn rewriting() -> Rewriting {
+    REWRITE.with_borrow_mut(|rewrite| rewrite.depth += 1);
+    Rewriting(())
+}
+
+impl Drop for Rewriting {
+    fn drop(&mut self) {
+        let opened = REWRITE.with_borrow_mut(|rewrite| {
+            rewrite.depth -= 1;
+            if rewrite.depth == 0 { std::mem::take(&mut rewrite.opened) } else { Vec::new() }
+        });
+        let Some(p) = PERSISTENT.get() else { return };
+        for page in opened.iter().filter_map(|&i| p.pages.get(i as usize)?.as_ref()) {
+            page.close();
+        }
+        REWRITE.with_borrow_mut(|rewrite| {
+            if rewrite.opened.is_empty() {
+                rewrite.opened = opened;
+                rewrite.opened.clear();
+            }
+        });
+    }
+}
+
+fn joins_rewrite(i: u32, page: &Page) -> bool {
+    REWRITE.with_borrow_mut(|rewrite| {
+        if rewrite.depth == 0 {
+            return false;
+        }
+        if !rewrite.opened.contains(&i) {
+            rewrite.opened.push(i);
+            page.open();
+        }
+        true
+    })
+}
 
 #[cold]
 #[inline(never)]
@@ -261,7 +423,23 @@ fn persistent_init() -> Option<&'static Persistent> {
     tables.sort_by_key(|t| t.start);
     let (low, high) = (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
     let writes = (0..count).map(|_| AtomicU64::new(0)).collect();
-    let p = PERSISTENT.get_or_init(|| Persistent { tables, layouts, writes, low, high });
+    let mut pages: Vec<Option<Page>> = (0..count).map(|_| None).collect();
+    if crate::pc_bindless::native_emit() {
+        for table in &tables {
+            pages[table.index as usize] = Some(Page::new(table.start, ((table.end - table.start) / 32) as usize));
+        }
+    }
+    let mut made_here = false;
+    let p = PERSISTENT.get_or_init(|| {
+        made_here = true;
+        Persistent { tables, layouts, writes, pages: pages.into(), low, high }
+    });
+    if made_here {
+        for page in p.pages.iter().flatten() {
+            page.open();
+            page.close();
+        }
+    }
     tracing::debug!(
         tables = p.tables.len(),
         "descriptor tables: the persistent ones read from the title's table objects, {:#x} to {:#x}",
@@ -275,6 +453,7 @@ static ANY_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// Global monotonic count of writes into any persistent descriptor table.
 #[inline]
+#[cfg(not(feature = "diagnostics"))]
 pub(crate) fn any_writes() -> u64 {
     ANY_WRITES.load(Relaxed)
 }
@@ -288,21 +467,28 @@ pub(crate) fn writes(i: u32) -> u64 {
 /// (bytes): in a rewrite of a global table, each persistent table they meet is
 /// kept from draws until the rewrite ends.
 pub(crate) fn will_write(dst: u64, len: u64) {
-    if !crate::list::tables_rewriting() {
+    let locks = crate::list::tables_rewriting();
+    if !locks && !crate::pc_bindless::native_emit() {
         return;
     }
     let Some(p) = persistent() else {
         return;
     };
-    let end = dst.saturating_add(len);
-    if end <= p.low || dst >= p.high {
-        return;
-    }
-    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
-    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
-        if t.end > dst {
+    for t in p.met(dst, len) {
+        if locks {
             crate::list::table_writing(t.index);
         }
+        if let Some(page) = p.page(t)
+            && !joins_rewrite(t.index, page)
+        {
+            page.open();
+        }
+    }
+}
+
+pub(crate) fn wrote_record(dst: u64) {
+    if let Some(p) = PERSISTENT.get() {
+        p.met(dst, 1).for_each(|t| p.close(t));
     }
 }
 
@@ -312,18 +498,11 @@ pub(crate) fn written(dst: u64, len: u64) {
     let Some(p) = PERSISTENT.get() else {
         return;
     };
-    let end = dst + len;
-    if end <= p.low || dst >= p.high {
-        return;
-    }
-    // Tables are disjoint: from the last that begins at or before `dst`.
-    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
     let mut hit = false;
-    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
-        if t.end > dst {
-            p.writes[t.index as usize].fetch_add(1, Relaxed);
-            hit = true;
-        }
+    for t in p.met(dst, len) {
+        p.writes[t.index as usize].fetch_add(1, Relaxed);
+        hit = true;
+        p.close(t);
     }
     if hit {
         ANY_WRITES.fetch_add(1, Relaxed);

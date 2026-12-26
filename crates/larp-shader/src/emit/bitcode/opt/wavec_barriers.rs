@@ -1670,7 +1670,7 @@ impl Module {
             }
             let ex2 = elect_exs[0].clone();
             let HalfExchangeKind::WaveBallot(cond_act) = ex2.kind else { continue };
-            if !self.wc_implies(cond_any, cond_act) {
+            if !self.wc_implies(cond_any, cond_act) && !self.mask_implies(cond_any, cond_act) {
                 continue;
             }
             let Some(Term::CondBr(_, b_ret2, b_body)) = self.blocks[b_elect].term else {

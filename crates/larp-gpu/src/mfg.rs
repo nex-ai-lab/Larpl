@@ -71,6 +71,7 @@ const MFG_FAMILY_MAJOR: u16 = 310;
 
 static ARCH: AtomicU8 = AtomicU8::new(ARCH_UNSET);
 static EXTERNAL_LOADED: AtomicBool = AtomicBool::new(false);
+static SM86_LOADED: AtomicBool = AtomicBool::new(false);
 static WINMM_PROXY_LOADED: AtomicBool = AtomicBool::new(false);
 static GATE_PATCHED: AtomicBool = AtomicBool::new(false);
 static GATE_MISSING: AtomicBool = AtomicBool::new(false);
@@ -132,6 +133,18 @@ pub fn set_external_loaded(loaded: bool) {
 /// Whether an external `mfg\winmm.dll` / `MFGUnlocker.dll` is loaded.
 pub fn external_loaded() -> bool {
     EXTERNAL_LOADED.load(Ordering::Acquire)
+}
+
+pub fn set_sm86_loaded(loaded: bool) {
+    SM86_LOADED.store(loaded, Ordering::Release);
+}
+
+pub fn sm86_loaded() -> bool {
+    SM86_LOADED.load(Ordering::Acquire)
+}
+
+pub fn external_name() -> &'static str {
+    if sm86_loaded() { "dlssg_for_sm86" } else { "external MFG Unlocker" }
 }
 
 /// Whether the Ada `ngx_mfg_gate` in a loaded `nvngx_dlssg*.dll` has been patched.
@@ -1149,6 +1162,9 @@ pub(crate) fn status_note_with(
 
 /// Optional status note for the overlay menu explaining Ada hold, rejection, or active unlocker state.
 pub fn status_note() -> Option<String> {
+    if sm86_loaded() {
+        return Some("dlssg_for_sm86: external DLL active.".to_owned());
+    }
     status_note_with(
         arch(),
         enabled(),

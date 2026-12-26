@@ -26,28 +26,39 @@ use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
+/// The kinds of allocator: direct lists, copy queue lists, and native compute
+/// queue lists (`LARP_REAL_COMPUTE_QUEUE=1`).
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+pub(crate) const COMPUTE: usize = 2;
+pub(crate) const KIND_COUNT: usize = 3;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; KIND_COUNT] = [
+    D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_LIST_TYPE_COPY,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE,
+];
+
+#[allow(dead_code)]
+pub(crate) const fn type_of(kind: usize) -> D3D12_COMMAND_LIST_TYPE {
+    KINDS[kind]
+}
 
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse, #5573).
 struct Home<T> {
-    by_kind: Mutex<[Vec<T>; 2]>,
+    by_kind: Mutex<[Vec<T>; KIND_COUNT]>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
+        Self { by_kind: Mutex::new([Vec::new(), Vec::new(), Vec::new()]) }
     }
 
-    fn push(&self, kind: usize, item: T, free_counts: &[AtomicUsize; 2]) {
+    fn push(&self, kind: usize, item: T, free_counts: &[AtomicUsize; KIND_COUNT]) {
         self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].push(item);
         free_counts[kind].fetch_add(1, Relaxed);
     }
 
-    fn pop(&self, kind: usize, free_counts: &[AtomicUsize; 2]) -> Option<T> {
+    fn pop(&self, kind: usize, free_counts: &[AtomicUsize; KIND_COUNT]) -> Option<T> {
         let item = self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
         if item.is_some() {
             free_counts[kind].fetch_sub(1, Relaxed);
@@ -55,9 +66,9 @@ impl<T> Home<T> {
         item
     }
 
-    fn drain_all(&self, free_counts: &[AtomicUsize; 2]) -> Vec<T> {
+    fn drain_all(&self, free_counts: &[AtomicUsize; KIND_COUNT]) -> Vec<T> {
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-        let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
+        let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len() + by_kind[COMPUTE].len());
         for (kind, q) in by_kind.iter_mut().enumerate() {
             free_counts[kind].fetch_sub(q.len(), Relaxed);
             drained.append(q);
@@ -67,7 +78,7 @@ impl<T> Home<T> {
 }
 
 /// Reset allocators currently held across all threads' [`Home`] pools, by kind.
-static HOME_FREE_COUNT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static HOME_FREE_COUNT: [AtomicUsize; KIND_COUNT] = [const { AtomicUsize::new(0) }; KIND_COUNT];
 
 /// `LARP_ALLOCATOR_AFFINE=0` reverts to the global shared `FREE` stack instead
 /// of per-thread affine [`Home`] pools (default ON).
@@ -156,7 +167,7 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static FREE: Mutex<[Vec<Arc<Pooled>>; KIND_COUNT]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
 /// `LARP_ALLOCATOR_TRIM=0` disables 1-by-1 release of peak-spiked / excess
 /// command allocators (default ON: frees permanently inflated NVIDIA UMD
@@ -171,9 +182,11 @@ fn allocator_trim_on() -> bool {
     })
 }
 
+/// `LARP_V2_ALLOC_RECYCLE`, read once ([`allocator_recycle_on`]).
+static RECYCLE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 fn allocator_recycle_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    *RECYCLE_ON.get_or_init(|| {
         let enabled = !matches!(
             std::env::var("LARP_V2_ALLOC_RECYCLE").ok().as_deref().map(str::trim),
             Some("0" | "false" | "off" | "no")
@@ -278,7 +291,7 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind, and its affine free pool.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; KIND_COUNT],
     home: Option<Arc<Home<Arc<Pooled>>>>,
 }
 
@@ -316,7 +329,7 @@ impl Drop for Taken {
 
 thread_local! {
     static TAKEN: RefCell<Taken> = const {
-        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()], home: None })
+        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()], home: None })
     };
 }
 
@@ -384,6 +397,9 @@ fn take(
     taken: bool,
     home: Option<&Arc<Home<Arc<Pooled>>>>,
 ) -> windows::core::Result<Arc<Pooled>> {
+    // Read, and logged, before any allocator is freed: the first may be freed as its thread ends
+    // ([`Taken`]'s drop), when a log line can find the thread's log buffer gone and abort.
+    allocator_recycle_on();
     let kept = if let Some(h) = home {
         h.pop(kind, &HOME_FREE_COUNT)
     } else if !allocator_affine_on() {
@@ -397,7 +413,12 @@ fn take(
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
             };
-            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+            let label = match kind {
+                COPY => "copy command allocator",
+                COMPUTE => "compute command allocator",
+                _ => "command allocator",
+            };
+            crate::made::at(label, 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
@@ -474,7 +495,7 @@ pub(crate) fn sent_untouched() {
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped, recycled] = [USED, RESET, LISTS, SKIPPED, RECYCLED].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = if allocator_affine_on() {
-        HOME_FREE_COUNT[DIRECT].load(Relaxed) + HOME_FREE_COUNT[COPY].load(Relaxed)
+        HOME_FREE_COUNT[DIRECT].load(Relaxed) + HOME_FREE_COUNT[COPY].load(Relaxed) + HOME_FREE_COUNT[COMPUTE].load(Relaxed)
     } else {
         FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>()
     };
@@ -505,7 +526,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use super::{
-        COPY, DIRECT, Home, MAX_RESETS, RECYCLE_SPREAD, drain_preserving_capacity, recycle_due, recycle_threshold,
+        COMPUTE, COPY, DIRECT, Home, KIND_COUNT, MAX_RESETS, RECYCLE_SPREAD, drain_preserving_capacity, recycle_due, recycle_threshold, type_of,
     };
 
     #[test]
@@ -530,6 +551,66 @@ mod tests {
         assert!(recycle_due(late, late));
     }
 
+    /// Runs `test` again alone in a new process, with `child` set there: for what a process
+    /// reads once. Whether this is that run.
+    fn in_own_process(test: &str, child: &str) -> bool {
+        if std::env::var_os(child).is_some() {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(child, "1")
+            .env_remove("LARP_LOG")
+            .env_remove("RUST_LOG")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        false
+    }
+
+    #[test]
+    fn the_first_take_reads_the_recycle_switch_with_or_without_an_adapter() {
+        // What frees an allocator may run as its thread ends, when logging can abort: the
+        // switch, which logs when it is read, must have been read by then. Needs no adapter:
+        // without one the take fails, but after the read.
+        if !in_own_process(
+            "allocators::tests::the_first_take_reads_the_recycle_switch_with_or_without_an_adapter",
+            "LARP_TEST_ALLOCATOR_FIRST_TAKE_CHILD",
+        ) {
+            return;
+        }
+        assert!(super::RECYCLE_ON.get().is_none());
+        drop(super::take(DIRECT, false, None));
+        assert!(super::RECYCLE_ON.get().is_some());
+    }
+
+    #[test]
+    fn a_thread_that_frees_the_first_allocator_as_it_ends_does_not_abort() {
+        // The switch is read once a process, and the failure is an abort.
+        if !in_own_process(
+            "allocators::tests::a_thread_that_frees_the_first_allocator_as_it_ends_does_not_abort",
+            "LARP_TEST_ALLOCATOR_THREAD_END_CHILD",
+        ) {
+            return;
+        }
+        larp_core::logging::init();
+        let Some(host) = crate::host::host() else {
+            eprintln!("skip: no D3D12 adapter available");
+            return;
+        };
+        std::thread::spawn(|| {
+            let (lease, list) = super::create(DIRECT, &host.device).expect("a list");
+            // The log's buffer is made after the thread's allocators, so it goes first.
+            tracing::info!("a line of the thread's own");
+            // SAFETY: an open list.
+            unsafe { list.Close() }.expect("the list closes");
+            lease.closed();
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
         let mut allocators = Vec::with_capacity(8);
@@ -546,7 +627,7 @@ mod tests {
 
     #[test]
     fn home_keeps_allocators_affine_per_thread_and_tracks_free_count() {
-        let free_counts = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let free_counts = [const { AtomicUsize::new(0) }; KIND_COUNT];
         let heavy = Arc::new(Home::new());
         let light = Arc::new(Home::new());
 
@@ -567,8 +648,34 @@ mod tests {
     }
 
     #[test]
+    fn home_separates_direct_copy_and_compute_allocators_without_cross_reuse() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
+        };
+        assert_eq!(type_of(DIRECT), D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(type_of(COPY), D3D12_COMMAND_LIST_TYPE_COPY);
+        assert_eq!(type_of(COMPUTE), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        let free_counts = [const { AtomicUsize::new(0) }; KIND_COUNT];
+        let home = Arc::new(Home::new());
+        home.push(DIRECT, "d", &free_counts);
+        home.push(COPY, "cp", &free_counts);
+        assert_eq!(home.pop(COMPUTE, &free_counts), None);
+        home.push(COMPUTE, "cs", &free_counts);
+        assert_eq!(free_counts[DIRECT].load(Relaxed), 1);
+        assert_eq!(free_counts[COPY].load(Relaxed), 1);
+        assert_eq!(free_counts[COMPUTE].load(Relaxed), 1);
+        assert_eq!(home.pop(COMPUTE, &free_counts), Some("cs"));
+        assert_eq!(home.pop(COMPUTE, &free_counts), None);
+        assert_eq!(home.pop(COPY, &free_counts), Some("cp"));
+        assert_eq!(home.pop(DIRECT, &free_counts), Some("d"));
+        assert_eq!(free_counts[DIRECT].load(Relaxed), 0);
+        assert_eq!(free_counts[COPY].load(Relaxed), 0);
+        assert_eq!(free_counts[COMPUTE].load(Relaxed), 0);
+    }
+
+    #[test]
     fn dropping_home_drains_buffered_items_and_invalidates_weak_return() {
-        let free_counts = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let free_counts = [const { AtomicUsize::new(0) }; KIND_COUNT];
         let home = Arc::new(Home::new());
         let weak = Arc::downgrade(&home);
 

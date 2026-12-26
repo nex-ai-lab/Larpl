@@ -65,6 +65,11 @@ impl Tab {
         }
     }
 
+    pub(crate) fn shown(achievements_enabled: bool) -> &'static [Tab] {
+        let all: &'static [Tab] = &Tab::ALL;
+        if achievements_enabled { all } else { &all[..Tab::Achievements.index()] }
+    }
+
     pub fn index(self) -> usize {
         self as usize
     }
@@ -82,8 +87,10 @@ pub enum SettingId {
     UpscaleQuality,
     DlssPreset,
     RayReconstruction,
-    RrRaw,
     RtQuality,
+    PathTracing,
+    StandaloneRtao,
+    RtDistantFull,
     RrPreset,
     RrMode,
     FrameGen,
@@ -131,6 +138,7 @@ pub enum SettingId {
     Achievements,
     AimVignette,
     PerfOverlayStyle,
+    OverlayStyle,
     PerfCorner,
     ShaderToast,
     WeatherFix,
@@ -148,8 +156,8 @@ pub enum SettingId {
     Aniso16,
     HairTileShadows,
     TreeTessellation,
-    RrRtBlend,
     DirectionalShadowQuality,
+    SunShadowSharpness,
     LocalShadowQuality,
     VolumetricsQuality,
     ReflectionQuality,
@@ -182,6 +190,7 @@ pub enum SettingId {
     FrameWarpWithFg,
     MfgUnlocker,
     WaterDisturberOrder,
+    LegacyAudioClamp,
     GraphicsPreset,
     RawTweaks,
     RawAmbientLightingQuality,
@@ -283,7 +292,7 @@ pub enum SettingId {
     MotionBlurScale,
 }
 
-pub const SETTING_COUNT: usize = 203;
+pub const SETTING_COUNT: usize = 207;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -291,8 +300,10 @@ impl SettingId {
         SettingId::UpscaleQuality,
         SettingId::DlssPreset,
         SettingId::RayReconstruction,
-        SettingId::RrRaw,
         SettingId::RtQuality,
+        SettingId::PathTracing,
+        SettingId::StandaloneRtao,
+        SettingId::RtDistantFull,
         SettingId::RrPreset,
         SettingId::RrMode,
         SettingId::FrameGen,
@@ -340,6 +351,7 @@ impl SettingId {
         SettingId::Achievements,
         SettingId::AimVignette,
         SettingId::PerfOverlayStyle,
+        SettingId::OverlayStyle,
         SettingId::PerfCorner,
         SettingId::ShaderToast,
         SettingId::WeatherFix,
@@ -357,8 +369,8 @@ impl SettingId {
         SettingId::Aniso16,
         SettingId::HairTileShadows,
         SettingId::TreeTessellation,
-        SettingId::RrRtBlend,
         SettingId::DirectionalShadowQuality,
+        SettingId::SunShadowSharpness,
         SettingId::LocalShadowQuality,
         SettingId::VolumetricsQuality,
         SettingId::ReflectionQuality,
@@ -391,6 +403,7 @@ impl SettingId {
         SettingId::FrameWarpWithFg,
         SettingId::MfgUnlocker,
         SettingId::WaterDisturberOrder,
+        SettingId::LegacyAudioClamp,
         SettingId::GraphicsPreset,
         SettingId::RawTweaks,
         SettingId::RawAmbientLightingQuality,
@@ -548,7 +561,7 @@ impl SettingId {
     }
 }
 
-pub const UNLISTED: [SettingId; 2] = [SettingId::DlssNr, SettingId::RrRtBlend];
+pub const UNLISTED: [SettingId; 1] = [SettingId::DlssNr];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -593,10 +606,15 @@ pub mod value {
     pub const FG_BACKEND_AUTO: u16 = 0;
     pub const FG_BACKEND_OFF: u16 = 1;
     pub const FG_BACKEND_STREAMLINE: u16 = 2;
+    pub const FG_CAMERA_PROJECTION: u16 = 0;
+    pub const FG_CAMERA_REAL: u16 = 1;
     pub const RT_STOCK: u16 = 0;
     pub const RT_CRISP: u16 = 1;
     pub const RT_MAX: u16 = 2;
     pub const RT_AUTO: u16 = 3;
+    pub const PT_OFF: u16 = 0;
+    pub const PT_LITE: u16 = 1;
+    pub const PT_FULL: u16 = 2;
     pub const FPS_UNLIMITED: u16 = 0;
     pub const FPS_30: u16 = 1;
     pub const FPS_40: u16 = 2;
@@ -608,6 +626,8 @@ pub mod value {
     pub const HUD_EXPANDED: u16 = 2;
     pub const PERF_STYLE_MODERN: u16 = 0;
     pub const PERF_STYLE_CLASSIC: u16 = 1;
+    pub const OVERLAY_STYLE_MODERN: u16 = 0;
+    pub const OVERLAY_STYLE_CLASSIC: u16 = 1;
     pub const CORNER_TOP_RIGHT: u16 = 0;
     pub const CORNER_TOP_CENTER: u16 = 1;
     pub const CORNER_TOP_LEFT: u16 = 2;
@@ -753,31 +773,59 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         ],
     },
     SettingSpec {
-        id: SettingId::RrRaw,
-        label: "Beer RR (Raw Reflections)",
-        home: Tab::Graphics,
-        advanced: false,
-        when: When::Start,
-        control: Control::Toggle,
-        options: OFF_ON,
-        default: 0,
-        blurb: [
-            "Feeds the raw reflection signal into DLSS Ray Reconstruction.",
-            "Requires DLSS Ray Reconstruction and a restart.",
-        ],
-    },
-    SettingSpec {
         id: SettingId::RtQuality,
         label: "Ray Tracing Quality",
         home: Tab::Graphics,
         advanced: false,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Default (stock)", "Crisp", "Max", "Auto", "Raw", "RR"],
         default: 0,
         blurb: [
             "Fine-tunes how ray-traced lighting is cleaned up each frame.",
             "Default keeps the stock look; Crisp and Max look sharper.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::PathTracing,
+        label: "Path Tracing",
+        home: Tab::Experimental,
+        advanced: false,
+        when: When::Reset,
+        control: Control::Choice,
+        options: &["Off", "Lite", "Full"],
+        default: 0,
+        blurb: [
+            "Experimental: traces indirect light, and sun shadows on Full.",
+            "Applies at the next frame reset with DLSS RR and Ultra GI.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::StandaloneRtao,
+        label: "Standalone RTAO",
+        home: Tab::Experimental,
+        advanced: false,
+        when: When::Reset,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 0,
+        blurb: [
+            "Experimental: ray-traced contact shading without Path Tracing.",
+            "Works with DLSS, DLAA, FSR and XeSS; Path Tracing replaces it.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::RtDistantFull,
+        label: "Full-rate distant RT shadows",
+        home: Tab::Experimental,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 0,
+        blurb: [
+            "Experimental: traces far ray-traced shadows at every pixel.",
+            "Changes apply straight away.",
         ],
     },
     game_row!(
@@ -835,7 +883,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         default: 0,
         blurb: [
             "Auto chooses a backend for your upscaler and hardware.",
-            "Choose a backend here and restart to apply it.",
+            "Applies at reset on same owner; owner switch needs restart.",
         ],
     },
     SettingSpec {
@@ -843,10 +891,10 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "FG Camera Mode",
         home: Tab::Graphics,
         advanced: false,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
-        options: &["Projection (Default)", "Synced (GPU)", "Real (CPU)"],
-        default: 0,
+        options: &["Projection", "Real (Default)"],
+        default: 1,
         blurb: ["", ""],
     },
     SettingSpec {
@@ -1142,7 +1190,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "Heat haze",
         home: Tab::Graphics,
         advanced: false,
-        when: When::Start,
+        when: When::Now,
         control: Control::Toggle,
         options: OFF_ON,
         default: 1,
@@ -1213,13 +1261,13 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "Ultra Ray-Traced GI",
         home: Tab::Experimental,
         advanced: false,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Toggle,
         options: OFF_ON,
         default: 0,
         blurb: [
             "Improves the quality of ray-traced indirect light.",
-            "Uses more GPU time and video memory. Restart to apply.",
+            "Uses more GPU time and video memory.",
         ],
     },
     SettingSpec {
@@ -1386,6 +1434,20 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         ],
     },
     SettingSpec {
+        id: SettingId::OverlayStyle,
+        label: "F10 Menu Style",
+        home: Tab::OverlayHud,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["Modern (v0.8)", "Classic (Legacy OG)"],
+        default: value::OVERLAY_STYLE_MODERN,
+        blurb: [
+            "Classic restores the original F10 menu with every option.",
+            "Press M in it for the compact panel.",
+        ],
+    },
+    SettingSpec {
         id: SettingId::PerfCorner,
         label: "Overlay Corner",
         home: Tab::OverlayHud,
@@ -1504,11 +1566,11 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "Mixed Input",
         home: Tab::Controls,
         advanced: false,
-        when: When::Start,
+        when: When::Now,
         control: Control::Toggle,
         options: OFF_ON,
         default: 1,
-        blurb: ["Lets a pad and mouse and keyboard play at the same time.", "Fully takes effect the next time the game starts."],
+        blurb: ["Lets a pad and mouse and keyboard play at the same time.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::TextureBias,
@@ -1526,33 +1588,33 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "View Distance",
         home: Tab::Graphics,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["75%", "100%", "125%", "150%"],
         default: 1,
-        blurb: ["How far out the game keeps full scenery detail.", "Takes effect the next time the game starts."],
+        blurb: ["How far out the game keeps full scenery detail.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::SoftShadows,
         label: "Soft Shadows",
         home: Tab::Graphics,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Softness of shadow edges; Default keeps the title's.", "Takes effect the next time the game starts."],
+        blurb: ["Softness of shadow edges; Default keeps the title's.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::LodScale,
         label: "Level of Detail Scale",
         home: Tab::Graphics,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Default", "0.25", "0.5", "0.75", "1", "1.5", "2", "4"],
         default: 0,
-        blurb: ["Scales how soon distant models switch detail.", "Takes effect the next time the game starts."],
+        blurb: ["Scales how soon distant models switch detail.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::Aniso16,
@@ -1588,81 +1650,81 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         blurb: ["Adds geometry to tree trunks and branches.", "Takes effect the next time the game starts."],
     },
     SettingSpec {
-        id: SettingId::RrRtBlend,
-        label: "RR Ray Tracing Blend",
-        home: Tab::Graphics,
-        advanced: true,
-        when: When::Start,
-        control: Control::Choice,
-        options: &["Off"],
-        default: 0,
-        blurb: ["Legacy RT reflection denoiser bypass.", "Use Beer RR for raw reflections."],
-    },
-    SettingSpec {
         id: SettingId::DirectionalShadowQuality,
         label: "Sun Shadow Quality",
         home: Tab::Graphics,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Resolution of shadows cast by the sun and moon.", "Takes effect the next time the game starts."],
+        blurb: ["Resolution of shadows cast by the sun and moon.", "Applies at the next frame reset."],
+    },
+    SettingSpec {
+        id: SettingId::SunShadowSharpness,
+        label: "Sun Shadow Sharpness",
+        home: Tab::Graphics,
+        advanced: true,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["100%", "150%", "200%", "300%", "400%", "500%", "700%", "1000%", "2000%"],
+        default: 0,
+        blurb: ["Higher values narrow the blur of sun shadow edges.", "Best with Sun Shadow Quality on Ultra. Applies straight away."],
     },
     SettingSpec {
         id: SettingId::LocalShadowQuality,
         label: "Local Shadow Quality",
         home: Tab::Graphics,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Resolution of shadows from lamps and headlights.", "Takes effect the next time the game starts."],
+        blurb: ["Resolution of shadows from lamps and headlights.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::VolumetricsQuality,
         label: "Volumetrics Quality",
         home: Tab::Graphics,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Detail of fog, haze and light shafts.", "Takes effect the next time the game starts."],
+        blurb: ["Detail of fog, haze and light shafts.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::ReflectionQuality,
         label: "Reflection Quality",
         home: Tab::Graphics,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Detail of reflections on glass, cars and water.", "Takes effect the next time the game starts."],
+        blurb: ["Detail of reflections on glass, cars and water.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::WaterQuality,
         label: "Water Quality",
         home: Tab::Graphics,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Detail of water surfaces and waves.", "Takes effect the next time the game starts."],
+        blurb: ["Detail of water surfaces and waves.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::CardBudget,
         label: "Graphics Memory Budget",
         home: Tab::Graphics,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Default", "4096 MB", "6144 MB", "8192 MB", "10240 MB", "12288 MB"],
         default: 0,
-        blurb: ["Video memory the game may use for its assets.", "Takes effect the next time the game starts."],
+        blurb: ["Video memory the game may use for its assets.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::ScalingMode,
@@ -1724,22 +1786,22 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "Frame Pacing",
         home: Tab::DisplayHdr,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Manual", "Auto (VRR)"],
         default: 0,
-        blurb: ["Auto (VRR) caps just under a variable refresh range.", "Takes effect the next time the game starts."],
+        blurb: ["Auto (VRR) caps just under a variable refresh range.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::NoTearing,
         label: "No Tearing",
         home: Tab::DisplayHdr,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Toggle,
         options: OFF_ON,
         default: 0,
-        blurb: ["Waits for the display so frames never tear.", "Takes effect the next time the game starts."],
+        blurb: ["Waits for the display so frames never tear.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::SyncInterval,
@@ -1757,11 +1819,11 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "Background FPS",
         home: Tab::DisplayHdr,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["No cap", "10", "15", "20", "30", "40", "45", "60", "90", "120", "144", "165", "240"],
         default: 4,
-        blurb: ["Frame cap while the game window is in the background.", "Takes effect the next time the game starts."],
+        blurb: ["Frame cap while the game window is in the background.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::HdrAuto,
@@ -1790,132 +1852,132 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "DualSense Haptics Gain",
         home: Tab::Controls,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["-12 dB", "-11 dB", "-10 dB", "-9 dB", "-8 dB", "-7 dB", "-6 dB", "-5 dB", "-4 dB", "-3 dB", "-2 dB", "-1 dB", "0 dB", "+1 dB", "+2 dB", "+3 dB", "+4 dB", "+5 dB", "+6 dB", "+7 dB", "+8 dB", "+9 dB", "+10 dB", "+11 dB", "+12 dB"],
         default: 12,
-        blurb: ["Strength of DualSense haptic feedback.", "Takes effect the next time the game starts."],
+        blurb: ["Strength of DualSense haptic feedback.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::DsTriggerStrength,
         label: "DualSense Trigger Strength",
         home: Tab::Controls,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["0%", "5%", "10%", "15%", "20%", "25%", "30%", "35%", "40%", "45%", "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%", "100%"],
         default: 20,
-        blurb: ["Resistance of the adaptive triggers.", "Takes effect the next time the game starts."],
+        blurb: ["Resistance of the adaptive triggers.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::DsTriggerRumble,
         label: "DualSense Trigger Rumble",
         home: Tab::Controls,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Toggle,
         options: OFF_ON,
         default: 1,
-        blurb: ["Vibration in the adaptive triggers.", "Takes effect the next time the game starts."],
+        blurb: ["Vibration in the adaptive triggers.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::DsSpeaker,
         label: "DualSense Speaker",
         home: Tab::Controls,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Toggle,
         options: OFF_ON,
         default: 1,
-        blurb: ["Plays game sounds from the controller speaker.", "Takes effect the next time the game starts."],
+        blurb: ["Plays game sounds from the controller speaker.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::DsSpeakerGain,
         label: "DualSense Speaker Gain",
         home: Tab::Controls,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["-12 dB", "-11 dB", "-10 dB", "-9 dB", "-8 dB", "-7 dB", "-6 dB", "-5 dB", "-4 dB", "-3 dB", "-2 dB", "-1 dB", "0 dB", "+1 dB", "+2 dB", "+3 dB", "+4 dB", "+5 dB", "+6 dB", "+7 dB", "+8 dB", "+9 dB", "+10 dB", "+11 dB", "+12 dB"],
         default: 12,
-        blurb: ["Volume of the controller speaker.", "Takes effect the next time the game starts."],
+        blurb: ["Volume of the controller speaker.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::DsPoliceRadio,
         label: "DualSense Police Radio",
         home: Tab::Controls,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Toggle,
         options: OFF_ON,
         default: 1,
-        blurb: ["Plays police scanner chatter on the controller.", "Takes effect the next time the game starts."],
+        blurb: ["Plays police scanner chatter on the controller.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::DsLightbar,
         label: "DualSense Lightbar",
         home: Tab::Controls,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Toggle,
         options: OFF_ON,
         default: 1,
-        blurb: ["Lights the controller bar to match the game.", "Takes effect the next time the game starts."],
+        blurb: ["Lights the controller bar to match the game.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::HudSpecs,
         label: "HUD System Specs",
         home: Tab::OverlayHud,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Toggle,
         options: OFF_ON,
         default: 0,
-        blurb: ["Shows CPU and GPU names in the expanded HUD.", "Takes effect the next time the game starts."],
+        blurb: ["Shows CPU and GPU names in the expanded HUD.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::DlssNrIntensity,
         label: "DLSS 5 Intensity",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["0%", "5%", "10%", "15%", "20%", "25%", "30%", "35%", "40%", "45%", "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%", "100%"],
         default: 20,
-        blurb: ["Overall strength of DLSS 5 neural rendering.", "Takes effect the next time the game starts."],
+        blurb: ["Overall strength of DLSS 5 neural rendering.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::DlssNrStructure,
         label: "DLSS 5 Structure",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["0%", "5%", "10%", "15%", "20%", "25%", "30%", "35%", "40%", "45%", "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%", "100%"],
         default: 10,
-        blurb: ["How much DLSS 5 reshapes surface detail.", "Takes effect the next time the game starts."],
+        blurb: ["How much DLSS 5 reshapes surface detail.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::DlssNrTone,
         label: "DLSS 5 Tone",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["0%", "5%", "10%", "15%", "20%", "25%", "30%", "35%", "40%", "45%", "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%", "100%"],
         default: 10,
-        blurb: ["How much DLSS 5 shifts colour and contrast.", "Takes effect the next time the game starts."],
+        blurb: ["How much DLSS 5 shifts colour and contrast.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::DlssNrSkin,
         label: "DLSS 5 Skin",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["0%", "5%", "10%", "15%", "20%", "25%", "30%", "35%", "40%", "45%", "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%", "100%"],
         default: 10,
-        blurb: ["How much DLSS 5 changes skin rendering.", "Takes effect the next time the game starts."],
+        blurb: ["How much DLSS 5 changes skin rendering.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::DlssNrBuild,
@@ -1933,11 +1995,11 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "Frame Warp with Frame Gen",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Toggle,
         options: OFF_ON,
         default: 0,
-        blurb: ["Keeps Frame Warp on when frame generation is on.", "Takes effect the next time the game starts."],
+        blurb: ["Keeps Frame Warp on when frame generation is on.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::MfgUnlocker,
@@ -1962,15 +2024,26 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         blurb: ["Keeps wakes and splashes drawn in the right order.", "Takes effect the next time the game starts."],
     },
     SettingSpec {
+        id: SettingId::LegacyAudioClamp,
+        label: "Legacy Audio Clamp",
+        home: Tab::Experimental,
+        advanced: false,
+        when: When::Start,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 0,
+        blurb: ["Uses the stock 2-slot audio buffer if audio misbehaves.", "Takes effect the next time the game starts."],
+    },
+    SettingSpec {
         id: SettingId::GraphicsPreset,
         label: "Graphics Preset",
         home: Tab::Graphics,
         advanced: false,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: PRESET_CHOICES,
         default: 0,
-        blurb: ["Loads a whole template; any edit makes it Custom.", "Takes effect the next time the game starts."],
+        blurb: ["Loads a whole template; any edit makes it Custom.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawTweaks,
@@ -1988,11 +2061,11 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "Ambient lighting quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x494; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x494; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawDesiredFps,
@@ -2010,66 +2083,66 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "Global illumination quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x4a8; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x4a8; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawGraphicsQualityPreset,
         label: "Graphics quality preset",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "0", "1", "2", "3"],
         default: 0,
-        blurb: ["Engine field 0x4ac; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x4ac; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawLightingQuality,
         label: "Lighting quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x4b4; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x4b4; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawMirrorQuality,
         label: "Mirror quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x4bc; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x4bc; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawParticleQuality,
         label: "Particle quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x4c0; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x4c0; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawSubsurfaceScatterQuality,
         label: "Subsurface scattering",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x4c8; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x4c8; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawTessellation,
@@ -2109,99 +2182,99 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "Light through thin surfaces",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x4f4; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x4f4; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawBvhQuality,
-        label: "Ray-tracing structure quality",
+        label: "RT BVH Quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
-        options: &["Game default", "Low", "Medium", "High", "Ultra", "Ultra+"],
+        options: &["Game default", "Low", "Medium", "High", "Ultra", "Ultra+ (Tier 4)"],
         default: 0,
-        blurb: ["Engine field 0x4f8; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x4f8; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawDamageModelsEnabled,
         label: "Damage models",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Off", "On"],
         default: 0,
-        blurb: ["Engine field 0x4fc; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x4fc; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawDecalQuality,
         label: "Decal quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x500; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x500; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawDecorationResolutionShift,
         label: "Decoration texture shift",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "0", "1", "2", "3"],
         default: 0,
-        blurb: ["Engine field 0x504; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x504; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawDeepsurfaceQuality,
         label: "Deep surface quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x508; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x508; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawDirectionalScreenSpaceShadowQuality,
         label: "Sun screen-space shadows",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0", "1", "2", "3"],
         default: 0,
-        blurb: ["Engine field 0x50c; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x50c; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawFurDisplayQuality,
         label: "Fur display quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x514; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x514; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawGrassLod,
         label: "Grass detail distance",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0.25", "0.5", "0.75", "1", "1.5", "2", "4"],
         default: 0,
-        blurb: ["Engine field 0x518; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x518; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawHairGpuMemoryBudget,
@@ -2219,242 +2292,242 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "Hair simulation quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x520; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x520; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTexLodScaleGlobal,
         label: "Texture distance, all",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0.25", "0.5", "0.75", "1", "1.5", "2", "4"],
         default: 0,
-        blurb: ["Engine field 0x528; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x528; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTexLodScaleMatHigh,
         label: "Texture distance, high mat.",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0.0625", "0.125", "0.1875", "0.25", "0.375", "0.5", "1"],
         default: 0,
-        blurb: ["Engine field 0x52c; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x52c; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTexLodScaleMatMed,
         label: "Texture distance, medium mat.",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0.125", "0.25", "0.375", "0.5", "0.75", "1", "2"],
         default: 0,
-        blurb: ["Engine field 0x530; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x530; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTexLodScaleMatLow,
         label: "Texture distance, low mat.",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0.25", "0.5", "0.75", "1", "1.5", "2", "4"],
         default: 0,
-        blurb: ["Engine field 0x534; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x534; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTexLodScaleBuildings,
         label: "Texture distance, buildings",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0.25", "0.5", "0.75", "1", "1.5", "2", "4"],
         default: 0,
-        blurb: ["Engine field 0x538; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x538; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTexLodScaleObjects,
         label: "Texture distance, objects",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0.25", "0.5", "0.75", "1", "1.5", "2", "4"],
         default: 0,
-        blurb: ["Engine field 0x53c; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x53c; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTexLodScaleHd,
         label: "Texture distance, HD models",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0.25", "0.5", "0.75", "1", "1.5", "2", "4"],
         default: 0,
-        blurb: ["Engine field 0x540; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x540; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTexLodScaleOrphanHd,
         label: "Texture distance, lone HD",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0.25", "0.5", "0.75", "1", "1.5", "2", "4"],
         default: 0,
-        blurb: ["Engine field 0x544; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x544; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTexLodScaleLod,
         label: "Texture distance, distant",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0.5", "1", "1.5", "2", "3", "4", "8"],
         default: 0,
-        blurb: ["Engine field 0x548; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x548; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTexLodScaleSlod1,
         label: "Texture distance, far 1",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "1", "2", "3", "4", "6", "8", "16"],
         default: 0,
-        blurb: ["Engine field 0x54c; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x54c; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTexLodScaleSlod2,
         label: "Texture distance, far 2",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "2", "4", "6", "8", "12", "16", "32"],
         default: 0,
-        blurb: ["Engine field 0x550; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x550; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTexLodScaleSlod3,
         label: "Texture distance, far 3",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "4", "8", "12", "16", "24", "32", "64"],
         default: 0,
-        blurb: ["Engine field 0x554; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x554; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTexLodScaleSlod4,
         label: "Texture distance, far 4",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "8", "16", "24", "32", "48", "64", "128"],
         default: 0,
-        blurb: ["Engine field 0x558; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x558; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawSmallCullThreshold,
         label: "Small object cull size",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0", "0.5", "1", "2", "4"],
         default: 0,
-        blurb: ["Engine field 0x55c; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x55c; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawMaxTexUpgradesPerFrame,
         label: "Texture upgrades a frame",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "1", "2", "5", "10", "20", "40"],
         default: 0,
-        blurb: ["Engine field 0x560; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x560; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTextureStreamingQuality,
         label: "Texture streaming quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x564; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x564; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawLensFlaresScreenResDivExponent,
         label: "Lens flare resolution shift",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "0", "1", "2", "3", "4"],
         default: 0,
-        blurb: ["Engine field 0x568; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x568; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawParticleLightingQuality,
         label: "Particle lighting quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x578; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x578; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawPedMaxTextureQuality,
         label: "People texture limit",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x57c; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x57c; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawPedPropMaxTextureQuality,
         label: "People props texture limit",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x580; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x580; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawPomQuality,
         label: "Parallax occlusion quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x584; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x584; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawRtDirectionalShadows,
@@ -2505,77 +2578,77 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "See-through shadow quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x59c; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x59c; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawShadowAlphaTintedShadows,
         label: "Tinted see-through shadows",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Off", "On"],
         default: 0,
-        blurb: ["Engine field 0x5a0; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5a0; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawShadowGrassShadows,
         label: "Grass shadows",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x5a4; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5a4; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawShadowLongShadows,
         label: "Long shadows",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Off", "On"],
         default: 0,
-        blurb: ["Engine field 0x5a8; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5a8; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawShadowParticleShadows,
         label: "Particle shadows",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Off", "On"],
         default: 0,
-        blurb: ["Engine field 0x5a9; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5a9; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawSharpenIntensity,
         label: "Sharpening strength (adv.)",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0", "0.25", "0.5", "0.75", "1", "1.25", "1.5", "2"],
         default: 0,
-        blurb: ["Engine field 0x5b4; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5b4; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawSsroSampleCount,
         label: "Screen-space samples",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "1", "2", "4", "8"],
         default: 0,
-        blurb: ["Engine field 0x5b8; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5b8; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawTransferQueuesEnabled,
@@ -2593,154 +2666,154 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "Tree quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x5c8; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5c8; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawImposterQuality,
         label: "Imposter quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x5d0; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5d0; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawVehicleLodBias,
         label: "Vehicle detail bias",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "-1", "-0.5", "0", "0.5", "1"],
         default: 0,
-        blurb: ["Engine field 0x5d4; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5d4; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawVehicleMaxTextureQuality,
         label: "Vehicle texture limit",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x5d8; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5d8; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawVehicleHdCount,
         label: "High-detail vehicles",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0", "1", "2", "3", "4", "6", "8"],
         default: 0,
-        blurb: ["Engine field 0x5dc; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5dc; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawVolumetricsLightingQuality,
         label: "Volumetric lighting quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x5e0; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5e0; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawVolumetricsRaymarchQuality,
         label: "Volumetric ray-march quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x5e4; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5e4; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawVolumetricsRaymarchResolutionUnclamped,
         label: "Volumetric full resolution",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "Off", "On"],
         default: 0,
-        blurb: ["Engine field 0x5e8; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5e8; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawWaterLightingQuality,
         label: "Water lighting quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x5ec; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5ec; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawWaterReflectionResX,
         label: "Water reflection width",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "256", "512", "1024", "2048"],
         default: 0,
-        blurb: ["Engine field 0x5f0; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5f0; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawWaterReflectionResY,
         label: "Water reflection height",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "128", "256", "512", "1024"],
         default: 0,
-        blurb: ["Engine field 0x5f4; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5f4; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawWaterReflectionSsr,
         label: "Water screen-space reflection",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Off", "On"],
         default: 0,
-        blurb: ["Engine field 0x5f8; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x5f8; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawWaterSimulationQuality,
         label: "Water simulation quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x604; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x604; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawWaterSurfaceWaveSimQuality,
         label: "Water wave simulation",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Reset,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x608; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x608; Game default leaves it.", "Applies at the next frame reset."],
     },
     SettingSpec {
         id: SettingId::RawWaterTessellationQuality,
@@ -2758,22 +2831,22 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "Weapon texture limit",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x610; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x610; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawWorldHeightShadowQuality,
         label: "Height-map shadow quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "0", "1", "2", "3"],
         default: 0,
-        blurb: ["Engine field 0x614; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x614; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawMapMsaa,
@@ -2802,22 +2875,22 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         label: "Time-of-day quality",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "Low", "Medium", "High", "Ultra"],
         default: 0,
-        blurb: ["Engine field 0x61c; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Engine field 0x61c; Game default leaves it.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::RawManualMipBias,
         label: "Texture level bias",
         home: Tab::Experimental,
         advanced: true,
-        when: When::Start,
+        when: When::Now,
         control: Control::Choice,
         options: &["Game default", "-2", "-1", "-0.5", "0", "0.5", "1"],
         default: 0,
-        blurb: ["Engine field 0x620; Game default leaves it.", "Takes effect the next time the game starts."],
+        blurb: ["Adds to the upscaler's texture LOD bias.", "Negative sharpens. Positive softens."],
     },
     game_row!(
         HdrExposure,
@@ -3141,12 +3214,18 @@ impl Settings {
 
     pub(crate) fn blurb(&self, id: SettingId) -> &'static [&'static str] {
         if id == SettingId::FgCamera {
-            return &[
-                "Camera data sent to DLSS Frame Generation.",
-                "Projection avoids pan ghosting; Synced (GPU) uses",
-                "render-frame matrices to reduce character warble;",
-                "Real uses legacy CPU camera.",
-            ];
+            return match self.known(id) {
+                Some(value::FG_CAMERA_PROJECTION) => &[
+                    "Warning: Projection hides camera movement from DLSS",
+                    "Frame Generation and may blur the road behind cars.",
+                    "Keep Real (Default) unless troubleshooting.",
+                ],
+                _ => &[
+                    "Camera data sent to DLSS Frame Generation.",
+                    "Real is the recommended default: it uses the camera",
+                    "each frame was drawn with.",
+                ],
+            };
         }
         if id != SettingId::StreamlineFg {
             return &id.spec().blurb;
@@ -3265,6 +3344,62 @@ impl Rows {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_experimental_ray_tracing_switch_starts_off() {
+        for (id, key, when) in [
+            (SettingId::StandaloneRtao, "standalone_rtao", When::Reset),
+            (SettingId::RtDistantFull, "rt_distant_full", When::Now),
+        ] {
+            assert!(Rows::for_tab(Tab::Experimental, false).as_slice().contains(&id));
+            let spec = id.spec();
+            assert_eq!((spec.id, spec.control, spec.when), (id, Control::Toggle, when));
+            assert_eq!(spec.options[spec.default as usize], "Off");
+            let canon = id.canon().unwrap();
+            assert_eq!((canon.section, canon.key, canon.tokens), ("graphics", key, &["off", "on"][..]));
+        }
+    }
+
+    #[test]
+    fn no_tab_tier_or_search_offers_standalone_path_traced_gi() {
+        let gi = |id: &SettingId| {
+            let label = id.spec().label.to_lowercase().replace('-', " ");
+            label.contains("path traced gi") || id.canon().is_some_and(|canon| canon.key == "pt_gi_only")
+        };
+        for tab in Tab::ALL {
+            for advanced in [false, true] {
+                for raw in [false, true] {
+                    let rows = Rows::for_view(tab, advanced, raw);
+                    assert_eq!(rows.as_slice().iter().find(|id| gi(id)), None, "{tab:?}");
+                }
+            }
+        }
+        for query in ["standalone path traced gi", "path traced gi", "pt_gi_only", "standalone"] {
+            for raw in [false, true] {
+                assert_eq!(Rows::search(query, raw).as_slice().iter().find(|id| gi(id)), None, "{query}");
+            }
+        }
+        assert!(Rows::search("standalone", false).as_slice().contains(&SettingId::StandaloneRtao));
+    }
+
+    #[test]
+    fn path_tracing_is_an_experimental_choice_that_starts_off() {
+        assert!(Rows::for_tab(Tab::Experimental, false).as_slice().contains(&SettingId::PathTracing));
+        for advanced in [false, true] {
+            assert!(!Rows::for_tab(Tab::Graphics, advanced).as_slice().contains(&SettingId::PathTracing));
+        }
+        let spec = &CATALOG[SettingId::PathTracing.index()];
+        assert_eq!((spec.options[spec.default as usize], spec.when), ("Off", When::Reset));
+        for query in ["path", "tracing", "path_tracing"] {
+            assert!(
+                Rows::search(query, false)
+                    .as_slice()
+                    .contains(&SettingId::PathTracing),
+                "query={query}"
+            );
+        }
+    }
+
+
     use super::*;
 
     #[test]
@@ -3328,25 +3463,6 @@ mod tests {
         let settings = settings.with(id, mvfg as u16);
         assert_eq!(settings.label(id), "MVFG");
         assert!(settings.blurb(id)[1].contains("without Streamline"));
-    }
-
-    #[test]
-    fn beer_rr_is_beside_ray_reconstruction_and_searchable() {
-        let rows = Rows::for_tab(Tab::Graphics, false);
-        assert!(rows.as_slice().windows(3).any(|rows| {
-            rows == [
-                SettingId::RayReconstruction,
-                SettingId::RrRaw,
-                SettingId::RtQuality,
-            ]
-        }));
-        for query in ["beer", "rr", "raw", "reflections"] {
-            assert!(
-                Rows::search(query, false)
-                    .as_slice()
-                    .contains(&SettingId::RrRaw)
-            );
-        }
     }
 
     #[test]
@@ -3422,6 +3538,7 @@ mod tests {
         assert_eq!(s.label(SettingId::HdrBrightness), "1.00");
         assert_eq!(s.label(SettingId::SharpenMode), "FidelityFX CAS");
         assert_eq!(s.label(SettingId::PerfOverlayStyle), "Modern");
+        assert_eq!(s.label(SettingId::OverlayStyle), "Modern (v0.8)");
         assert_eq!(s.label(SettingId::PerfCorner), "Top Right");
         assert_eq!(s.get(SettingId::ShaderToast), value::ON);
         assert_eq!((s.get(SettingId::DsTriggers), s.get(SettingId::DsHaptics), s.get(SettingId::AimVignette)), (value::ON, value::ON, value::ON));
@@ -3471,7 +3588,8 @@ mod tests {
         assert_eq!(When::Reset.badge(), "Resets frame");
         assert_eq!(When::Start.badge(), "Restart needed");
         assert_eq!(SettingId::StreamlineFg.spec().when, When::Start);
-        assert_eq!(SettingId::RtQuality.spec().when, When::Start);
+        assert_eq!(SettingId::RtQuality.spec().when, When::Reset);
+        assert_eq!(SettingId::PathTracing.spec().when, When::Reset);
         assert_eq!(SettingId::FrameWarp.spec().when, When::Start);
         assert_eq!(SettingId::DlssNr.spec().when, When::Start);
         assert!(Rows::for_tab(Tab::Graphics, true).as_slice().contains(&SettingId::FrameWarp));
@@ -3480,7 +3598,7 @@ mod tests {
 
     #[test]
     fn hidden_settings_stay_out_of_tabs_and_search() {
-        let hidden = [SettingId::DlssNr, SettingId::RrRtBlend];
+        let hidden = [SettingId::DlssNr];
         assert_eq!(UNLISTED, hidden);
         for tab in Tab::ALL {
             for advanced in [false, true] {
@@ -3495,9 +3613,6 @@ mod tests {
             }
         }
         assert!(SettingId::ALL.into_iter().filter(|&id| !id.listed()).eq(hidden));
-        for query in ["RR ray tracing blend", "rr_rt_blend"] {
-            assert!(!Rows::search(query, true).as_slice().contains(&SettingId::RrRtBlend));
-        }
     }
 
     #[test]
@@ -3516,4 +3631,18 @@ mod tests {
         s.set(SettingId::FrameGen, value::FG_OFF);
         assert_eq!(row_disabled_reason(&s, SettingId::FrameGen), None);
     }
+
+    #[test]
+    fn fg_camera_defaults_to_real_and_its_blurb_warns_on_projection() {
+        let base = Settings::defaults();
+        assert_eq!(base.get(SettingId::FgCamera), value::FG_CAMERA_REAL);
+        let real = base.blurb(SettingId::FgCamera).join(" ");
+        assert!(real.contains("recommended default"), "{real}");
+        assert!(!real.contains("Warning:"), "{real}");
+
+        let proj = base.with(SettingId::FgCamera, value::FG_CAMERA_PROJECTION).blurb(SettingId::FgCamera).join(" ");
+        assert!(proj.starts_with("Warning: Projection"), "{proj}");
+        assert!(proj.contains("Real (Default)"), "{proj}");
+    }
+
 }

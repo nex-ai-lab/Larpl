@@ -30,6 +30,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 /// Environment variable controlling 2 MiB large pages (`0|auto|1`, default `0`).
 pub const ENV: &str = "LARP_LARGE_PAGES";
 
+/// Environment variable read by `mimalloc` during MSVC `.CRT$XLB` init to enable 2 MiB OS large pages.
+pub const MIMALLOC_ENV: &str = "MIMALLOC_ALLOW_LARGE_OS_PAGES";
+
+/// Legacy `mimalloc` environment alias for 2 MiB OS large pages.
+pub const MIMALLOC_LEGACY_ENV: &str = "MIMALLOC_LARGE_OS_PAGES";
+
 /// `LARP_OPT_ACTIVE` toggle alias (`W7-MIMALLOC-LARGEPAGES=1` -> `Auto` when `LARP_LARGE_PAGES` is unset).
 pub const OPT_ID: &str = "W7-MIMALLOC-LARGEPAGES";
 
@@ -52,7 +58,22 @@ pub const MEM_LARGE_PAGES_FLAG: u32 = 0x2000_0000;
 /// Win32 `ERROR_NOT_ALL_ASSIGNED`.
 pub const ERROR_NOT_ALL_ASSIGNED_CODE: u32 = 1300;
 
-const WORDS: [&str; 9] = ["0", "off", "false", "no", "auto", "1", "on", "true", "yes"];
+/// `LARP_LARGE_PAGES` value that turns off every large-page path: host buffers, guest slabs,
+/// guest arenas and the automatic mimalloc large OS pages.
+pub const OFF_ALL: &str = "off-all";
+
+const WORDS: [&str; 10] = ["0", "off", "false", "no", "auto", "1", "on", "true", "yes", OFF_ALL];
+
+/// Whether a `LARP_LARGE_PAGES` value is the [`OFF_ALL`] global kill switch.
+pub fn is_off_all(env_val: Option<&OsStr>) -> bool {
+    env_val.is_some_and(|v| v.to_string_lossy().trim().eq_ignore_ascii_case(OFF_ALL))
+}
+
+#[cfg(windows)]
+fn off_all() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| is_off_all(std::env::var_os(ENV).as_deref()))
+}
 
 /// Requested large-page policy (`LARP_LARGE_PAGES`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,7 +101,7 @@ pub fn parse_mode(env_val: Option<&OsStr>, opt_enabled: bool) -> LargePageMode {
     match crate::switch::word_in(ENV, env_val, &WORDS) {
         Some("auto") => LargePageMode::Auto,
         Some("1" | "on" | "true" | "yes") => LargePageMode::On,
-        Some("0" | "off" | "false" | "no") | None => LargePageMode::Off,
+        Some("0" | "off" | "false" | "no" | OFF_ALL) | None => LargePageMode::Off,
         Some(_) => LargePageMode::Off,
     }
 }
@@ -185,7 +206,7 @@ static FALLBACK_4K_COUNT: AtomicU64 = AtomicU64::new(0);
 static PREINIT_STATE: AtomicU8 = AtomicU8::new(0);
 static PREINIT_PAGE_MIN: AtomicUsize = AtomicUsize::new(0);
 static PREINIT_LAST_ERR: AtomicU32 = AtomicU32::new(0);
-static MIMALLOC_LARGE_ARMED: AtomicBool = AtomicBool::new(false);
+static MIMALLOC_LARGE_OPTION: AtomicBool = AtomicBool::new(false);
 
 static STATUS: OnceLock<LargePagesStatus> = OnceLock::new();
 
@@ -198,23 +219,16 @@ pub fn stats() -> LargePageStats {
     }
 }
 
-/// Records whether `mimalloc` `mi_option_allow_large_os_pages` was armed before heap init.
-pub fn record_mimalloc_armed(armed: bool) {
-    if armed {
-        MIMALLOC_LARGE_ARMED.store(true, Ordering::Release);
-    }
+/// Records the option read back from mimalloc after its Windows TLS callback.
+pub fn record_mimalloc_option(enabled: bool) {
+    MIMALLOC_LARGE_OPTION.store(enabled, Ordering::Release);
 }
 
 /// Attempts to enable `SeLockMemoryPrivilege` on the current process token and query
 /// `GetLargePageMinimum()` without panicking or crashing when unprivileged (e.g. Wine).
 pub fn enable_lock_memory_privilege() -> PrivilegeProbe {
-    let cached = PREINIT_STATE.load(Ordering::Acquire);
-    if cached != 0 {
-        return PrivilegeProbe {
-            large_page_min_bytes: PREINIT_PAGE_MIN.load(Ordering::Relaxed),
-            privilege_granted: cached == 2,
-            last_error: PREINIT_LAST_ERR.load(Ordering::Relaxed),
-        };
+    if let Some(cached) = cached_privilege_probe() {
+        return cached;
     }
     let probe = probe_lock_memory_privilege_os();
     PREINIT_PAGE_MIN.store(probe.large_page_min_bytes, Ordering::Relaxed);
@@ -320,111 +334,337 @@ fn probe_lock_memory_privilege_os() -> PrivilegeProbe {
     }
 }
 
-/// Zero-heap-allocation pre-`main` probe called from `.CRT$XIM` (before `mimalloc`'s
-/// `.CRT$XIU` initializer) so `mi_option_allow_large_os_pages` is enabled **only**
-/// when `LARP_LARGE_PAGES=auto|1` (or `W7-MIMALLOC-LARGEPAGES=1`) AND
-/// `SeLockMemoryPrivilege` + `GetLargePageMinimum()` succeed.
+/// Least physical RAM, in MiB as Windows reports it, for automatic mimalloc large OS pages:
+/// a 24 GiB host less what firmware and the kernel hold back.
+pub const MIMALLOC_LARGE_MIN_RAM_MIB: u64 = 23 * 1024;
+
+/// Least available commit for automatic mimalloc large OS pages: 4 GiB plus one capped arena.
+pub const MIMALLOC_LARGE_MIN_COMMIT_BYTES: u64 = (4 << 30) + MIMALLOC_AUTO_ARENA_BYTES as u64;
+
+/// The one large-page region the automatic mode hands mimalloc; later growth stays pageable.
+pub const MIMALLOC_AUTO_ARENA_BYTES: usize = 256 << 20;
+
+/// Why automatic mimalloc large OS pages stayed off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MimallocOffReason {
+    OffAll,
+    Switch,
+    Privilege,
+    Ram,
+    Commit,
+    Alloc,
+    Register,
+}
+
+/// The pre-CRT decision on mimalloc's `allow_large_os_pages`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MimallocLarge {
+    Undecided,
+    AutoPending,
+    AutoOn,
+    AutoOff(MimallocOffReason),
+    EnvOn,
+    EnvOff,
+}
+
+impl MimallocLarge {
+    /// Whether the decision sets the `allow_large_os_pages` default to 1.
+    pub const fn sets_large_pages(self) -> bool {
+        matches!(self, Self::EnvOn)
+    }
+
+    /// The decision as logged: `auto-on`, `auto-off(<reason>)`, `env-on` or `env-off`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Undecided => "undecided",
+            Self::AutoPending => "auto-pending",
+            Self::AutoOn => "auto-on",
+            Self::AutoOff(MimallocOffReason::OffAll) => "auto-off(off-all)",
+            Self::AutoOff(MimallocOffReason::Switch) => "auto-off(switch)",
+            Self::AutoOff(MimallocOffReason::Privilege) => "auto-off(privilege)",
+            Self::AutoOff(MimallocOffReason::Ram) => "auto-off(ram)",
+            Self::AutoOff(MimallocOffReason::Commit) => "auto-off(commit)",
+            Self::AutoOff(MimallocOffReason::Alloc) => "auto-off(alloc_failed)",
+            Self::AutoOff(MimallocOffReason::Register) => "auto-off(register_failed)",
+            Self::EnvOn => "env-on",
+            Self::EnvOff => "env-off",
+        }
+    }
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::Undecided => 0,
+            Self::AutoOn => 1,
+            Self::AutoOff(MimallocOffReason::OffAll) => 2,
+            Self::AutoOff(MimallocOffReason::Switch) => 3,
+            Self::AutoOff(MimallocOffReason::Privilege) => 4,
+            Self::AutoOff(MimallocOffReason::Ram) => 5,
+            Self::AutoOff(MimallocOffReason::Commit) => 6,
+            Self::EnvOn => 7,
+            Self::EnvOff => 8,
+            Self::AutoPending => 9,
+            Self::AutoOff(MimallocOffReason::Alloc) => 10,
+            Self::AutoOff(MimallocOffReason::Register) => 11,
+        }
+    }
+
+    const fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::AutoOn,
+            2 => Self::AutoOff(MimallocOffReason::OffAll),
+            3 => Self::AutoOff(MimallocOffReason::Switch),
+            4 => Self::AutoOff(MimallocOffReason::Privilege),
+            5 => Self::AutoOff(MimallocOffReason::Ram),
+            6 => Self::AutoOff(MimallocOffReason::Commit),
+            7 => Self::EnvOn,
+            8 => Self::EnvOff,
+            9 => Self::AutoPending,
+            10 => Self::AutoOff(MimallocOffReason::Alloc),
+            11 => Self::AutoOff(MimallocOffReason::Register),
+            _ => Self::Undecided,
+        }
+    }
+}
+
+/// What `LARP_LARGE_PAGES` says about mimalloc large OS pages before the CRT runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LarpLargeSwitch {
+    Auto,
+    On,
+    Off,
+    OffAll,
+}
+
+/// Reads a `LARP_LARGE_PAGES` value: unset, empty or `auto` is [`LarpLargeSwitch::Auto`].
+pub fn larp_large_switch(value: Option<&[u8]>) -> LarpLargeSwitch {
+    let Some(value) = value.map(<[u8]>::trim_ascii).filter(|v| !v.is_empty()) else {
+        return LarpLargeSwitch::Auto;
+    };
+    if value.eq_ignore_ascii_case(OFF_ALL.as_bytes()) {
+        LarpLargeSwitch::OffAll
+    } else if value.eq_ignore_ascii_case(b"auto") {
+        LarpLargeSwitch::Auto
+    } else if [&b"1"[..], b"on", b"true", b"yes"].iter().any(|word| value.eq_ignore_ascii_case(word)) {
+        LarpLargeSwitch::On
+    } else {
+        LarpLargeSwitch::Off
+    }
+}
+
+/// Decides mimalloc large OS pages from the environment alone: an explicit mimalloc variable,
+/// then `off-all` and `LARP_LARGE_PAGES` (or the W7 opt token), else [`MimallocLarge::AutoPending`].
+pub const fn decide_mimalloc_switch(mimalloc_env: Option<bool>, switch: LarpLargeSwitch, opt_forced: bool) -> MimallocLarge {
+    match (mimalloc_env, switch) {
+        (Some(true), _) => MimallocLarge::EnvOn,
+        (Some(false), _) => MimallocLarge::EnvOff,
+        (None, LarpLargeSwitch::OffAll) => MimallocLarge::AutoOff(MimallocOffReason::OffAll),
+        (None, LarpLargeSwitch::Off) => MimallocLarge::AutoOff(MimallocOffReason::Switch),
+        (None, LarpLargeSwitch::On) => MimallocLarge::EnvOn,
+        (None, LarpLargeSwitch::Auto) if opt_forced => MimallocLarge::EnvOn,
+        (None, LarpLargeSwitch::Auto) => MimallocLarge::AutoPending,
+    }
+}
+
+/// The automatic gates for the mimalloc arena: `probe` grants 2 MiB pages, then `memory`
+/// reports (total RAM MiB, available commit bytes) of at least [`MIMALLOC_LARGE_MIN_RAM_MIB`]
+/// and [`MIMALLOC_LARGE_MIN_COMMIT_BYTES`].
+pub fn decide_mimalloc_auto(
+    probe: impl FnOnce() -> PrivilegeProbe,
+    memory: impl FnOnce() -> Option<(u64, u64)>,
+) -> MimallocLarge {
+    let probe = probe();
+    if !probe.privilege_granted || probe.large_page_min_bytes != DEFAULT_LARGE_PAGE_BYTES {
+        return MimallocLarge::AutoOff(MimallocOffReason::Privilege);
+    }
+    let (ram_mib, commit_bytes) = memory().unwrap_or((0, 0));
+    if ram_mib < MIMALLOC_LARGE_MIN_RAM_MIB {
+        MimallocLarge::AutoOff(MimallocOffReason::Ram)
+    } else if commit_bytes < MIMALLOC_LARGE_MIN_COMMIT_BYTES {
+        MimallocLarge::AutoOff(MimallocOffReason::Commit)
+    } else {
+        MimallocLarge::AutoOn
+    }
+}
+
+static MIMALLOC_DECISION: AtomicU8 = AtomicU8::new(0);
 #[cfg(windows)]
-pub fn preinit_probe_raw() -> bool {
+static MIMALLOC_ARMING: AtomicBool = AtomicBool::new(false);
+static MIMALLOC_ARENA_BASE: AtomicUsize = AtomicUsize::new(0);
+static MIMALLOC_ARENA_LEN: AtomicUsize = AtomicUsize::new(0);
+static CRT_PROBED: AtomicBool = AtomicBool::new(false);
+
+/// The decision [`decide_mimalloc_before_crt`] made, [`MimallocLarge::Undecided`] before it ran.
+pub fn mimalloc_large_decision() -> MimallocLarge {
+    MimallocLarge::from_code(MIMALLOC_DECISION.load(Ordering::Acquire))
+}
+
+/// Whether the privilege probe had run by the end of the pre-CRT decision.
+pub fn privilege_probed_before_crt() -> bool {
+    CRT_PROBED.load(Ordering::Acquire)
+}
+
+/// The large-page region registered with mimalloc as its bounded automatic arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MimallocArena {
+    pub base: usize,
+    pub len: usize,
+}
+
+/// The registered automatic arena, if [`arm_mimalloc_arena`] registered one.
+pub fn mimalloc_arena() -> Option<MimallocArena> {
+    let len = MIMALLOC_ARENA_LEN.load(Ordering::Acquire);
+    (len != 0).then(|| MimallocArena { base: MIMALLOC_ARENA_BASE.load(Ordering::Relaxed), len })
+}
+
+/// Settles an [`MimallocLarge::AutoPending`] decision: runs the gates, allocates one
+/// [`MIMALLOC_AUTO_ARENA_BYTES`] region with `alloc` and hands it to `register`, releasing it
+/// with `free` when registration fails. Any other decision is returned unchanged.
+pub fn arm_mimalloc_arena_with(
+    decision: MimallocLarge,
+    probe: impl FnOnce() -> PrivilegeProbe,
+    memory: impl FnOnce() -> Option<(u64, u64)>,
+    alloc: impl FnOnce(usize) -> Option<NonNull<u8>>,
+    register: impl FnOnce(NonNull<u8>, usize) -> bool,
+    free: impl FnOnce(NonNull<u8>),
+) -> (MimallocLarge, Option<MimallocArena>) {
+    if decision != MimallocLarge::AutoPending {
+        return (decision, None);
+    }
+    let gated = decide_mimalloc_auto(probe, memory);
+    if gated != MimallocLarge::AutoOn {
+        return (gated, None);
+    }
+    let Some(ptr) = alloc(MIMALLOC_AUTO_ARENA_BYTES) else {
+        return (MimallocLarge::AutoOff(MimallocOffReason::Alloc), None);
+    };
+    if !register(ptr, MIMALLOC_AUTO_ARENA_BYTES) {
+        free(ptr);
+        return (MimallocLarge::AutoOff(MimallocOffReason::Register), None);
+    }
+    (MimallocLarge::AutoOn, Some(MimallocArena { base: ptr.as_ptr() as usize, len: MIMALLOC_AUTO_ARENA_BYTES }))
+}
+
+/// Settles the pre-CRT decision once, after loader initialization and before worker threads:
+/// probes `SeLockMemoryPrivilege`, checks RAM and commit with `GlobalMemoryStatusEx`, and
+/// registers one exact large-page region through `register`.
+#[cfg(windows)]
+pub fn arm_mimalloc_arena(register: impl FnOnce(NonNull<u8>, usize) -> bool) -> MimallocLarge {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_LARGE_PAGES, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    if MIMALLOC_ARMING.swap(true, Ordering::AcqRel) {
+        return mimalloc_large_decision();
+    }
+    let (decision, arena) = arm_mimalloc_arena_with(
+        mimalloc_large_decision(),
+        enable_lock_memory_privilege,
+        || {
+            let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+            (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some((status.ullTotalPhys >> 20, status.ullAvailPageFile))
+        },
+        |bytes| {
+            NonNull::new(
+                unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE) }
+                    .cast::<u8>(),
+            )
+        },
+        register,
+        |ptr| unsafe {
+            VirtualFree(ptr.as_ptr().cast(), 0, MEM_RELEASE);
+        },
+    );
+    if let Some(arena) = arena {
+        MIMALLOC_ARENA_BASE.store(arena.base, Ordering::Relaxed);
+        MIMALLOC_ARENA_LEN.store(arena.len, Ordering::Release);
+    }
+    MIMALLOC_DECISION.store(decision.code(), Ordering::Release);
+    decision
+}
+
+#[cfg(windows)]
+const fn wide<const N: usize>(name: &str) -> [u16; N] {
+    let bytes = name.as_bytes();
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < bytes.len() {
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+#[cfg(windows)]
+enum WideEnv {
+    Unset,
+    Value(usize),
+    TooLong,
+}
+
+#[cfg(windows)]
+fn read_env_wide(name: &[u16], buf: &mut [u16]) -> WideEnv {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetEnvironmentVariableW(lpName: *const u16, lpBuffer: *mut u16, nSize: u32) -> u32;
     }
-
-    // "LARP_LARGE_PAGES\0"
-    const ENV_WIDE: [u16; 17] = [
-        b'L' as u16, b'A' as u16, b'R' as u16, b'P' as u16, b'_' as u16,
-        b'L' as u16, b'A' as u16, b'R' as u16, b'G' as u16, b'E' as u16, b'_' as u16,
-        b'P' as u16, b'A' as u16, b'G' as u16, b'E' as u16, b'S' as u16, 0,
-    ];
-    // "LARP_OPT_ACTIVE\0"
-    const OPT_ENV_WIDE: [u16; 16] = [
-        b'L' as u16, b'A' as u16, b'R' as u16, b'P' as u16, b'_' as u16,
-        b'O' as u16, b'P' as u16, b'T' as u16, b'_' as u16,
-        b'A' as u16, b'C' as u16, b'T' as u16, b'I' as u16, b'V' as u16, b'E' as u16, 0,
-    ];
-
-    fn trim_wide(mut s: &[u16]) -> &[u16] {
-        while let Some(&c) = s.first() {
-            if matches!(c, 0x09 | 0x0A | 0x0D | 0x20) {
-                s = &s[1..];
-            } else {
-                break;
-            }
-        }
-        while let Some(&c) = s.last() {
-            if matches!(c, 0x09 | 0x0A | 0x0D | 0x20) {
-                s = &s[..s.len() - 1];
-            } else {
-                break;
-            }
-        }
-        s
+    let len = unsafe { GetEnvironmentVariableW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    match len {
+        0 => WideEnv::Unset,
+        n if n < buf.len() => WideEnv::Value(n),
+        _ => WideEnv::TooLong,
     }
-
-    fn eq_ascii_icase(wide: &[u16], ascii: &[u8]) -> bool {
-        if wide.len() != ascii.len() {
-            return false;
-        }
-        for (&w, &a) in wide.iter().zip(ascii) {
-            if w > 0x7F || !(w as u8).eq_ignore_ascii_case(&a) {
-                return false;
-            }
-        }
-        true
-    }
-
-    let mut buf = [0u16; 64];
-    // SAFETY: `ENV_WIDE` is NUL-terminated and `buf` has capacity 64 u16s.
-    let len = unsafe { GetEnvironmentVariableW(ENV_WIDE.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    let want = if len > 0 && len < buf.len() {
-        let trimmed = trim_wide(&buf[..len]);
-        if trimmed.is_empty() {
-            None
-        } else if eq_ascii_icase(trimmed, b"auto")
-            || eq_ascii_icase(trimmed, b"1")
-            || eq_ascii_icase(trimmed, b"on")
-            || eq_ascii_icase(trimmed, b"true")
-            || eq_ascii_icase(trimmed, b"yes")
-        {
-            Some(true)
-        } else {
-            Some(false)
-        }
-    } else if len >= buf.len() {
-        Some(false)
-    } else {
-        None
-    };
-
-    let should_probe = match want {
-        Some(v) => v,
-        None => {
-            let mut obuf = [0u16; 512];
-            // SAFETY: `OPT_ENV_WIDE` is NUL-terminated and `obuf` has capacity 512 u16s.
-            let olen = unsafe {
-                GetEnvironmentVariableW(OPT_ENV_WIDE.as_ptr(), obuf.as_mut_ptr(), obuf.len() as u32)
-            } as usize;
-            if olen > 0 && olen < obuf.len() {
-                obuf[..olen]
-                    .split(|&c| c == b',' as u16)
-                    .map(trim_wide)
-                    .any(|entry| eq_ascii_icase(entry, b"W7-MIMALLOC-LARGEPAGES=1"))
-            } else {
-                false
-            }
-        }
-    };
-
-    if !should_probe {
-        return false;
-    }
-    enable_lock_memory_privilege().privilege_granted
 }
 
-#[cfg(not(windows))]
-pub fn preinit_probe_raw() -> bool {
-    false
+#[cfg(windows)]
+fn narrow_ascii<'a>(wide: &[u16], out: &'a mut [u8; 64]) -> &'a [u8] {
+    let n = wide.len().min(out.len());
+    for (o, &w) in out.iter_mut().zip(&wide[..n]) {
+        *o = if w > 0x7f { b'?' } else { w as u8 };
+    }
+    &out[..n]
+}
+
+#[cfg(windows)]
+pub fn decide_mimalloc_before_crt() -> MimallocLarge {
+    const LARP_ENV_WIDE: [u16; 17] = wide("LARP_LARGE_PAGES");
+    const OPT_ENV_WIDE: [u16; 16] = wide("LARP_OPT_ACTIVE");
+    const MIMALLOC_ENV_WIDE: [u16; 30] = wide("MIMALLOC_ALLOW_LARGE_OS_PAGES");
+    const MIMALLOC_LEGACY_ENV_WIDE: [u16; 24] = wide("MIMALLOC_LARGE_OS_PAGES");
+
+    let mut buf = [0u16; 64];
+    let mut ascii = [0u8; 64];
+    let mut mimalloc_env = None;
+    for name in [&MIMALLOC_ENV_WIDE[..], &MIMALLOC_LEGACY_ENV_WIDE[..]] {
+        mimalloc_env = match read_env_wide(name, &mut buf) {
+            WideEnv::Unset => continue,
+            WideEnv::Value(n) => {
+                let value = narrow_ascii(&buf[..n], &mut ascii).trim_ascii();
+                if value.is_empty() {
+                    continue;
+                }
+                Some([&b"1"[..], b"on", b"true", b"yes"].iter().any(|word| value.eq_ignore_ascii_case(word)))
+            }
+            WideEnv::TooLong => Some(false),
+        };
+        break;
+    }
+    let switch = match read_env_wide(&LARP_ENV_WIDE, &mut buf) {
+        WideEnv::Unset => LarpLargeSwitch::Auto,
+        WideEnv::Value(n) => larp_large_switch(Some(narrow_ascii(&buf[..n], &mut ascii))),
+        WideEnv::TooLong => LarpLargeSwitch::Off,
+    };
+    let mut opt = [0u16; 512];
+    let opt_forced = match read_env_wide(&OPT_ENV_WIDE, &mut opt) {
+        WideEnv::Value(n) => opt[..n].split(|&c| c == u16::from(b',')).any(|entry| {
+            narrow_ascii(entry, &mut ascii).trim_ascii().eq_ignore_ascii_case(b"W7-MIMALLOC-LARGEPAGES=1")
+        }),
+        WideEnv::Unset | WideEnv::TooLong => false,
+    };
+    let decision = decide_mimalloc_switch(mimalloc_env, switch, opt_forced);
+    MIMALLOC_DECISION.store(decision.code(), Ordering::Release);
+    CRT_PROBED.store(PREINIT_STATE.load(Ordering::Acquire) != 0, Ordering::Release);
+    decision
 }
 
 /// Parses `LARP_OPT_ACTIVE` comma-separated tokens for `W7-MIMALLOC-LARGEPAGES[=1]`.
@@ -445,6 +685,27 @@ fn opt_active_enables_large_pages(raw: Option<&str>) -> bool {
     })
 }
 
+/// Parses `MIMALLOC_ALLOW_LARGE_OS_PAGES` / `MIMALLOC_LARGE_OS_PAGES` values matching mimalloc.
+pub fn parse_mimalloc_env(env_val: Option<&OsStr>) -> bool {
+    env_val.is_some_and(|v| {
+        matches!(
+            v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+/// Returns whether the process environment requested 2 MiB OS large pages for `mimalloc`.
+pub fn mimalloc_env_enabled() -> bool {
+    parse_mimalloc_env(std::env::var_os(MIMALLOC_ENV).as_deref())
+        || parse_mimalloc_env(std::env::var_os(MIMALLOC_LEGACY_ENV).as_deref())
+}
+
+/// Requires both mimalloc opting in and Windows granting the privilege.
+const fn effective_mimalloc_enabled(option_enabled: bool, privilege_granted: bool) -> bool {
+    option_enabled && privilege_granted
+}
+
 /// Computes and caches the process-wide [`LargePagesStatus`], logging the result once.
 pub fn status() -> LargePagesStatus {
     *STATUS.get_or_init(|| {
@@ -454,21 +715,30 @@ pub fn status() -> LargePagesStatus {
                 .as_deref()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
         let mode = parse_mode(std::env::var_os(ENV).as_deref(), opt_on);
+        let mimalloc_env_set = mimalloc_env_enabled();
+        let mimalloc_large = mimalloc_large_decision().label();
+        let mimalloc_arena_mib = mimalloc_arena().map_or(0, |arena| arena.len >> 20);
         if mode == LargePageMode::Off {
             tracing::info!(
                 mode = "off",
-                "large pages: disabled (LARP_LARGE_PAGES=0 default)"
+                mimalloc_large,
+                mimalloc_arena_mib,
+                mimalloc_large_os_pages_env = mimalloc_env_set,
+                "large pages: host buffers off (LARP_LARGE_PAGES unset or 0); guest slabs and the mimalloc arena are decided separately"
             );
             return LargePagesStatus {
                 mode,
                 large_page_min_bytes: 0,
                 privilege_granted: false,
                 last_error: 0,
-                mimalloc_enabled: false,
+                mimalloc_enabled: mimalloc_arena().is_some(),
             };
         }
         let probe = enable_lock_memory_privilege();
-        let mimalloc_enabled = MIMALLOC_LARGE_ARMED.load(Ordering::Acquire) && probe.privilege_granted;
+        let mimalloc_enabled = effective_mimalloc_enabled(
+            MIMALLOC_LARGE_OPTION.load(Ordering::Acquire),
+            probe.privilege_granted,
+        ) || mimalloc_arena().is_some();
         let resolved = LargePagesStatus {
             mode,
             large_page_min_bytes: probe.large_page_min_bytes,
@@ -480,22 +750,33 @@ pub fn status() -> LargePagesStatus {
             tracing::info!(
                 ?mode,
                 large_page_kib = resolved.large_page_min_bytes >> 10,
-                mimalloc_large_os_pages = resolved.mimalloc_enabled,
-                "large pages: 2 MiB MEM_LARGE_PAGES active (SeLockMemoryPrivilege enabled)"
+                mimalloc_large,
+                mimalloc_arena_mib,
+                mimalloc_large_os_pages_env = mimalloc_env_set,
+                "large pages: host buffers use 2 MiB MEM_LARGE_PAGES (SeLockMemoryPrivilege enabled)"
             );
+            if !resolved.mimalloc_enabled {
+                tracing::info!(
+                    mimalloc_large,
+                    env_required = MIMALLOC_ENV,
+                    "large pages: host buffers are on; mimalloc has neither its large OS page option nor a large-page arena"
+                );
+            }
         } else if mode == LargePageMode::On {
             tracing::warn!(
                 ?mode,
                 large_page_min_bytes = resolved.large_page_min_bytes,
                 last_error = resolved.last_error,
-                "large pages: SeLockMemoryPrivilege or 2 MiB support unavailable; falling back cleanly to 4 KiB pages"
+                mimalloc_large,
+                "large pages: SeLockMemoryPrivilege or 2 MiB support unavailable; host buffers fall back cleanly to 4 KiB pages"
             );
         } else {
             tracing::info!(
                 ?mode,
                 large_page_min_bytes = resolved.large_page_min_bytes,
                 last_error = resolved.last_error,
-                "large pages: auto probe found no SeLockMemoryPrivilege; using normal 4 KiB pages"
+                mimalloc_large,
+                "large pages: auto probe found no SeLockMemoryPrivilege; host buffers use normal 4 KiB pages"
             );
         }
         resolved
@@ -560,6 +841,7 @@ const GUEST_ENV: &str = "LARP_GUEST_LARGE_PAGES";
 pub enum GuestPageFallback {
     Disabled,
     IneligibleSize,
+    CapacityLimit,
     UnsupportedPageSize,
     PrivilegeUnavailable(u32),
     AllocationFailed(u32),
@@ -580,7 +862,136 @@ fn guest_mode(mode: Option<&OsStr>) -> LargePageMode {
 #[cfg(windows)]
 fn guest_enabled() -> bool {
     static MODE: OnceLock<LargePageMode> = OnceLock::new();
-    *MODE.get_or_init(|| guest_mode(std::env::var_os(GUEST_ENV).as_deref())) != LargePageMode::Off
+    !off_all() && *MODE.get_or_init(|| guest_mode(std::env::var_os(GUEST_ENV).as_deref())) != LargePageMode::Off
+}
+
+/// Decides whether a guest block of `bytes` may become a 2 MiB slab, independent of the host
+/// `LARP_LARGE_PAGES` mode: only the guest switch, the `off-all` kill switch and the probed
+/// privilege count. Returns the slab size rounded to 2 MiB.
+pub fn guest_slab_gate(enabled: bool, probe: PrivilegeProbe, bytes: usize) -> Result<usize, GuestPageFallback> {
+    if !enabled {
+        return Err(GuestPageFallback::Disabled);
+    }
+    let size = round_up_large_page(bytes, DEFAULT_LARGE_PAGE_BYTES)
+        .filter(|_| bytes >= DEFAULT_LARGE_PAGE_BYTES)
+        .ok_or(GuestPageFallback::IneligibleSize)?;
+    if !probe.privilege_granted {
+        return Err(GuestPageFallback::PrivilegeUnavailable(probe.last_error));
+    }
+    if probe.large_page_min_bytes != DEFAULT_LARGE_PAGE_BYTES {
+        return Err(GuestPageFallback::UnsupportedPageSize);
+    }
+    Ok(size)
+}
+
+/// How the `SeLockMemoryPrivilege` probe ended, for logs: `granted`, `1300` when the token
+/// lacks the right (`ERROR_NOT_ALL_ASSIGNED`), else `missing`.
+pub const fn privilege_probe_label(probe: PrivilegeProbe) -> &'static str {
+    if probe.privilege_granted {
+        "granted"
+    } else if probe.last_error == ERROR_NOT_ALL_ASSIGNED_CODE {
+        "1300"
+    } else {
+        "missing"
+    }
+}
+
+#[cfg(windows)]
+static FAILED_BYTES: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[cfg(windows)]
+type GuestSlabs = std::sync::RwLock<std::collections::BTreeMap<usize, usize>>;
+
+#[cfg(windows)]
+static GUEST_SLABS: OnceLock<GuestSlabs> = OnceLock::new();
+
+/// Marks a whole-release slab before its address is published to the title.
+///
+/// # Safety
+/// `base..base+len` must be the entire live private allocation, owned by
+/// the caller and released only through [`release_guest_slab`].
+#[cfg(windows)]
+pub unsafe fn track_guest_slab(base: usize, len: usize) {
+    let mut slabs = GUEST_SLABS.get_or_init(GuestSlabs::default).write().unwrap_or_else(|e| e.into_inner());
+    drop_overlapping(&mut slabs, base, base + len);
+    slabs.insert(base, base + len);
+}
+
+#[cfg(windows)]
+fn drop_overlapping(slabs: &mut std::collections::BTreeMap<usize, usize>, start: usize, end: usize) -> usize {
+    let stale: Vec<usize> = slabs.range(..end).rev().take_while(|&(_, &past)| past > start).map(|(&at, _)| at).collect();
+    for at in &stale {
+        slabs.remove(at);
+    }
+    stale.len()
+}
+
+/// Forgets tracked slabs overlapping `[start, end)`: a fresh allocation there proves the title
+/// already released them itself. Returns how many were forgotten.
+#[cfg(windows)]
+pub fn forget_guest_slabs_in(start: usize, end: usize) -> usize {
+    if start >= end {
+        return 0;
+    }
+    GUEST_SLABS.get().map_or(0, |slabs| drop_overlapping(&mut slabs.write().unwrap_or_else(|e| e.into_inner()), start, end))
+}
+
+/// Forgets tracked slabs whose base no longer starts a live allocation of the same extent.
+/// Returns how many were forgotten.
+#[cfg(windows)]
+pub fn prune_released_guest_slabs() -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let Some(slabs) = GUEST_SLABS.get() else { return 0 };
+    let mut slabs = slabs.write().unwrap_or_else(|e| e.into_inner());
+    let gone: Vec<usize> = slabs
+        .iter()
+        .filter(|&(&base, &end)| {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            let got = unsafe { VirtualQuery(base as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            got == 0
+                || info.State == MEM_FREE
+                || info.AllocationBase as usize != base
+                || (info.BaseAddress as usize).saturating_add(info.RegionSize) < end
+        })
+        .map(|(&base, _)| base)
+        .collect();
+    for base in &gone {
+        slabs.remove(base);
+    }
+    gone.len()
+}
+
+/// Whether a tracked slab overlaps the half-open span `[start, end)`.
+#[cfg(windows)]
+pub fn overlaps_guest_slab(start: usize, end: usize) -> bool {
+    start < end && GUEST_SLABS.get().is_some_and(|slabs| {
+        let slabs = slabs.read().unwrap_or_else(|e| e.into_inner());
+        slabs.range(..end).next_back().is_some_and(|(_, &past)| past > start)
+    })
+}
+
+/// Releases a tracked slab by its exact base. Reports whether the address
+/// belonged to this allocator, even if Windows refused the release.
+///
+/// # Safety
+/// The caller must own the live allocation at `base` if it is tracked.
+#[cfg(windows)]
+pub unsafe fn release_guest_slab(base: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    let Some(slabs) = GUEST_SLABS.get() else { return false };
+    let mut slabs = slabs.write().unwrap_or_else(|e| e.into_inner());
+    if !slabs.contains_key(&base) {
+        return false;
+    }
+    // SAFETY: the registry contains only whole VirtualAlloc reservation bases.
+    if unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) } != 0 {
+        slabs.remove(&base);
+    } else {
+        let error = io::Error::last_os_error();
+        drop(slabs);
+        tracing::warn!(base, %error, "guest large pages: whole release failed");
+    }
+    true
 }
 
 /// Attempts a whole-release guest RAM slab. The caller must own the entire
@@ -592,27 +1003,15 @@ pub fn try_guest_slab(bytes: usize) -> Result<(NonNull<u8>, usize), GuestPageFal
         MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
     };
 
-    // The guest switch is independent of LARP_LARGE_PAGES, which controls
-    // the host allocator and explicit host buffers.
-    if !guest_enabled() {
-        return Err(GuestPageFallback::Disabled);
-    }
-    let size = round_up_large_page(bytes, DEFAULT_LARGE_PAGE_BYTES)
-        .filter(|_| bytes >= DEFAULT_LARGE_PAGE_BYTES)
-        .ok_or(GuestPageFallback::IneligibleSize)?;
-    // A fragmented machine can be slow to reject a locked-page request.
-    // Once Windows refuses one, keep subsequent guest allocations on the fast fallback.
-    static ALLOCATION_ERROR: AtomicU32 = AtomicU32::new(0);
-    let error = ALLOCATION_ERROR.load(Ordering::Relaxed);
-    if error != 0 {
-        return Err(GuestPageFallback::AllocationFailed(error));
-    }
-    let probe = enable_lock_memory_privilege();
-    if probe.large_page_min_bytes != DEFAULT_LARGE_PAGE_BYTES {
-        return Err(GuestPageFallback::UnsupportedPageSize);
-    }
-    if !probe.privilege_granted {
-        return Err(GuestPageFallback::PrivilegeUnavailable(probe.last_error));
+    let enabled = guest_enabled();
+    let probe = if enabled {
+        enable_lock_memory_privilege()
+    } else {
+        classify_privilege_outcome(false, 0, 0)
+    };
+    let size = guest_slab_gate(enabled, probe, bytes)?;
+    if size >= FAILED_BYTES.load(Ordering::Relaxed) {
+        return Err(GuestPageFallback::CapacityLimit);
     }
     // SAFETY: allocates a fresh, aligned slab in one reserve+commit operation.
     let at = unsafe {
@@ -629,7 +1028,73 @@ pub fn try_guest_slab(bytes: usize) -> Result<(NonNull<u8>, usize), GuestPageFal
             // SAFETY: captures the error of the immediately preceding allocation.
             let error = unsafe { GetLastError() };
             let error = if error == 0 { ERROR_GEN_FAILURE } else { error };
-            ALLOCATION_ERROR.store(error, Ordering::Relaxed);
+            FAILED_BYTES.fetch_min(size, Ordering::Relaxed);
+            Err(GuestPageFallback::AllocationFailed(error))
+        }
+    }
+}
+
+/// Whether a tracked whole-commit 2 MiB guest arena of `bytes` could be tried now: the guest
+/// switches allow it, the privilege is granted with 2 MiB pages, and no earlier large-page
+/// allocation of this size or smaller was refused.
+#[cfg(windows)]
+pub fn can_auto_promote_arena(bytes: usize) -> bool {
+    guest_enabled()
+        && guest_slab_gate(true, enable_lock_memory_privilege(), bytes)
+            .is_ok_and(|size| size < FAILED_BYTES.load(Ordering::Relaxed))
+}
+
+/// Reserves and commits a whole-release 2 MiB-page arena of at least `bytes` inside
+/// `[lowest, highest]`, tracked like a guest slab so page eviction and guards skip it. The
+/// caller must never write-watch, decommit or protect part of it.
+#[cfg(windows)]
+pub fn try_guest_arena(bytes: usize, lowest: usize, highest: usize) -> Result<(NonNull<u8>, usize), GuestPageFallback> {
+    use windows_sys::Win32::Foundation::{ERROR_GEN_FAILURE, GetLastError};
+    use windows_sys::Win32::System::Memory::{
+        MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_LARGE_PAGES, MEM_RESERVE,
+        MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let enabled = guest_enabled();
+    let probe = if enabled {
+        enable_lock_memory_privilege()
+    } else {
+        classify_privilege_outcome(false, 0, 0)
+    };
+    let size = guest_slab_gate(enabled, probe, bytes)?;
+    if size >= FAILED_BYTES.load(Ordering::Relaxed) {
+        return Err(GuestPageFallback::CapacityLimit);
+    }
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut _,
+        HighestEndingAddress: highest as *mut _,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            size,
+            MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
+            PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
+    };
+    match NonNull::new(at.cast::<u8>()) {
+        Some(at) => {
+            unsafe { track_guest_slab(at.as_ptr() as usize, size) };
+            record_guest_commit(0, size, None);
+            Ok((at, size))
+        }
+        None => {
+            let error = unsafe { GetLastError() };
+            let error = if error == 0 { ERROR_GEN_FAILURE } else { error };
+            FAILED_BYTES.fetch_min(size, Ordering::Relaxed);
             Err(GuestPageFallback::AllocationFailed(error))
         }
     }
@@ -682,6 +1147,7 @@ pub fn log_guest_startup() {
         Some(GuestPageFallback::AllocationFailed(ERROR_NO_SYSTEM_RESOURCES)) => "insufficient_system_resources",
         Some(GuestPageFallback::AllocationFailed(ERROR_PRIVILEGE_NOT_HELD) | GuestPageFallback::PrivilegeUnavailable(_)) => "privilege_unavailable",
         Some(GuestPageFallback::AllocationFailed(_)) => "allocation_failed",
+        Some(GuestPageFallback::CapacityLimit) => "at_or_above_failed_size",
         Some(GuestPageFallback::UnsupportedPageSize) => "unsupported_page_size",
         Some(GuestPageFallback::Disabled) => "disabled",
         Some(GuestPageFallback::IneligibleSize) => "ineligible_size",
@@ -689,12 +1155,162 @@ pub fn log_guest_startup() {
         None if large == 0 => "no_eligible_slabs",
         None => "none",
     };
+    let slabs = guest_slab_ranges();
+    let slab_proof = slabs.iter().fold(LargePageProof::default(), |proof, &(base, end)| {
+        proof.plus(verify_large_page_va(base as *const u8, end - base))
+    });
+    let heap_proof = global_heap_proof();
+    let arena = mimalloc_arena();
+    let arena_proof = arena.map_or_else(LargePageProof::default, |a| verify_large_page_va(a.base as *const u8, a.len));
     tracing::info!(
         large_page_mib = large as f64 / (1 << 20) as f64,
         standard_4k_mib = standard as f64 / (1 << 20) as f64,
         fallback_reason = reason,
+        privilege_probe = cached_privilege_probe().map_or("not_probed", privilege_probe_label),
+        slab_count = slabs.len(),
+        slab_large_slots = slab_proof.large_slots,
+        slab_small_slots = slab_proof.small_slots,
+        slab_unknown_slots = slab_proof.unknown_slots,
+        slab_sampled_slots = slab_proof.total_4k_slots,
+        heap_large_slots = heap_proof.large_slots,
+        heap_small_slots = heap_proof.small_slots,
+        heap_unknown_slots = heap_proof.unknown_slots,
+        heap_sampled_slots = heap_proof.total_4k_slots,
+        mimalloc_large = mimalloc_large_decision().label(),
+        mimalloc_arena_mib = arena.map_or(0, |a| a.len >> 20),
+        mimalloc_arena_large_slots = arena_proof.large_slots,
+        mimalloc_arena_small_slots = arena_proof.small_slots,
+        mimalloc_arena_sampled_slots = arena_proof.total_4k_slots,
         "guest RAM startup page allocation bytes"
     );
+}
+
+#[cfg(windows)]
+fn guest_slab_ranges() -> Vec<(usize, usize)> {
+    GUEST_SLABS.get().map_or_else(Vec::new, |slabs| {
+        let slabs = slabs.read().unwrap_or_else(|e| e.into_inner());
+        slabs.iter().map(|(&base, &end)| (base, end)).collect()
+    })
+}
+
+#[cfg(windows)]
+fn global_heap_proof() -> LargePageProof {
+    const HEAP_SAMPLE_BYTES: usize = 4 << 20;
+    let mut sample = vec![0u8; HEAP_SAMPLE_BYTES];
+    for page in sample.chunks_mut(NORMAL_PAGE_BYTES) {
+        page[0] = 1;
+    }
+    let proof = verify_large_page_va(sample.as_ptr(), sample.len());
+    std::hint::black_box(&sample);
+    proof
+}
+
+/// The privilege probe result if one already ran in this process.
+pub fn cached_privilege_probe() -> Option<PrivilegeProbe> {
+    let cached = PREINIT_STATE.load(Ordering::Acquire);
+    (cached != 0).then(|| PrivilegeProbe {
+        large_page_min_bytes: PREINIT_PAGE_MIN.load(Ordering::Relaxed),
+        privilege_granted: cached == 2,
+        last_error: PREINIT_LAST_ERR.load(Ordering::Relaxed),
+    })
+}
+
+/// Bit 0 (`Valid`) of a `PSAPI_WORKING_SET_EX_BLOCK`.
+pub const WORKING_SET_VALID_BIT: u32 = 0;
+/// Bit 23 (`LargePage`) of a valid `PSAPI_WORKING_SET_EX_BLOCK`.
+pub const WORKING_SET_LARGE_PAGE_BIT: u32 = 23;
+/// Most 4 KiB slots [`verify_large_page_va`] samples per range.
+pub const PROOF_SAMPLES_PER_RANGE: usize = 64;
+
+/// OS-reported page backing of sampled 4 KiB slots: `total_4k_slots` sampled, split into
+/// resident large-page slots, resident 4 KiB slots and slots the OS could not report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LargePageProof {
+    pub total_4k_slots: u64,
+    pub large_slots: u64,
+    pub small_slots: u64,
+    pub unknown_slots: u64,
+}
+
+impl LargePageProof {
+    /// Counts one sampled slot from its working-set attributes, `None` when the query failed.
+    pub fn tally(&mut self, attributes: Option<usize>) {
+        self.total_4k_slots += 1;
+        match attributes {
+            Some(a) if a >> WORKING_SET_VALID_BIT & 1 == 0 => self.unknown_slots += 1,
+            Some(a) if a >> WORKING_SET_LARGE_PAGE_BIT & 1 == 1 => self.large_slots += 1,
+            Some(_) => self.small_slots += 1,
+            None => self.unknown_slots += 1,
+        }
+    }
+
+    /// The slot-wise sum of two proofs.
+    pub const fn plus(self, other: Self) -> Self {
+        Self {
+            total_4k_slots: self.total_4k_slots + other.total_4k_slots,
+            large_slots: self.large_slots + other.large_slots,
+            small_slots: self.small_slots + other.small_slots,
+            unknown_slots: self.unknown_slots + other.unknown_slots,
+        }
+    }
+}
+
+/// The 4 KiB slot addresses [`verify_large_page_va`] samples in `[ptr, ptr + len)`: at most
+/// [`PROOF_SAMPLES_PER_RANGE`], evenly spaced from the first page.
+pub fn proof_sample_addresses(ptr: usize, len: usize) -> impl Iterator<Item = usize> {
+    let first = ptr & !(NORMAL_PAGE_BYTES - 1);
+    let end = ptr.saturating_add(len);
+    let slots = end.saturating_sub(first).div_ceil(NORMAL_PAGE_BYTES);
+    let stride = (slots / PROOF_SAMPLES_PER_RANGE).max(1) * NORMAL_PAGE_BYTES;
+    (0..PROOF_SAMPLES_PER_RANGE)
+        .map(move |i| first.saturating_add(i * stride))
+        .take_while(move |&at| at < end)
+}
+
+/// Asks `QueryWorkingSetEx` whether sampled 4 KiB slots of `[ptr, ptr + len)` are backed by
+/// large pages (`LargePage`, bit 23 of a valid entry).
+#[cfg(windows)]
+pub fn verify_large_page_va(ptr: *const u8, len: usize) -> LargePageProof {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WorkingSetEx {
+        virtual_address: *mut std::ffi::c_void,
+        attributes: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32QueryWorkingSetEx(process: HANDLE, entries: *mut WorkingSetEx, cb: u32) -> i32;
+    }
+
+    let mut entries = [WorkingSetEx { virtual_address: std::ptr::null_mut(), attributes: 0 }; PROOF_SAMPLES_PER_RANGE];
+    let mut n = 0;
+    for at in proof_sample_addresses(ptr as usize, len) {
+        entries[n].virtual_address = at as *mut _;
+        n += 1;
+    }
+    let mut proof = LargePageProof::default();
+    if n == 0 {
+        return proof;
+    }
+    let ok = unsafe {
+        K32QueryWorkingSetEx(GetCurrentProcess(), entries.as_mut_ptr(), (n * size_of::<WorkingSetEx>()) as u32)
+    } != 0;
+    for entry in &entries[..n] {
+        proof.tally(ok.then_some(entry.attributes));
+    }
+    proof
+}
+
+#[cfg(not(windows))]
+pub fn verify_large_page_va(ptr: *const u8, len: usize) -> LargePageProof {
+    let mut proof = LargePageProof::default();
+    for _ in proof_sample_addresses(ptr as usize, len) {
+        proof.tally(None);
+    }
+    proof
 }
 
 /// Frees a block previously returned by [`try_virtual_alloc_large`].
@@ -885,9 +1501,354 @@ impl Drop for VirtualBuffer {
     }
 }
 
+/// What `VirtualQuery` reports now over `[base, base + len)`: whether an allocation still starts
+/// at `base`, the bytes committed and the regions walked (at most `most_regions`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocationState {
+    pub alive: bool,
+    pub committed: usize,
+    pub regions: usize,
+    pub truncated: bool,
+}
+
+/// Walks the regions of `[base, base + len)` with `VirtualQuery`, stopping at free memory, the
+/// end of the range or `most_regions` regions.
+#[cfg(windows)]
+pub fn allocation_state(base: usize, len: usize, most_regions: usize) -> AllocationState {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let end = base.saturating_add(len);
+    let mut state = AllocationState::default();
+    let mut cursor = base;
+    while cursor < end {
+        if state.regions == most_regions {
+            state.truncated = true;
+            break;
+        }
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        let got = unsafe { VirtualQuery(cursor as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || info.RegionSize == 0 || info.State == MEM_FREE {
+            break;
+        }
+        if state.regions == 0 {
+            state.alive = info.AllocationBase as usize == base;
+        }
+        state.regions += 1;
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if info.State == MEM_COMMIT {
+            state.committed += next.min(end) - cursor;
+        }
+        cursor = next;
+    }
+    state
+}
+
+#[cfg(not(windows))]
+pub fn allocation_state(_base: usize, _len: usize, _most_regions: usize) -> AllocationState {
+    AllocationState::default()
+}
+
+impl MimallocArena {
+    /// Whether `at` lies inside the arena.
+    pub const fn contains(&self, at: usize) -> bool {
+        at >= self.base && at - self.base < self.len
+    }
+}
+
+/// Where fresh global-allocator blocks of 64 KiB, 1 MiB and 8 MiB land against the automatic
+/// mimalloc arena: `Some(false)` with an arena means mimalloc served them from other memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MimallocArenaProbe {
+    pub arena_len: usize,
+    pub inside: [Option<bool>; 3],
+}
+
+/// Allocates and frees one fresh block of each probe size and reports whether each landed in
+/// the registered arena; all `None` when no arena is registered.
+pub fn mimalloc_arena_fresh_probe() -> MimallocArenaProbe {
+    let Some(arena) = mimalloc_arena() else {
+        return MimallocArenaProbe::default();
+    };
+    MimallocArenaProbe { arena_len: arena.len, inside: [64 << 10, 1 << 20, 8 << 20].map(|bytes| fresh_block_inside(arena, bytes)) }
+}
+
+fn fresh_block_inside(arena: MimallocArena, bytes: usize) -> Option<bool> {
+    let layout = std::alloc::Layout::from_size_align(bytes, 16).ok()?;
+    let block = unsafe { std::alloc::alloc(layout) };
+    if block.is_null() {
+        return None;
+    }
+    let inside = arena.contains(block as usize);
+    unsafe { std::alloc::dealloc(block, layout) };
+    Some(inside)
+}
+
+/// How one 2 MiB large-page shape the placeholder probe tried ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    Skipped,
+    Refused(u32),
+    Granted { large_slots: u64, small_slots: u64 },
+}
+
+impl ProbeOutcome {
+    /// `skipped`, `refused(<error>)` or `granted(large=<n>,small=<n>)`.
+    pub fn label(self) -> String {
+        match self {
+            Self::Skipped => "skipped".to_owned(),
+            Self::Refused(error) => format!("refused({error})"),
+            Self::Granted { large_slots, small_slots } => format!("granted(large={large_slots},small={small_slots})"),
+        }
+    }
+}
+
+/// Whether Windows grants 2 MiB pages to the shapes a title reservation could be served by:
+/// with write watch, committed after a plain reserve, a private allocation replacing a split
+/// placeholder, a large-page section view replacing one, and a plain large-page section view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaceholderProbe {
+    pub write_watch: ProbeOutcome,
+    pub commit_after_reserve: ProbeOutcome,
+    pub replace_private: ProbeOutcome,
+    pub replace_section_view: ProbeOutcome,
+    pub section_view: ProbeOutcome,
+}
+
+impl PlaceholderProbe {
+    const SKIPPED: Self = Self {
+        write_watch: ProbeOutcome::Skipped,
+        commit_after_reserve: ProbeOutcome::Skipped,
+        replace_private: ProbeOutcome::Skipped,
+        replace_section_view: ProbeOutcome::Skipped,
+        section_view: ProbeOutcome::Skipped,
+    };
+}
+
+static PLACEHOLDER_PROBED: AtomicBool = AtomicBool::new(false);
+
+/// Runs [`probe_placeholder_large_pages`] the first time it is called, `None` afterwards.
+pub fn placeholder_probe_once() -> Option<PlaceholderProbe> {
+    (!PLACEHOLDER_PROBED.swap(true, Ordering::AcqRel)).then(probe_placeholder_large_pages)
+}
+
+/// Tries each [`PlaceholderProbe`] shape once on 2 MiB and releases it at once; every shape is
+/// skipped when guest large pages are off (`off-all` included) or the privilege is not granted.
+#[cfg(windows)]
+pub fn probe_placeholder_large_pages() -> PlaceholderProbe {
+    let probe = if guest_enabled() { enable_lock_memory_privilege() } else { classify_privilege_outcome(false, 0, 0) };
+    if !probe.privilege_granted || probe.large_page_min_bytes != DEFAULT_LARGE_PAGE_BYTES {
+        return PlaceholderProbe::SKIPPED;
+    }
+    PlaceholderProbe {
+        write_watch: placeholder_probe::write_watch(),
+        commit_after_reserve: placeholder_probe::commit_after_reserve(),
+        replace_private: placeholder_probe::replace_private(),
+        replace_section_view: placeholder_probe::section_view(true),
+        section_view: placeholder_probe::section_view(false),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn probe_placeholder_large_pages() -> PlaceholderProbe {
+    PlaceholderProbe::SKIPPED
+}
+
+#[cfg(windows)]
+mod placeholder_probe {
+    use super::{DEFAULT_LARGE_PAGE_BYTES, MEM_WRITE_WATCH_FLAG, ProbeOutcome, verify_large_page_va};
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_LARGE_PAGES,
+        MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+        MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS,
+        PAGE_READWRITE, SEC_COMMIT, SEC_LARGE_PAGES, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    const CHUNK: usize = DEFAULT_LARGE_PAGE_BYTES;
+
+    fn outcome(at: *mut c_void) -> ProbeOutcome {
+        if at.is_null() {
+            return ProbeOutcome::Refused(unsafe { GetLastError() });
+        }
+        unsafe { at.cast::<u8>().write_volatile(1) };
+        let proof = verify_large_page_va(at.cast(), CHUNK);
+        ProbeOutcome::Granted { large_slots: proof.large_slots, small_slots: proof.small_slots }
+    }
+
+    fn release(at: *mut c_void) {
+        if !at.is_null() {
+            unsafe { VirtualFree(at, 0, MEM_RELEASE) };
+        }
+    }
+
+    fn reserve_aligned(len: usize, kind: u32) -> *mut c_void {
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: std::ptr::null_mut(),
+            HighestEndingAddress: std::ptr::null_mut(),
+            Alignment: CHUNK,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), len, kind, PAGE_NOACCESS, &mut parameter, 1) }
+    }
+
+    fn split_placeholder() -> Option<*mut c_void> {
+        let at = reserve_aligned(2 * CHUNK, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER);
+        if at.is_null() {
+            return None;
+        }
+        if unsafe { VirtualFree(at, CHUNK, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } == 0 {
+            release(at);
+            return None;
+        }
+        Some(at)
+    }
+
+    fn release_split(at: *mut c_void) {
+        release(at);
+        release(at.wrapping_byte_add(CHUNK));
+    }
+
+    pub(super) fn write_watch() -> ProbeOutcome {
+        let at = unsafe {
+            VirtualAlloc(std::ptr::null(), CHUNK, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES | MEM_WRITE_WATCH_FLAG, PAGE_READWRITE)
+        };
+        let result = outcome(at);
+        release(at);
+        result
+    }
+
+    pub(super) fn commit_after_reserve() -> ProbeOutcome {
+        let reserved = reserve_aligned(CHUNK, MEM_RESERVE);
+        if reserved.is_null() {
+            return outcome(reserved);
+        }
+        let at = unsafe { VirtualAlloc(reserved, CHUNK, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE) };
+        let result = outcome(at);
+        release(reserved);
+        result
+    }
+
+    pub(super) fn replace_private() -> ProbeOutcome {
+        let Some(placeholder) = split_placeholder() else {
+            return outcome(std::ptr::null_mut());
+        };
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                placeholder,
+                CHUNK,
+                MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let result = outcome(at);
+        release_split(placeholder);
+        result
+    }
+
+    pub(super) fn section_view(replace: bool) -> ProbeOutcome {
+        let section = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_COMMIT | SEC_LARGE_PAGES,
+                0,
+                CHUNK as u32,
+                std::ptr::null(),
+            )
+        };
+        if section.is_null() {
+            return outcome(std::ptr::null_mut());
+        }
+        let placeholder = if replace { split_placeholder() } else { Some(std::ptr::null_mut()) };
+        let result = match placeholder {
+            None => outcome(std::ptr::null_mut()),
+            Some(base) => {
+                let kind = if replace { MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES } else { MEM_LARGE_PAGES };
+                let view = unsafe {
+                    MapViewOfFile3(section, GetCurrentProcess(), base, 0, CHUNK, kind, PAGE_READWRITE, std::ptr::null_mut(), 0)
+                };
+                let result = outcome(view.Value);
+                if !view.Value.is_null() {
+                    unsafe { UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: view.Value }, 0) };
+                }
+                if replace {
+                    if view.Value.is_null() {
+                        release(base);
+                    }
+                    release(base.wrapping_byte_add(CHUNK));
+                }
+                result
+            }
+        };
+        unsafe { CloseHandle(section) };
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mimalloc_arena_contains_only_its_own_bytes() {
+        let arena = MimallocArena { base: 0x1000_0000, len: 0x20_0000 };
+        assert!(!arena.contains(0x0fff_ffff));
+        assert!(arena.contains(0x1000_0000));
+        assert!(arena.contains(0x101f_ffff));
+        assert!(!arena.contains(0x1020_0000));
+        assert!(!MimallocArena { base: usize::MAX - 1, len: 1 }.contains(usize::MAX));
+    }
+
+    #[test]
+    fn fresh_probe_reports_nothing_without_an_arena_and_finds_blocks_inside_a_covering_one() {
+        if mimalloc_arena().is_none() {
+            assert_eq!(mimalloc_arena_fresh_probe(), MimallocArenaProbe::default());
+        }
+        assert_eq!(fresh_block_inside(MimallocArena { base: 0, len: usize::MAX }, 64 << 10), Some(true));
+        assert_eq!(fresh_block_inside(MimallocArena { base: 0, len: 1 }, 1 << 20), Some(false));
+    }
+
+    #[test]
+    fn probe_outcome_labels_are_stable() {
+        assert_eq!(ProbeOutcome::Skipped.label(), "skipped");
+        assert_eq!(ProbeOutcome::Refused(87).label(), "refused(87)");
+        assert_eq!(ProbeOutcome::Granted { large_slots: 1, small_slots: 0 }.label(), "granted(large=1,small=0)");
+    }
+
+    #[test]
+    fn placeholder_probe_runs_once_and_never_grants_without_the_privilege() {
+        let first = placeholder_probe_once().expect("first call probes");
+        assert!(placeholder_probe_once().is_none());
+        let shapes = [first.write_watch, first.commit_after_reserve, first.replace_private, first.replace_section_view, first.section_view];
+        let granted = cached_privilege_probe().is_some_and(|p| p.privilege_granted && p.large_page_min_bytes == DEFAULT_LARGE_PAGE_BYTES);
+        if !granted {
+            assert!(shapes.iter().all(|&shape| shape == ProbeOutcome::Skipped), "{first:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn allocation_state_counts_committed_bytes_regions_and_liveness() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let len = 4 * NORMAL_PAGE_BYTES * 16;
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        assert_eq!(allocation_state(base, len, 64), AllocationState { alive: true, committed: 0, regions: 1, truncated: false });
+        let page = 16 * NORMAL_PAGE_BYTES;
+        assert!(!unsafe { VirtualAlloc((base + page) as *const _, page, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert_eq!(allocation_state(base, len, 64), AllocationState { alive: true, committed: page, regions: 3, truncated: false });
+        assert_eq!(allocation_state(base, len, 2), AllocationState { alive: true, committed: page, regions: 2, truncated: true });
+        assert_eq!(allocation_state(base + page, page / 2, 64).committed, page / 2);
+        assert!(!allocation_state(base + page, page, 64).alive);
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+        assert_eq!(allocation_state(base, len, 64), AllocationState::default());
+    }
 
     #[test]
     fn opt_active_token_parser_matches_w7_entry() {
@@ -1042,5 +2003,272 @@ mod tests {
         for idx in (0..buf.len()).step_by(65_536) {
             assert_eq!(buf[idx], (idx >> 16) as u8);
         }
+    }
+
+    #[test]
+    fn mimalloc_env_parser_and_effective_status_match_crt_xlb_contract() {
+        assert!(!parse_mimalloc_env(None));
+        assert!(!parse_mimalloc_env(Some(OsStr::new(""))));
+        assert!(!parse_mimalloc_env(Some(OsStr::new("0"))));
+        assert!(!parse_mimalloc_env(Some(OsStr::new("false"))));
+        assert!(!parse_mimalloc_env(Some(OsStr::new("off"))));
+        for yes in ["1", " 1 ", "true", "TRUE", "yes", "on"] {
+            assert!(parse_mimalloc_env(Some(OsStr::new(yes))), "{yes:?}");
+        }
+        // Privilege alone does not enable the allocator option.
+        assert!(!effective_mimalloc_enabled(false, true));
+        // Env var without SeLockMemoryPrivilege cannot enable 2 MiB pages.
+        assert!(!effective_mimalloc_enabled(true, false));
+        // Both the allocator option and the privilege are required.
+        assert!(effective_mimalloc_enabled(true, true));
+    }
+
+    #[test]
+    fn larp_large_switch_reads_auto_on_off_and_off_all() {
+        for (value, switch) in [
+            (None, LarpLargeSwitch::Auto),
+            (Some(&b""[..]), LarpLargeSwitch::Auto),
+            (Some(b"  "), LarpLargeSwitch::Auto),
+            (Some(b" Auto "), LarpLargeSwitch::Auto),
+            (Some(b"1"), LarpLargeSwitch::On),
+            (Some(b"ON"), LarpLargeSwitch::On),
+            (Some(b"yes"), LarpLargeSwitch::On),
+            (Some(b"0"), LarpLargeSwitch::Off),
+            (Some(b"off"), LarpLargeSwitch::Off),
+            (Some(b"opt"), LarpLargeSwitch::Off),
+            (Some(b"off-all"), LarpLargeSwitch::OffAll),
+            (Some(b" OFF-ALL "), LarpLargeSwitch::OffAll),
+        ] {
+            assert_eq!(larp_large_switch(value), switch, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn mimalloc_large_gates_follow_env_then_switch_then_privilege_ram_and_commit() {
+        let granted = || classify_privilege_outcome(true, 0, DEFAULT_LARGE_PAGE_BYTES);
+        let missing = || classify_privilege_outcome(true, ERROR_NOT_ALL_ASSIGNED_CODE, DEFAULT_LARGE_PAGE_BYTES);
+        let huge = || classify_privilege_outcome(true, 0, 1 << 30);
+        let roomy = || Some((32 * 1024, 16 << 30));
+        let unreachable_memory = || -> Option<(u64, u64)> { panic!("memory must not be read") };
+        let auto = LarpLargeSwitch::Auto;
+        use MimallocLarge::*;
+        use MimallocOffReason::*;
+        assert_eq!(decide_mimalloc_switch(Some(true), LarpLargeSwitch::OffAll, false), EnvOn);
+        assert_eq!(decide_mimalloc_switch(Some(false), LarpLargeSwitch::On, true), EnvOff);
+        assert_eq!(decide_mimalloc_switch(None, LarpLargeSwitch::OffAll, true), AutoOff(OffAll));
+        assert_eq!(decide_mimalloc_switch(None, LarpLargeSwitch::Off, true), AutoOff(Switch));
+        assert_eq!(decide_mimalloc_switch(None, LarpLargeSwitch::On, false), EnvOn);
+        assert_eq!(decide_mimalloc_switch(None, auto, true), EnvOn);
+        assert_eq!(decide_mimalloc_switch(None, auto, false), AutoPending);
+        assert!(!AutoPending.sets_large_pages());
+        assert_eq!(decide_mimalloc_auto(missing, unreachable_memory), AutoOff(Privilege));
+        assert_eq!(decide_mimalloc_auto(huge, unreachable_memory), AutoOff(Privilege));
+        assert_eq!(decide_mimalloc_auto(granted, roomy), AutoOn);
+        assert_eq!(decide_mimalloc_auto(granted, || None), AutoOff(Ram));
+        let floor = MIMALLOC_LARGE_MIN_COMMIT_BYTES;
+        for (ram_mib, commit, expected) in [
+            (MIMALLOC_LARGE_MIN_RAM_MIB - 1, floor, AutoOff(Ram)),
+            (MIMALLOC_LARGE_MIN_RAM_MIB, floor - 1, AutoOff(Commit)),
+            (MIMALLOC_LARGE_MIN_RAM_MIB, floor, AutoOn),
+            (16 * 1024, 64 << 30, AutoOff(Ram)),
+            (24 * 1024 - 200, floor, AutoOn),
+        ] {
+            assert_eq!(decide_mimalloc_auto(granted, || Some((ram_mib, commit))), expected, "{ram_mib} {commit}");
+        }
+        assert_eq!(MIMALLOC_LARGE_MIN_COMMIT_BYTES, (4 << 30) + (256 << 20));
+        assert_eq!(MIMALLOC_AUTO_ARENA_BYTES, 256 << 20);
+    }
+
+    #[test]
+    fn mimalloc_large_decisions_round_trip_their_codes_and_say_what_they_arm() {
+        use MimallocLarge::*;
+        use MimallocOffReason::*;
+        let all = [Undecided, AutoPending, AutoOn, AutoOff(OffAll), AutoOff(Switch), AutoOff(Privilege), AutoOff(Ram),
+            AutoOff(Commit), AutoOff(Alloc), AutoOff(Register), EnvOn, EnvOff];
+        for decision in all {
+            assert_eq!(MimallocLarge::from_code(decision.code()), decision);
+        }
+        let labels: Vec<_> = all.iter().map(|d| d.label()).collect();
+        assert_eq!(labels, ["undecided", "auto-pending", "auto-on", "auto-off(off-all)", "auto-off(switch)",
+            "auto-off(privilege)", "auto-off(ram)", "auto-off(commit)", "auto-off(alloc_failed)",
+            "auto-off(register_failed)", "env-on", "env-off"]);
+        assert!(all.iter().filter(|d| d.sets_large_pages()).eq([EnvOn].iter()));
+    }
+
+    fn fake_region() -> NonNull<u8> {
+        NonNull::new(0x7f00_0000_0000usize as *mut u8).unwrap()
+    }
+
+    #[test]
+    fn mimalloc_arena_registers_one_exact_region_only_for_a_pending_auto_decision() {
+        use MimallocLarge::*;
+        let granted = || classify_privilege_outcome(true, 0, DEFAULT_LARGE_PAGE_BYTES);
+        let roomy = || Some((32 * 1024, 16 << 30));
+        let asked = std::cell::Cell::new(0usize);
+        let registered = std::cell::Cell::new((0usize, 0usize));
+        let (decision, arena) = arm_mimalloc_arena_with(
+            AutoPending,
+            granted,
+            roomy,
+            |bytes| {
+                asked.set(bytes);
+                Some(fake_region())
+            },
+            |ptr, len| {
+                registered.set((ptr.as_ptr() as usize, len));
+                true
+            },
+            |_| panic!("a registered arena must not be freed"),
+        );
+        assert_eq!(decision, AutoOn);
+        assert_eq!(asked.get(), MIMALLOC_AUTO_ARENA_BYTES);
+        assert_eq!(registered.get(), (fake_region().as_ptr() as usize, MIMALLOC_AUTO_ARENA_BYTES));
+        assert_eq!(arena, Some(MimallocArena { base: fake_region().as_ptr() as usize, len: 256 << 20 }));
+
+        let never_probe = || -> PrivilegeProbe { panic!("probe must not run") };
+        let never_memory = || -> Option<(u64, u64)> { panic!("memory must not be read") };
+        for settled in [Undecided, EnvOn, EnvOff, AutoOff(MimallocOffReason::OffAll), AutoOff(MimallocOffReason::Switch)] {
+            let out = arm_mimalloc_arena_with(settled, never_probe, never_memory, |_| unreachable!(), |_, _| unreachable!(), |_| unreachable!());
+            assert_eq!(out, (settled, None), "{settled:?}");
+        }
+        let missing = || classify_privilege_outcome(true, ERROR_NOT_ALL_ASSIGNED_CODE, DEFAULT_LARGE_PAGE_BYTES);
+        let out = arm_mimalloc_arena_with(AutoPending, missing, never_memory, |_| unreachable!(), |_, _| unreachable!(), |_| unreachable!());
+        assert_eq!(out, (AutoOff(MimallocOffReason::Privilege), None));
+        let tight = || Some((32 * 1024, MIMALLOC_LARGE_MIN_COMMIT_BYTES - 1));
+        let out = arm_mimalloc_arena_with(AutoPending, granted, tight, |_| unreachable!(), |_, _| unreachable!(), |_| unreachable!());
+        assert_eq!(out, (AutoOff(MimallocOffReason::Commit), None));
+        let out = arm_mimalloc_arena_with(AutoPending, granted, roomy, |_| None, |_, _| unreachable!(), |_| unreachable!());
+        assert_eq!(out, (AutoOff(MimallocOffReason::Alloc), None));
+    }
+
+    #[test]
+    fn a_failed_mimalloc_registration_frees_the_region_and_records_no_arena() {
+        let granted = || classify_privilege_outcome(true, 0, DEFAULT_LARGE_PAGE_BYTES);
+        let roomy = || Some((32 * 1024, 16 << 30));
+        let freed = std::cell::Cell::new(None);
+        let out = arm_mimalloc_arena_with(
+            MimallocLarge::AutoPending,
+            granted,
+            roomy,
+            |_| Some(fake_region()),
+            |_, _| false,
+            |ptr| freed.set(Some(ptr.as_ptr() as usize)),
+        );
+        assert_eq!(out, (MimallocLarge::AutoOff(MimallocOffReason::Register), None));
+        assert_eq!(freed.get(), Some(fake_region().as_ptr() as usize));
+    }
+
+    #[test]
+    fn off_all_is_a_known_word_that_turns_the_host_mode_off() {
+        for word in ["off-all", " OFF-ALL ", "Off-All"] {
+            assert!(is_off_all(Some(OsStr::new(word))), "{word:?}");
+            assert_eq!(parse_mode(Some(OsStr::new(word)), true), LargePageMode::Off, "{word:?}");
+        }
+        for word in ["0", "off", "1", "auto", "offall", ""] {
+            assert!(!is_off_all(Some(OsStr::new(word))), "{word:?}");
+        }
+        assert!(!is_off_all(None));
+        assert!(WORDS.contains(&OFF_ALL));
+    }
+
+    #[test]
+    fn guest_slab_gate_ignores_the_host_mode_and_follows_the_probe() {
+        let two = DEFAULT_LARGE_PAGE_BYTES;
+        let granted = classify_privilege_outcome(true, 0, two);
+        let missing = classify_privilege_outcome(true, ERROR_NOT_ALL_ASSIGNED_CODE, two);
+        let odd_page = PrivilegeProbe { large_page_min_bytes: 4 << 20, privilege_granted: true, last_error: 0 };
+        assert_eq!(guest_slab_gate(false, granted, two), Err(GuestPageFallback::Disabled));
+        assert_eq!(guest_slab_gate(true, granted, two - 1), Err(GuestPageFallback::IneligibleSize));
+        assert_eq!(guest_slab_gate(true, granted, 0), Err(GuestPageFallback::IneligibleSize));
+        assert_eq!(
+            guest_slab_gate(true, missing, two),
+            Err(GuestPageFallback::PrivilegeUnavailable(ERROR_NOT_ALL_ASSIGNED_CODE))
+        );
+        assert_eq!(guest_slab_gate(true, odd_page, two), Err(GuestPageFallback::UnsupportedPageSize));
+        assert_eq!(guest_slab_gate(true, granted, two), Ok(two));
+        assert_eq!(guest_slab_gate(true, granted, two + 1), Ok(2 * two));
+        assert_eq!(guest_slab_gate(true, granted, 37 << 20), Ok(38 << 20));
+    }
+
+    #[test]
+    fn privilege_probe_labels_tell_granted_from_not_all_assigned() {
+        let two = DEFAULT_LARGE_PAGE_BYTES;
+        assert_eq!(privilege_probe_label(classify_privilege_outcome(true, 0, two)), "granted");
+        assert_eq!(privilege_probe_label(classify_privilege_outcome(true, ERROR_NOT_ALL_ASSIGNED_CODE, two)), "1300");
+        assert_eq!(privilege_probe_label(classify_privilege_outcome(false, 5, two)), "missing");
+        assert_eq!(privilege_probe_label(classify_privilege_outcome(true, 0, 0)), "missing");
+    }
+
+    #[test]
+    fn working_set_tally_reads_valid_and_large_page_bits() {
+        let valid = 1usize << WORKING_SET_VALID_BIT;
+        let large = 1usize << WORKING_SET_LARGE_PAGE_BIT;
+        let mut proof = LargePageProof::default();
+        proof.tally(Some(valid | large));
+        proof.tally(Some(valid | large | 0x7ff0));
+        proof.tally(Some(valid));
+        proof.tally(Some(large));
+        proof.tally(Some(0));
+        proof.tally(None);
+        assert_eq!(proof, LargePageProof { total_4k_slots: 6, large_slots: 2, small_slots: 1, unknown_slots: 3 });
+        assert_eq!(
+            proof.plus(proof),
+            LargePageProof { total_4k_slots: 12, large_slots: 4, small_slots: 2, unknown_slots: 6 }
+        );
+    }
+
+    #[test]
+    fn proof_samples_are_page_aligned_bounded_and_spread_over_the_range() {
+        let page = NORMAL_PAGE_BYTES;
+        let base = 0x7000_0000usize;
+        assert_eq!(proof_sample_addresses(base, 0).count(), 0);
+        assert_eq!(proof_sample_addresses(base, 1).collect::<Vec<_>>(), vec![base]);
+        assert_eq!(proof_sample_addresses(base + 10, page).collect::<Vec<_>>(), vec![base, base + page]);
+        let two_mib: Vec<_> = proof_sample_addresses(base, DEFAULT_LARGE_PAGE_BYTES).collect();
+        assert_eq!(two_mib.len(), PROOF_SAMPLES_PER_RANGE);
+        assert_eq!(two_mib[1] - two_mib[0], DEFAULT_LARGE_PAGE_BYTES / PROOF_SAMPLES_PER_RANGE);
+        let big: Vec<_> = proof_sample_addresses(base, 256 << 20).collect();
+        assert_eq!(big.len(), PROOF_SAMPLES_PER_RANGE);
+        assert!(big.iter().all(|&at| at % page == 0 && at >= base && at < base + (256 << 20)));
+        assert!(*big.last().unwrap() >= base + (252 << 20));
+    }
+
+    #[test]
+    fn live_working_set_proof_accounts_for_every_sampled_slot() {
+        let mut buf = vec![0u8; 1 << 20];
+        for page in buf.chunks_mut(NORMAL_PAGE_BYTES) {
+            page[0] = 7;
+        }
+        let proof = verify_large_page_va(buf.as_ptr(), buf.len());
+        assert_eq!(proof.total_4k_slots, PROOF_SAMPLES_PER_RANGE as u64);
+        assert_eq!(proof.total_4k_slots, proof.large_slots + proof.small_slots + proof.unknown_slots);
+        if cfg!(windows) {
+            assert_eq!(proof.unknown_slots, 0, "{proof:?}");
+        } else {
+            assert_eq!(proof.unknown_slots, proof.total_4k_slots);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unset_switches_probe_the_guest_slab_privilege_instead_of_disabling_it() {
+        if std::env::var_os(ENV).is_some() || std::env::var_os(GUEST_ENV).is_some() {
+            return;
+        }
+        assert_eq!(status().mode, LargePageMode::Off);
+        match try_guest_slab(DEFAULT_LARGE_PAGE_BYTES) {
+            Ok((ptr, len)) => {
+                assert_eq!(len, DEFAULT_LARGE_PAGE_BYTES);
+                let proof = verify_large_page_va(ptr.as_ptr(), len);
+                assert_eq!(proof.large_slots, proof.total_4k_slots, "{proof:?}");
+                unsafe { track_guest_slab(ptr.as_ptr() as usize, len) };
+                assert!(unsafe { release_guest_slab(ptr.as_ptr() as usize) });
+            }
+            Err(reason) => {
+                assert!(matches!(reason, GuestPageFallback::PrivilegeUnavailable(_)), "{reason:?}");
+                assert!(!enable_lock_memory_privilege().privilege_granted);
+            }
+        }
+        assert!(cached_privilege_probe().is_some());
     }
 }

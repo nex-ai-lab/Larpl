@@ -11,7 +11,6 @@ use std::path::Path;
 
 use larp_ingame_ui::achievements::AchievementTier;
 
-/// Known Xbox Series TitleIds for the 55-entry Leonida / Vice City catalog.
 pub const PRIMARY_TITLE_IDS: &[u32] = &[0x7952_987A, 0x2053_159A];
 /// Synthetic completionist achievement unlocked once base IDs `1..=54` hit 100%.
 pub const PLATINUM_ID: u32 = 1000;
@@ -64,20 +63,20 @@ const fn entry(
 /// Tier breakdown: 46 Bronze (560G), 6 Silver (240G), 2 Gold (200G), 1 Mythic (0G).
 const BUILTIN_CATALOG: [StaticEntry; 55] = [
     // Story & chapter milestones (hidden by default to prevent spoilers).
-    entry(1, "Keys Arrival", "Complete the opening story sequence in Leonida.", 10, AchievementTier::Bronze, 1, true),
+    entry(1, "Milestone 1", "Complete the opening story sequence.", 10, AchievementTier::Bronze, 1, true),
     entry(2, "Fresh Out of Parole", "Reunite and establish a foothold on the coast.", 10, AchievementTier::Bronze, 1, true),
     entry(3, "First Score", "Pull off your first major job together.", 10, AchievementTier::Bronze, 1, true),
-    entry(4, "Vice Lights", "Reach the Vice City chapter of the story.", 10, AchievementTier::Bronze, 1, true),
-    entry(5, "Low Tide, High Stakes", "Finish the Grassrivers story arc.", 15, AchievementTier::Bronze, 1, true),
-    entry(6, "Port Authority", "Complete the Port Gellhorn story chapter.", 15, AchievementTier::Bronze, 1, true),
-    entry(7, "Into the Hills", "Complete the Mount Kalaga story chapter.", 15, AchievementTier::Bronze, 1, true),
+    entry(4, "City Lights", "Reach the metro chapter of the story.", 10, AchievementTier::Bronze, 1, true),
+    entry(5, "Low Tide, High Stakes", "Finish the wetlands story arc.", 15, AchievementTier::Bronze, 1, true),
+    entry(6, "Port Authority", "Complete the harbor district story chapter.", 15, AchievementTier::Bronze, 1, true),
+    entry(7, "Into the Hills", "Complete the highland story chapter.", 15, AchievementTier::Bronze, 1, true),
     entry(8, "Neon Fallout", "Survive the mid-story turning point.", 15, AchievementTier::Bronze, 1, true),
     entry(9, "All Bets In", "Complete the penultimate heist setup.", 15, AchievementTier::Bronze, 1, true),
     entry(10, "Heat Wave", "Escape the state-wide crackdown.", 15, AchievementTier::Bronze, 1, true),
     entry(11, "Point of No Return", "Lock in your plan for the final job.", 15, AchievementTier::Bronze, 1, true),
-    entry(12, "Sunset Over Vice", "Complete the main story finale.", 100, AchievementTier::Gold, 1, true),
+    entry(12, "Final Sunset", "Complete the main story finale.", 100, AchievementTier::Gold, 1, true),
     // Completion & open-world mastery.
-    entry(13, "State Champion", "Reach 100% total game completion across Leonida.", 100, AchievementTier::Gold, 100, false),
+    entry(13, "State Champion", "Reach 100% total game completion.", 100, AchievementTier::Gold, 100, false),
     entry(14, "Daredevil Circuit", "Complete all 250 stunt challenges across the state.", 40, AchievementTier::Silver, 250, false),
     entry(15, "Jack of All Trades", "Try all 9 distinct recreation and side activity types.", 15, AchievementTier::Bronze, 9, false),
     entry(16, "Deadeye Discipline", "Clear all 42 shooting range drills.", 15, AchievementTier::Bronze, 42, false),
@@ -87,8 +86,8 @@ const BUILTIN_CATALOG: [StaticEntry; 55] = [
     entry(20, "Two-Lane Drift", "Hold a clean continuous drift at high speed.", 10, AchievementTier::Bronze, 1, false),
     entry(21, "Full Throttle", "Reach top speed in a tuned performance car.", 10, AchievementTier::Bronze, 1, false),
     entry(22, "Coastal Flyer", "Pilot an aircraft cleanly under key bridges.", 10, AchievementTier::Bronze, 1, false),
-    entry(23, "Deep Water", "Explore the reefs and wrecks off the Leonida Keys.", 10, AchievementTier::Bronze, 1, false),
-    entry(24, "Local Legends", "Complete all 8 stranger storylines across Leonida.", 40, AchievementTier::Silver, 8, false),
+    entry(23, "Deep Water", "Explore the reefs and wrecks off the southern keys.", 10, AchievementTier::Bronze, 1, false),
+    entry(24, "Local Legends", "Complete all 8 stranger storylines across the map.", 40, AchievementTier::Silver, 8, false),
     entry(25, "Good Samaritan", "Step in to resolve a roadside world encounter.", 10, AchievementTier::Bronze, 1, false),
     entry(26, "Night Owl", "Visit a club and take in a full late-night set.", 10, AchievementTier::Bronze, 1, false),
     entry(27, "Inner Calm", "Discover and complete all 18 meditation spots.", 15, AchievementTier::Bronze, 18, false),
@@ -98,19 +97,19 @@ const BUILTIN_CATALOG: [StaticEntry; 55] = [
     entry(31, "Challenge Accepted", "Complete 50 gameplay and mastery challenges.", 40, AchievementTier::Silver, 50, false),
     entry(32, "Custom Ride", "Fully upgrade a personal vehicle at a mod shop.", 10, AchievementTier::Bronze, 1, false),
     entry(33, "Fresh Fit", "Assemble a custom outfit across every apparel slot.", 10, AchievementTier::Bronze, 1, false),
-    entry(34, "Motorhead", "Drive 100 unique vehicle models across Leonida.", 15, AchievementTier::Bronze, 100, false),
+    entry(34, "Motorhead", "Drive 100 unique vehicle models.", 15, AchievementTier::Bronze, 100, false),
     entry(35, "Open Water", "Cross the channel on a personal watercraft.", 10, AchievementTier::Bronze, 1, false),
     entry(36, "Swamp Runner", "Navigate the wetlands at speed in an airboat.", 10, AchievementTier::Bronze, 1, false),
     entry(37, "Backcountry Tracker", "Observe rare wildlife in the northern wilds.", 10, AchievementTier::Bronze, 1, false),
     entry(38, "Silent Approach", "Clear an enemy compound without tripping an alarm.", 10, AchievementTier::Bronze, 1, false),
     entry(39, "Vault Cracker", "Crack all 5 regional bank vaults.", 15, AchievementTier::Bronze, 5, false),
     entry(40, "High Roller", "Win a big payout at a local wagering venue.", 10, AchievementTier::Bronze, 1, false),
-    entry(41, "Cartographer", "Reveal all 52 map regions across Leonida.", 40, AchievementTier::Silver, 52, false),
+    entry(41, "Region Explorer", "Reveal all 52 map regions.", 40, AchievementTier::Silver, 52, false),
     entry(42, "Turf Cleared", "Shut down all 9 rival gang operations.", 40, AchievementTier::Silver, 9, false),
     entry(43, "Partner Sync", "Execute a seamless dual-character takedown.", 10, AchievementTier::Bronze, 1, false),
     entry(44, "Bounty Hunter", "Bring in a high-value bail target alive.", 10, AchievementTier::Bronze, 1, false),
     entry(45, "Off the Grid", "Evade search helicopters from the wilderness.", 10, AchievementTier::Bronze, 1, true),
-    entry(46, "Urban Legend", "Uncover a hidden Leonida urban myth encounter.", 10, AchievementTier::Bronze, 1, true),
+    entry(46, "Urban Legend", "Uncover a hidden urban myth encounter.", 10, AchievementTier::Bronze, 1, true),
     entry(47, "Crossroads", "Reach 500 cumulative world reputation choices.", 20, AchievementTier::Bronze, 500, false),
     entry(48, "Air Support", "Land a helicopter on a downtown skyscraper pad.", 10, AchievementTier::Bronze, 1, false),
     entry(49, "Precision Driver", "Finish a timed point-to-point run with zero collisions.", 10, AchievementTier::Bronze, 1, false),
@@ -120,13 +119,13 @@ const BUILTIN_CATALOG: [StaticEntry; 55] = [
     entry(53, "Real Estate Mogul", "Acquire all 8 purchasable garages.", 15, AchievementTier::Bronze, 8, false),
     entry(54, "Scooter Duo", "Cruise 10 miles alongside your partner on scooters.", 10, AchievementTier::Bronze, 10, false),
     // Synthetic Completionist / Mythic trophy (auto-unlocked once 1..=54 reach 100%).
-    entry(PLATINUM_ID, "King of Leonida", "Unlock all 54 base achievements.", 0, AchievementTier::Mythic, BASE_COUNT, false),
+    entry(PLATINUM_ID, "Completionist", "Unlock all 54 base achievements.", 0, AchievementTier::Mythic, BASE_COUNT, false),
 ];
 
 /// Canonical FNV-1a 64-bit parity fingerprint over all 55 built-in catalog entries
 /// `(id, gamerscore, tier, hidden, max_value, title, description)`.
 /// Must match `apps/larp-launcher/src/achievements.rs::CANONICAL_CATALOG_FNV1A_64`.
-pub const CANONICAL_CATALOG_FNV1A_64: u64 = 0x9e83_883d_4ad8_ac65;
+pub const CANONICAL_CATALOG_FNV1A_64: u64 = 0x7b18_e794_9580_dcb7;
 
 fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {

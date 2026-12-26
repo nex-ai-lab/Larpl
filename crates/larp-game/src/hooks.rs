@@ -367,6 +367,9 @@ pub struct RangeAllocator {
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
+    /// Computes texture mip bias from the render and output widths.
+    pub mip_bias: Function,
+    pub stream_tick: Function,
     /// `frame_upscaler_pick_mode() -> u32`: 7 (FidelityFX) when the device
     /// class is 6 (a Series S) and the caps have 0x40, else 6 (the title's
     /// own temporal upscaler). It fills the caps on first use.
@@ -745,6 +748,7 @@ pub struct StreamPager {
     /// in (`larp_gpu::pager` `STREAMING_PAUSE`). `xmem_stream_pressure_frame_update_q`
     /// breaks into the debugger over a starved pool while the byte is over 1.
     pub pause: usize,
+    pub pressure: usize,
     /// `g_mem_pager_window_A_prereserved` and
     /// `g_mem_pager_window_size_prereserved`: the windows the boot reserved
     /// (`xmem_init_memtype_heaps`), whose size overrides the init's argument.
@@ -987,6 +991,9 @@ pub struct ViewItems {
     pub lods: usize,
     pub list_entry: usize,
     pub record_count_at: usize,
+    /// Where an item's draw record holds the places of the lists at
+    /// `lod_lists_at` and of the one list after them, a u32 each.
+    pub record_lists_at: usize,
     /// The frame's instance map, which the finish job asks for the slot of
     /// each listed object whose entity has an item, and asks without an end:
     /// its probe goes on to the next group until it finds the key, so an
@@ -1350,6 +1357,7 @@ pub struct Hooks {
     pub veh_free_list: Option<VehFreeList>,
     pub spin_fixes: Option<SpinFixes>,
     pub frame_ring: Option<FrameRing>,
+    pub buffer_request: Option<BufferRequest>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1599,6 +1607,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         // `sys_pause_update_q` at title+0x22264D0 (`or`/`and` of the byte at
         // +0x2226990/+0x22269A0); the kind 2 request at +0x23D5232.
         pause: 0x744_6278,
+        pressure: 0x745_5E68,
         prereserved: 0x71B_F970,
         prereserved_size: 0x71B_F980,
         window_a: 0x9E1_DAC0,
@@ -1817,6 +1826,16 @@ const HOOKS: &[Hooks] = &[Hooks {
         unlock_fn: 0x4D9_DAB0,
     }),
     upscaler_mode: Some(UpscalerMode {
+        mip_bias: Function {
+            rva: 0x28F_19D0,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0xC5, 0xFA, 0x2A, 0xC1],
+            rip_relative: &[],
+        },
+        stream_tick: Function {
+            rva: 0xB1_8F20,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0xB9, 0x00, 0x00, 0x08, 0x00],
+            rip_relative: &[],
+        },
         pick: Function {
             rva: 0x7E_93F0,
             // The frame's allocation and the compare of the caps' guard
@@ -2031,6 +2050,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             lods: 4,
             list_entry: 4,
             record_count_at: 32,
+            record_lists_at: 0xC,
             map: 0x876_FC48,
             map_group: 0x90,
             entry_object_at: 0,
@@ -2321,6 +2341,11 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         record48_count_offset: 0x18,
+        material_kib_offset: 0x1C,
+        r3_frame_kib_offset: 0x10,
+        r3_slice_base: 0x77A_EB08,
+        r3_slice_capacity: 0x77A_EB18,
+        gpu_heap_base: 0x75D_F140,
         // `mov rax, [rip + 0x5AEFFD9]` (`g_gameconfig_pools`, 0x50CEF10).
         gpupool_count_lookup: Function {
             rva: 0x50C_EF10,
@@ -2418,7 +2443,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         page_size: 0xA94_3910,
         page_count: 0xA94_3914,
     }),
+    buffer_request: Some(BufferRequest {
+        request: Function { rva: 0x142_0E90, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+        expired: Function { rva: 0x259_67D0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
 }];
+
+#[derive(Debug, Clone, Copy)]
+pub struct BufferRequest {
+    pub request: Function,
+    pub expired: Function,
+}
 
 /// Cutscene letterbox bar removal (`apps/larp` `letterbox.rs`, ported from
 /// upstream patch): replaces `vmulps xmm0, xmm2, xmm0` with
@@ -2549,6 +2584,11 @@ pub struct RecordPools {
     /// render record pool count `u32` at `cfg + record48_count_offset`.
     pub frameheap_layout_init: Function,
     pub record48_count_offset: usize,
+    pub material_kib_offset: usize,
+    pub r3_frame_kib_offset: usize,
+    pub r3_slice_base: usize,
+    pub r3_slice_capacity: usize,
+    pub gpu_heap_base: usize,
     /// `FUN_1450cef10(pool_idx: u32) -> u32`: returns the configured entry count
     /// for each of the 24 GPU sub-pools (used by R4 sizing, `atMemoryPool` setup,
     /// and graphics/compute SRV binding).
@@ -2649,7 +2689,8 @@ pub struct FirstPerson {
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
-    HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
+    let key = crate::canonical_blake3(blake3_hex);
+    HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(key))
 }
 
 #[cfg(test)]

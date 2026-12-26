@@ -14,8 +14,9 @@ pub mod opt;
 mod structural;
 mod pairs;
 pub(super) mod pass;
+pub(super) mod rect_vs;
 mod reuse;
-mod uniform_analysis;
+pub(in crate::emit) mod uniform_analysis;
 mod uniformity;
 mod verify;
 #[cfg(test)]
@@ -73,7 +74,7 @@ struct Global {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Const {
+pub(in crate::emit) enum Const {
     Int(i64),
     Half(u16),
     Float(u32),
@@ -194,7 +195,7 @@ pub(crate) mod bin_flags {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Op {
+pub(in crate::emit) enum Op {
     Bin(Bin, V, V, u8),
     Cast(Cast, V),
     Cmp(u8, V, V),
@@ -214,9 +215,9 @@ enum Op {
 }
 
 #[derive(Debug, Clone)]
-struct Inst {
+pub(in crate::emit) struct Inst {
     ty: Ty,
-    op: Op,
+    pub(in crate::emit) op: Op,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -227,9 +228,9 @@ pub(crate) enum Term {
 }
 
 #[derive(Debug, Clone, Default)]
-struct Block {
-    phis: Vec<u32>,
-    body: Vec<u32>,
+pub(in crate::emit) struct Block {
+    pub(in crate::emit) phis: Vec<u32>,
+    pub(in crate::emit) body: Vec<u32>,
     term: Option<Term>,
 }
 
@@ -243,8 +244,8 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
-struct Func {
-    name: String,
+pub(in crate::emit) struct Func {
+    pub(in crate::emit) name: String,
     ty: Ty,
     attr: Option<Attr>,
     body: bool,
@@ -271,14 +272,14 @@ pub(crate) struct Module {
     ty_i8: Option<Ty>,
     ty_i32: Option<Ty>,
     ty_f32: Option<Ty>,
-    consts: Vec<(Ty, Const)>,
+    pub(in crate::emit) consts: Vec<(Ty, Const)>,
     const_ids: FxHashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
-    funcs: Vec<Func>,
+    pub(in crate::emit) funcs: Vec<Func>,
     func_ids: FxHashMap<String, u32>,
-    insts: Vec<Inst>,
+    pub(in crate::emit) insts: Vec<Inst>,
     store_handles: FxHashMap<V, super::StoreProvenance>,
-    blocks: Vec<Block>,
+    pub(in crate::emit) blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     pub(crate) legacy_mul_sites: FxHashSet<u32>,
@@ -302,6 +303,8 @@ pub(crate) struct Module {
     table_words: Vec<(usize, V, u32, V)>,
     /// Optional live-in dword budget for a profiled Blackwell cliff.
     cliff_cap: Option<usize>,
+    /// Keep the PC pass and material metadata rows shared across their bounds checks.
+    pub(in crate::emit) protect_pc_metadata_rows: bool,
     /// Whether this module is a pixel shader (helper lanes restrict `WaveReadLaneFirst` waterfalls).
     pixel: bool,
     folded_quad_zero: bool,
@@ -1298,6 +1301,14 @@ impl Module {
         } else {
             None
         }
+    }
+
+    /// The handle, literal row and component of an i32 CBV word.
+    pub(crate) fn cbuffer_i32_word(&self, value: V) -> Option<(V, i64, u32)> {
+        let V::Inst(id) = value else { return None };
+        let Op::Extract(V::Inst(load), component) = self.insts.get(id as usize)?.op else { return None };
+        let ("dx.op.cbufferLoadLegacy.i32", [_, handle, row], _) = self.inst_call(load)? else { return None };
+        Some((*handle, self.int_value(*row)?, component))
     }
 
     /// Removes instructions matching `pred` from `blocks[block].body`.

@@ -7,7 +7,6 @@ low-end|graphics|frame_generator|s:dlss
 low-end|graphics|hair_tile_shadows|b:true
 low-end|graphics|low_memory|s:auto
 low-end|graphics|reflex|s:on
-low-end|graphics|rr_rt_blend|s:off
 low-end|graphics|rt_gi_ultra|b:false
 low-end|graphics|rt_ultra|s:off
 low-end|graphics|stream_budget|n:0
@@ -64,7 +63,6 @@ series-s|graphics|frame_generator|s:dlss
 series-s|graphics|hair_tile_shadows|b:true
 series-s|graphics|low_memory|s:auto
 series-s|graphics|reflex|s:on
-series-s|graphics|rr_rt_blend|s:off
 series-s|graphics|rt_gi_ultra|b:false
 series-s|graphics|rt_ultra|s:off
 series-s|graphics|stream_budget|n:0
@@ -122,7 +120,6 @@ series-x|graphics|frame_generator|s:dlss
 series-x|graphics|hair_tile_shadows|b:true
 series-x|graphics|low_memory|s:auto
 series-x|graphics|reflex|s:boost
-series-x|graphics|rr_rt_blend|s:off
 series-x|graphics|rt_gi_ultra|b:false
 series-x|graphics|rt_ultra|s:off
 series-x|graphics|stream_budget|n:0
@@ -181,8 +178,6 @@ ps5-pro|graphics|frame_generator|s:dlss
 ps5-pro|graphics|hair_tile_shadows|b:true
 ps5-pro|graphics|low_memory|s:auto
 ps5-pro|graphics|reflex|s:boost
-ps5-pro|graphics|rr_raw|b:true
-ps5-pro|graphics|rr_rt_blend|s:off
 ps5-pro|graphics|rt_gi_ultra|b:false
 ps5-pro|graphics|rt_ultra|s:crisp
 ps5-pro|graphics|stream_budget|n:0
@@ -256,8 +251,6 @@ high-end|graphics|frame_generator|s:dlss
 high-end|graphics|hair_tile_shadows|b:true
 high-end|graphics|low_memory|s:auto
 high-end|graphics|reflex|s:boost
-high-end|graphics|rr_raw|b:true
-high-end|graphics|rr_rt_blend|s:off
 high-end|graphics|rt_gi_ultra|b:false
 high-end|graphics|rt_ultra|s:crisp
 high-end|graphics|stream_budget|n:0

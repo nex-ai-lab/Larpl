@@ -1,9 +1,12 @@
-# Larp More Better v0.8.1 with a stand-in for ray-traced light on cards below DXR tier 1.1
+# Larp More Better v0.9.0 with a stand-in for ray-traced light on cards below DXR tier 1.1
 # (GTX 1650 / 1660 / 1660 SUPER / 1660 Ti). Uploads two artifacts:
 #
-# - LarpMoreBetter-gtx16-FULL: a complete folder. It is the official LarpMoreBetter-0.8.1.zip
-#   (SHA-256 checked) with bin\larp.exe replaced by this build. No game files are included.
-# - LarpMoreBetter-gtx16-UPDATE: bin\larp.exe alone, to extract over an official 0.8.1 folder.
+# - LarpMoreBetter-0.9.0-gtx16-FULL: a complete folder. It is the official
+#   LarpMoreBetter-0.9.0-Moonshot.zip (SHA-256 checked) with the engine
+#   (tools\larp_runtime.dll) and the shader baker (tools\larp-shader-baker.exe) of this build.
+#   No game files are included.
+# - LarpMoreBetter-0.9.0-gtx16-UPDATE: those two files alone, to extract over an official 0.9.0
+#   folder.
 name: build
 
 on:
@@ -20,12 +23,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
-  BASE_URL: https://github.com/larp-more-better/larp-more-better/releases/download/v0.8.1/LarpMoreBetter-0.8.1.zip
-  BASE_SHA256: 4366518eda1362ad040477a591da75699098dbb70355e000490974cc29d7c724
+  BASE_URL: https://github.com/larp-more-better/larp-more-better/releases/download/v0.9.0/LarpMoreBetter-0.9.0-Moonshot.zip
+  BASE_SHA256: 34c116ac915a5f92837eb8f46fc3e67650c3c96d0df014c5ce8ea36ea7a47516
+  BASE_DIR: LarpMoreBetter-0.9.0
 
 jobs:
   # The programs that would trace rays translate without ray tracing, and the light estimate's
-  # passes run on Windows' software GPU over a made-up room.
+  # passes run on Windows' software GPU: over a made-up room, and through the title's own tables.
   test:
     runs-on: windows-latest
     timeout-minutes: 90
@@ -37,9 +41,9 @@ jobs:
         run: rustup show
       - uses: Swatinem/rust-cache@v2
       - name: Shader translator
-        run: cargo test --locked -p larp-shader --lib
-      # The tests start D3D12 from D3D12\D3D12Core.dll beside them, as larp.exe does.
-      - name: The D3D12 runtime of the official 0.8.1 package
+        run: cargo test --locked -p larp-shader-abi -p larp-shader --lib
+      # The tests start D3D12 from D3D12\D3D12Core.dll beside them, as the engine does.
+      - name: The D3D12 runtime of the official package
         shell: pwsh
         run: |
           Invoke-WebRequest $env:BASE_URL -OutFile $env:RUNNER_TEMP/base.zip
@@ -47,18 +51,20 @@ jobs:
           if ($got -ne $env:BASE_SHA256.ToUpper()) { throw "SHA-256 of the official package is $got" }
           Expand-Archive $env:RUNNER_TEMP/base.zip -DestinationPath $env:RUNNER_TEMP/base
           New-Item -ItemType Directory -Force target/debug/deps/D3D12 | Out-Null
-          Copy-Item $env:RUNNER_TEMP/base/LarpMoreBetter-0.8.1/bin/D3D12/D3D12Core.dll target/debug/deps/D3D12/
+          Copy-Item $env:RUNNER_TEMP/base/$env:BASE_DIR/D3D12/D3D12Core.dll target/debug/deps/D3D12/
       - name: Light estimate
         shell: pwsh
         run: |
-          cargo test --locked -p larp-gpu --lib -- --nocapture --test-threads=1 ambient:: draw::lighting:: program_text:: 2>&1 | Tee-Object test.log
+          cargo test --locked -p larp-gpu -p larp-formats --features larp-formats/bcpack --lib -- --nocapture --test-threads=1 ambient:: draw::lighting:: draw::pc_pass::tests::lighting:: program_text:: 2>&1 | Tee-Object test.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # A filter that matches nothing also passes.
-          if (-not (Select-String -Path test.log -Pattern 'a_black_room_with_a_lamp_in_it_is_lit' -Quiet)) { throw "the light estimate was not run" }
+          foreach ($want in 'a_black_room_with_a_lamp_in_it_is_lit', 'a_titles_texture_is_lit_through_the_heap_its_programs_are_bound_with') {
+            if (-not (Select-String -Path test.log -Pattern "$want \.\.\.|test .*$want" -Quiet)) { throw "$want was not run" }
+          }
 
   windows:
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
@@ -67,25 +73,31 @@ jobs:
         run: rustup show
       - uses: Swatinem/rust-cache@v2
 
-      # As CREDITS.md says a release is built (without its profile-guided step).
-      - name: Build
+      # As CREDITS.md says a release is built (without its profile-guided step). The two agree on
+      # how a card's shaders are made only when both are of one source.
+      - name: Build the engine
         env:
           RUSTFLAGS: -C target-cpu=x86-64-v3
-        run: cargo build --profile dist --locked --target x86_64-pc-windows-msvc -p larp
+        run: cargo build --profile dist --locked --target x86_64-pc-windows-msvc -p larp --lib
+      - name: Build the shader baker
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: cargo build --profile dist --locked --target x86_64-pc-windows-msvc -p larp-shader-baker
 
       - name: Package the update
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force update/bin | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/dist/larp.exe update/bin/
-          # The fix is in this binary: its switches and its message are.
-          $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$PWD/update/bin/larp.exe"))
-          foreach ($want in 'LARP_AMBIENT_FLOOR', 'LARP_RT_MISS', "every ray of the title's misses") {
-            if (-not $text.Contains($want)) { throw "larp.exe does not hold '$want'" }
+          New-Item -ItemType Directory -Force update/tools | Out-Null
+          $made = 'target/x86_64-pc-windows-msvc/dist'
+          Copy-Item "$made/larp_runtime.dll", "$made/larp-shader-baker.exe" update/tools/
+          # The fix is in them: its switches and its message are.
+          foreach ($file in @{ 'larp_runtime.dll' = 'LARP_AMBIENT_FLOOR', 'LARP_RT_MISS', "every ray of the title's misses"; 'larp-shader-baker.exe' = , 'LARP_RT_MISS' }.GetEnumerator()) {
+            $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$PWD/update/tools/$($file.Key)"))
+            foreach ($want in $file.Value) { if (-not $text.Contains($want)) { throw "$($file.Key) does not hold '$want'" } }
           }
           Copy-Item GTX16.md update/GTX16-README.txt
 
-      - name: Fetch the official 0.8.1 package
+      - name: Fetch the official package
         shell: pwsh
         run: |
           Invoke-WebRequest $env:BASE_URL -OutFile base.zip
@@ -96,39 +108,57 @@ jobs:
       - name: Package the full folder
         shell: pwsh
         run: |
-          $root = 'base/LarpMoreBetter-0.8.1'
-          Copy-Item -Force update/bin/larp.exe "$root/bin/larp.exe"
+          $root = "base/$env:BASE_DIR"
+          # The engine offers what the official one does to the converted game that loads it.
+          $dumpbin = Get-ChildItem (& "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -find 'VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe') | Select-Object -Last 1
+          function Exports($dll) { & $dumpbin /nologo /exports $dll | ForEach-Object { if ($_ -match '^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]{8}\s+(\S+)') { $Matches[1] } } | Sort-Object }
+          $official, $ours = (Exports "$root/tools/larp_runtime.dll"), (Exports update/tools/larp_runtime.dll)
+          Write-Host "exports: $($ours -join ', ')"
+          if (-not $official -or (Compare-Object $official $ours)) { throw "the official engine exports $($official -join ', ')" }
+
+          Copy-Item -Force update/tools/* "$root/tools/"
           Copy-Item GTX16.md "$root/GTX16-README.txt"
-          # The official Zen 5 build has no fix; without it the launcher starts bin\larp.exe.
-          Remove-Item "$root/bin/larp-znver5.exe"
-          $hash = (Get-FileHash "$root/bin/larp.exe" -Algorithm SHA256).Hash.ToLower()
-          # The package's own lists name the files that are in it.
-          $build = Get-Content "$root/bin/BUILD.txt" | Where-Object { $_ -notmatch '^bin/larp(-znver5)?\.exe\.sha256=' } |
-            ForEach-Object { $_ -replace '^cpu_variants=.*', 'cpu_variants=x86-64-v3' }
-          $build += "bin/larp.exe.sha256=$hash", "larp_exe_source=${{ github.server_url }}/${{ github.repository }}/tree/${{ github.sha }}", "larp_exe_note=gtx16: light estimate for cards below DXR tier 1.1, unofficial"
-          [IO.File]::WriteAllLines("$PWD/$root/bin/BUILD.txt", [string[]]$build)
-          $sums = "$root/bin/SHA256SUMS.txt"
-          $lines = Get-Content $sums | Where-Object { $_ -notmatch 'larp-znver5\.exe$' } | ForEach-Object {
-            $name = ($_ -split '\s+', 2)[1]
-            if ($name -in 'bin/larp.exe', 'bin/BUILD.txt') { "$((Get-FileHash "$root/$name" -Algorithm SHA256).Hash.ToLower())  $name" } else { $_ }
+          # The official Zen 5 engine has no fix; without it setup takes larp_runtime.dll.
+          Remove-Item "$root/tools/larp_runtime_znver5.dll"
+          # The package's own list names the files that are in it.
+          $path = "$PWD/$root/release-manifest.json"
+          $manifest = Get-Content $path -Raw | ConvertFrom-Json -AsHashtable
+          $manifest.files.Remove('tools/larp_runtime_znver5.dll')
+          foreach ($name in 'tools/larp_runtime.dll', 'tools/larp-shader-baker.exe', 'GTX16-README.txt') {
+            $file = Get-Item "$root/$name"
+            $manifest.files[$name] = [ordered]@{ sha256 = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower(); size = $file.Length }
           }
-          [IO.File]::WriteAllLines("$PWD/$sums", [string[]]$lines)
-          foreach ($line in $lines) {
-            $sum, $name = $line -split '\s+', 2
-            if ((Get-FileHash "$root/$name" -Algorithm SHA256).Hash.ToLower() -ne $sum) { throw "$name is not what SHA256SUMS.txt says" }
+          foreach ($part in 'runtime', 'shader_baker') { $manifest.components[$part].commit = '${{ github.sha }}' }
+          [IO.File]::WriteAllText($path, ($manifest | ConvertTo-Json -Depth 8) + "`n")
+          foreach ($file in $manifest.files.GetEnumerator()) {
+            $at = Get-Item "$root/$($file.Key)"
+            if ($at.Length -ne $file.Value.size -or (Get-FileHash $at -Algorithm SHA256).Hash.ToLower() -ne $file.Value.sha256) { throw "$($file.Key) is not what release-manifest.json says" }
           }
-          # It starts, beside the libraries it needs.
-          & "$root/bin/larp.exe" cpu-variant
-          if ($LASTEXITCODE -ne 0) { throw "larp.exe does not start: $LASTEXITCODE" }
-          Write-Host "$($lines.Count) files match SHA256SUMS.txt; bin/larp.exe $hash"
+          $extra = Get-ChildItem $root -Recurse -File | ForEach-Object { [IO.Path]::GetRelativePath("$PWD/$root", $_.FullName).Replace('\', '/') } | Where-Object { $_ -ne 'release-manifest.json' -and -not $manifest.files.Contains($_) }
+          if ($extra) { throw "not in release-manifest.json: $extra" }
+
+          # They load beside the libraries they need.
+          & "$root/tools/larp-shader-baker.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "larp-shader-baker.exe does not start: $LASTEXITCODE" }
+          Add-Type -Namespace Win -Name Dll -MemberDefinition '[DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr LoadLibraryEx(string name, IntPtr none, uint flags);'
+          # (LOAD_WITH_ALTERED_SEARCH_PATH)
+          Copy-Item "$root/tools/larp_runtime.dll" "$root/larp_runtime.dll"
+          $loaded = [Win.Dll]::LoadLibraryEx("$PWD/$root/larp_runtime.dll".Replace('/', '\'), [IntPtr]::Zero, 8)
+          if ($loaded -eq [IntPtr]::Zero) { throw "larp_runtime.dll does not load: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+          Write-Host "$($manifest.files.Count) files match release-manifest.json; the engine loads"
+
+      # (the loaded copy goes in a process of its own, once the one above has ended)
+      - name: Take the test copy out
+        shell: pwsh
+        run: Remove-Item "base/$env:BASE_DIR/larp_runtime.dll"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: LarpMoreBetter-gtx16-UPDATE
+          name: LarpMoreBetter-0.9.0-gtx16-UPDATE
           path: update/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: LarpMoreBetter-gtx16-FULL
+          name: LarpMoreBetter-0.9.0-gtx16-FULL
           path: base/
           if-no-files-found: error

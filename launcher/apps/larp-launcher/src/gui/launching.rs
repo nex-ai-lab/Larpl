@@ -5,7 +5,7 @@ use larp_launcher::{
 };
 use std::{fs, path::Path, time::Instant};
 
-pub(crate) trait GameProcess {
+pub(crate) trait GameProcess: Send {
     fn try_wait(&mut self) -> Result<Option<i32>>;
     fn kill(&mut self) -> Result<()>;
 }
@@ -42,8 +42,7 @@ impl Launch {
     pub fn fraction(&self) -> Option<f32> {
         self.progress
             .as_ref()
-            .filter(|p| p.total > 0)
-            .map(|p| (p.done as f32 / p.total as f32).clamp(0., 1.))
+            .and_then(|p| progress_fraction(p.done, p.total))
     }
     pub fn phase(&self) -> String {
         match self.progress.as_ref().map(|p| p.phase.as_str()) {
@@ -69,7 +68,13 @@ pub(crate) enum Outcome {
     Failed(String),
 }
 
-pub(crate) fn outcome(root: &Path, code: i32, started: i64, canceled: bool) -> Outcome {
+pub(crate) fn outcome(
+    root: &Path,
+    code: i32,
+    started: i64,
+    canceled: bool,
+    gpu_vendor: &str,
+) -> Outcome {
     if code == 0 {
         return Outcome::Success;
     }
@@ -85,7 +90,7 @@ pub(crate) fn outcome(root: &Path, code: i32, started: i64, canceled: bool) -> O
             && !s["spawn_failed"].as_bool().unwrap_or(false)
     });
     if game_exited {
-        return Outcome::Crash(preflight::decode_crash(code, root));
+        return Outcome::Crash(preflight::decode_crash(code, root, gpu_vendor));
     }
     let reason = fs::read_to_string(root.join("logs/play.log.err"))
         .ok()
@@ -141,19 +146,41 @@ impl Fix {
     }
 }
 
-pub(crate) fn fixes(diag: &CrashDiagnosis, nvidia: bool) -> Vec<Fix> {
+pub(crate) fn progress_fraction(done: u32, total: u32) -> Option<f32> {
+    (total > 0).then(|| (done as f32 / total as f32).clamp(0., 1.))
+}
+
+pub(crate) fn format_elapsed(secs: u64) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    format!("{mins:02}:{rem:02}")
+}
+
+pub(crate) fn format_gib(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let gib = bytes as f64 / GIB;
+    if (gib - gib.round()).abs() < 0.05 {
+        format!("{gib:.0} GB")
+    } else {
+        format!("{gib:.1} GB")
+    }
+}
+
+pub(crate) fn fixes(diag: &CrashDiagnosis, nv_heap_supported: bool) -> Vec<Fix> {
     let mut out = vec![];
     if diag.mods_active {
         out.push(Fix::CleanLaunch);
     }
-    if nvidia {
+    if nv_heap_supported && diag.actions.contains(&CrashAction::FixNvidiaHeap) {
         out.push(Fix::Heap);
     }
     if !diag.faulting_pipelines.is_empty() {
         out.push(Fix::Skip(diag.faulting_pipelines.clone()));
     }
+    if diag.actions.contains(&CrashAction::SwitchToV3Cpu) {
+        out.push(Fix::V3);
+    }
     out.extend([
-        Fix::V3,
         Fix::ClearCache,
         Fix::Restore,
         Fix::Report,

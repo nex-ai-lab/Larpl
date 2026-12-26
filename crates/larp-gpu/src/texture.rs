@@ -75,6 +75,61 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
+// Copy locations borrow live resources for the duration of CopyTextureRegion.
+pub(crate) fn part(texture: &ID3D12Resource, index: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+    }
+}
+
+pub(crate) fn rows(buffer: &ID3D12Resource, row: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: row },
+    }
+}
+
+fn copy_through(
+    list: &ID3D12GraphicsCommandList,
+    [from, to]: [&crate::resource::HostTexture; 2],
+    through: &Through,
+    parts: &[u32],
+    placed: Option<crate::barriers::CopyState>,
+    compute: bool,
+) {
+    let (common, read, written) = (
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let [enter, leave] = match placed {
+        Some(state) if to.rest().is_none() => {
+            crate::barriers::copy_write(&to.texture, state, compute).map(|barrier| vec![barrier])
+        }
+        _ => [Vec::new(), Vec::new()],
+    };
+    // SAFETY: an open list and live resources; the buffer is as big as
+    // the footprints and rests in the common state between copies.
+    unsafe {
+        list.ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+        for &index in parts {
+            let (of_written, _) = through.parts[index as usize];
+            list.CopyTextureRegion(&rows(&through.buffer, of_written), 0, 0, 0, &part(&from.texture, index), None);
+        }
+        list.ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+        crate::barriers::record_textures_q(list, &enter, compute);
+        for &index in parts {
+            let (_, of_read) = through.parts[index as usize];
+            list.CopyTextureRegion(&part(&to.texture, index), 0, 0, 0, &rows(&through.buffer, of_read), None);
+        }
+        crate::barriers::record_textures_q(list, &leave, compute);
+        list.ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+    }
+}
+
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
@@ -87,7 +142,7 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// host copy holds.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
-    const COPY_SOURCE: u32 = 0x800;
+    const SHADER_READ: u32 = 0xc0;
     let (Some(to_copy), Some((from_copy, _))) = (
         crate::resource::host_copy(placed),
         crate::resource::host_side(source),
@@ -199,37 +254,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let first = list.first_use(placed as usize);
     // Refresh on first use and whenever the source's write generation changes.
     // A source SRV read between a write and this alias copy must not hide it.
-    // The copy stands where the title reads the view: the source in
-    // a layout shaders read it in, which holds a copy's read
-    // (`crate::barriers`); the view's own texture is one the title does
-    // not track, in the common layout, which holds the copy's write.
-    let written = list.uses(source, &from_copy, COPY_SOURCE);
+    let written = list.uses(source, &from_copy, SHADER_READ);
     let (alias_dirty, write_epoch) = list.alias_write_epoch(&to_copy, &from_copy);
     if !first && !written && !alias_dirty {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
-    let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the location never releases.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: index as u32,
-        },
-    };
-    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: *row,
-        },
-    };
-    let (common, read, written) = (
-        D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_STATE_COPY_SOURCE,
-        D3D12_RESOURCE_STATE_COPY_DEST,
-    );
     crate::formatviews::add(crate::formatviews::N::Copies, 1);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
@@ -268,23 +298,31 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     }
     crate::barriers::flush(list);
     list.mark_work();
-    // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
-    unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
-        for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+    let total = through.parts.len() as u32;
+    let states = list.copy_states(&from_copy, total);
+    let may_run_ahead = first && to_copy.rest().is_none();
+    let (mut here, mut ahead) = (Vec::new(), Vec::new());
+    for (index, state) in (0..total).zip(states) {
+        match state.or_else(|| if may_run_ahead { None } else { Some((from_copy.layout_of(index)?, None)) }) {
+            Some(state) => here.push((index, state)),
+            None => ahead.push(index),
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
-        }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+    }
+    if !here.is_empty() {
+        let compute = list.is_compute();
+        let [enter, leave] = crate::barriers::copy_reads(from, total, &here, compute);
+        let parts: Vec<u32> = here.iter().map(|&(index, _)| index).collect();
+        crate::barriers::record_textures7_q(list.list7(), &enter, compute);
+        let placed = to_copy.layout_of(0).map(|layout| (layout, None));
+        copy_through(list.list(), [&from_copy, &to_copy], &through, &parts, placed, compute);
+        crate::barriers::record_textures7_q(list.list7(), &leave, compute);
+    }
+    if !ahead.is_empty() {
+        let (from, to, through, parts) = (from_copy.clone(), to_copy.clone(), through.clone(), ahead.clone());
+        list.copy_ahead_with_dest(&from_copy, Some(&to_copy), ahead, move |list, states| {
+            let placed = states.of(&to, &[0]).first().map(|&(_, state)| state);
+            copy_through(list, [&from, &to], &through, &parts, placed, states.is_compute());
+        });
     }
     list.alias_refreshed(&to_copy, &from_copy, write_epoch);
     list.keep(&through.buffer);
@@ -598,9 +636,10 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 }
 
 #[cfg(test)]
-mod alias_refresh_tests {
+pub(crate) mod alias_refresh_tests {
     use std::ptr::{from_ref, null};
     use std::sync::Arc;
+    use std::sync::atomic::AtomicI32;
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{
@@ -610,6 +649,12 @@ mod alias_refresh_tests {
     use windows::core::{IUnknown, Interface};
 
     use super::{THROUGH, alias};
+    use crate::barriers::scope_hardware_test::Callback;
+    use crate::barriers::{
+        ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE, LAYOUT_COMMON,
+        LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ, LAYOUT_UNDEFINED, SYNC_ALL, SYNC_ALL_SHADING, SYNC_COPY,
+        SYNC_NONE, SYNC_PIXEL_SHADING,
+    };
     use crate::host::{Host, HostList, host, transition};
     use crate::object::{S_OK, This};
     use crate::resource::{self, HostTexture};
@@ -620,10 +665,10 @@ mod alias_refresh_tests {
     const PIXEL_SHADER_RESOURCE: u32 = 0x80;
     const COPY_SOURCE: u32 = 0x800;
 
-    struct TitleTexture(IUnknown, Arc<HostTexture>);
+    pub(crate) struct TitleTexture(IUnknown, pub(crate) Arc<HostTexture>);
 
     impl TitleTexture {
-        fn new(format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> Self {
+        pub(crate) fn new(format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> Self {
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 CreationNodeMask: 1,
@@ -662,7 +707,7 @@ mod alias_refresh_tests {
             Self(owner, copy)
         }
 
-        fn guest(&self) -> This {
+        pub(crate) fn guest(&self) -> This {
             self.0.as_raw().cast()
         }
     }
@@ -687,7 +732,7 @@ mod alias_refresh_tests {
         (footprint, total)
     }
 
-    fn upload_fill(
+    pub(crate) fn upload_fill(
         host: &Host,
         list: &HostList,
         texture: &ID3D12Resource,
@@ -726,11 +771,11 @@ mod alias_refresh_tests {
         // SAFETY: open list and live resources.
         unsafe {
             if before != D3D12_RESOURCE_STATE_COPY_DEST {
-                list.list.ResourceBarrier(&[transition(texture, before, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.list().ResourceBarrier(&[transition(texture, before, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            list.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            list.list().CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
             if after != D3D12_RESOURCE_STATE_COPY_DEST {
-                list.list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, after)]);
+                list.list().ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, after)]);
             }
         }
     }
@@ -740,32 +785,30 @@ mod alias_refresh_tests {
         list: &HostList,
         placed: &ID3D12Resource,
     ) -> (ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
-        // SAFETY: open list and live texture resting in COPY_DEST.
         unsafe {
-            list.list.ResourceBarrier(&[transition(
+            list.list().ResourceBarrier(&[transition(
                 placed,
-                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
         }
-        let snap = crate::capture::read_back(&host.device, &list.list, placed).expect("read_back");
-        // SAFETY: restore placed texture to COPY_DEST for subsequent alias/sentinel writes.
+        let snap = crate::capture::read_back(&host.device, list.list(), placed).expect("read_back");
         unsafe {
-            list.list.ResourceBarrier(&[transition(
+            list.list().ResourceBarrier(&[transition(
                 placed,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
             )]);
         }
         snap
     }
 
-    fn read_uniform_word((buffer, footprint): &(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)) -> u32 {
+    pub(crate) fn read_uniform_word((buffer, footprint): &(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)) -> u32 {
         let mut ptr = std::ptr::null_mut();
         let pitch = footprint.Footprint.RowPitch as usize;
         let width = footprint.Footprint.Width as usize;
         let height = footprint.Footprint.Height as usize;
-        let range = D3D12_RANGE { Begin: 0, End: footprint.Offset as usize + pitch * height };
+        let range = D3D12_RANGE { Begin: 0, End: footprint.Offset as usize + pitch * (height - 1) + width * 4 };
         // SAFETY: readback buffer after completed execute.
         unsafe {
             buffer.Map(0, Some(&range), Some(&mut ptr)).expect("map readback");
@@ -809,15 +852,6 @@ mod alias_refresh_tests {
         let list = host.new_list().expect("open list");
         list.mark_work();
         let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
-        // SAFETY: move placed into COPY_DEST before alias copies.
-        unsafe {
-            list.list.ResourceBarrier(&[transition(
-                &placed.1.texture,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
-        }
-
         list.uses(source.guest(), &source.1, COPY_DEST);
         upload_fill(host, &list, &source.1.texture, D3D12_RESOURCE_STATE_COMMON, read_state, 0x1122_3344);
         assert!(alias(&list, placed.guest(), source.guest()));
@@ -831,9 +865,8 @@ mod alias_refresh_tests {
 
         // SAFETY: restore resources to COMMON before close.
         unsafe {
-            list.list.ResourceBarrier(&[
+            list.list().ResourceBarrier(&[
                 transition(&source.1.texture, read_state, D3D12_RESOURCE_STATE_COMMON),
-                transition(&placed.1.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
             ]);
         }
         list.close();
@@ -856,15 +889,6 @@ mod alias_refresh_tests {
         let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
             | D3D12_RESOURCE_STATE_COPY_SOURCE;
-        // SAFETY: move placed into COPY_DEST before alias copies.
-        unsafe {
-            list.list.ResourceBarrier(&[transition(
-                &placed.1.texture,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
-        }
-
         list.uses(source.guest(), &source.1, COPY_DEST);
         upload_fill(host, &list, &source.1.texture, D3D12_RESOURCE_STATE_COMMON, read_state, 0x1122_3344);
         assert!(alias(&list, placed.guest(), source.guest()));
@@ -874,8 +898,8 @@ mod alias_refresh_tests {
             host,
             &list,
             &placed.1.texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COMMON,
             0xDEAD_BEEF,
         );
         list.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
@@ -888,9 +912,8 @@ mod alias_refresh_tests {
 
         // SAFETY: restore resources to COMMON before close.
         unsafe {
-            list.list.ResourceBarrier(&[
+            list.list().ResourceBarrier(&[
                 transition(&source.1.texture, read_state, D3D12_RESOURCE_STATE_COMMON),
-                transition(&placed.1.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
             ]);
         }
         list.close();
@@ -912,15 +935,6 @@ mod alias_refresh_tests {
         let list = host.new_list().expect("open list");
         list.mark_work();
         let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
-        // SAFETY: move placed into COPY_DEST before alias copies.
-        unsafe {
-            list.list.ResourceBarrier(&[transition(
-                &placed.1.texture,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
-        }
-
         list.uses(source.guest(), &source.1, COPY_DEST);
         upload_fill(host, &list, &source.1.texture, D3D12_RESOURCE_STATE_COMMON, read_state, 0x1111_0001);
         assert!(alias(&list, placed.guest(), source.guest()));
@@ -930,8 +944,8 @@ mod alias_refresh_tests {
             host,
             &list,
             &placed.1.texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COMMON,
             0xAAAA_0001,
         );
         list.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
@@ -948,8 +962,8 @@ mod alias_refresh_tests {
             host,
             &list,
             &placed.1.texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COMMON,
             0xAAAA_0002,
         );
         list.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
@@ -967,8 +981,8 @@ mod alias_refresh_tests {
             host,
             &list,
             &placed.1.texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COMMON,
             0xAAAA_0003,
         );
         list.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
@@ -977,9 +991,8 @@ mod alias_refresh_tests {
 
         // SAFETY: restore resources to COMMON before close.
         unsafe {
-            list.list.ResourceBarrier(&[
+            list.list().ResourceBarrier(&[
                 transition(&source.1.texture, read_state, D3D12_RESOURCE_STATE_COMMON),
-                transition(&placed.1.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
             ]);
         }
         list.close();
@@ -1005,14 +1018,6 @@ mod alias_refresh_tests {
         let list = host.new_list().expect("open list");
         list.mark_work();
         let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
-        // SAFETY: move aliases into COPY_DEST before alias copies.
-        unsafe {
-            list.list.ResourceBarrier(&[
-                transition(&placed_a.1.texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
-                transition(&placed_b.1.texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
-            ]);
-        }
-
         list.uses(source.guest(), &source.1, COPY_DEST);
         upload_fill(host, &list, &source.1.texture, D3D12_RESOURCE_STATE_COMMON, read_state, 0x1010_1010);
         assert!(alias(&list, placed_a.guest(), source.guest()));
@@ -1029,10 +1034,8 @@ mod alias_refresh_tests {
 
         // SAFETY: restore resources to COMMON before close.
         unsafe {
-            list.list.ResourceBarrier(&[
+            list.list().ResourceBarrier(&[
                 transition(&source.1.texture, read_state, D3D12_RESOURCE_STATE_COMMON),
-                transition(&placed_a.1.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
-                transition(&placed_b.1.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
             ]);
         }
         list.close();
@@ -1054,18 +1057,17 @@ mod alias_refresh_tests {
         let placed = TitleTexture::new(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE);
         let list = host.new_list().expect("open list");
         list.mark_work();
-        let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
-        // SAFETY: move placed into COPY_DEST before alias copies.
-        unsafe {
-            list.list.ResourceBarrier(&[transition(
-                &placed.1.texture,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
-        }
-
+        let common = D3D12_RESOURCE_STATE_COMMON;
         list.uses(source.guest(), &source.1, COPY_DEST);
-        upload_fill(host, &list, &source.1.texture, D3D12_RESOURCE_STATE_COMMON, read_state, 0x4141_0001);
+        upload_fill(host, &list, &source.1.texture, common, common, 0x4141_0001);
+        crate::barriers::title_transition(
+            &list,
+            source.guest() as usize,
+            u32::MAX,
+            common.0 as u32,
+            PIXEL_SHADER_RESOURCE | COPY_SOURCE,
+        );
+        crate::barriers::flush(&list);
         assert!(alias(&list, placed.guest(), source.guest()));
         let snap0 = snapshot_placed(host, &list, &placed.1.texture);
 
@@ -1101,21 +1103,22 @@ mod alias_refresh_tests {
             host,
             &list,
             &placed.1.texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COMMON,
             0xCCCC_0002,
         );
         list.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
         assert!(alias(&list, placed.guest(), source.guest()));
         let snap2 = snapshot_placed(host, &list, &placed.1.texture);
 
-        // SAFETY: restore resources to COMMON before close.
-        unsafe {
-            list.list.ResourceBarrier(&[
-                transition(&source.1.texture, read_state, D3D12_RESOURCE_STATE_COMMON),
-                transition(&placed.1.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
-            ]);
-        }
+        crate::barriers::title_transition(
+            &list,
+            source.guest() as usize,
+            u32::MAX,
+            PIXEL_SHADER_RESOURCE | COPY_SOURCE,
+            common.0 as u32,
+        );
+        crate::barriers::flush(&list);
         list.close();
         host.execute(&[&list]);
 
@@ -1138,15 +1141,6 @@ mod alias_refresh_tests {
         let list = host.new_list().expect("open list");
         list.mark_work();
         let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
-        // SAFETY: move placed into COPY_DEST before alias copies.
-        unsafe {
-            list.list.ResourceBarrier(&[transition(
-                &placed.1.texture,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
-        }
-
         let cached_formats = |view: This| {
             let map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
             let entry = map
@@ -1208,10 +1202,9 @@ mod alias_refresh_tests {
 
         // SAFETY: restore resources to COMMON before close.
         unsafe {
-            list.list.ResourceBarrier(&[
+            list.list().ResourceBarrier(&[
                 transition(&source_rgba.1.texture, read_state, D3D12_RESOURCE_STATE_COMMON),
                 transition(&source_rg16f.1.texture, read_state, D3D12_RESOURCE_STATE_COMMON),
-                transition(&placed.1.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
             ]);
         }
         list.close();
@@ -1222,208 +1215,296 @@ mod alias_refresh_tests {
         assert_eq!(read_uniform_word(&snap2), 0x5566_7788);
     }
 
-    #[test]
-    fn direct_queue_shader_resource_widens_for_in_list_and_record_ahead_alias_refresh() {
+    #[repr(C)]
+    struct BarrierGroup {
+        kind: u32,
+        count: u32,
+        records: *const u8,
+    }
+
+    #[repr(C)]
+    struct TextureRecord {
+        sync: [u32; 2],
+        access: [u32; 2],
+        layout: [u32; 2],
+        resource: usize,
+        sub: [u32; 6],
+        flags: u32,
+        _pad: u32,
+    }
+
+    pub(crate) fn title_barrier(list: &HostList, texture: &TitleTexture, before: [u32; 3], after: [u32; 3]) {
         const GROUP_TEXTURE: u32 = 1;
-        const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
-        const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
+        let record = TextureRecord {
+            sync: [before[0], after[0]],
+            access: [before[1], after[1]],
+            layout: [before[2], after[2]],
+            resource: texture.guest() as usize,
+            sub: crate::barriers::WHOLE,
+            flags: 0,
+            _pad: 0,
+        };
+        let group = BarrierGroup { kind: GROUP_TEXTURE, count: 1, records: from_ref(&record).cast() };
+        let _ = crate::barriers::title_groups(list, 1, from_ref(&group).cast());
+        crate::barriers::flush(list);
+    }
 
-        #[repr(C)]
-        struct BarrierGroup {
-            kind: u32,
-            count: u32,
-            records: *const u8,
-        }
+    pub(crate) const FRESH: [u32; 3] = [SYNC_ALL, ACCESS_COMMON, LAYOUT_COMMON];
+    pub(crate) const COPIED_TO: [u32; 3] = [SYNC_COPY, ACCESS_COPY_DEST, LAYOUT_COPY_DEST];
+    pub(crate) const SHADER_LAYOUTS: [u32; 2] = [6, 21];
 
-        #[repr(C)]
-        struct TextureRecord {
-            sync: [u32; 2],
-            access: [u32; 2],
-            layout: [u32; 2],
-            resource: usize,
-            sub: [u32; 6],
-            flags: u32,
-            _pad: u32,
-        }
+    pub(crate) fn shader_read(layout: u32) -> [u32; 3] {
+        read_by(SYNC_ALL_SHADING, layout)
+    }
 
-        let record_title_barrier =
-            |list: &HostList, resource: This, sync: [u32; 2], access: [u32; 2], layout: [u32; 2]| {
-                let rec = TextureRecord {
-                    sync,
-                    access,
-                    layout,
-                    resource: resource as usize,
-                    sub: crate::barriers::WHOLE,
-                    flags: 0,
-                    _pad: 0,
-                };
-                let group = BarrierGroup {
-                    kind: GROUP_TEXTURE,
-                    count: 1,
-                    records: from_ref(&rec).cast(),
-                };
-                let _ = crate::barriers::title_groups(list, 1, from_ref(&group).cast());
-            };
+    pub(crate) fn read_by(sync: u32, layout: u32) -> [u32; 3] {
+        [sync, ACCESS_SHADER_RESOURCE, layout]
+    }
 
+    pub(crate) fn title_upload(host: &Host, list: &HostList, texture: &TitleTexture, before: [u32; 3], word: u32) {
+        title_barrier(list, texture, before, COPIED_TO);
+        list.uses(texture.guest(), &texture.1, COPY_DEST);
+        let copied = D3D12_RESOURCE_STATE_COPY_DEST;
+        upload_fill(host, list, &texture.1.texture, copied, copied, word);
+    }
+
+    #[test]
+    fn alias_refreshes_from_exact_shader_layouts_in_list_and_recorded_ahead() {
         let Some(host) = host() else {
             eprintln!("skip: no D3D12 device");
             return;
         };
-        let source =
-            TitleTexture::new(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-        let placed = TitleTexture::new(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE);
-        let list_a = host.new_list().expect("open list A");
-        list_a.mark_work();
-        // SAFETY: move placed into COPY_DEST before alias copies.
-        unsafe {
-            list_a.list.ResourceBarrier(&[transition(
-                &placed.1.texture,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
+        for layout in SHADER_LAYOUTS {
+            assert!(!crate::barriers::holds(layout, ACCESS_COPY_SOURCE));
+            let source = TitleTexture::new(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            let placed = TitleTexture::new(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE);
+            let list_a = host.new_list().expect("open list A");
+            list_a.mark_work();
+            title_upload(host, &list_a, &source, FRESH, 0x7171_0001);
+            title_barrier(&list_a, &source, COPIED_TO, shader_read(layout));
+            assert_eq!(list_a.layout_of_now(&source.1, 0), Some(layout));
+            assert!(alias(&list_a, placed.guest(), source.guest()));
+            let snap_a0 = snapshot_placed(host, &list_a, &placed.1.texture);
+
+            title_upload(host, &list_a, &source, shader_read(layout), 0x7272_0002);
+            title_barrier(&list_a, &source, COPIED_TO, shader_read(layout));
+            title_barrier(&list_a, &source, shader_read(LAYOUT_UNDEFINED), shader_read(LAYOUT_UNDEFINED));
+            list_a.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
+            assert!(alias(&list_a, placed.guest(), source.guest()));
+            let snap_a1 = snapshot_placed(host, &list_a, &placed.1.texture);
+
+            let common = D3D12_RESOURCE_STATE_COMMON;
+            upload_fill(host, &list_a, &placed.1.texture, common, common, 0xDEAD_7272);
+            list_a.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
+            assert!(alias(&list_a, placed.guest(), source.guest()));
+            let snap_a2 = snapshot_placed(host, &list_a, &placed.1.texture);
+            list_a.close();
+
+            assert_eq!(source.1.layout_of(0), Some(LAYOUT_COMMON));
+            let list_b = host.new_list().expect("open list B before A submits");
+            list_b.mark_work();
+            assert!(alias(&list_b, placed.guest(), source.guest()));
+            let snap_b0 = snapshot_placed(host, &list_b, &placed.1.texture);
+            title_upload(host, &list_b, &source, shader_read(layout), 0x7373_0003);
+            title_barrier(&list_b, &source, COPIED_TO, shader_read(layout));
+            assert!(alias(&list_b, placed.guest(), source.guest()));
+            let snap_b1 = snapshot_placed(host, &list_b, &placed.1.texture);
+            title_barrier(&list_b, &source, shader_read(layout), FRESH);
+            list_b.close();
+
+            host.execute(&[&list_a, &list_b]);
+
+            assert_eq!(read_uniform_word(&snap_a0), 0x7171_0001);
+            assert_eq!(read_uniform_word(&snap_a1), 0x7272_0002);
+            assert_eq!(read_uniform_word(&snap_a2), 0xDEAD_7272);
+            assert_eq!(read_uniform_word(&snap_b0), 0x7272_0002);
+            assert_eq!(read_uniform_word(&snap_b1), 0x7373_0003);
+            assert_eq!(source.1.layout_of(0), Some(LAYOUT_COMMON));
         }
+    }
 
-        record_title_barrier(
-            &list_a,
-            source.guest(),
-            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
-            [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_DEST],
-            [crate::barriers::LAYOUT_COMMON, crate::barriers::LAYOUT_COPY_DEST],
-        );
-        crate::barriers::flush(&list_a);
-        list_a.uses(source.guest(), &source.1, COPY_DEST);
-        upload_fill(
-            host,
-            &list_a,
-            &source.1.texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            0x7171_0001,
-        );
-        record_title_barrier(
-            &list_a,
-            source.guest(),
-            [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-            [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_SHADER_RESOURCE],
-            [crate::barriers::LAYOUT_COPY_DEST, LAYOUT_DIRECT_SHADER_RESOURCE],
-        );
-        assert_eq!(list_a.layout_of_now(&source.1, 0), Some(LAYOUT_DIRECT_GENERIC_READ));
-        assert!(crate::barriers::holds(
-            LAYOUT_DIRECT_GENERIC_READ,
-            crate::barriers::ACCESS_COPY_SOURCE
-        ));
+    fn unsubmitted_writer(host: &Host, source: &TitleTexture, read: [u32; 3], word: u32) -> HostList {
+        let list = host.new_list().expect("open the writing list");
+        list.mark_work();
+        title_upload(host, &list, source, FRESH, word);
+        title_barrier(&list, source, COPIED_TO, read);
+        assert_eq!(source.1.layout_of(0), Some(LAYOUT_COMMON));
+        list
+    }
 
-        assert!(alias(&list_a, placed.guest(), source.guest()));
-        let snap_a0 = snapshot_placed(host, &list_a, &placed.1.texture);
+    fn reader(host: &Host) -> HostList {
+        let list = host.new_list().expect("open the reading list");
+        list.mark_work();
+        list
+    }
 
-        record_title_barrier(
-            &list_a,
-            source.guest(),
-            [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_COPY],
-            [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_COPY_DEST],
-            [LAYOUT_DIRECT_SHADER_RESOURCE, crate::barriers::LAYOUT_COPY_DEST],
-        );
-        crate::barriers::flush(&list_a);
-        list_a.uses(source.guest(), &source.1, COPY_DEST);
-        upload_fill(
-            host,
-            &list_a,
-            &source.1.texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            0x7272_0002,
-        );
-        record_title_barrier(
-            &list_a,
-            source.guest(),
-            [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL_SHADING],
-            [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_SHADER_RESOURCE],
-            [crate::barriers::LAYOUT_COPY_DEST, LAYOUT_DIRECT_SHADER_RESOURCE],
-        );
-        record_title_barrier(
-            &list_a,
-            source.guest(),
-            [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_ALL_SHADING],
-            [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_SHADER_RESOURCE],
-            [crate::barriers::LAYOUT_UNDEFINED, crate::barriers::LAYOUT_UNDEFINED],
-        );
-        list_a.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
-        assert!(alias(&list_a, placed.guest(), source.guest()));
-        let snap_a1 = snapshot_placed(host, &list_a, &placed.1.texture);
+    fn listen(host: &Host) -> Option<Callback> {
+        static ERROR: AtomicI32 = AtomicI32::new(-1);
+        Callback::listen(host, &ERROR)
+    }
 
-        upload_fill(
-            host,
-            &list_a,
-            &placed.1.texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            0xDEAD_7272,
-        );
-        list_a.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
-        assert!(alias(&list_a, placed.guest(), source.guest()));
-        let snap_a2 = snapshot_placed(host, &list_a, &placed.1.texture);
+    fn new_pair() -> [TitleTexture; 2] {
+        [
+            TitleTexture::new(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            TitleTexture::new(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE),
+        ]
+    }
 
-        // SAFETY: restore placed to COMMON before close; leave source in widened layout 19.
-        unsafe {
-            list_a.list.ResourceBarrier(&[transition(
-                &placed.1.texture,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
+    #[test]
+    fn alias_behind_a_memory_only_barrier_copies_from_the_layout_recorded_ahead() {
+        let Some(host) = host() else {
+            eprintln!("skip: no D3D12 device");
+            return;
+        };
+        let callback = listen(host);
+        for (layout, sync) in SHADER_LAYOUTS.into_iter().flat_map(|layout| [(layout, SYNC_ALL_SHADING), (layout, SYNC_PIXEL_SHADING)]) {
+            let [source, placed] = new_pair();
+            let list_a = unsubmitted_writer(host, &source, read_by(sync, layout), 0x5151_0001);
+            list_a.close();
+            let list_b = reader(host);
+            title_barrier(&list_b, &source, read_by(sync, LAYOUT_UNDEFINED), read_by(sync, LAYOUT_UNDEFINED));
+            assert!(alias(&list_b, placed.guest(), source.guest()));
+            let ahead = snapshot_placed(host, &list_b, &placed.1.texture);
+            title_upload(host, &list_b, &source, read_by(sync, layout), 0x5252_0002);
+            title_barrier(&list_b, &source, COPIED_TO, read_by(sync, layout));
+            assert!(alias(&list_b, placed.guest(), source.guest()));
+            let in_list = snapshot_placed(host, &list_b, &placed.1.texture);
+            list_b.close();
+            host.execute(&[&list_a, &list_b]);
+            assert_eq!([&ahead, &in_list].map(read_uniform_word), [0x5151_0001, 0x5252_0002], "layout {layout} sync {sync:#x}");
+            assert_eq!(source.1.layout_of(0), Some(layout));
         }
-        list_a.close();
+        callback.iter().for_each(Callback::assert_clean);
+    }
 
-        assert_eq!(source.1.layout_of(0), Some(crate::barriers::LAYOUT_COMMON));
-        let list_b = host.new_list().expect("open list B before A submits");
-        list_b.mark_work();
-        // SAFETY: move placed into COPY_DEST before record-ahead alias copy.
-        unsafe {
-            list_b.list.ResourceBarrier(&[transition(
-                &placed.1.texture,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
+    #[test]
+    fn alias_recorded_ahead_restores_the_pixel_sync_the_next_barrier_waits_for() {
+        let Some(host) = host() else {
+            eprintln!("skip: no D3D12 device");
+            return;
+        };
+        let callback = listen(host);
+        for layout in [SHADER_LAYOUTS[0], SHADER_LAYOUTS[1], LAYOUT_GENERIC_READ] {
+            for waits_in_the_same_list in [true, false] {
+                let [source, placed] = new_pair();
+                let pixel = read_by(SYNC_PIXEL_SHADING, layout);
+                let list_a = unsubmitted_writer(host, &source, pixel, 0x6161_0001);
+                list_a.close();
+                let list_b = reader(host);
+                assert!(alias(&list_b, placed.guest(), source.guest()));
+                let ahead = snapshot_placed(host, &list_b, &placed.1.texture);
+                let list_c = reader(host);
+                title_barrier(if waits_in_the_same_list { &list_b } else { &list_c }, &source, pixel, COPIED_TO);
+                list_b.close();
+                list_c.close();
+                host.execute(&[&list_a, &list_b, &list_c]);
+                assert_eq!(read_uniform_word(&ahead), 0x6161_0001, "layout {layout}");
+                assert_eq!(source.1.layout_of(0), Some(LAYOUT_COPY_DEST));
+            }
         }
-        assert_eq!(list_b.layout_of_now(&source.1, 0), Some(crate::barriers::LAYOUT_COMMON));
-        assert!(alias(&list_b, placed.guest(), source.guest()));
-        let snap_b = snapshot_placed(host, &list_b, &placed.1.texture);
+        callback.iter().for_each(Callback::assert_clean);
+    }
 
-        record_title_barrier(
-            &list_b,
-            source.guest(),
-            [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_COPY],
-            [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_COPY_SOURCE],
-            [LAYOUT_DIRECT_SHADER_RESOURCE, crate::barriers::LAYOUT_COPY_SOURCE],
-        );
-        crate::barriers::flush(&list_b);
-        let source_snap =
-            crate::capture::read_back(&host.device, &list_b.list, &source.1.texture)
-                .expect("read_back source");
-        record_title_barrier(
-            &list_b,
-            source.guest(),
-            [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-            [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
-            [crate::barriers::LAYOUT_COPY_SOURCE, crate::barriers::LAYOUT_COMMON],
-        );
-        crate::barriers::flush(&list_b);
-        // SAFETY: restore placed to COMMON before close.
-        unsafe {
-            list_b.list.ResourceBarrier(&[transition(
-                &placed.1.texture,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
+    #[test]
+    fn alias_recorded_ahead_restores_the_sync_of_the_list_over_a_wider_submitted_one() {
+        let Some(host) = host() else {
+            eprintln!("skip: no D3D12 device");
+            return;
+        };
+        let callback = listen(host);
+        for layout in SHADER_LAYOUTS {
+            let [source, placed] = new_pair();
+            let list_a = unsubmitted_writer(host, &source, shader_read(layout), 0x6262_0001);
+            list_a.close();
+            host.execute(&[&list_a]);
+            let list_b = reader(host);
+            assert!(alias(&list_b, placed.guest(), source.guest()));
+            let ahead = snapshot_placed(host, &list_b, &placed.1.texture);
+            title_barrier(&list_b, &source, read_by(SYNC_PIXEL_SHADING, layout), COPIED_TO);
+            list_b.close();
+            host.execute(&[&list_b]);
+            assert_eq!(read_uniform_word(&ahead), 0x6262_0001, "layout {layout}");
         }
-        list_b.close();
+        callback.iter().for_each(Callback::assert_clean);
+    }
 
-        host.execute(&[&list_a, &list_b]);
+    #[test]
+    fn alias_recorded_ahead_restores_the_pixel_sync_of_the_placed_view() {
+        let Some(host) = host() else {
+            eprintln!("skip: no D3D12 device");
+            return;
+        };
+        let callback = listen(host);
+        for layout in SHADER_LAYOUTS {
+            let [source, placed] = new_pair();
+            let pixel = read_by(SYNC_PIXEL_SHADING, layout);
+            let list_a = unsubmitted_writer(host, &source, pixel, 0x6363_0001);
+            title_barrier(&list_a, &placed, FRESH, pixel);
+            list_a.close();
+            let list_b = reader(host);
+            assert!(alias(&list_b, placed.guest(), source.guest()));
+            title_barrier(&list_b, &placed, pixel, [SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE]);
+            let ahead = crate::capture::read_back(&host.device, list_b.list(), &placed.1.texture).expect("read_back");
+            list_b.close();
+            host.execute(&[&list_a, &list_b]);
+            assert_eq!(read_uniform_word(&ahead), 0x6363_0001, "layout {layout}");
+        }
+        callback.iter().for_each(Callback::assert_clean);
+    }
 
-        assert_eq!(read_uniform_word(&snap_a0), 0x7171_0001);
-        assert_eq!(read_uniform_word(&snap_a1), 0x7272_0002);
-        assert_eq!(read_uniform_word(&snap_a2), 0xDEAD_7272);
-        assert_eq!(read_uniform_word(&snap_b), 0x7272_0002);
-        assert_eq!(read_uniform_word(&source_snap), 0x7272_0002);
-        assert_eq!(source.1.layout_of(0), Some(crate::barriers::LAYOUT_COMMON));
+    #[test]
+    fn alias_behind_a_barrier_with_no_sync_before_copies_in_an_earlier_submission() {
+        let Some(host) = host() else {
+            eprintln!("skip: no D3D12 device");
+            return;
+        };
+        let callback = listen(host);
+        let unsynced = [SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED];
+        let sends: [fn(&Host, &HostList); 2] = [|host, list| host.execute(&[list]), |host, list| host.wait_for_t4_test(&[list])];
+        for (layout, send) in SHADER_LAYOUTS.into_iter().flat_map(|layout| sends.map(|send| (layout, send))) {
+            for unsynced_source in [true, false] {
+                let [source, placed] = new_pair();
+                let pixel = read_by(SYNC_PIXEL_SHADING, layout);
+                let list_a = unsubmitted_writer(host, &source, pixel, 0x6565_0001);
+                title_barrier(&list_a, &placed, FRESH, pixel);
+                list_a.close();
+                host.execute(&[&list_a]);
+                let list_b = reader(host);
+                let named = if unsynced_source { &source } else { &placed };
+                title_barrier(&list_b, named, unsynced, read_by(SYNC_PIXEL_SHADING, LAYOUT_UNDEFINED));
+                assert!(alias(&list_b, placed.guest(), source.guest()));
+                title_barrier(&list_b, &placed, pixel, [SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE]);
+                let ahead = crate::capture::read_back(&host.device, list_b.list(), &placed.1.texture).expect("read_back");
+                list_b.close();
+                send(host, &list_b);
+                assert_eq!(read_uniform_word(&ahead), 0x6565_0001, "layout {layout} unsynced source {unsynced_source}");
+            }
+        }
+        callback.iter().for_each(Callback::assert_clean);
+    }
+
+    #[test]
+    fn a_discard_behind_an_alias_recorded_ahead_waits_for_its_copy() {
+        let Some(host) = host() else {
+            eprintln!("skip: no D3D12 device");
+            return;
+        };
+        let callback = listen(host);
+        for layout in SHADER_LAYOUTS {
+            let [source, placed] = new_pair();
+            let other = TitleTexture::new(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE);
+            let list_a = unsubmitted_writer(host, &source, shader_read(layout), 0x6464_0001);
+            list_a.close();
+            host.execute(&[&list_a]);
+            let list_b = reader(host);
+            assert!(alias(&list_b, placed.guest(), source.guest()));
+            assert!(alias(&list_b, other.guest(), source.guest()));
+            let backs = [&placed, &other].map(|view| snapshot_placed(host, &list_b, &view.1.texture));
+            title_barrier(&list_b, &source, [SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED], COPIED_TO);
+            list_b.close();
+            host.execute(&[&list_b]);
+            assert_eq!(backs.each_ref().map(read_uniform_word), [0x6464_0001; 2], "layout {layout}");
+        }
+        callback.iter().for_each(Callback::assert_clean);
     }
 }

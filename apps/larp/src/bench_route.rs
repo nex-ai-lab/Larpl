@@ -33,30 +33,30 @@ use larp_gpu::qa_remote;
 
 use crate::spawn_spot::{Native, PLAYER_PED_ID, call_native, float_bits, from_vector, vector_cells};
 
-// Verified GTA VI Series X 1.0.2.1 script native handlers (cross-checked against
+// Verified title Series X 1.0.2.1 script native handlers (cross-checked against
 // `natives-1794606036.json` and `larp-frontier/docs/title-interfaces.md`).
-const IS_SCREEN_FADED_IN: Native = Native { rva: 0x3CD48C0, cells: 0 };
-const CREATE_CAMERA_WITH_PARAMS: Native = Native { rva: 0x3CCFEE0, cells: 8 };
-const SET_CAM_ACTIVE: Native = Native { rva: 0x3CD64A0, cells: 2 };
+pub(crate) const IS_SCREEN_FADED_IN: Native = Native { rva: 0x3CD48C0, cells: 0 };
+pub(crate) const CREATE_CAMERA_WITH_PARAMS: Native = Native { rva: 0x3CCFEE0, cells: 8 };
+pub(crate) const SET_CAM_ACTIVE: Native = Native { rva: 0x3CD64A0, cells: 2 };
 const SET_CAM_COORD: Native = Native { rva: 0x3CD6540, cells: 4 };
 const SET_CAM_ROT: Native = Native { rva: 0x3CD67E0, cells: 5 };
-const RENDER_SCRIPT_CAMS: Native = Native { rva: 0x3CD5EE0, cells: 6 };
-const DESTROY_CAM: Native = Native { rva: 0x3CD00E0, cells: 2 };
-const SET_FOCUS_POS_AND_VEL: Native = Native { rva: 0x446A220, cells: 4 };
-const CLEAR_FOCUS: Native = Native { rva: 0x445C750, cells: 0 };
-const FREEZE_ENTITY_POSITION: Native = Native { rva: 0x3C08A00, cells: 3 };
-const SET_CLOCK_TIME: Native = Native { rva: 0x3CD69A0, cells: 4 };
-const SET_WEATHER_TYPE: Native = Native { rva: 0x3E920D0, cells: 7 };
+pub(crate) const RENDER_SCRIPT_CAMS: Native = Native { rva: 0x3CD5EE0, cells: 6 };
+pub(crate) const DESTROY_CAM: Native = Native { rva: 0x3CD00E0, cells: 2 };
+pub(crate) const SET_FOCUS_POS_AND_VEL: Native = Native { rva: 0x446A220, cells: 4 };
+pub(crate) const CLEAR_FOCUS: Native = Native { rva: 0x445C750, cells: 0 };
+pub(crate) const FREEZE_ENTITY_POSITION: Native = Native { rva: 0x3C08A00, cells: 3 };
+pub(crate) const SET_CLOCK_TIME: Native = Native { rva: 0x3CD69A0, cells: 4 };
+pub(crate) const SET_WEATHER_TYPE: Native = Native { rva: 0x3E920D0, cells: 7 };
 const GET_FINAL_RENDERED_CAM_COORD: Native = Native { rva: 0x3CD2F10, cells: 0 };
-const GET_FRAME_COUNT: Native = Native { rva: 0x3E85700, cells: 0 };
+pub(crate) const GET_FRAME_COUNT: Native = Native { rva: 0x3E85700, cells: 0 };
 const GET_ID_OF_THIS_THREAD: Native = Native { rva: 0x4468FF0, cells: 0 };
 const DOES_CAM_EXIST: Native = Native { rva: 0x3CD0250, cells: 1 };
 const IS_CAM_ACTIVE: Native = Native { rva: 0x3CD3AE0, cells: 1 };
-const IS_CAM_RENDERING: Native = Native { rva: 0x3CD3BA0, cells: 1 };
-const GET_CAM_ROT: Native = Native { rva: 0x3CD0CA0, cells: 2 };
-const ROT_ORDER_YAW_PITCH_ROLL: u64 = 2;
+pub(crate) const IS_CAM_RENDERING: Native = Native { rva: 0x3CD3BA0, cells: 1 };
+pub(crate) const GET_CAM_ROT: Native = Native { rva: 0x3CD0CA0, cells: 2 };
+pub(crate) const ROT_ORDER_YAW_PITCH_ROLL: u64 = 2;
 
-const MAX_ABS_PITCH_DEG: f32 = 80.0;
+pub(crate) const MAX_ABS_PITCH_DEG: f32 = 80.0;
 const MAX_ABS_ROLL_DEG: f32 = 45.0;
 const MAX_VIEW_ERR_DEG: f32 = 20.0;
 const ROT_FAIL_TICKS: u32 = 3;
@@ -75,9 +75,12 @@ const TAKEOVER_FAIL_SEC: f32 = 2.0;
 const TAKEOVER_SETTLE_GRACE_SEC: f32 = 5.0;
 const REASSERT_EVERY_SEC: f32 = 0.25;
 const MAX_CAM_RECREATES: u32 = 3;
+const MAX_SETTLE_TICK_SEC: f32 = 0.1;
+const STREAM_QUIET_SEC: f32 = 0.5;
+const STREAM_QUIET_MAX_WAIT: Duration = Duration::from_secs(10);
 
 /// JOAAT hash for `"DEFAULT_SCRIPTED_CAMERA"`.
-const SCRIPTED_CAMERA: u64 = 0x0192_86A9;
+pub(crate) const SCRIPTED_CAMERA: u64 = 0x0192_86A9;
 
 /// Adherence distance thresholds (meters): <= `PERFECT_ERR_M` scores 1000/1000,
 /// linearly decaying to 0/1000 at `PERFECT_ERR_M + ZERO_SPAN_M`.
@@ -449,7 +452,7 @@ impl CadenceClock {
     }
 }
 
-fn forward(pitch_deg: f32, yaw_deg: f32) -> [f32; 3] {
+pub(crate) fn forward(pitch_deg: f32, yaw_deg: f32) -> [f32; 3] {
     let (p, y) = (pitch_deg.to_radians(), yaw_deg.to_radians());
     [-y.sin() * p.cos(), y.cos() * p.cos(), p.sin()]
 }
@@ -535,6 +538,14 @@ pub fn sample_time(frame_idx: u32, fixed_dt: Option<f32>, wall_elapsed_sec: f32)
         Some(dt) => (frame_idx as f32) * dt,
         None => wall_elapsed_sec.max(0.0),
     }
+}
+
+fn unpaused(settled_sec: f32, tick_sec: f32) -> f32 {
+    settled_sec + tick_sec.clamp(0.0, MAX_SETTLE_TICK_SEC)
+}
+
+fn still_untaken(since: Option<Instant>, taken: bool, now: Instant) -> Option<Instant> {
+    (!taken).then(|| since.unwrap_or(now))
 }
 
 /// Euclidean distance in meters between two 3D points.
@@ -766,6 +777,27 @@ fn rendered_camera_telemetry(rendered: Option<[f32; 3]>, vel_mps: f32, fov: f32)
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct StreamSettle {
+    quiet_sec: f32,
+    last_textures_made: Option<u64>,
+    deadline: Option<Instant>,
+}
+
+impl StreamSettle {
+    fn ready(&mut self, real_dt: f32, now: Instant, settled: bool, textures_made: u64) -> bool {
+        if self.last_textures_made.replace(textures_made) == Some(textures_made)
+            && (0.0..=MAX_SETTLE_TICK_SEC).contains(&real_dt)
+        {
+            self.quiet_sec += real_dt;
+        } else {
+            self.quiet_sec = 0.0;
+        }
+        settled && (self.quiet_sec >= STREAM_QUIET_SEC
+            || now >= *self.deadline.get_or_insert(now + STREAM_QUIET_MAX_WAIT))
+    }
+}
+
 enum Phase {
     WaitWorld {
         shown_since: Option<Instant>,
@@ -775,7 +807,10 @@ enum Phase {
         zone: usize,
         started: Instant,
         settle_frames: u32,
+        settled_sec: f32,
+        untaken_since: Option<Instant>,
         settle_sec: f32,
+        stream: StreamSettle,
     },
     Fly {
         zone: usize,
@@ -860,8 +895,12 @@ impl State {
         now.duration_since(self.epoch).as_secs_f32()
     }
 
-    fn settle_takeover_expired(&self, wall: f32, settle_sec: f32) -> bool {
-        !self.taken && wall >= settle_sec + TAKEOVER_SETTLE_GRACE_SEC
+    fn settled(&self, frames: u32, settled_sec: f32, settle_sec: f32) -> bool {
+        self.taken && sample_time(frames, self.route.fixed_dt, settled_sec) >= settle_sec
+    }
+
+    fn settle_takeover_expired(&self, untaken_sec: f32, settle_sec: f32) -> bool {
+        !self.taken && untaken_sec >= settle_sec + TAKEOVER_SETTLE_GRACE_SEC
     }
 
     fn update_focus(
@@ -953,7 +992,7 @@ fn is_valid_cam_handle(cam: u64) -> bool {
     cam != 0 && cam <= 0xFFFF_FFFF && (cam as u32 as i32) > 0
 }
 
-fn validate_created_cam(raw: Option<u64>) -> Result<u64, &'static str> {
+pub(crate) fn validate_created_cam(raw: Option<u64>) -> Result<u64, &'static str> {
     match raw.map(cam_handle) {
         Some(cam) if is_valid_cam_handle(cam) => Ok(cam),
         _ => Err("CREATE_CAMERA_WITH_PARAMS failed"),
@@ -1093,7 +1132,7 @@ unsafe fn place_camera(
     vel
 }
 
-unsafe fn query_rendered_cam_coord(base: usize) -> Option<[f32; 3]> {
+pub(crate) unsafe fn query_rendered_cam_coord(base: usize) -> Option<[f32; 3]> {
     if let Some(cells) = unsafe { call_native(base, GET_FINAL_RENDERED_CAM_COORD, &[]) } {
         let pos = from_vector(cells);
         if pos.into_iter().all(f32::is_finite) {
@@ -1304,7 +1343,10 @@ unsafe fn enter_zone(base: usize, s: &mut State, zone: usize, now: Instant) {
         zone,
         started: now,
         settle_frames: 0,
+        settled_sec: 0.0,
+        untaken_since: Some(now),
         settle_sec,
+        stream: StreamSettle::default(),
     };
 }
 
@@ -1430,7 +1472,10 @@ unsafe fn step_locked(base: usize) {
             zone,
             started,
             settle_frames,
+            settled_sec,
+            untaken_since,
             settle_sec,
+            mut stream,
         } => {
             let first = s.route.zones[zone].points[0];
             let p0 = [first[1], first[2], first[3]];
@@ -1448,8 +1493,16 @@ unsafe fn step_locked(base: usize) {
                 return;
             }
 
-            let elapsed = sample_time(settle_frames, s.route.fixed_dt, wall);
-            if elapsed >= settle_sec && taken {
+            let settled_sec = unpaused(settled_sec, real_dt);
+            let untaken_since = still_untaken(untaken_since, taken, now);
+            let untaken_sec = untaken_since.map_or(0.0, |since| now.duration_since(since).as_secs_f32());
+            let settled = s.settled(settle_frames, settled_sec, settle_sec);
+            let ready = if s.route.fixed_dt.is_some() {
+                settled
+            } else {
+                stream.ready(real_dt, now, settled, larp_gpu::texevents::made_count())
+            };
+            if ready {
                 s.frames.clear();
                 s.prev_target = Some(p0);
                 s.adherence = ZoneAdherence::default();
@@ -1457,13 +1510,14 @@ unsafe fn step_locked(base: usize) {
                 s.fly_t = 0.0;
                 s.zone_missed = 0;
                 eprintln!(
-                    "bench_route: zone {} '{}' start",
+                    "bench_route: zone {} '{}' start: settled {settled_sec:.1}s unpaused in {wall:.1}s",
                     zone + 1,
                     s.route.zones[zone].name,
                 );
                 tracing::info!(
                     zone = zone + 1,
                     name = %s.route.zones[zone].name,
+                    stream_quiet_sec = stream.quiet_sec,
                     "bench_route: zone start"
                 );
                 s.phase = Phase::Fly {
@@ -1471,7 +1525,7 @@ unsafe fn step_locked(base: usize) {
                     started: now,
                     frame_idx: 0,
                 };
-            } else if s.settle_takeover_expired(wall, settle_sec) {
+            } else if s.settle_takeover_expired(untaken_sec, settle_sec) {
                 let diag = unsafe { probe_camera(base, s, p0, rendered) };
                 unsafe { mark_error_with_cleanup(base, s, &takeover_failure_reason(&diag)) };
             } else {
@@ -1479,7 +1533,10 @@ unsafe fn step_locked(base: usize) {
                     zone,
                     started,
                     settle_frames: settle_frames.saturating_add(1),
+                    settled_sec,
+                    untaken_since,
                     settle_sec,
+                    stream,
                 };
             }
         }
@@ -1565,6 +1622,9 @@ unsafe fn step_locked(base: usize) {
 }
 
 #[cfg(test)]
+pub(crate) static ROUTE_GLOBALS: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1618,6 +1678,48 @@ mod tests {
             z1.weather,
             vec![WeatherEvent { at_sec: 0.0, hash: larp_weather::brain::hash::RAIN }]
         );
+    }
+
+    #[test]
+    fn weather_night_route_parses_with_every_condition_in_order() {
+        use larp_weather::brain::hash::{CLEAR, RAIN, THUNDERSTORM};
+
+        let r = parse_route(include_str!("bench_route/stability_weather_night_v1.route")).expect("valid route");
+        assert_eq!((r.name.as_str(), r.start, r.settle, r.fov), ("stability_weather_night_v1", 10.0, 4.0, 55.0));
+        let names: Vec<_> = r.zones.iter().map(|z| z.name.as_str()).collect();
+        assert_eq!(names, [
+            "highway_cars_noon",
+            "downtown_day_to_night",
+            "coast_beach_water_sand",
+            "port_harbor_boats",
+            "urban_night_flicker",
+            "balcony_ferns_foliage",
+            "downtown_rt_mirrors",
+            "overlook_sun_shadow",
+            "nightclub_nine1nine_vault",
+        ]);
+        let conditions: Vec<_> = r
+            .zones
+            .iter()
+            .map(|z| {
+                let clock: Vec<_> = z.clock.iter().map(|c| (c.at_sec, c.hour, c.minute, c.second)).collect();
+                let weather: Vec<_> = z.weather.iter().map(|w| (w.at_sec, w.hash)).collect();
+                (z.seconds, clock, weather)
+            })
+            .collect();
+        let at = |seconds, hour, minute, weather| (seconds, vec![(0.0, hour, minute, 0)], vec![(0.0, weather)]);
+        assert_eq!(conditions, [
+            at(16.0, 12, 0, RAIN),
+            (16.0, vec![(0.0, 12, 0, 0), (8.0, 21, 30, 0)], vec![(0.0, RAIN), (8.0, THUNDERSTORM)]),
+            at(18.0, 12, 0, RAIN),
+            at(14.0, 5, 0, CLEAR),
+            at(12.0, 21, 30, THUNDERSTORM),
+            at(10.0, 12, 0, RAIN),
+            at(10.0, 21, 30, THUNDERSTORM),
+            at(10.0, 5, 0, CLEAR),
+            at(14.0, 22, 30, RAIN),
+        ]);
+        assert!(r.zones.iter().flat_map(|z| &z.points).all(|p| (-15.0..=-5.0).contains(&p[4])));
     }
 
     #[test]
@@ -2102,8 +2204,6 @@ mod tests {
         assert!(parse_route(bad_src).is_err());
     }
 
-    static ROUTE_GLOBALS: Mutex<()> = Mutex::new(());
-
     fn one_zone_state() -> State {
         let route = parse_route("zone z0\npoint 0 1 2 3 0 0\npoint 2 4 5 6 0 0\n").unwrap();
         let mut s = State::new(route);
@@ -2214,7 +2314,7 @@ mod tests {
         );
         assert_eq!(owner_change_action(&Phase::Done), OwnerChange::Keep);
         assert_eq!(
-            owner_change_action(&Phase::Settle { zone: 0, started: now, settle_frames: 0, settle_sec: 3.0 }),
+            owner_change_action(&Phase::Settle { zone: 0, started: now, settle_frames: 0, settled_sec: 0.0, untaken_since: Some(now), settle_sec: 3.0, stream: StreamSettle::default() }),
             OwnerChange::RecreateCamera
         );
         assert_eq!(
@@ -2296,6 +2396,105 @@ mod tests {
         s.taken = true;
         assert!(!s.settle_takeover_expired(wall, settle_sec));
         assert!(sample_time(181, s.route.fixed_dt, wall) >= settle_sec);
+        for settled_sec in [0.0, 20.0] {
+            assert!(!s.settled(179, settled_sec, settle_sec), "{settled_sec}");
+            assert!(s.settled(181, settled_sec, settle_sec), "{settled_sec}");
+        }
+    }
+
+    fn settle(ticks: impl IntoIterator<Item = f32>, settle_sec: f32) -> Option<(u32, f32)> {
+        let mut s = one_zone_state();
+        s.taken = true;
+        let (mut settled_sec, mut wall) = (0.0, 0.0);
+        for (frame, tick) in (0..).zip(ticks) {
+            wall += tick;
+            settled_sec = unpaused(settled_sec, tick);
+            if s.settled(frame, settled_sec, settle_sec) {
+                return Some((frame, wall));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn stream_settle_counts_running_ticks_without_new_textures() {
+        let now = Instant::now();
+        let mut stream = StreamSettle::default();
+        assert!(!stream.ready(0.1, now, true, 100));
+        for _ in 0..4 {
+            assert!(!stream.ready(0.1, now, true, 100));
+        }
+        assert!(!stream.ready(1.0, now, true, 100));
+        assert!(!stream.ready(0.1, now, true, 101));
+        for _ in 0..4 {
+            assert!(!stream.ready(0.1, now, true, 101));
+        }
+        assert!(stream.ready(0.1, now, true, 101));
+    }
+
+    #[test]
+    fn stream_settle_bounds_the_extra_wait_after_camera_takeover() {
+        let now = Instant::now();
+        let mut stream = StreamSettle::default();
+        assert!(!stream.ready(0.1, now, false, 100));
+        assert!(stream.deadline.is_none());
+        assert!(!stream.ready(0.1, now, true, 101));
+        let deadline = now + STREAM_QUIET_MAX_WAIT;
+        assert!(!stream.ready(0.1, deadline - Duration::from_millis(100), true, 102));
+        assert!(!stream.ready(0.1, deadline, false, 103));
+        assert!(stream.ready(0.1, deadline, true, 104));
+    }
+
+    #[test]
+    fn a_loading_pause_leaves_the_whole_settle_to_run_after_it() {
+        let tick = 1.0 / 60.0;
+        let steady = || std::iter::repeat_n(tick, 600);
+        let (_, wall) = settle(steady(), 4.0).unwrap();
+        assert!((wall - 4.0).abs() < 0.05, "{wall}");
+
+        for pause in [9.0, 15.0, 22.0] {
+            assert_eq!(settle([tick, pause], 4.0), None, "{pause}");
+            let (_, wall) = settle([tick, pause].into_iter().chain(steady()), 4.0).unwrap();
+            let after = wall - tick - pause;
+            assert!((3.8..=4.05).contains(&after), "{pause}: {after}");
+        }
+    }
+
+    #[test]
+    fn a_pause_in_the_middle_of_a_settle_keeps_the_time_already_settled() {
+        let tick = 1.0 / 60.0;
+        let ticks = std::iter::repeat_n(tick, 120).chain([15.0]).chain(std::iter::repeat_n(tick, 600));
+        let (_, wall) = settle(ticks, 4.0).unwrap();
+        assert!((wall - 15.0 - 4.0).abs() < 0.15, "{wall}");
+    }
+
+    #[test]
+    fn a_clock_that_stands_still_or_runs_back_settles_nothing() {
+        assert_eq!(unpaused(1.5, 0.0), 1.5);
+        assert_eq!(unpaused(1.5, -3.0), 1.5);
+        assert_eq!(unpaused(1.5, 0.05), 1.55);
+        assert_eq!(unpaused(1.5, 15.0), 1.5 + MAX_SETTLE_TICK_SEC);
+    }
+
+    #[test]
+    fn a_camera_that_never_takes_over_still_expires_on_the_wall_clock() {
+        let mut s = one_zone_state();
+        let wall = 4.0 + TAKEOVER_SETTLE_GRACE_SEC;
+        assert!(!s.settled(u32::MAX, 60.0, 4.0));
+        assert!(!s.settle_takeover_expired(wall - 0.1, 4.0));
+        assert!(s.settle_takeover_expired(wall, 4.0));
+        s.taken = true;
+        assert!(!s.settle_takeover_expired(wall + 60.0, 4.0));
+    }
+
+    #[test]
+    fn a_camera_lost_after_a_loading_pause_gets_the_whole_takeover_wait() {
+        let entered = Instant::now();
+        let at = |sec: u64| entered + Duration::from_secs(sec);
+        assert_eq!(still_untaken(Some(entered), false, at(22)), Some(entered));
+        assert_eq!(still_untaken(Some(entered), true, at(22)), None);
+        assert_eq!(still_untaken(None, false, at(23)), Some(at(23)));
+        assert_eq!(still_untaken(Some(at(23)), false, at(24)), Some(at(23)));
     }
 
     #[test]
@@ -2306,19 +2505,19 @@ mod tests {
         s.owner = Some(7);
         let t0 = Instant::now();
         s.epoch = t0;
-        s.phase = Phase::Settle { zone: 0, started: t0, settle_frames: 0, settle_sec: 3.0 };
+        s.phase = Phase::Settle { zone: 0, started: t0, settle_frames: 0, settled_sec: 0.0, untaken_since: Some(t0), settle_sec: 3.0, stream: StreamSettle::default() };
         ACTIVE.store(true, Ordering::Release);
         qa_remote::set_route_state(qa_remote::ROUTE_SETTLE, 0, 1000, 0);
-        let lucia = Some([1628.7, 126.9, 3.1]);
+        let player_position = Some([1628.7, 126.9, 3.1]);
         let target = [-2054.0, -5476.0, 40.0];
 
-        let taken = unsafe { watch_takeover(0, &mut s, t0, target, [0.0; 2], [0.0; 3], lucia) };
+        let taken = unsafe { watch_takeover(0, &mut s, t0, target, [0.0; 2], [0.0; 3], player_position) };
         assert!(!taken);
         assert!(active(), "one far frame only re-asserts");
         assert_eq!(s.cam, 42);
 
         let later = t0 + std::time::Duration::from_millis(2_100);
-        let taken = unsafe { watch_takeover(0, &mut s, later, target, [0.0; 2], [0.0; 3], lucia) };
+        let taken = unsafe { watch_takeover(0, &mut s, later, target, [0.0; 2], [0.0; 3], player_position) };
         assert!(!taken);
         assert!(!active(), "a camera stuck far away must stop the route");
         assert_eq!(qa_remote::route_phase(), qa_remote::ROUTE_ERROR);
@@ -2331,7 +2530,7 @@ mod tests {
             exists: Some(true),
             active: Some(true),
             rendering: Some(false),
-            rendered: lucia,
+            rendered: player_position,
             target,
         };
         let reason = takeover_failure_reason(&diag);

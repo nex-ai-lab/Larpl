@@ -64,7 +64,7 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +72,251 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// Pure gate for whether real `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue mode may run.
+/// Disabled whenever `LARP_ONE_QUEUE=1` or `!late` (e.g. `LARP_GPU_TIMING=1`).
+pub(crate) const fn real_compute_queue_enabled(asked: bool, one_queue: bool, late: bool) -> bool {
+    asked && !one_queue && late
+}
+
+/// Validates and resolves the host submission queue when real compute queues may be active.
+///
+/// - When `!late`: refuses to force `COMPUTE` lists onto `GRAPHICS`.
+/// - When `late && requested == COMPUTE && real_compute`:
+///   - all-`DIRECT` runs (e.g. heap-ahead helper lists) reroute to `GRAPHICS` (counted);
+///   - true mixed `DIRECT` + `COMPUTE` runs fail loudly instead of sending `COMPUTE` lists to `GRAPHICS`.
+/// - When `late && requested == GRAPHICS && real_compute`: refuses any `COMPUTE` list.
+pub(crate) fn choose_submission_queue(
+    late: bool,
+    requested: usize,
+    real_compute: bool,
+    has_runs: bool,
+    all_compute: bool,
+    all_direct: bool,
+) -> Result<usize, &'static str> {
+    if !late {
+        if real_compute && has_runs && !all_direct {
+            return Err("non-late submission received COMPUTE command lists while real compute queue is active");
+        }
+        return Ok(GRAPHICS);
+    }
+    if !real_compute || !has_runs {
+        return Ok(requested);
+    }
+    if requested == COMPUTE {
+        if all_direct {
+            record_compute_fallback_direct(FALLBACK_MIXED_LIST);
+            return Ok(GRAPHICS);
+        }
+        if !all_compute {
+            record_compute_fallback_direct(FALLBACK_MIXED_LIST);
+            return Err("mixed DIRECT and COMPUTE command lists in a single submission");
+        }
+        Ok(COMPUTE)
+    } else if !all_direct {
+        Err("COMPUTE command list routed to GRAPHICS host queue")
+    } else {
+        Ok(GRAPHICS)
+    }
+}
+
+/// Whether `LARP_REAL_COMPUTE_QUEUE` is active (read once, disabled when
+/// `LARP_ONE_QUEUE=1` or `!host::late()` / `LARP_GPU_TIMING=1`).
+pub fn real_compute_queue() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::perf_flags::flag_on_default_on(std::env::var("LARP_REAL_COMPUTE_QUEUE").ok().as_deref());
+        let one_q = one();
+        let late = crate::host::late();
+        let on = real_compute_queue_enabled(asked, one_q, late);
+        tracing::info!(
+            on,
+            real_compute_queue = on,
+            asked,
+            one_queue = one_q,
+            late,
+            "host queues: compute queue type configured (LARP_REAL_COMPUTE_QUEUE)"
+        );
+        on
+    })
+}
+
+pub(crate) fn compute_queue_type() -> D3D12_COMMAND_LIST_TYPE {
+    if real_compute_queue() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+pub(crate) fn compute_allocator_kind() -> usize {
+    if real_compute_queue() { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+}
+
+pub(crate) fn allocator_kind_for_title(kind: u32) -> usize {
+    if kind == 2 && !one() { compute_allocator_kind() } else { crate::allocators::DIRECT }
+}
+
+/// Per-reason counts of graphics-only commands or mixed lists detected on a
+/// real compute list/submission and diverted or safely skipped.
+pub(crate) const FALLBACK_DRAW: usize = 0;
+pub(crate) const FALLBACK_CLEAR_RTV: usize = 1;
+pub(crate) const FALLBACK_CLEAR_DSV: usize = 2;
+pub(crate) const FALLBACK_RESOLVE: usize = 3;
+pub(crate) const FALLBACK_SET_TARGETS: usize = 4;
+pub(crate) const FALLBACK_TWIN_PLANE: usize = 5;
+pub(crate) const FALLBACK_MIXED_LIST: usize = 6;
+pub(crate) const FALLBACK_PRELUDE_LAYOUT: usize = 7;
+pub(crate) const FALLBACK_BRACKET_DIRECT: usize = 8;
+pub(crate) const FALLBACK_BARRIER_LAYOUT: usize = 9;
+pub(crate) const FALLBACK_GFX_ROOT: usize = 10;
+pub(crate) const FALLBACK_ZERO_DISCARD_SKIPPED_COMPUTE: usize = 11;
+pub(crate) const FALLBACK_FOREIGN_COMPUTE: usize = 12;
+pub(crate) const FALLBACK_TWIN_PLANE_SKIPPED: usize = 13;
+pub(crate) const FALLBACK_PT_PASS: usize = 14;
+pub(crate) const FALLBACK_RR_PASS: usize = 15;
+const FALLBACK_COUNT: usize = 16;
+
+const FALLBACK_NAMES: [&str; FALLBACK_COUNT] = [
+    "draw",
+    "clear_rtv",
+    "clear_dsv",
+    "resolve",
+    "set_targets",
+    "twin_plane_pass",
+    "mixed_direct_list",
+    "prelude_gfx_layout",
+    "bracket_direct_queue",
+    "barrier_gfx_layout",
+    "gfx_root_or_state",
+    "zero_discard_skipped_compute",
+    "foreign_compute",
+    "twin_plane_skipped",
+    "pt_pass",
+    "rr_pass",
+];
+
+static COMPUTE_FALLBACK_DIRECT: [std::sync::atomic::AtomicU64; FALLBACK_COUNT] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; FALLBACK_COUNT];
+
+pub(crate) fn record_compute_fallback_direct(reason: usize) {
+    if reason >= FALLBACK_COUNT {
+        return;
+    }
+    let prev = COMPUTE_FALLBACK_DIRECT[reason].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if prev == 0 {
+        tracing::info!(
+            reason = FALLBACK_NAMES[reason],
+            "real compute queue: compute_fallback_direct first hit"
+        );
+    }
+}
+
+pub(crate) fn compute_fallback_direct_counts() -> [u64; FALLBACK_COUNT] {
+    COMPUTE_FALLBACK_DIRECT.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OpenTextureReason {
+    ForeignPass,
+    LegacyNoPcMeta,
+    BindStagesLegacy,
+    SideShiftOrLegacyMirror,
+    ReplacedShader,
+    PackFromFallback,
+}
+
+impl OpenTextureReason {
+    const ALL: [Self; 6] = [
+        Self::ForeignPass, Self::LegacyNoPcMeta, Self::BindStagesLegacy,
+        Self::SideShiftOrLegacyMirror, Self::ReplacedShader, Self::PackFromFallback,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::ForeignPass => "foreign_pass",
+            Self::LegacyNoPcMeta => "legacy_no_pc_meta",
+            Self::BindStagesLegacy => "bind_stages_legacy",
+            Self::SideShiftOrLegacyMirror => "side_shift_or_legacy_mirror",
+            Self::ReplacedShader => "replaced_shader",
+            Self::PackFromFallback => "pack_from_fallback",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OpenTexture {
+    pub(crate) shader: Option<u64>,
+    pub(crate) reason: OpenTextureReason,
+}
+
+impl OpenTexture {
+    // The low bits store reason + 1 so zero is unrecorded. The high bit
+    // distinguishes an unavailable hash from a valid shader hash of zero.
+    const HAS_SHADER: u8 = 0x80;
+
+    pub(crate) fn marker(self) -> u8 {
+        (self.reason as u8 + 1) | if self.shader.is_some() { Self::HAS_SHADER } else { 0 }
+    }
+
+    pub(crate) fn from_marker(marker: u8, hash: u64) -> Option<Self> {
+        let at = (marker & !Self::HAS_SHADER).checked_sub(1)?;
+        Some(Self {
+            shader: (marker & Self::HAS_SHADER != 0).then_some(hash),
+            reason: *OpenTextureReason::ALL.get(at as usize)?,
+        })
+    }
+}
+
+// Deduplicate the successful object-texture waits without a lock or a heap
+// allocation. Each reason has its own table, and zero is handled separately.
+const OPEN_TEXTURE_HASHES: usize = 256;
+type OpenTextureHashes = [std::sync::atomic::AtomicU64; OPEN_TEXTURE_HASHES];
+static OPEN_TEXTURE_SEEN: [OpenTextureHashes; OpenTextureReason::ALL.len()] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; OPEN_TEXTURE_HASHES] }; OpenTextureReason::ALL.len()];
+static OPEN_TEXTURE_OTHER: [std::sync::atomic::AtomicU8; OpenTextureReason::ALL.len()] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; OpenTextureReason::ALL.len()];
+
+fn first_open_texture_wait(open: OpenTexture) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let reason = open.reason as usize;
+    let Some(shader) = open.shader.filter(|&hash| hash != 0) else {
+        let bit = if open.shader.is_some() { 1 } else { 2 };
+        return OPEN_TEXTURE_OTHER[reason].load(Relaxed) & bit == 0
+            && OPEN_TEXTURE_OTHER[reason].fetch_or(bit, Relaxed) & bit == 0;
+    };
+    let hashes = &OPEN_TEXTURE_SEEN[reason];
+    let start = (shader ^ (shader >> 32)) as usize % hashes.len();
+    for seen in hashes[start..].iter().chain(&hashes[..start]) {
+        match seen.load(Relaxed) {
+            current if current == shader => return false,
+            0 => match seen.compare_exchange(0, shader, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(current) if current == shader => return false,
+                Err(_) => {}
+            },
+            _ => {}
+        }
+    }
+    if OPEN_TEXTURE_OTHER[reason].fetch_or(4, Relaxed) & 4 == 0 {
+        tracing::info!(reason = open.reason.name(), "send_obj_tex opening shader log is full");
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn log_open_texture_wait(fence: u64, open: OpenTexture) {
+    if first_open_texture_wait(open) {
+        let reason = open.reason.name();
+        if let Some(hash) = open.shader {
+            tracing::info!(
+                compute_fence = fence, reason, shader = %format_args!("{hash:016x}"),
+                "send_obj_tex wait kept for open_textures on compute flight"
+            );
+        } else {
+            tracing::info!(
+                compute_fence = fence, reason, shader = "unavailable",
+                "send_obj_tex wait kept for open_textures on compute flight"
+            );
+        }
+    }
+}
 
 /// The builds-only queue is independent of the two title queues.
 pub(crate) const T4_COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE =
@@ -94,16 +331,12 @@ pub(crate) fn for_kind(kind: u32) -> usize {
 /// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
 /// the graphics host queue too, in the order they are submitted, to tell
 /// whether a fault needs the two queues.
-fn parse_one_queue(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.trim() == "1")
-}
-
 fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref());
+        let on = crate::perf_flags::flag_on_default_off(std::env::var_os("LARP_ONE_QUEUE").as_deref());
         if on {
-            tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
+            tracing::info!("host queues: one (LARP_ONE_QUEUE); the title's compute queues' submissions run on the graphics host queue");
         }
         on
     })
@@ -186,6 +419,57 @@ pub(crate) const SEND_MIP_HANDLES: usize = 2;
 pub(crate) const SEND_OBJECT_TEXTURES: usize = 3;
 pub(crate) const SEND_COPIES: usize = 4;
 pub(crate) const SEND_TILES: usize = 5;
+
+pub(crate) const NARROW_SITE_UNTOLD: usize = 0;
+pub(crate) const NARROW_SITE_BRACKETED: usize = 1;
+pub(crate) const NARROW_SITE_SEND: usize = 2;
+pub(crate) const NARROW_SITE_CARD: usize = 3;
+
+pub(crate) const NARROW_KEPT_OPEN_TEX: usize = 0;
+pub(crate) const NARROW_KEPT_OPEN_PICKS: usize = 1;
+pub(crate) const NARROW_KEPT_UNKEYED_SEND: usize = 2;
+pub(crate) const NARROW_KEPT_NAMED: usize = 3;
+pub(crate) const NARROW_KEPT_NO_TOUCH: usize = 4;
+
+static NARROW_AVOIDED: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static NARROW_KEPT: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+#[inline]
+pub(crate) fn send_edge(kind: usize) -> &'static str {
+    match kind {
+        SEND_READBACK => "send_readback",
+        SEND_EVENT_TEXTURES => "send_event_tex",
+        SEND_MIP_HANDLES => "send_mip_handle",
+        SEND_OBJECT_TEXTURES => "send_obj_tex",
+        SEND_COPIES => "card_copies",
+        SEND_TILES => "send_tile_unmap",
+        _ => "send_other",
+    }
+}
+
+#[inline]
+pub(crate) fn narrow_avoided(site: usize) {
+    if site < NARROW_AVOIDED.len() {
+        NARROW_AVOIDED[site].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn narrow_kept(reason: usize) {
+    if reason < NARROW_KEPT.len() {
+        NARROW_KEPT[reason].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn narrow_counts() -> ([u64; 4], [u64; 5]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        NARROW_AVOIDED.each_ref().map(|c| c.load(Relaxed)),
+        NARROW_KEPT.each_ref().map(|c| c.load(Relaxed)),
+    )
+}
 
 /// Diagnostics, since the last report, per host queue: of its
 /// submissions against the flights of the other queue the card may still
@@ -347,9 +631,9 @@ pub(crate) const WRITE_NO_LIST: usize = 7;
 
 /// Diagnostics, since the last report: the title's bottom-of-pipe writes by
 /// kind and what became of them (the `WRITE_` places); per host queue, the
-/// groups its submissions were sent in beyond one each (each an
-/// `ExecuteCommandLists` and a fence signal: a list ending at a value
-/// write); waits for memory values met by a flight's write at a mark
+/// groups its submissions were sent in beyond one each (each a fence signal
+/// of its own, behind an `ExecuteCommandLists` where the group has lists: a
+/// list ending at a value write); waits for memory values met by a flight's write at a mark
 /// before the flight's end, and at its end.
 #[cfg(feature = "diagnostics")]
 static WRITES: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
@@ -363,8 +647,8 @@ pub(crate) fn write(what: usize) {
     let _ = what;
 }
 
-/// A submission to host queue `queue` was sent in one more group
-/// (diagnostics).
+/// A submission to host queue `queue` was sent in one more group with a
+/// signal of its own, not one that took the standing signal (diagnostics).
 pub(crate) fn marked(queue: usize) {
     #[cfg(feature = "diagnostics")]
     WRITES[8 + queue].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -390,8 +674,8 @@ fn writes_line(frames: f64) {
         "  bottom-of-pipe writes of the title per frame: values of 32 bits {:.1}, of 64 bits {:.1}, the GPU clock \
          {:.1}, the system clock {:.1}; of the values, {:.1} at memory a value wait has named: their host list \
          ended there {:.1}, joined to the host list before with nothing between {:.1}, left to their flight's end \
-         for want of a host list {:.1}; groups the submissions were sent in beyond one each (an \
-         ExecuteCommandLists and a fence signal each): graphics {:.1}, compute {:.1}; waits for memory values met \
+         for want of a host list {:.1}; groups the submissions were sent in beyond one each (a \
+         fence signal each, behind an ExecuteCommandLists if it has lists): graphics {:.1}, compute {:.1}; waits for memory values met \
          by a flight's write: from a mark before the flight's end {:.1}, from its end {:.1}",
         w[WRITE_VALUE32],
         w[WRITE_VALUE64],
@@ -487,11 +771,45 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+    report_narrowing();
+}
+
+/// Logs untold-narrowing and real-compute-queue fallback counters unconditionally
+/// at `info!` level (on exit and during diagnostics reports).
+pub(crate) fn report_narrowing() {
+    let (na, nk) = narrow_counts();
+    if na.iter().any(|&v| v > 0) || nk.iter().any(|&v| v > 0) {
+        tracing::info!(
+            "  bindless untold narrowing: avoided untold={} bracketed={} send={} card={}; kept open_tex={} open_picks={} unkeyed_send={} named={} no_touch={}",
+            na[NARROW_SITE_UNTOLD], na[NARROW_SITE_BRACKETED], na[NARROW_SITE_SEND], na[NARROW_SITE_CARD],
+            nk[NARROW_KEPT_OPEN_TEX], nk[NARROW_KEPT_OPEN_PICKS], nk[NARROW_KEPT_UNKEYED_SEND], nk[NARROW_KEPT_NAMED], nk[NARROW_KEPT_NO_TOUCH],
+        );
+    }
+    let fb = compute_fallback_direct_counts();
+    let total: u64 = fb.iter().sum();
+    if total > 0 || real_compute_queue() {
+        let mut detail = String::new();
+        for (i, &n) in fb.iter().enumerate() {
+            if n > 0 {
+                if !detail.is_empty() {
+                    detail.push(' ');
+                }
+                detail.push_str(&format!("{}={n}", FALLBACK_NAMES[i]));
+            }
+        }
+        tracing::info!(
+            real_compute_queue = real_compute_queue(),
+            compute_fallback_direct = total,
+            detail = %detail,
+            "host queues: real compute queue summary"
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_one_queue, parse_prelude_split, recent_compute};
+    use super::{parse_prelude_split, recent_compute};
+    use crate::perf_flags::assert_in_flag_child;
 
     #[test]
     fn async_prelude_split_requires_compute_within_four_frames() {
@@ -514,11 +832,69 @@ mod tests {
     }
 
     #[test]
-    fn one_queue_flag_trims_environment_whitespace() {
-        assert!(parse_one_queue(Some("1")));
-        assert!(parse_one_queue(Some(" 1 \r\n")));
-        assert!(!parse_one_queue(None));
-        assert!(!parse_one_queue(Some("0 ")));
-        assert!(!parse_one_queue(Some("true")));
+    fn one_queue_stays_opt_in_and_forces_the_real_compute_queue_off() {
+        const TEST: &str = concat!(module_path!(), "::one_queue_stays_opt_in_and_forces_the_real_compute_queue_off");
+        for on in ["1", " 1 ", "true", "on"] {
+            assert_in_flag_child(TEST, &[("LARP_ONE_QUEUE", on)], || {
+                assert!(super::one());
+                assert!(!super::real_compute_queue());
+                assert_eq!(super::for_kind(2), super::GRAPHICS);
+            });
+        }
+        assert_in_flag_child(TEST, &[("LARP_ONE_QUEUE", "1"), ("LARP_REAL_COMPUTE_QUEUE", "1")], || {
+            assert!(!super::real_compute_queue());
+        });
+        assert_in_flag_child(TEST, &[("LARP_ONE_QUEUE", "0 ")], || {
+            assert!(!super::one());
+            assert!(super::real_compute_queue());
+        });
+    }
+
+    #[test]
+    fn real_compute_queue_defaults_on_and_allows_explicit_disable() {
+        const TEST: &str = concat!(module_path!(), "::real_compute_queue_defaults_on_and_allows_explicit_disable");
+        assert_in_flag_child(TEST, &[], || assert!(super::real_compute_queue()));
+        assert_in_flag_child(TEST, &[("LARP_REAL_COMPUTE_QUEUE", "1")], || assert!(super::real_compute_queue()));
+        for off in ["0", "false", "off"] {
+            assert_in_flag_child(TEST, &[("LARP_REAL_COMPUTE_QUEUE", off)], || assert!(!super::real_compute_queue()));
+        }
+        assert_in_flag_child(TEST, &[("LARP_GPU_TIMING", "1")], || assert!(!super::real_compute_queue()));
+    }
+
+    #[test]
+    fn compute_fallback_direct_counts_exact_reason() {
+        let before = super::compute_fallback_direct_counts();
+        super::record_compute_fallback_direct(super::FALLBACK_CLEAR_RTV);
+        super::record_compute_fallback_direct(super::FALLBACK_DRAW);
+        super::record_compute_fallback_direct(super::FALLBACK_DRAW);
+        let after = super::compute_fallback_direct_counts();
+        assert_eq!(after[super::FALLBACK_CLEAR_RTV], before[super::FALLBACK_CLEAR_RTV] + 1);
+        assert_eq!(after[super::FALLBACK_DRAW], before[super::FALLBACK_DRAW] + 2);
+        assert_eq!(after[super::FALLBACK_RESOLVE], before[super::FALLBACK_RESOLVE]);
+    }
+
+    #[test]
+    fn real_compute_queue_disabled_when_not_late_or_one_queue() {
+        assert!(super::real_compute_queue_enabled(true, false, true));
+        assert!(!super::real_compute_queue_enabled(true, false, false));
+        assert!(!super::real_compute_queue_enabled(true, true, true));
+        assert!(!super::real_compute_queue_enabled(false, false, true));
+    }
+
+    #[test]
+    fn choose_submission_queue_refuses_mixed_compute_and_direct_runs() {
+        use super::{COMPUTE, GRAPHICS, choose_submission_queue};
+        // Normal all-COMPUTE submission stays on COMPUTE.
+        assert_eq!(choose_submission_queue(true, COMPUTE, true, true, true, false), Ok(COMPUTE));
+        // All-DIRECT helper submission targeting COMPUTE reroutes cleanly to GRAPHICS.
+        assert_eq!(choose_submission_queue(true, COMPUTE, true, true, false, true), Ok(GRAPHICS));
+        // True mix of COMPUTE + DIRECT must fail loudly, never silently route to GRAPHICS.
+        assert!(choose_submission_queue(true, COMPUTE, true, true, false, false).is_err());
+        // COMPUTE list targeting GRAPHICS must fail loudly.
+        assert!(choose_submission_queue(true, GRAPHICS, true, true, true, false).is_err());
+        // Non-late (!late) refuses COMPUTE lists when real compute queue is active.
+        assert!(choose_submission_queue(false, COMPUTE, true, true, true, false).is_err());
+        assert_eq!(choose_submission_queue(false, GRAPHICS, true, true, false, true), Ok(GRAPHICS));
+        assert_eq!(choose_submission_queue(false, COMPUTE, false, true, false, true), Ok(GRAPHICS));
     }
 }

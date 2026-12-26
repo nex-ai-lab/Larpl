@@ -25,7 +25,7 @@ use std::fmt::Write as _;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use larp_game::settings::When as EngineWhen;
@@ -34,7 +34,6 @@ use larp_gpu::hot_swap::{self, LiveProbe};
 use larp_gpu::mv_flicker;
 use larp_gpu::rrdecode;
 use larp_gpu::rrhit;
-use larp_gpu::rrraw::state as rrraw;
 use larp_gpu::sampler;
 use larp_ingame_ui::SettingId as UiSettingId;
 use larp_ingame_ui::settings::value as ui_value;
@@ -45,6 +44,7 @@ use larp_settings_core::toml::{LmbValue, parse_tolerant_bool};
 use super::overlay;
 use super::{State, lmb_config, state, store};
 use crate::modules::gameinput::mouse;
+use crate::rtultra::ReflectionRate;
 
 pub const SCHEMA: &str = "larp.settings_inbox.v1";
 pub const ENV_VAR: &str = "LARP_SETTINGS_INBOX";
@@ -64,6 +64,134 @@ static LAST_INBOX_SEQ: AtomicU64 = AtomicU64::new(0);
 static PRESENT_COUNT: AtomicU64 = AtomicU64::new(0);
 static MAILBOX: OnceLock<Mutex<VecDeque<ParsedBatch>>> = OnceLock::new();
 static CONTROLLER: OnceLock<Mutex<Controller>> = OnceLock::new();
+
+#[derive(Clone)]
+pub struct WarpReadback {
+    pub ticks_run: u32,
+    pub stage: &'static str,
+    pub ped: Option<[u64; 2]>,
+    pub ped_exists: Option<bool>,
+    pub interior_id: Option<u64>,
+    pub interior_ready: Option<bool>,
+    pub collision_ready: Option<bool>,
+    pub pos_err: Option<f32>,
+    pub cam_rendering: Option<bool>,
+    pub cam_pos: Option<[f32; 3]>,
+    pub cam_rot: Option<[f32; 3]>,
+    pub target_rot: Option<[f32; 3]>,
+    pub view_err: Option<f32>,
+    pub script_placed: bool,
+    pub room_key: Option<u32>,
+}
+
+impl Default for WarpReadback {
+    fn default() -> Self {
+        Self {
+            ticks_run: 0,
+            stage: "waiting_for_script_tick",
+            ped: None,
+            ped_exists: None,
+            interior_id: None,
+            interior_ready: None,
+            collision_ready: None,
+            pos_err: None,
+            cam_rendering: None,
+            cam_pos: None,
+            cam_rot: None,
+            target_rot: None,
+            view_err: None,
+            script_placed: false,
+            room_key: None,
+        }
+    }
+}
+
+impl WarpReadback {
+    fn failure(&self, reason: &str) -> WarpFailure {
+        let detail = serde_json::json!({
+            "ticks_run": self.ticks_run, "stage": self.stage, "ped": self.ped,
+            "ped_exists": self.ped_exists, "interior_id": self.interior_id,
+            "interior_ready": self.interior_ready, "collision_ready": self.collision_ready,
+            "pos_err": self.pos_err, "cam_rendering": self.cam_rendering,
+            "cam_pos": self.cam_pos, "cam_rot": self.cam_rot, "target_rot": self.target_rot,
+            "view_err": self.view_err,
+            "script_placed": self.script_placed, "room_key": self.room_key,
+        });
+        WarpFailure { error: format!("{reason} at {}: {detail}", self.stage), detail }
+    }
+}
+
+#[derive(Clone)]
+struct WarpFailure {
+    error: String,
+    detail: serde_json::Value,
+}
+
+type WarpResult = Result<serde_json::Value, WarpFailure>;
+
+#[derive(Default)]
+struct WarpStatus {
+    readback: WarpReadback,
+    result: Option<WarpResult>,
+}
+
+#[derive(Clone)]
+pub struct WarpTicket {
+    deadline: Instant,
+    status: Arc<Mutex<WarpStatus>>,
+}
+
+impl WarpTicket {
+    pub fn new(deadline: Instant) -> Self {
+        Self { deadline, status: Arc::new(Mutex::new(WarpStatus::default())) }
+    }
+
+    pub fn expired(&self, now: Instant) -> bool {
+        now >= self.deadline
+    }
+
+    pub fn publish(
+        &self,
+        now: Instant,
+        readback: &WarpReadback,
+        result: Result<Option<serde_json::Value>, String>,
+    ) -> Option<bool> {
+        let mut status = self.status.lock().unwrap_or_else(|error| error.into_inner());
+        if status.result.is_none() {
+            status.readback = readback.clone();
+            status.result = if self.expired(now) {
+                Some(Err(status.readback.failure("warp timed out")))
+            } else {
+                match result {
+                    Ok(detail) => detail.map(Ok),
+                    Err(reason) => Some(Err(status.readback.failure(&reason))),
+                }
+            };
+        }
+        status.result.as_ref().map(Result::is_ok)
+    }
+
+    fn poll(&self, now: Instant) -> Option<WarpResult> {
+        let mut status = self.status.lock().unwrap_or_else(|error| error.into_inner());
+        if status.result.is_none() && self.expired(now) {
+            status.result = Some(Err(status.readback.failure("warp timed out")));
+        }
+        status.result.clone()
+    }
+}
+
+type BeginWarp = fn(&str, bool, Duration) -> Result<WarpTicket, String>;
+static WARP: OnceLock<BeginWarp> = OnceLock::new();
+static REFLECTION_COUNTERS: OnceLock<fn(bool) -> serde_json::Value> = OnceLock::new();
+
+pub fn install_warp(begin: BeginWarp) {
+    let _ = WARP.set(begin);
+}
+
+pub fn install_reflection_counters(snapshot: fn(bool) -> serde_json::Value) {
+    let _ = REFLECTION_COUNTERS.set(snapshot);
+}
+
 
 fn inbox_path() -> Option<&'static Path> {
     INBOX_PATH
@@ -459,42 +587,93 @@ pub(crate) fn parse_batch(text: &str) -> ParsedBatch {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DiagKey {
+    ReloadPtShaders,
+    Counters,
+    Warp,
+    WarpJson,
     RrPreset,
     RrMask,
     RrHitDistance,
     RrHitFilter,
-    RrRaw,
-    RrRawKeep,
-    RrRawGuides,
-    RrRawSpecmv,
     MvFlicker,
+    SkipPipelines,
+    RrReflectionCut,
+    RrFullRate,
+    PtRealBounce,
+    PtUncappedLights,
+    RrSpecularMotion,
+    RrGlassCut,
+    RrWaterCut,
+    RrExposureKnee,
+    RtaoHalfRes,
+    PtBounceFullEstimator,
+    PtRetireProbeResolve,
+    PtSunStats,
+    PtPlantShadows,
+    PtReservoirs,
+    PtRadianceCache,
+    PtGiOnly,
 }
 
 impl DiagKey {
     #[cfg(test)]
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 26] = [
+        Self::ReloadPtShaders,
+        Self::Counters,
+        Self::Warp,
+        Self::WarpJson,
         Self::RrPreset,
         Self::RrMask,
         Self::RrHitDistance,
         Self::RrHitFilter,
-        Self::RrRaw,
-        Self::RrRawKeep,
-        Self::RrRawGuides,
-        Self::RrRawSpecmv,
         Self::MvFlicker,
+        Self::SkipPipelines,
+        Self::RrReflectionCut,
+        Self::RrFullRate,
+        Self::PtRealBounce,
+        Self::PtUncappedLights,
+        Self::RrSpecularMotion,
+        Self::RrGlassCut,
+        Self::RrWaterCut,
+        Self::RrExposureKnee,
+        Self::RtaoHalfRes,
+        Self::PtBounceFullEstimator,
+        Self::PtRetireProbeResolve,
+        Self::PtSunStats,
+        Self::PtPlantShadows,
+        Self::PtReservoirs,
+        Self::PtRadianceCache,
+        Self::PtGiOnly,
     ];
 
     pub const fn canonical_name(self) -> &'static str {
         match self {
+            Self::ReloadPtShaders => "diag.reload_pt_shaders",
+            Self::Counters => "diag.counters",
+            Self::Warp => "diag.warp",
+            Self::WarpJson => "diag.warp_json",
             Self::RrPreset => "diag.rr_preset",
             Self::RrMask => "diag.rr_mask",
             Self::RrHitDistance => "diag.rr_hit_distance",
             Self::RrHitFilter => "diag.rr_hit_filter",
-            Self::RrRaw => "diag.rr_raw",
-            Self::RrRawKeep => "diag.rr_raw_keep",
-            Self::RrRawGuides => "diag.rr_raw_guides",
-            Self::RrRawSpecmv => "diag.rr_raw_specmv",
             Self::MvFlicker => "diag.mv_flicker",
+            Self::SkipPipelines => "diag.skip_pipelines",
+            Self::RrReflectionCut => "diag.rr_reflection_cut",
+            Self::RrFullRate => "diag.rr_full_rate",
+            Self::PtRealBounce => "diag.pt_real_bounce",
+            Self::PtUncappedLights => "diag.pt_uncapped_lights",
+            Self::RrSpecularMotion => "diag.rr_specular_motion",
+            Self::RrGlassCut => "diag.rr_glass_cut",
+            Self::RrWaterCut => "diag.rr_water_cut",
+            Self::RrExposureKnee => "diag.rr_exposure_knee",
+            Self::RtaoHalfRes => "diag.rtao_half_res",
+            Self::PtBounceFullEstimator => "diag.pt_bounce_full_estimator",
+            Self::PtRetireProbeResolve => "diag.pt_retire_probe_resolve",
+            Self::PtSunStats => "diag.pt_sun_stats",
+            Self::PtPlantShadows => "diag.pt_plant_shadows",
+            Self::PtReservoirs => "diag.pt_reservoirs",
+            Self::PtRadianceCache => "diag.pt_radiance_cache",
+            Self::PtGiOnly => "diag.pt_gi_only",
         }
     }
 
@@ -502,15 +681,32 @@ impl DiagKey {
         let lower = key.trim().to_ascii_lowercase();
         let short = lower.strip_prefix("diag.").unwrap_or(&lower);
         match short {
+            "reload_pt_shaders" => Some(Self::ReloadPtShaders),
+            "counters" => Some(Self::Counters),
+            "warp" => Some(Self::Warp),
+            "warp_json" => Some(Self::WarpJson),
             "rr_preset" => Some(Self::RrPreset),
             "rr_mask" => Some(Self::RrMask),
             "rr_hit_distance" => Some(Self::RrHitDistance),
             "rr_hit_filter" => Some(Self::RrHitFilter),
-            "rr_raw" => Some(Self::RrRaw),
-            "rr_raw_keep" => Some(Self::RrRawKeep),
-            "rr_raw_guides" => Some(Self::RrRawGuides),
-            "rr_raw_specmv" => Some(Self::RrRawSpecmv),
             "mv_flicker" => Some(Self::MvFlicker),
+            "skip_pipelines" => Some(Self::SkipPipelines),
+            "rr_reflection_cut" => Some(Self::RrReflectionCut),
+            "rr_full_rate" => Some(Self::RrFullRate),
+            "pt_real_bounce" => Some(Self::PtRealBounce),
+            "pt_uncapped_lights" => Some(Self::PtUncappedLights),
+            "rr_specular_motion" => Some(Self::RrSpecularMotion),
+            "rr_glass_cut" => Some(Self::RrGlassCut),
+            "rr_water_cut" => Some(Self::RrWaterCut),
+            "rr_exposure_knee" => Some(Self::RrExposureKnee),
+            "rtao_half_res" => Some(Self::RtaoHalfRes),
+            "pt_bounce_full_estimator" => Some(Self::PtBounceFullEstimator),
+            "pt_retire_probe_resolve" => Some(Self::PtRetireProbeResolve),
+            "pt_sun_stats" => Some(Self::PtSunStats),
+            "pt_plant_shadows" => Some(Self::PtPlantShadows),
+            "pt_reservoirs" => Some(Self::PtReservoirs),
+            "pt_radiance_cache" => Some(Self::PtRadianceCache),
+            "pt_gi_only" => Some(Self::PtGiOnly),
             _ => None,
         }
     }
@@ -593,6 +789,7 @@ pub(crate) struct SettingResult {
     pub status: ApplyStatus,
     pub effective: Option<String>,
     pub error: Option<String>,
+    pub detail: Option<serde_json::Value>,
 }
 
 impl SettingResult {
@@ -603,6 +800,7 @@ impl SettingResult {
             status,
             effective,
             error: None,
+            detail: None,
         }
     }
 
@@ -613,6 +811,7 @@ impl SettingResult {
             status: ApplyStatus::Start,
             effective,
             error: None,
+            detail: None,
         }
     }
 
@@ -623,6 +822,7 @@ impl SettingResult {
             status: ApplyStatus::Bad,
             effective: None,
             error: Some(error.into()),
+            detail: None,
         }
     }
 }
@@ -682,6 +882,9 @@ pub(crate) fn format_done_json(
         push_json_opt_str(&mut out, item.effective.as_deref());
         out.push_str(", \"error\": ");
         push_json_opt_str(&mut out, item.error.as_deref());
+        if let Some(detail) = item.detail.as_ref() {
+            let _ = write!(out, ", \"detail\": {detail}");
+        }
         out.push('}');
     }
     if !results.is_empty() {
@@ -696,14 +899,29 @@ pub(crate) fn format_done_json(
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct ResetExpectations {
-    any_reset: bool,
+pub(super) struct ResetExpectations {
+    pub(super) any_reset: bool,
     expect_upscaler_reset: bool,
     expect_dlss_reset: bool,
     target_upscaler: Option<u32>,
     expected_fg: Option<u32>,
     expect_block_reset: bool,
-    expected_raw: Option<rrraw::Request>,
+    expect_pt_switch: bool,
+    expect_bvh_tier: bool,
+    expect_reflection_rate: bool,
+    expect_pane_rates: bool,
+    warp: Option<WarpTicket>,
+    warp_requested: bool,
+    warp_timeout: Duration,
+}
+
+impl ResetExpectations {
+    fn title_reset_taken(&self) -> bool {
+        (!self.expect_pt_switch || !larp_gpu::pt::switch_pending())
+            && (!self.expect_bvh_tier || super::bvh_tier_settled())
+            && (!self.expect_reflection_rate || !crate::rtultra::reflection_rate_pending())
+            && (!self.expect_pane_rates || !(0..crate::rtultra::PANES).any(crate::rtultra::pane_rate_pending))
+    }
 }
 
 struct PendingDone {
@@ -713,6 +931,7 @@ struct PendingDone {
     ready_present_seq: Option<u64>,
     required_reset_gen: u64,
     upscaler_switch_observed: bool,
+    warp_succeeded: bool,
     expect: ResetExpectations,
     results: Vec<SettingResult>,
 }
@@ -732,7 +951,8 @@ fn batch_requires_state(batch: &ParsedBatch) -> bool {
             let norm = normalize_registry_value(def, &entry.requested);
             def.accepts(&norm) && def.when != CoreWhen::Restart
         }
-        ResolvedKey::Diag(_) | ResolvedKey::RawBlock(_) | ResolvedKey::Preset | ResolvedKey::Unknown | ResolvedKey::Ambiguous => false,
+        ResolvedKey::Diag(diag) => diag == DiagKey::PtGiOnly,
+        ResolvedKey::RawBlock(_) | ResolvedKey::Preset | ResolvedKey::Unknown | ResolvedKey::Ambiguous => false,
     })
 }
 
@@ -821,13 +1041,13 @@ impl Controller {
 
         let (results, expect) = apply_batch(&batch, state.as_deref_mut());
 
-        if !expect.any_reset {
+        if !expect.any_reset && expect.warp.is_none() {
             let applied_ms = now
                 .saturating_duration_since(queued_at)
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64;
             let reset_count = dlss::reset_count();
-            let settled = !timed_out_waiting_init;
+            let settled = !timed_out_waiting_init && !expect.warp_requested;
             LAST_INBOX_SEQ.store(seq, Ordering::Release);
             let json = format_done_json(seq, std::process::id(), applied_ms, reset_count, settled, &results);
             self.write_or_queue_done(path, json);
@@ -849,6 +1069,7 @@ impl Controller {
             ready_present_seq: probe.world_live.then_some(present_seq),
             required_reset_gen,
             upscaler_switch_observed: !expect.expect_upscaler_reset,
+            warp_succeeded: !expect.warp_requested,
             expect: ResetExpectations {
                 expect_dlss_reset,
                 ..expect
@@ -864,7 +1085,34 @@ impl Controller {
             let elapsed = now.saturating_duration_since(pending.started_at);
             let timed_out = elapsed >= pending.settle_timeout;
 
-            if pending.ready_present_seq.is_none() {
+            if let Some(warp) = pending.expect.warp.as_ref() {
+                let Some(result) = warp.poll(now) else {
+                    return;
+                };
+                pending.expect.warp = None;
+                if let Some(item) = pending.results.iter_mut().find(|item| {
+                    item.status == ApplyStatus::Start && matches!(item.key.as_str(), "diag.warp" | "diag.warp_json")
+                }) {
+                    match result {
+                        Ok(detail) => {
+                            item.status = ApplyStatus::Now;
+                            item.effective = Some("settled".into());
+                            item.detail = Some(detail);
+                            pending.warp_succeeded = true;
+                        }
+                        Err(error) => {
+                            item.status = ApplyStatus::Bad;
+                            item.error = Some(error.error);
+                            item.detail = Some(error.detail);
+                        }
+                    }
+                }
+            }
+            if !pending.expect.any_reset {
+                finished = Some(pending.warp_succeeded);
+            }
+
+            if finished.is_none() && pending.ready_present_seq.is_none() {
                 if probe.world_live {
                     pending.ready_present_seq = Some(present_seq);
                 } else if timed_out {
@@ -876,19 +1124,12 @@ impl Controller {
 
             if finished.is_none() {
                 let waited = present_seq.saturating_sub(pending.ready_present_seq.unwrap());
-                let raw_check = check_raw_settled(pending.expect.expected_raw, probe.raw);
-                if let Err(refused) = raw_check {
-                    for item in &mut pending.results {
-                        if item.key.starts_with("diag.rr_raw") && item.status == ApplyStatus::Reset {
-                            item.error = Some(refused.clone());
-                        }
-                    }
-                    finished = Some(false);
-                } else if waited >= MIN_SETTLE_PRESENTS {
+                if waited >= MIN_SETTLE_PRESENTS {
+                    let title_reset_taken = pending.expect.title_reset_taken();
                     if !probe.live_gpu {
                         let block_settled =
                             !pending.expect.expect_block_reset || !super::QUEUED.load(Ordering::Acquire);
-                        if raw_check == Ok(true) && block_settled {
+                        if block_settled && title_reset_taken {
                             finished = Some(true);
                         } else if timed_out {
                             finished = Some(false);
@@ -916,7 +1157,7 @@ impl Controller {
                             && reset_settled
                             && fg_settled
                             && block_settled
-                            && raw_check == Ok(true)
+                            && title_reset_taken
                         {
                             finished = Some(true);
                         } else if timed_out {
@@ -935,7 +1176,7 @@ impl Controller {
         let Some(mut pending) = self.pending.take() else {
             return;
         };
-        refresh_post_settle_effective(&mut pending.results, probe);
+        refresh_post_settle_effective(&mut pending.results);
         let applied_ms = now
             .saturating_duration_since(pending.started_at)
             .as_millis()
@@ -947,7 +1188,7 @@ impl Controller {
             std::process::id(),
             applied_ms,
             reset_count,
-            settled,
+            settled && pending.warp_succeeded,
             &pending.results,
         );
         self.write_or_queue_done(path, json);
@@ -961,41 +1202,30 @@ impl Controller {
     }
 }
 
-fn check_raw_settled(req: Option<rrraw::Request>, probe: rrraw::Probe) -> Result<bool, String> {
-    let Some(req) = req else {
-        return Ok(true);
-    };
-    if let (Some(asked), Some((refused, why))) = (req.keep, probe.keep_refused)
-        && asked == refused
-    {
-        return Err(format!("rr_raw_keep {asked:03x} refused: {why}"));
-    }
-    Ok(req.wanted.is_none_or(|want| probe.settled(want))
-        && req.keep.is_none_or(|keep| probe.knobs.keep == keep)
-        && req.guides.is_none_or(|guides| probe.knobs.guides == guides)
-        && req.specmv.is_none_or(|specmv| probe.knobs.specmv == specmv))
-}
-
-fn refresh_post_settle_effective(results: &mut [SettingResult], probe: LiveProbe) {
+fn refresh_post_settle_effective(results: &mut [SettingResult]) {
     for item in results {
         if item.status != ApplyStatus::Reset {
             continue;
         }
         match item.key.as_str() {
-            "diag.rr_raw" => {
-                item.effective = Some(if probe.raw.engaged { "1" } else { "0" }.to_owned());
-            }
-            "diag.rr_raw_keep" => {
-                item.effective = Some(format!("{:03x}", probe.raw.knobs.keep));
-            }
-            "diag.rr_raw_guides" => {
-                item.effective = Some(if probe.raw.knobs.guides { "surfaces" } else { "none" }.to_owned());
-            }
-            "diag.rr_raw_specmv" => {
-                item.effective = Some(if probe.raw.knobs.specmv { "1" } else { "0" }.to_owned());
-            }
             "diag.rr_preset" => {
                 item.effective = Some(dlss::effective_rr_preset().to_owned());
+            }
+            "diag.rr_full_rate" => {
+                item.effective = Some(crate::rtultra::reflection_rate().as_str().to_owned());
+            }
+            "diag.rr_glass_cut" => item.effective = Some(bool_str(crate::rtultra::pane_cut_runs(GLASS))),
+            "diag.rr_water_cut" => item.effective = Some(bool_str(crate::rtultra::pane_cut_runs(WATER))),
+            "graphics.standalone_rtao" => item.effective = Some(bool_str(larp_gpu::pt::rtao_running())),
+            "diag.pt_gi_only" => item.effective = Some(bool_str(larp_gpu::pt::gi_only_running())),
+            "graphics.path_tracing" => {
+                let running = larp_gpu::pt::ProfileMode::from_u8(larp_gpu::pt::runtime_mode());
+                item.effective = Some(running.as_str().to_owned());
+            }
+            "raw_block.bvh_quality" => {
+                if let Some(running) = super::running_bvh_tier() {
+                    item.effective = Some(bvh_tier_token(running));
+                }
             }
             _ => {}
         }
@@ -1006,13 +1236,12 @@ fn refresh_post_settle_effective(results: &mut [SettingResult], probe: LiveProbe
 // Batch application across all 104 REGISTRY settings + 8 diag.* keys
 // ---------------------------------------------------------------------------
 
-fn apply_batch(batch: &ParsedBatch, mut state: Option<&mut State>) -> (Vec<SettingResult>, ResetExpectations) {
+pub(super) fn apply_batch(batch: &ParsedBatch, mut state: Option<&mut State>) -> (Vec<SettingResult>, ResetExpectations) {
     let mut results = batch.pre_errors.clone();
-    let mut expect = ResetExpectations::default();
-
-    // Collect diag.rr_raw* requests so multiple raw lines stage atomically together.
-    let mut raw_req = rrraw::Request::default();
-    let mut raw_result_indices: Vec<(usize, DiagKey)> = Vec::new();
+    let mut expect = ResetExpectations {
+        warp_timeout: Duration::from_millis(batch.settle_timeout_ms),
+        ..Default::default()
+    };
 
     for entry in &batch.entries {
         match resolve_key(&entry.raw_key) {
@@ -1030,45 +1259,21 @@ fn apply_batch(batch: &ParsedBatch, mut state: Option<&mut State>) -> (Vec<Setti
                     format!("ambiguous short setting key: {} (use section.key)", entry.raw_key),
                 ));
             }
-            ResolvedKey::Diag(diag) => match diag {
-                DiagKey::RrRaw | DiagKey::RrRawKeep | DiagKey::RrRawGuides | DiagKey::RrRawSpecmv => {
-                    match parse_diag_raw_field(diag, &entry.requested, &mut raw_req) {
-                        Ok(()) => {
-                            let idx = results.len();
-                            results.push(SettingResult::ok(
-                                diag.canonical_name(),
-                                &entry.requested,
-                                ApplyStatus::Reset,
-                                None,
-                            ));
-                            raw_result_indices.push((idx, diag));
-                        }
-                        Err(err) => results.push(SettingResult::bad(
-                            diag.canonical_name(),
-                            &entry.requested,
-                            err,
-                        )),
-                    }
-                }
-                _ => {
-                    let res = apply_diag_non_raw(diag, &entry.requested, &mut expect);
-                    results.push(res);
-                }
-            },
+            ResolvedKey::Diag(diag) => results.push(apply_diag(diag, &entry.requested, state.as_deref_mut(), &mut expect)),
             ResolvedKey::Preset => {
-                let res = apply_preset_command(&entry.requested, batch.persist, state.as_deref_mut());
+                let res = apply_preset_command(&entry.requested, batch.persist, state.as_deref_mut(), &mut expect);
                 results.push(res);
             }
             ResolvedKey::RawBlock(raw_def) => {
-                let res = apply_raw_block_setting(raw_def, &entry.requested, batch.persist, state.as_deref_mut());
+                let res = apply_raw_block_setting(raw_def, &entry.requested, batch.persist, state.as_deref_mut(), &mut expect);
                 results.push(res);
             }
             ResolvedKey::Registry(def) => {
                 if entry.raw_key.trim().eq_ignore_ascii_case("preset") && is_builtin_preset(&entry.requested) {
-                    let res = apply_preset_command(&entry.requested, batch.persist, state.as_deref_mut());
+                    let res = apply_preset_command(&entry.requested, batch.persist, state.as_deref_mut(), &mut expect);
                     results.push(res);
                 } else if def.id == CoreId::GraphicsPreset && is_builtin_preset(&entry.requested) {
-                    let mut res = apply_preset_command(&entry.requested, batch.persist, state.as_deref_mut());
+                    let mut res = apply_preset_command(&entry.requested, batch.persist, state.as_deref_mut(), &mut expect);
                     res.key = canonical_key(def);
                     results.push(res);
                 } else {
@@ -1079,72 +1284,62 @@ fn apply_batch(batch: &ParsedBatch, mut state: Option<&mut State>) -> (Vec<Setti
         }
     }
 
-    if !raw_result_indices.is_empty() {
-        match rrraw::stage(raw_req) {
-            Ok(()) => {
-                expect.any_reset = true;
-                expect.expected_raw = Some(raw_req);
-                let probe = rrraw::probe();
-                for (idx, diag) in raw_result_indices {
-                    results[idx].effective = Some(match diag {
-                        DiagKey::RrRaw => if probe.engaged { "1" } else { "0" }.to_owned(),
-                        DiagKey::RrRawKeep => format!("{:03x}", probe.knobs.keep),
-                        DiagKey::RrRawGuides => if probe.knobs.guides { "surfaces" } else { "none" }.to_owned(),
-                        DiagKey::RrRawSpecmv => if probe.knobs.specmv { "1" } else { "0" }.to_owned(),
-                        _ => unreachable!(),
-                    });
-                }
-            }
-            Err(refusal) => {
-                let msg = hot_swap::raw_refusal_message(refusal).to_owned();
-                for (idx, _) in raw_result_indices {
-                    results[idx].status = ApplyStatus::Bad;
-                    results[idx].effective = None;
-                    results[idx].error = Some(msg.clone());
-                }
-            }
-        }
+    if let Some(target) = expect.target_upscaler {
+        let pending = crate::rtultra::follow_reflection_rate(target == dlss::DLSS_RR);
+        expect.expect_reflection_rate |= pending;
     }
 
     (results, expect)
 }
 
-fn parse_diag_raw_field(diag: DiagKey, raw: &str, out: &mut rrraw::Request) -> Result<(), String> {
-    match diag {
-        DiagKey::RrRaw => {
-            let b = rrraw::parse_switch(raw)
-                .or_else(|| parse_tolerant_bool(raw))
-                .ok_or_else(|| format!("invalid diag.rr_raw: {raw:?} (expected 0/1/off/on)"))?;
-            out.wanted = Some(b);
-            Ok(())
-        }
-        DiagKey::RrRawKeep => {
-            let mask = rrraw::parse_keep(raw).map_err(|why| {
-                format!("invalid diag.rr_raw_keep: {raw:?} ({why}; nonzero hex mask up to 12 bits)")
-            })?;
-            out.keep = Some(mask);
-            Ok(())
-        }
-        DiagKey::RrRawGuides => {
-            let guides = rrraw::parse_guides(raw)
-                .ok_or_else(|| format!("invalid diag.rr_raw_guides: {raw:?} (expected surfaces or none)"))?;
-            out.guides = Some(guides);
-            Ok(())
-        }
-        DiagKey::RrRawSpecmv => {
-            let b = rrraw::parse_switch(raw)
-                .or_else(|| parse_tolerant_bool(raw))
-                .ok_or_else(|| format!("invalid diag.rr_raw_specmv: {raw:?} (expected 0/1/off/on)"))?;
-            out.specmv = Some(b);
-            Ok(())
-        }
-        _ => unreachable!(),
-    }
-}
-
-fn apply_diag_non_raw(diag: DiagKey, raw: &str, expect: &mut ResetExpectations) -> SettingResult {
+fn apply_diag(diag: DiagKey, raw: &str, state: Option<&mut State>, expect: &mut ResetExpectations) -> SettingResult {
     let key = diag.canonical_name();
     match diag {
+        DiagKey::ReloadPtShaders => {
+            use larp_gpu::pt::live_shaders;
+            let report = if raw.eq_ignore_ascii_case("clear") {
+                live_shaders::clear()
+            } else {
+                let dir = if raw == "1" {
+                    std::env::var_os("LARP_PT_LIVE_SHADERS_DIR")
+                        .filter(|dir| !dir.is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| {
+                            std::env::var_os("LARP_GAME_DIR").map(PathBuf::from)
+                                .unwrap_or_default().join("pt-live-shaders")
+                        })
+                } else if raw.is_empty() {
+                    return SettingResult::bad(key, raw, "expected 1, clear, or a shader directory");
+                } else {
+                    PathBuf::from(raw)
+                };
+                live_shaders::reload_from_dir(&dir)
+            };
+            let mut result = if report.errors.is_empty() {
+                SettingResult::ok(key, raw, ApplyStatus::Now, Some(report.generation.to_string()))
+            } else {
+                SettingResult::bad(key, raw, "one or more shaders could not be reloaded")
+            };
+            result.detail = Some(report.json());
+            result
+        }
+        DiagKey::Counters => apply_counters(key, raw),
+        DiagKey::Warp | DiagKey::WarpJson => {
+            if expect.warp_requested {
+                return SettingResult::bad(key, raw, "only one warp can be queued per inbox batch");
+            }
+            expect.warp_requested = true;
+            let Some(begin) = WARP.get() else {
+                return SettingResult::bad(key, raw, "native warp is unavailable");
+            };
+            match begin(raw, diag == DiagKey::WarpJson, expect.warp_timeout) {
+                Ok(ticket) => {
+                    expect.warp = Some(ticket);
+                    SettingResult::start(key, raw, None)
+                }
+                Err(error) => SettingResult::bad(key, raw, error),
+            }
+        }
         DiagKey::RrPreset => match hot_swap::parse_rr_preset(raw) {
             Ok(preset) => {
                 dlss::ask_rr_preset(Some(preset));
@@ -1216,8 +1411,171 @@ fn apply_diag_non_raw(diag: DiagKey, raw: &str, expect: &mut ResetExpectations) 
                 format!("invalid diag.mv_flicker: {raw:?} (expected 0/1/2/off/on/verbose)"),
             ),
         },
-        _ => unreachable!(),
+        DiagKey::SkipPipelines => match larp_gpu::pipeline::set_live_skip_pipelines(raw) {
+            Ok(count) => SettingResult::ok(key, raw, ApplyStatus::Now, Some(count.to_string())),
+            Err(err) => SettingResult::bad(key, raw, err),
+        },
+        DiagKey::RrReflectionCut => apply_live_diag(key, raw, rrhit::set_reflection_cut_enabled, rrhit::reflection_cut_runs),
+        DiagKey::RrFullRate => {
+            let rate = match raw.trim().to_ascii_lowercase().as_str() {
+                "auto" | "default" => None,
+                _ => match ReflectionRate::parse(raw) {
+                    Some(rate) => Some(rate),
+                    None => return SettingResult::bad(key, raw, "expected half, grid, full, auto or default"),
+                },
+            };
+            let rate = match crate::rtultra::ask_reflection_rate(rate) {
+                Ok(rate) => rate,
+                Err(why) => return SettingResult::bad(key, raw, why),
+            };
+            expect.any_reset = true;
+            expect.expect_reflection_rate = true;
+            SettingResult::ok(key, raw, ApplyStatus::Reset, Some(rate.as_str().to_owned()))
+        }
+        DiagKey::PtRealBounce => {
+            apply_diag_switch(key, raw, larp_gpu::pt::set_real_bounce, larp_gpu::pt::real_bounce_asked)
+        }
+        DiagKey::PtUncappedLights => {
+            apply_diag_switch(key, raw, larp_gpu::pt::set_uncapped_lights, larp_gpu::pt::uncapped_lights_asked)
+        }
+        DiagKey::RrSpecularMotion => {
+            apply_live_diag(key, raw, rrdecode::set_specular_motion_enabled, rrdecode::specular_motion_enabled)
+        }
+        DiagKey::RrGlassCut => apply_pane_cut(key, raw, GLASS, rrhit::set_glass_cut_enabled, expect),
+        DiagKey::RrWaterCut => apply_pane_cut(key, raw, WATER, rrhit::set_water_cut_enabled, expect),
+        DiagKey::RrExposureKnee => apply_live_diag(
+            key, raw, rrdecode::frontdoor::set_exposure_knee_enabled, rrdecode::frontdoor::exposure_knee_enabled,
+        ),
+        DiagKey::RtaoHalfRes => {
+            apply_live_diag(key, raw, larp_gpu::pt::set_rtao_half_res_enabled, larp_gpu::pt::rtao_half_res_enabled)
+        }
+        DiagKey::PtBounceFullEstimator => apply_live_diag(
+            key,
+            raw,
+            larp_gpu::pt::set_pt_bounce_full_estimator,
+            larp_gpu::pt::pt_bounce_full_estimator_enabled,
+        ),
+        DiagKey::PtRetireProbeResolve => apply_live_diag(
+            key,
+            raw,
+            larp_gpu::pt::request_retire_probe_resolve,
+            larp_gpu::pt::retire_probe_resolve_requested,
+        ),
+        DiagKey::PtSunStats => {
+            apply_live_diag(key, raw, larp_gpu::pt::set_sun_stats_enabled, larp_gpu::pt::sun_stats_enabled)
+        }
+        DiagKey::PtPlantShadows => apply_live_diag(
+            key,
+            raw,
+            larp_gpu::pt::plants::set_plant_shadows_enabled,
+            larp_gpu::pt::plants::plant_shadows_enabled,
+        ),
+        DiagKey::PtReservoirs => {
+            apply_live_diag(key, raw, larp_gpu::pt::set_pt_reservoirs_enabled, larp_gpu::pt::pt_reservoirs_enabled)
+        }
+        DiagKey::PtRadianceCache => apply_live_diag(
+            key,
+            raw,
+            larp_gpu::pt::set_pt_radiance_cache_enabled,
+            larp_gpu::pt::pt_radiance_cache_enabled,
+        ),
+        DiagKey::PtGiOnly => apply_gi_only(key, raw, state, expect),
     }
+}
+
+fn apply_gi_only(key: &str, raw: &str, state: Option<&mut State>, expect: &mut ResetExpectations) -> SettingResult {
+    let Some(on) = parse_tolerant_bool(raw) else {
+        return SettingResult::bad(key, raw, format!("invalid {key}: {raw:?} (expected bool)"));
+    };
+    if let Err(why) = overlay::ask_gi_only(state, on) {
+        return SettingResult::bad(key, raw, why);
+    }
+    expect.any_reset = true;
+    expect.expect_pt_switch = true;
+    SettingResult::ok(key, raw, ApplyStatus::Reset, Some(bool_str(on)))
+}
+
+fn apply_counters(key: &str, raw: &str) -> SettingResult {
+    use serde_json::{Value, json};
+    let mode = raw.to_ascii_lowercase();
+    let reset = match mode.as_str() {
+        "dump" => false,
+        "reset" | "dump_reset" => true,
+        _ => return SettingResult::bad(key, raw, "expected dump, reset, or dump_reset"),
+    };
+    let mut data = larp_gpu::diag_counters::snapshot(reset);
+    let mut reflection = REFLECTION_COUNTERS.get().map_or_else(|| json!({
+        "layers": [
+            {"entered": 0, "resolved": 0, "top_refusals": []},
+            {"entered": 0, "resolved": 0, "top_refusals": []},
+            {"entered": 0, "resolved": 0, "top_refusals": []}
+        ]
+    }), |snapshot| snapshot(reset));
+    for layer in 0..3 {
+        for key in ["gpu_resolves", "guarded_pixels", "hashed_prepass_fallbacks"] {
+            reflection["layers"][layer][key] = data["rr_frontdoor"]["layers"][layer][key].clone();
+        }
+        for key in ["entered", "resolved", "top_refusals"] {
+            data["rr_frontdoor"]["layers"][layer][key] = reflection["layers"][layer][key].clone();
+        }
+    }
+    data["reflection_cut"] = reflection;
+    let mut result = SettingResult::ok(key, raw, ApplyStatus::Now, Some(mode.clone()));
+    result.detail = Some(if mode == "reset" { json!({"reset": true}) } else {
+        data["reset"] = Value::Bool(reset);
+        data
+    });
+    result
+}
+
+fn apply_diag_switch(
+    key: &str,
+    raw: &str,
+    set: fn(bool) -> Result<(), &'static str>,
+    is_on: fn() -> bool,
+) -> SettingResult {
+    let Some(on) = parse_tolerant_bool(raw) else {
+        return SettingResult::bad(key, raw, format!("invalid {key}: {raw:?} (expected bool)"));
+    };
+    match set(on) {
+        Ok(()) => SettingResult::ok(key, raw, ApplyStatus::Now, Some(bool_str(is_on()))),
+        Err(why) => SettingResult::bad(key, raw, why),
+    }
+}
+
+fn apply_live_diag(key: &str, raw: &str, set: fn(bool), runs: fn() -> bool) -> SettingResult {
+    let Some(on) = parse_tolerant_bool(raw) else {
+        return SettingResult::bad(key, raw, format!("invalid {key}: {raw:?} (expected bool)"));
+    };
+    set(on);
+    SettingResult::ok(key, raw, ApplyStatus::Now, Some(bool_str(runs())))
+}
+
+const GLASS: usize = 0;
+const WATER: usize = 1;
+
+fn apply_pane_cut(key: &str, raw: &str, pane: usize, set: fn(bool), expect: &mut ResetExpectations) -> SettingResult {
+    let applied = apply_live_diag(key, raw, set, || true);
+    if applied.status == ApplyStatus::Bad {
+        return applied;
+    }
+    crate::rtultra::follow_pane_rates();
+    let pending = crate::rtultra::pane_rate_pending(pane);
+    expect.any_reset |= pending;
+    expect.expect_pane_rates |= pending;
+    SettingResult {
+        status: if pending { ApplyStatus::Reset } else { ApplyStatus::Now },
+        effective: Some(bool_str(crate::rtultra::pane_cut_runs(pane))),
+        ..applied
+    }
+}
+
+fn bvh_tier_token(tier: u32) -> String {
+    RAW_BLOCK_REGISTRY
+        .iter()
+        .find(|raw| raw.offset == super::BVH_QUALITY_AT)
+        .and_then(|raw| raw.choices.iter().find(|choice| choice.value == f64::from(tier)))
+        .map_or_else(|| tier.to_string(), |choice| choice.text.to_owned())
 }
 
 fn canonical_key(def: &SettingDef) -> String {
@@ -1276,9 +1634,6 @@ fn apply_registry_setting(
         );
     }
 
-    // All 59 When::Restart settings (including graphics.rr_raw) are recognized and reported as
-    // "start". With @persist = false (the default), nothing on disk is touched. With @persist = true,
-    // persist atomically to lmb.toml through the unified canonical document path.
     if def.when == CoreWhen::Restart {
         if !persist {
             return SettingResult::start(key, raw, None);
@@ -1336,29 +1691,92 @@ fn is_builtin_preset(raw: &str) -> bool {
     BUILTIN_PRESETS.iter().any(|p| p.name.eq_ignore_ascii_case(&norm))
 }
 
-fn apply_preset_command(raw: &str, persist: bool, state: Option<&mut State>) -> SettingResult {
+fn persist_if_asked(s: &mut State, def: &SettingDef, token: &str, persist: bool) -> Result<(), String> {
+    if !persist {
+        return Ok(());
+    }
+    let value = typed_registry_value(def, token)
+        .ok_or_else(|| format!("invalid value {token:?} for {}.{}", def.section, def.key))?;
+    persist_canonical_entry(Some(s), def.section, def.key, Some(value))
+}
+
+fn apply_preset_command(
+    raw: &str,
+    persist: bool,
+    state: Option<&mut State>,
+    expect: &mut ResetExpectations,
+) -> SettingResult {
     let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
     let Some(preset) = BUILTIN_PRESETS.iter().find(|p| p.name.eq_ignore_ascii_case(&norm)) else {
         return SettingResult::bad("preset", raw, format!("unknown preset: {raw:?}"));
     };
-    if !persist {
-        return SettingResult::start("preset", raw, Some(preset.name.clone()));
-    }
-    let Some(lmb_path) = lmb_config::active_path() else {
-        return SettingResult::bad("preset", raw, "no active lmb.toml");
+    let Some(s) = state else {
+        return SettingResult::bad("preset", raw, "settings state is not initialized");
     };
-    let _ = lmb_config::flush_lmb_writes_sync();
-    if let Err(err) = lmb_config::update_canonical_atomic(&lmb_path, |doc| {
-        apply_preset(doc, preset);
-        doc.set("meta", "profile", preset.name.as_str());
-    }) {
-        return SettingResult::bad("preset", raw, format!("failed to persist preset: {err}"));
+    let lmb_path = lmb_config::active_path();
+    if persist && lmb_path.is_none() {
+        return SettingResult::bad("preset", raw, "no active lmb.toml");
     }
-    if let Some(s) = state {
+    match overlay::apply_preset_live(s, preset, persist) {
+        Ok(changed) => {
+            expect.any_reset |= changed;
+            expect.expect_block_reset |= changed;
+        }
+        Err(why) => return SettingResult::bad("preset", raw, why),
+    }
+    if persist && let Some(lmb_path) = lmb_path {
+        let _ = lmb_config::flush_lmb_writes_sync();
+        if let Err(err) = lmb_config::update_canonical_atomic(&lmb_path, |doc| {
+            apply_preset(doc, preset);
+            doc.set("meta", "profile", preset.name.as_str());
+        }) {
+            return SettingResult::bad("preset", raw, format!("applied, but not saved: {err}"));
+        }
         s.store.canon_doc = std::cell::OnceCell::new();
+        s.store.canon_edits.clear();
         s.store.template = None;
     }
-    SettingResult::start("preset", raw, Some(preset.name.clone()))
+    SettingResult::ok("preset", raw, ApplyStatus::Reset, Some(preset.name.clone()))
+}
+
+/// Applies the text of a setting the in-game sheet has no choice for, without saving it.
+pub(super) fn apply_text_live(s: &mut State, def: &'static SettingDef, text: &str) -> Result<(), String> {
+    if def.when == CoreWhen::Restart {
+        return Ok(());
+    }
+    let normalized = normalize_registry_value(def, text);
+    let result = apply_live_or_reset_setting(
+        s,
+        def,
+        &canonical_key(def),
+        text,
+        &normalized,
+        false,
+        &mut ResetExpectations::default(),
+    );
+    result.error.map_or(Ok(()), Err)
+}
+
+fn leave_path_tracing(s: &mut State, persist: bool) -> Result<(), String> {
+    let left = overlay::leave_path_tracing(s).map_err(|_| "path tracing could not be turned off".to_owned())?;
+    if left && persist {
+        persist_canonical_entry(Some(s), "graphics", "path_tracing", Some(LmbValue::from("off")))?;
+    }
+    Ok(())
+}
+
+fn persist_path_tracing(s: &mut State, mode: &str) -> Result<(), String> {
+    let path = lmb_config::active_path().ok_or_else(|| "no active lmb.toml".to_owned())?;
+    let _ = lmb_config::flush_lmb_writes_sync();
+    let crisp = overlay::runs_crisp(s);
+    lmb_config::update_canonical_atomic(&path, |doc| overlay::write_path_tracing(doc, mode, crisp))
+        .map_err(|e| format!("failed to persist graphics.path_tracing: {e}"))?;
+    if let Ok(o) = overlay::opt(s, "upscaler") {
+        s.store.ephemeral_opts.remove("upscaler");
+        s.file.set("upscaler", "dlss-rr", s.opts[o].def.page);
+    }
+    s.store.canon_doc = std::cell::OnceCell::new();
+    Ok(())
 }
 
 fn apply_raw_block_setting(
@@ -1366,14 +1784,48 @@ fn apply_raw_block_setting(
     raw: &str,
     persist: bool,
     state: Option<&mut State>,
+    expect: &mut ResetExpectations,
 ) -> SettingResult {
     let key = format!("raw_block.{}", raw_def.key);
     let trimmed = raw.trim();
+    if raw_def.key == "manual_mip_bias" {
+        let Some(s) = state else {
+            return SettingResult::bad(key, raw, "settings state is not initialized");
+        };
+        let Ok(o) = overlay::opt(s, raw_def.key) else {
+            return SettingResult::bad(key, raw, "native sampler setting is unavailable");
+        };
+        let pick = if trimmed.is_empty() { Some(None) } else { super::parse(s.opts[o].def, trimmed) };
+        let Some(pick) = pick else {
+            return SettingResult::bad(key, raw, format!("invalid value {raw:?} for raw_block.{}", raw_def.key));
+        };
+        let token = pick.map(|i| s.opts[o].def.choices[i].text);
+        if persist && let Err(err) = persist_canonical_entry(Some(s), "raw_block", raw_def.key, token.map(LmbValue::from)) {
+            return SettingResult::bad(key, raw, err);
+        }
+        if let Err(err) = overlay::set_pick(s, o, token) {
+            return SettingResult::bad(key, raw, format!("failed to apply {}: {err:?}", raw_def.key));
+        }
+        return SettingResult::ok(key, raw, ApplyStatus::Now, Some(token.unwrap_or("default").to_owned()));
+    }
+    let bvh_tier = raw_def.offset == super::BVH_QUALITY_AT;
+    if bvh_tier && super::bvh_tier_forced() {
+        return SettingResult::bad(key, raw, "setting raw_block.bvh_quality is locked (LARP_BVH_TIER_FORCE)");
+    }
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
         if persist && let Err(err) = persist_canonical_entry(state, "raw_block", raw_def.key, None) {
             return SettingResult::bad(key, raw, err);
         }
-        return SettingResult::start(key, raw, Some("default".to_owned()));
+        if matches!(raw_def.when, CoreWhen::Live | CoreWhen::FrameReset) {
+            super::set_raw_override(raw_def.offset, raw_def.kind, None);
+        }
+        expect.any_reset |= bvh_tier;
+        expect.expect_bvh_tier |= bvh_tier;
+        return match raw_def.when {
+            CoreWhen::Live => SettingResult::ok(key, raw, ApplyStatus::Now, Some("default".to_owned())),
+            CoreWhen::FrameReset => SettingResult::ok(key, raw, ApplyStatus::Reset, Some("default".to_owned())),
+            CoreWhen::Restart => SettingResult::start(key, raw, Some("default".to_owned())),
+        };
     }
     let canonical = if raw_def.kind == BlockKind::Bool {
         match parse_tolerant_bool(trimmed) {
@@ -1400,13 +1852,30 @@ fn apply_raw_block_setting(
             format!("invalid value {raw:?} for raw_block.{}", raw_def.key),
         );
     };
+    let numeric = if raw_def.kind == BlockKind::Bool {
+        parse_tolerant_bool(canonical).map(|on| f64::from(u8::from(on)))
+    } else {
+        raw_def.choices.iter().find(|c| c.text.eq_ignore_ascii_case(canonical)).map(|c| c.value)
+    };
+    if raw_def.offset == 0x58c && super::rt_local_booted_off() && numeric.is_some_and(|v| v > 0.0) {
+        return SettingResult::bad(key, raw, "rt_local_shadows cannot be enabled after booting off");
+    }
     if persist
         && let Err(err) =
             persist_canonical_entry(state, "raw_block", raw_def.key, Some(LmbValue::from(canonical)))
     {
         return SettingResult::bad(key, raw, err);
     }
-    SettingResult::start(key, raw, Some(canonical.to_owned()))
+    if matches!(raw_def.when, CoreWhen::Live | CoreWhen::FrameReset) {
+        super::set_raw_override(raw_def.offset, raw_def.kind, numeric);
+    }
+    expect.any_reset |= bvh_tier;
+    expect.expect_bvh_tier |= bvh_tier;
+    match raw_def.when {
+        CoreWhen::Live => SettingResult::ok(key, raw, ApplyStatus::Now, Some(canonical.to_owned())),
+        CoreWhen::FrameReset => SettingResult::ok(key, raw, ApplyStatus::Reset, Some(canonical.to_owned())),
+        CoreWhen::Restart => SettingResult::start(key, raw, Some(canonical.to_owned())),
+    }
 }
 
 fn lock_error(reason: larp_ingame_ui::host::LockReason, def: &SettingDef) -> String {
@@ -1460,6 +1929,9 @@ fn apply_opt_setting(
         store::persist_pick(s, o).map_err(|e| format!("failed to persist {opt_key}: {e}"))?;
     } else {
         s.store.ephemeral_opts.insert(s.opts[o].def.key);
+    }
+    if when == EngineWhen::Reset {
+        s.store.reset_edited = None;
     }
     let status = match when {
         EngineWhen::Now => ApplyStatus::Now,
@@ -1517,6 +1989,44 @@ fn parse_bool_checked(lower: &str, key: &str, raw: &str) -> Result<bool, Setting
         .ok_or_else(|| SettingResult::bad(key, raw, format!("invalid boolean {raw:?} for {key}")))
 }
 
+fn apply_live_switch(
+    s: &mut State,
+    def: &SettingDef,
+    id: UiSettingId,
+    raw: &str,
+    persist: bool,
+    ask: fn(bool) -> Result<(), &'static str>,
+) -> Result<bool, String> {
+    let on = parse_tolerant_bool(raw).ok_or_else(|| format!("invalid boolean {raw:?} for {}", canonical_key(def)))?;
+    check_ui_lock(s, id, def)?;
+    ask(on)?;
+    s.store.canon_edits.insert(id.index(), u16::from(on));
+    if persist {
+        persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::Bool(on)))?;
+    }
+    Ok(on)
+}
+
+fn apply_pt_switch(
+    s: &mut State,
+    def: &SettingDef,
+    id: UiSettingId,
+    key: &str,
+    raw: &str,
+    persist: bool,
+    ask: fn(bool) -> Result<(), &'static str>,
+    expect: &mut ResetExpectations,
+) -> SettingResult {
+    match apply_live_switch(s, def, id, raw, persist, ask) {
+        Ok(on) => {
+            expect.any_reset = true;
+            expect.expect_pt_switch = true;
+            SettingResult::ok(key, raw, ApplyStatus::Reset, Some(bool_str(on)))
+        }
+        Err(why) => SettingResult::bad(key, raw, why),
+    }
+}
+
 fn apply_live_or_reset_setting(
     s: &mut State,
     def: &'static SettingDef,
@@ -1541,6 +2051,9 @@ fn apply_live_or_reset_setting(
             match apply_opt_setting(s, def, "upscaler", Some(&lower), persist) {
                 Ok((ApplyStatus::Start, eff)) => SettingResult::start(key, raw, eff),
                 Ok((_, eff)) => {
+                    if let Err(err) = leave_path_tracing(s, persist) {
+                        return SettingResult::bad(key, raw, err);
+                    }
                     expect.any_reset = true;
                     expect.expect_upscaler_reset = true;
                     expect.target_upscaler = Some(target_code);
@@ -1635,6 +2148,9 @@ fn apply_live_or_reset_setting(
                     }
                     Err(err) => return SettingResult::bad(key, raw, err),
                 }
+            }
+            if !on && let Err(err) = leave_path_tracing(s, persist) {
+                return SettingResult::bad(key, raw, err);
             }
             let cur = overlay::chosen(&s.opts[o])
                 .is_some_and(|t| t.eq_ignore_ascii_case("dlss-rr"));
@@ -1831,6 +2347,11 @@ fn apply_live_or_reset_setting(
             SettingResult::ok(key, raw, ApplyStatus::Now, Some(kept.to_owned()))
         }
         CoreId::TextureDetail => match apply_opt_setting(s, def, "texture_detail", Some(&lower), persist) {
+            Ok((ApplyStatus::Start, eff)) => SettingResult::start(key, raw, eff),
+            Ok((status, eff)) => SettingResult::ok(key, raw, status, eff.or(Some(lower))),
+            Err(err) => SettingResult::bad(key, raw, err),
+        },
+        CoreId::SunShadowSharpness => match apply_opt_setting(s, def, "sun_shadow_sharpness", Some(&lower), persist) {
             Ok((ApplyStatus::Start, eff)) => SettingResult::start(key, raw, eff),
             Ok((status, eff)) => SettingResult::ok(key, raw, status, eff.or(Some(lower))),
             Err(err) => SettingResult::bad(key, raw, err),
@@ -2270,6 +2791,19 @@ fn apply_live_or_reset_setting(
             }
             SettingResult::ok(key, raw, ApplyStatus::Now, Some(kept.to_owned()))
         }
+        CoreId::OverlayStyle => {
+            if let Err(err) = check_ui_lock(s, UiSettingId::OverlayStyle, def) {
+                return SettingResult::bad(key, raw, err);
+            }
+            let Some(kept) = super::lmb_config::overlay_style_choice(&lower) else {
+                return SettingResult::bad(key, raw, format!("invalid overlay_style: {raw:?}"));
+            };
+            larp_gpu::overlay::ingame::set_style(kept == "classic");
+            if let Err(err) = apply_kept_cache_and_persist(s, "overlay_style", kept, persist) {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(kept.to_owned()))
+        }
         CoreId::PanelCorner => {
             if let Err(err) = check_ui_lock(s, UiSettingId::PerfCorner, def) {
                 return SettingResult::bad(key, raw, err);
@@ -2400,7 +2934,359 @@ fn apply_live_or_reset_setting(
             SettingResult::ok(key, raw, ApplyStatus::Now, Some(bool_str(super::rain_fix_enabled())))
         }
         // All remaining variants in REGISTRY are When::Restart and handled above.
-        _ => SettingResult::start(key, raw, None),
+        CoreId::RtGiUltra => {
+            let on = match parse_bool_checked(&lower, key, raw) {
+                Ok(v) => v,
+                Err(bad) => return bad,
+            };
+            if let Err(err) = check_ui_lock(s, UiSettingId::RtGiUltra, def) {
+                return SettingResult::bad(key, raw, err);
+            }
+            if let Err(why) = super::ask_gi_ultra(on) {
+                return SettingResult::bad(key, raw, why);
+            }
+            overlay::keep(s, "rt_gi_ultra", if on { "1" } else { "0" });
+            if !on && let Err(err) = leave_path_tracing(s, persist) {
+                return SettingResult::bad(key, raw, err);
+            }
+            if persist
+                && let Err(err) =
+                    persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::Bool(on)))
+            {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Reset, Some(bool_str(on)))
+        }
+        CoreId::StandaloneRtao => {
+            apply_pt_switch(s, def, UiSettingId::StandaloneRtao, key, raw, persist, larp_gpu::pt::ask_rtao, expect)
+        }
+        CoreId::RtDistantFull => {
+            match apply_live_switch(s, def, UiSettingId::RtDistantFull, raw, persist, crate::rt_distant::set_full) {
+                Ok(_) => SettingResult::ok(key, raw, ApplyStatus::Now, Some(bool_str(crate::rt_distant::is_full()))),
+                Err(why) => SettingResult::bad(key, raw, why),
+            }
+        }
+        CoreId::PathTracing => {
+            let mode = match lower.as_str() {
+                "off" => 0u16,
+                "lite" => 1,
+                "full" => 2,
+                _ => return SettingResult::bad(key, raw, format!("invalid path_tracing: {raw:?}")),
+            };
+            if mode != 0 && let Err(err) = check_ui_lock(s, UiSettingId::PathTracing, def) {
+                return SettingResult::bad(key, raw, err);
+            }
+            if let Err(why) = overlay::pick_path_tracing(s, mode) {
+                return SettingResult::bad(key, raw, why);
+            }
+            expect.any_reset = true;
+            expect.expect_pt_switch = true;
+            if mode != 0 {
+                expect.expect_upscaler_reset = true;
+                expect.expect_dlss_reset = true;
+                expect.target_upscaler = Some(dlss::DLSS_RR);
+            }
+            let saved = match (persist, mode) {
+                (false, _) => Ok(()),
+                (true, 0) => persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::from("off"))),
+                (true, _) => persist_path_tracing(s, &lower),
+            };
+            if let Err(err) = saved {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Reset, Some(lower))
+        }
+        CoreId::RtUltra => {
+            let m = match lower.as_str() {
+                "crisp" | "auto" => 1,
+                "max" => 2,
+                "raw" | "rr" => 3,
+                _ => 0,
+            };
+            crate::rtultra::ask_mode(m);
+            overlay::keep(s, "rt_ultra", if m == 0 { "" } else { &lower });
+            if persist
+                && let Err(err) =
+                    persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::from(lower.as_str())))
+            {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Reset, Some(lower))
+        }
+        CoreId::Heatwave => {
+            let on = match parse_bool_checked(&lower, key, raw) {
+                Ok(v) => v,
+                Err(bad) => return bad,
+            };
+            larp_gpu::pipeline::set_heatwave_enabled(on);
+            overlay::keep(s, "heatwave", if on { "1" } else { "0" });
+            if persist
+                && let Err(err) =
+                    persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::Bool(on)))
+            {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(bool_str(on)))
+        }
+        CoreId::ViewDistance => {
+            let scale = lower.parse::<f64>().ok().filter(|v| v.is_finite());
+            super::set_lod_default(scale);
+            if persist
+                && let Some(v) = scale
+                && let Err(err) =
+                    persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::Float(v)))
+            {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
+        }
+        CoreId::CardBudget => {
+            let mb = lower.parse::<u64>().unwrap_or(0);
+            larp_gpu::cardmem::ask((mb > 0).then_some(mb << 20));
+            if persist
+                && let Err(err) =
+                    persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::Int(mb as i64)))
+            {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
+        }
+        CoreId::BackgroundFps => {
+            let fps = lower.parse::<u32>().unwrap_or(0);
+            larp_gpu::frame::apply_unfocused_fps((fps > 0).then_some(fps));
+            if persist
+                && let Err(err) =
+                    persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::Int(i64::from(fps))))
+            {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
+        }
+        CoreId::FramePacing => {
+            larp_gpu::frame::set_pacing_token(&lower);
+            if persist
+                && let Err(err) =
+                    persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::from(lower.as_str())))
+            {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
+        }
+        CoreId::NoTearing => {
+            let on = match parse_bool_checked(&lower, key, raw) {
+                Ok(v) => v,
+                Err(bad) => return bad,
+            };
+            larp_gpu::set_no_tearing(on);
+            if persist
+                && let Err(err) =
+                    persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::Bool(on)))
+            {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(bool_str(on)))
+        }
+        CoreId::HudSpecs => {
+            let on = match parse_bool_checked(&lower, key, raw) {
+                Ok(v) => v,
+                Err(bad) => return bad,
+            };
+            larp_gpu::overlay::ingame::set_hud_specs_enabled(on);
+            if persist
+                && let Err(err) =
+                    persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::Bool(on)))
+            {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(bool_str(on)))
+        }
+        CoreId::FgCamera => {
+            if let Err(err) = check_ui_lock(s, UiSettingId::FgCamera, def) {
+                return SettingResult::bad(key, raw, err);
+            }
+            let camera = if lower == "projection" { "projection" } else { "real" };
+            if persist {
+                let saved = if lmb_config::active_path().is_some() {
+                    persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::from(camera)))
+                } else {
+                    apply_kept_cache_and_persist(s, "fg_camera", camera, true)
+                };
+                if let Err(err) = saved {
+                    return SettingResult::bad(key, raw, err);
+                }
+            }
+            larp_gpu::dlssfg::set_camera_mode(camera);
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(camera.to_owned()))
+        }
+        CoreId::FrameWarpWithFg => {
+            let on = match parse_bool_checked(&lower, key, raw) {
+                Ok(v) => v,
+                Err(bad) => return bad,
+            };
+            larp_gpu::framewarp::set_with_fg(on);
+            if persist
+                && let Err(err) =
+                    persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::Bool(on)))
+            {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Reset, Some(bool_str(on)))
+        }
+        CoreId::PrewarmTier => {
+            larp_gpu::pipeline::set_prewarm_tier(&lower);
+            if persist
+                && let Err(err) =
+                    persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::from(lower.as_str())))
+            {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
+        }
+        CoreId::CompileSpeed => {
+            larp_gpu::pipeline::set_compile_speed(&lower);
+            if persist
+                && let Err(err) =
+                    persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::from(lower.as_str())))
+            {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
+        }
+        CoreId::DlssNrIntensity | CoreId::DlssNrStructure | CoreId::DlssNrTone | CoreId::DlssNrSkin => {
+            let field = match def.id {
+                CoreId::DlssNrIntensity => 0,
+                CoreId::DlssNrStructure => 1,
+                CoreId::DlssNrTone => 2,
+                _ => 3,
+            };
+            let Some(pct) = lower.parse::<f64>().ok().filter(|v| v.is_finite()) else {
+                return SettingResult::bad(key, raw, format!("invalid percentage {raw:?} for {key}"));
+            };
+            larp_gpu::nr::ask(field, Some((pct / 100.0).clamp(0.0, 1.0)));
+            if persist
+                && let Err(err) =
+                    persist_canonical_entry(Some(s), def.section, def.key, Some(LmbValue::Int(pct.round() as i64)))
+            {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
+        }
+        CoreId::DsHapticsGain => {
+            crate::modules::gameinput::haptics::set_gain_db(Some(&lower), false);
+            if let Err(err) = persist_if_asked(s, def, norm, persist) {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
+        }
+        CoreId::DsSpeakerGain => {
+            crate::modules::gameinput::haptics::set_speaker_gain_db(Some(&lower));
+            if let Err(err) = persist_if_asked(s, def, norm, persist) {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
+        }
+        CoreId::DsSpeaker => {
+            let on = match parse_bool_checked(&lower, key, raw) {
+                Ok(v) => v,
+                Err(bad) => return bad,
+            };
+            crate::modules::gameinput::haptics::set_speaker_enabled(on);
+            if let Err(err) = persist_if_asked(s, def, norm, persist) {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(bool_str(on)))
+        }
+        CoreId::DsPoliceRadio => {
+            let on = match parse_bool_checked(&lower, key, raw) {
+                Ok(v) => v,
+                Err(bad) => return bad,
+            };
+            crate::modules::gameinput::haptics::set_police_radio(on);
+            if let Err(err) = persist_if_asked(s, def, norm, persist) {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(bool_str(on)))
+        }
+        CoreId::DsTriggerStrength => {
+            crate::modules::gameinput::playstation::set_trigger_strength(Some(&lower));
+            if let Err(err) = persist_if_asked(s, def, norm, persist) {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
+        }
+        CoreId::DsTriggerRumble => {
+            crate::modules::gameinput::playstation::set_trigger_rumble(Some(&lower));
+            if let Err(err) = persist_if_asked(s, def, norm, persist) {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
+        }
+        CoreId::DsLightbar => {
+            crate::modules::gameinput::playstation::set_lightbar_override(Some(&lower));
+            if let Err(err) = persist_if_asked(s, def, norm, persist) {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
+        }
+        CoreId::MixedInput => {
+            let on = match parse_bool_checked(&lower, key, raw) {
+                Ok(v) => v,
+                Err(bad) => return bad,
+            };
+            if let Err(err) = check_ui_lock(s, UiSettingId::MixedInput, def) {
+                return SettingResult::bad(key, raw, err);
+            }
+            crate::modules::gameinput::set_mixed_input_enabled(on);
+            if persist {
+                let kept = store::persisted_mixed_input_value(on, crate::modules::gameinput::mouse::controls_mode());
+                s.store.edited.insert("mixed_input");
+                if let Err(err) = store::write_value(s, "mixed_input", kept) {
+                    return SettingResult::bad(key, raw, format!("failed to persist mixed_input: {err}"));
+                }
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(bool_str(on)))
+        }
+        CoreId::VramLimit => {
+            let share = if lower == "off" { "off".to_owned() } else { format!("{lower}%") };
+            match apply_opt_setting(s, def, "vram_limit", Some(&share), persist) {
+                Ok((status, _)) => SettingResult::ok(key, raw, status, Some(lower)),
+                Err(err) => SettingResult::bad(key, raw, err),
+            }
+        }
+        CoreId::Movies | CoreId::CheckUpdates | CoreId::UpdateChannel => {
+            if persist
+                && let Some(val) = typed_registry_value(def, norm)
+                && let Err(err) = persist_canonical_entry(Some(s), def.section, def.key, Some(val))
+            {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
+        }
+        _ => {
+            if let larp_settings_core::registry::Backend::GameBlock { offset, kind } = def.backend
+                && matches!(def.when, CoreWhen::Live | CoreWhen::FrameReset)
+            {
+                let numeric = if lower == "default" {
+                    None
+                } else if kind == BlockKind::Bool {
+                    parse_tolerant_bool(&lower).map(|on| f64::from(u8::from(on)))
+                } else if let Kind::Enum(choices) = def.kind {
+                    choices.iter().find(|c| c.text.eq_ignore_ascii_case(&lower)).map(|c| c.value)
+                } else {
+                    lower.parse::<f64>().ok().filter(|v| v.is_finite())
+                };
+                super::set_raw_override(offset, kind, numeric);
+                if persist
+                    && let Some(val) = typed_registry_value(def, norm)
+                    && let Err(err) = persist_canonical_entry(Some(s), def.section, def.key, Some(val))
+                {
+                    return SettingResult::bad(key, raw, err);
+                }
+                let status = if def.when == CoreWhen::Live { ApplyStatus::Now } else { ApplyStatus::Reset };
+                return SettingResult::ok(key, raw, status, Some(lower));
+            }
+            SettingResult::start(key, raw, None)
+        }
     }
 }
 
@@ -2420,11 +3306,11 @@ fn format_clean_float(v: f64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use larp_game::settings::SETTINGS;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(in crate::settings) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct ActiveLmbGuard(Option<PathBuf>);
     impl Drop for ActiveLmbGuard {
@@ -2495,7 +3381,6 @@ mod tests {
             reset_req_gen: 0,
             reset_done_gen: 0,
             fg_generated: 0,
-            raw: rrraw::probe(),
         }
     }
 
@@ -2537,6 +3422,113 @@ bad_line_without_equals
     }
 
     #[test]
+    fn native_warp_ack_preserves_readback_when_finished_or_timed_out() {
+        fn begin(_: &str, _: bool, timeout: Duration) -> Result<WarpTicket, String> {
+            let ticket = WarpTicket::new(Instant::now() + timeout);
+            *TICKET.lock().unwrap() = Some(ticket.clone());
+            Ok(ticket)
+        }
+        static TICKET: Mutex<Option<WarpTicket>> = Mutex::new(None);
+        install_warp(begin);
+        let input = std::env::temp_dir().join(format!("warp-inbox-{}", std::process::id()));
+        let output = done_path_for(&input);
+        let probe = LiveProbe::now();
+        for stage in ["settled", "collision_streaming", "camera_view_mismatch", "waiting_for_script_tick"] {
+            let mut ctrl = Controller::new();
+            let now = Instant::now();
+            let mut batch = Some(parse_batch("@seq = 91\ndiag.warp_json = spot.json"));
+            ctrl.poll_present_with(&input, 1, now, probe, None, || batch.take());
+            ctrl.poll_present_with(&input, 2, now, probe, None, || None);
+            assert!(!output.exists());
+
+            let ticket = TICKET.lock().unwrap().take().unwrap();
+            let visit = WarpReadback {
+                stage,
+                ticks_run: 7,
+                ped: Some([13, 44]),
+                ped_exists: Some(true),
+                interior_id: Some(504577),
+                interior_ready: Some(true),
+                collision_ready: Some(false),
+                pos_err: Some(0.125),
+                cam_rot: (stage == "camera_view_mismatch").then_some([-32.0, 0.25, 48.0]),
+                target_rot: (stage == "camera_view_mismatch").then_some([-33.0, 0.125, 49.0]),
+                script_placed: true,
+                ..WarpReadback::default()
+            };
+            if stage == "settled" {
+                let detail = serde_json::json!({"settled": true, "clock": "08:56:46"});
+                assert_eq!(ticket.publish(now, &visit, Ok(Some(detail))), Some(true));
+                ctrl.poll_present_with(&input, 3, now, probe, None, || None);
+            } else {
+                if stage != "waiting_for_script_tick" {
+                    assert_eq!(ticket.publish(now, &visit, Ok(None)), None);
+                }
+                ctrl.poll_present_with(&input, 3, ticket.deadline, probe, None, || None);
+                assert_eq!(ticket.publish(ticket.deadline, &visit, Ok(None)), Some(false));
+            }
+
+            let ack: serde_json::Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+            assert_eq!(ack["seq"], 91);
+            assert_eq!(ack["settled"], stage == "settled");
+            let item = &ack["results"][0];
+            let detail = &item["detail"];
+            if stage == "settled" {
+                assert_eq!(item["status"], "now");
+                assert_eq!(detail["clock"], "08:56:46");
+            } else {
+                assert_eq!(item["status"], "bad");
+                assert_eq!(detail["stage"], stage);
+                assert!(item["error"].as_str().unwrap().contains(&detail.to_string()));
+                if stage == "collision_streaming" {
+                    assert_eq!(detail["ticks_run"], 7);
+                    assert_eq!(detail["ped"], serde_json::json!([13, 44]));
+                    assert_eq!(detail["ped_exists"], true);
+                    assert_eq!(detail["interior_id"], 504577);
+                    assert_eq!(detail["interior_ready"], true);
+                    assert_eq!(detail["collision_ready"], false);
+                    assert_eq!(detail["pos_err"], 0.125);
+                    assert_eq!(detail["script_placed"], true);
+                } else if stage == "camera_view_mismatch" {
+                    assert_eq!(detail["cam_rot"], serde_json::json!([-32.0, 0.25, 48.0]));
+                    assert_eq!(detail["target_rot"], serde_json::json!([-33.0, 0.125, 49.0]));
+                } else {
+                    assert_eq!(detail["ticks_run"], 0);
+                    assert_eq!(detail["ped"], serde_json::Value::Null);
+                    assert_eq!(detail["script_placed"], false);
+                }
+                if stage != "camera_view_mismatch" {
+                    assert!(detail["cam_rot"].is_null());
+                    assert!(detail["target_rot"].is_null());
+                }
+                for unavailable in ["cam_rendering", "cam_pos", "view_err"] {
+                    assert_eq!(detail[unavailable], serde_json::Value::Null);
+                }
+            }
+            std::fs::remove_file(&output).unwrap();
+        }
+    }
+
+    #[test]
+    fn diagnostic_counter_modes_return_structured_acknowledgements() {
+        for (mode, reset) in [("dump", false), ("reset", true), ("dump_reset", true)] {
+            let batch = parse_batch(&format!("diag.counters = {mode}"));
+            let (results, expect) = apply_batch(&batch, None);
+            assert!(!expect.any_reset);
+            let ack: serde_json::Value =
+                serde_json::from_str(&format_done_json(1, 2, 0, 0, true, &results)).unwrap();
+            let item = &ack["results"][0];
+            assert_eq!(item["status"], "now");
+            assert_eq!(item["detail"]["reset"], reset);
+            if mode != "reset" {
+                for key in ["pt_bounce", "pt_rtao_half", "pt_reuse", "pt_probe_step1", "rt_plants", "rr_frontdoor", "reflection_cut", "hostmem", "rt"] {
+                    assert!(item["detail"][key].is_object(), "{key}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parser_defaults_persist_false_and_timeout_6000() {
         let batch = parse_batch("upscaler_mode = quality\n");
         assert_eq!(batch.seq, None);
@@ -2551,10 +3543,10 @@ bad_line_without_equals
         let live_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Live).count();
         let reset_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::FrameReset).count();
         let restart_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Restart).count();
-        assert_eq!(REGISTRY.len(), 107);
-        assert_eq!(live_count, 36);
-        assert_eq!(reset_count, 10);
-        assert_eq!(restart_count, 61);
+        assert_eq!(REGISTRY.len(), 112);
+        assert_eq!(live_count, 68);
+        assert_eq!(reset_count, 20);
+        assert_eq!(restart_count, 24);
 
         for def in REGISTRY {
             let full = format!("{}.{}", def.section, def.key);
@@ -2562,34 +3554,68 @@ bad_line_without_equals
                 matches!(resolve_key(&full), ResolvedKey::Registry(d) if d.id == def.id),
                 "canonical key {full} failed to resolve"
             );
-            if def.id == CoreId::RrRaw {
-                // Bare `rr_raw` exists in both `graphics.rr_raw` and `diag.rr_raw`.
-                assert!(matches!(resolve_key(def.key), ResolvedKey::Ambiguous));
-            } else {
-                assert!(
-                    matches!(resolve_key(def.key), ResolvedKey::Registry(d) if d.id == def.id),
-                    "short key {} failed to resolve unambiguously",
-                    def.key
-                );
-            }
+            assert!(
+                matches!(resolve_key(def.key), ResolvedKey::Registry(d) if d.id == def.id),
+                "short key {} failed to resolve unambiguously",
+                def.key
+            );
         }
 
-        assert_eq!(DiagKey::ALL.len(), 9);
+        assert_eq!(DiagKey::ALL.len(), 26);
         for diag in DiagKey::ALL {
             let full = diag.canonical_name();
             let short = full.strip_prefix("diag.").unwrap();
             assert!(matches!(resolve_key(full), ResolvedKey::Diag(d) if d == diag));
-            if diag == DiagKey::RrRaw {
-                assert!(matches!(resolve_key(short), ResolvedKey::Ambiguous));
-            } else {
-                assert!(matches!(resolve_key(short), ResolvedKey::Diag(d) if d == diag));
-            }
+            assert!(matches!(resolve_key(short), ResolvedKey::Diag(d) if d == diag));
         }
 
         assert!(matches!(resolve_key("graphics_preset"), ResolvedKey::Preset));
         assert!(matches!(resolve_key("raw_block.shadow_alpha_shadow_quality"), ResolvedKey::RawBlock(_)));
         assert!(matches!(resolve_key("graphics.nonexistent"), ResolvedKey::Unknown));
         assert!(matches!(resolve_key("diag.nonexistent"), ResolvedKey::Unknown));
+        for retired in ["graphics.rr_raw", "graphics.rr_rt_blend", "graphics.pt_gi_only", "diag.rr_raw", "diag.rr_raw_keep", "diag.rr_raw_guides", "diag.rr_raw_specmv"] {
+            assert!(matches!(resolve_key(retired), ResolvedKey::Unknown), "{retired}");
+        }
+    }
+
+    #[test]
+    fn diag_skip_pipelines_applies_and_clears_without_reset() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (raw, status, count) in [
+            ("34992f2b,06bb6e72", ApplyStatus::Now, Some("2")),
+            ("invalid", ApplyStatus::Bad, None),
+            ("none", ApplyStatus::Now, Some("0")),
+        ] {
+            let (results, expect) = apply_batch(&parse_batch(&format!("diag.skip_pipelines={raw}\n")), None);
+            assert!(!expect.any_reset);
+            assert_eq!(results.len(), 1);
+            let item = &results[0];
+            assert_eq!(item.key, "diag.skip_pipelines");
+            assert_eq!(item.status, status);
+            assert_eq!(item.effective.as_deref(), count);
+            assert_eq!(item.error.is_some(), count.is_none());
+        }
+    }
+
+    #[test]
+    fn diag_rr_reflection_cut_switches_live_without_reset() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rrhit::set_reflection_cut_enabled(true);
+        for (raw, status, effective, enabled) in [
+            ("off", ApplyStatus::Now, Some("off"), false),
+            ("sideways", ApplyStatus::Bad, None, false),
+            ("on", ApplyStatus::Now, Some("on"), true),
+        ] {
+            let (results, expect) = apply_batch(&parse_batch(&format!("diag.rr_reflection_cut={raw}\n")), None);
+            assert!(!expect.any_reset);
+            assert_eq!(results.len(), 1);
+            let item = &results[0];
+            assert_eq!(item.key, "diag.rr_reflection_cut");
+            assert_eq!(item.status, status);
+            assert_eq!(item.effective.as_deref(), effective);
+            assert_eq!(item.error.is_some(), effective.is_none());
+            assert_eq!(rrhit::reflection_cut_enabled(), enabled);
+        }
     }
 
     #[test]
@@ -2670,7 +3696,7 @@ bad_line_without_equals
         assert_eq!(expect.expected_fg, Some(5));
 
         assert_eq!(by_idx(9).key, "graphics.rt_ultra");
-        assert_eq!(by_idx(9).status, ApplyStatus::Start);
+        assert_eq!(by_idx(9).status, ApplyStatus::Reset);
 
         assert_eq!(by_idx(10).key, "display.hdr");
         assert_eq!(by_idx(10).status, ApplyStatus::Start);
@@ -2683,6 +3709,98 @@ bad_line_without_equals
 
         assert_eq!(by_idx(13).status, ApplyStatus::Bad);
         assert!(by_idx(13).error.is_some());
+
+        super::super::QUEUED.store(false, Ordering::Release);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_fg_camera_switches_live_from_the_menu_and_the_inbox_without_a_frame_reset() {
+        const CHILD: &str = "LARP_TEST_FG_CAMERA_LIVE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env_remove("LARP_FG_CAMERA")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        use larp_gpu::dlssfg::camera_mode;
+        use larp_ingame_ui::settings::value::{FG_CAMERA_PROJECTION, FG_CAMERA_REAL};
+
+        let request = Box::leak(Box::new(0u8));
+        dlss::reset_hooked(std::ptr::from_mut(request) as usize);
+        dlss::render_thread_hooked();
+        dlss::resetting();
+        let dir = scratch("fg-camera-live");
+        let mut s = fresh_state(dir.join("settings.ini"));
+        assert_eq!(camera_mode(), "real");
+        for canonical in [false, true] {
+            if canonical {
+                let lmb = dir.join("lmb.toml");
+                std::fs::write(&lmb, "[graphics]\n").unwrap();
+                lmb_config::set_active_path(Some(lmb));
+            }
+            for (choice, mode) in [(FG_CAMERA_PROJECTION, "projection"), (FG_CAMERA_REAL, "real")] {
+                assert_eq!(overlay::apply(&mut s, UiSettingId::FgCamera, choice), Ok(larp_ingame_ui::When::Now));
+                assert_eq!(camera_mode(), mode, "menu, canonical file {canonical}");
+            }
+            for mode in ["projection", "real"] {
+                let batch = parse_batch(&format!("@persist = true\ngraphics.fg_camera = {mode}\n"));
+                let (res, expect) = apply_batch(&batch, Some(&mut s));
+                assert_eq!((res[0].status, res[0].effective.as_deref()), (ApplyStatus::Now, Some(mode)));
+                assert_eq!(camera_mode(), mode, "inbox, canonical file {canonical}");
+                let picked = if mode == "projection" { FG_CAMERA_PROJECTION } else { FG_CAMERA_REAL };
+                assert_eq!(overlay::shown(&s, UiSettingId::FgCamera), Some(picked));
+                assert!(!expect.any_reset);
+                if canonical {
+                    let text = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();
+                    let doc = lmb_config::LmbDocument::parse(&text);
+                    assert_eq!(doc.get_str("graphics", "fg_camera").as_deref(), Some(mode));
+                } else {
+                    let text = std::fs::read_to_string(super::super::menu_path(&s.path)).unwrap();
+                    assert!(text.lines().any(|line| line == format!("fg_camera = {mode}")));
+                }
+            }
+        }
+        dlss::render_frame_begins(1);
+        assert_eq!(*request, 0);
+        assert!(!super::super::QUEUED.load(Ordering::Acquire));
+
+        dlss::request_pt_reset();
+        dlss::render_frame_begins(2);
+        assert_eq!(*request, 1);
+        lmb_config::set_active_path(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_inbox_reset_goes_at_once_and_takes_resting_menu_resets_with_it() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("reset-rest");
+        let mut s = fresh_state(dir.join("settings.ini"));
+        let mirror = overlay::opt(&s, "mirror_quality").unwrap();
+        store::apply_pick(&mut s, mirror, Some(2));
+        let resting = store::take_due(&mut s, Instant::now());
+        assert!(resting.resting && resting.picks.is_empty());
+
+        let (live, _) = apply_batch(&parse_batch("graphics.sun_shadow_sharpness = 100\n"), Some(&mut s));
+        assert_eq!(live[0].status, ApplyStatus::Now, "{:?}", live[0]);
+        assert!(store::take_due(&mut s, Instant::now()).resting);
+
+        let (reset, _) = apply_batch(&parse_batch("graphics.motion_blur = off\n"), Some(&mut s));
+        assert_eq!(reset[0].status, ApplyStatus::Reset, "{:?}", reset[0]);
+        let blur = overlay::opt(&s, "motion_blur").unwrap();
+        let due = store::take_due(&mut s, Instant::now());
+        assert!(!due.resting);
+        let mut keys: Vec<usize> = due.picks.iter().map(|&(o, _)| o).collect();
+        keys.sort_unstable();
+        let mut want = vec![mirror, blur];
+        want.sort_unstable();
+        assert_eq!(keys, want);
 
         super::super::QUEUED.store(false, Ordering::Release);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2712,9 +3830,9 @@ bad_line_without_equals
     #[test]
     fn settings_inbox_never_triggers_bench_mode() {
         for (k, v) in [
-            ("LARP_SETTINGS_INBOX", r"C:\larp\qa\inbox.txt"),
+            ("LARP_SETTINGS_INBOX", r"D:\fixtures\qa\inbox.txt"),
             ("LARP_QA_REMOTE", "1"),
-            ("LARP_BENCH_ROUTE", r"C:\larp\qa\route.txt"),
+            ("LARP_BENCH_ROUTE", r"D:\fixtures\qa\route.txt"),
             ("LARP_ENFORCE_PIPELINE", "1"),
         ] {
             assert!(
@@ -2763,6 +3881,53 @@ bad_line_without_equals
     }
 
     #[test]
+    fn manual_mip_bias_uses_the_live_sampler_from_boot_inbox_and_overlay() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _active = ActiveLmbGuard(lmb_config::active_path());
+        let dir = scratch("manual-mip-bias");
+        let path = dir.join("lmb.toml");
+        std::fs::write(&path, "[raw_block]\nmanual_mip_bias = -0.5\n").unwrap();
+        lmb_config::set_active_path(Some(path.clone()));
+        let mut state = fresh_state(dir.join("settings.ini"));
+        let option = overlay::opt(&state, "manual_mip_bias").unwrap();
+        let saved = lmb_config::LmbDocument::load_file(&path).unwrap();
+        let saved_token = lmb_config::read_game_settings(&saved).into_iter()
+            .find(|(key, _)| key == "manual_mip_bias").unwrap().1;
+        assert!(super::super::take_saved(&mut state.opts[option], &saved_token));
+        super::super::apply_startup_with(&mut state.opts[option..=option], super::super::ours);
+        assert_eq!(sampler::manual_mip_bias(), -0.5);
+
+        let (updates, expect) = apply_batch(
+            &parse_batch("@persist = false\nraw_block.manual_mip_bias = 1\n"),
+            Some(&mut state),
+        );
+        assert_eq!(updates[0].status, ApplyStatus::Now);
+        assert!(!expect.any_reset);
+        assert_eq!(sampler::manual_mip_bias(), 1.0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[raw_block]\nmanual_mip_bias = -0.5\n");
+
+        let (bad, _) = apply_batch(
+            &parse_batch("@persist = false\nraw_block.manual_mip_bias = -8\n"),
+            Some(&mut state),
+        );
+        assert_eq!(bad[0].status, ApplyStatus::Bad);
+        assert_eq!(sampler::manual_mip_bias(), 1.0);
+
+        assert_eq!(overlay::apply(&mut state, UiSettingId::RawManualMipBias, 1), Ok(larp_ingame_ui::When::Now));
+        assert_eq!(sampler::manual_mip_bias(), -2.0);
+
+        let (reset, _) = apply_batch(
+            &parse_batch("@persist = true\nraw_block.manual_mip_bias = default\n"),
+            Some(&mut state),
+        );
+        assert_eq!(reset[0].status, ApplyStatus::Now);
+        assert_eq!(sampler::manual_mip_bias(), 0.0);
+        let saved = lmb_config::canonical_snapshot(&path).unwrap();
+        assert!(saved.get("raw_block", "manual_mip_bias").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn reset_batch_waits_for_settle_barrier_and_reports_timeout() {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _fg_guard = FgResetGuard;
@@ -2791,7 +3956,6 @@ bad_line_without_equals
             reset_req_gen: 10,
             reset_done_gen: 10,
             fg_generated: 0,
-            raw: rrraw::probe(),
         };
 
         // Present 1: applies batch, arms pending settle (must NOT write .done yet).
@@ -2903,17 +4067,12 @@ bad_line_without_equals
         let dir = scratch("all-46");
         let mut s = fresh_state(dir.join("settings.ini"));
 
-        // Verify all 8 diag keys: 4 non-raw apply cleanly; rr_raw* fails closed when boot is not armed.
         let diag_batch = parse_batch(
             "
             diag.rr_preset = f
             diag.rr_mask = responsivity
             diag.rr_hit_distance = off
             diag.rr_hit_filter = nearest
-            diag.rr_raw = 1
-            diag.rr_raw_keep = fff
-            diag.rr_raw_guides = surfaces
-            diag.rr_raw_specmv = 1
             diag.mv_flicker = verbose
             ",
         );
@@ -2926,13 +4085,8 @@ bad_line_without_equals
         assert_eq!(diag_res[3].status, ApplyStatus::Now);
         assert_eq!(diag_res[3].effective.as_deref(), Some("nearest"));
         assert!(diag_expect.expect_upscaler_reset);
-        // Unarmed test boot: rr_raw* must be refused fail-closed as "bad" with refusal reason.
-        for item in &diag_res[4..8] {
-            assert_eq!(item.status, ApplyStatus::Bad, "{item:?}");
-            assert!(item.error.as_deref().unwrap_or("").contains("LARP_RR_RAW"), "{item:?}");
-        }
-        assert_eq!(diag_res[8].status, ApplyStatus::Now);
-        assert_eq!(diag_res[8].effective.as_deref(), Some("verbose"));
+        assert_eq!(diag_res[4].status, ApplyStatus::Now);
+        assert_eq!(diag_res[4].effective.as_deref(), Some("verbose"));
         assert_eq!(mv_flicker::mode(), 2);
         let bad_mvf = parse_batch("diag.mv_flicker = bogus
 ");
@@ -2977,10 +4131,11 @@ bad_line_without_equals
             graphics.upscaler_mode = balanced
             graphics.ray_reconstruction = on
             graphics.rr_mode = perf
+            graphics.sun_shadow_sharpness = 1000
             ",
         );
         let (res, _) = apply_batch(&sweep, Some(&mut s));
-        assert_eq!(res.len(), 25);
+        assert_eq!(res.len(), 26);
         for item in &res {
             assert_ne!(
                 item.status,
@@ -2996,6 +4151,9 @@ bad_line_without_equals
         assert_eq!(res[13].key, "display.sync_interval");
         assert_eq!(res[13].status, ApplyStatus::Reset);
         assert_eq!(larp_gpu::explicit_sync_interval(), Some(2));
+        assert_eq!(res[25].key, "graphics.sun_shadow_sharpness");
+        assert_eq!(res[25].status, ApplyStatus::Now);
+        assert_eq!(res[25].effective.as_deref(), Some("1000"));
         let (off, _) = apply_batch(&parse_batch("display.sync_interval = 0\n"), Some(&mut s));
         assert_eq!(off[0].status, ApplyStatus::Reset, "{:?}", off[0]);
         assert_eq!(off[0].effective.as_deref(), Some("0"));
@@ -3223,57 +4381,669 @@ bad_line_without_equals
     }
 
     #[test]
-    fn unified_inbox_supports_rr_raw_preset_scope_and_ephemeral_isolation() {
+    fn standalone_rtao_is_refused_without_its_hooks_and_never_reads_a_bad_value_as_on() {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = scratch("unified-preset-rr-raw");
+        let mut s = fresh_state(scratch("standalone-rtao").join("settings.ini"));
+        let batch = parse_batch("@persist = false\ngraphics.standalone_rtao = perhaps\n");
+        let (res, _) = apply_batch(&batch, Some(&mut s));
+        assert_eq!((res[0].key.as_str(), res[0].status), ("graphics.standalone_rtao", ApplyStatus::Bad));
+        if larp_gpu::pt::available().is_err() {
+            let batch = parse_batch("@persist = false\ngraphics.standalone_rtao = on\n");
+            let (res, _) = apply_batch(&batch, Some(&mut s));
+            assert_eq!(res[0].status, ApplyStatus::Bad);
+            assert!(!larp_gpu::pt::rtao_asked());
+        }
+    }
+
+    struct Boot {
+        dir: PathBuf,
+        inbox: PathBuf,
+        state: State,
+        controller: Controller,
+        request: *mut u8,
+        started: Instant,
+        present: u64,
+        seq: u64,
+    }
+
+    impl Boot {
+        fn new(name: &str) -> Self {
+            let request = Box::into_raw(Box::new(0u8));
+            dlss::ask_upscaler(Some(dlss::OWN));
+            dlss::reset_hooked(request as usize);
+            dlss::render_thread_hooked();
+            dlss::resetting();
+            let dir = scratch(name);
+            Self {
+                inbox: dir.join("settings.inbox"),
+                state: fresh_state(dir.join("settings.ini")),
+                controller: Controller::new(),
+                request,
+                started: Instant::now(),
+                present: 0,
+                seq: 0,
+                dir,
+            }
+        }
+
+        fn sr_first(name: &str) -> Self {
+            larp_gpu::slfg::ready_for_test();
+            let mut boot = Self::new(name);
+            let upscaler = overlay::opt(&boot.state, "upscaler").unwrap();
+            overlay::set_pick(&mut boot.state, upscaler, Some("dlss")).unwrap();
+            boot.frame_reset();
+            assert_eq!(dlss::upscaler_mode(), dlss::DLSS);
+            boot
+        }
+
+        fn present(&mut self, batch: Option<ParsedBatch>) {
+            self.present += 1;
+            let now = self.started + 2 * POLL_INTERVAL * u32::try_from(self.present).unwrap();
+            let mut batch = batch;
+            self.controller.poll_present_with(
+                &self.inbox,
+                self.present,
+                now,
+                probe_headless(),
+                Some(&mut self.state),
+                || batch.take(),
+            );
+        }
+
+        fn ask(&mut self, lines: &str) {
+            self.seq += 1;
+            self.present(Some(parse_batch(&format!("@seq = {}\n@persist = false\n{lines}\n", self.seq))));
+        }
+
+        fn acknowledged(&mut self) -> Option<String> {
+            for _ in 0..=MIN_SETTLE_PRESENTS {
+                self.present(None);
+            }
+            let done = done_path_for(&self.inbox);
+            let text = std::fs::read_to_string(&done).ok()?;
+            std::fs::remove_file(&done).unwrap();
+            assert!(text.contains(&format!("\"seq\": {},", self.seq)) && text.contains("\"settled\": true"), "{text}");
+            Some(text)
+        }
+
+        fn reset_requested(&mut self) -> bool {
+            dlss::render_frame_begins(self.present);
+            unsafe { std::mem::take(&mut *self.request) == 1 }
+        }
+
+        fn frame_reset(&mut self) {
+            assert!(self.reset_requested());
+            dlss::resetting();
+        }
+
+        fn takes_now(&mut self, key: &str, value: &str, effective: &str) {
+            self.ask(&format!("{key} = {value}"));
+            let text = self.acknowledged().expect("a live key needs no reset");
+            assert!(text.contains(&row(key, value, "now", effective)), "{text}");
+            assert!(!self.reset_requested(), "{key} raised a frame reset");
+        }
+
+        fn refuses(&mut self, key: &str, value: &str) {
+            self.ask(&format!("{key} = {value}"));
+            let text = self.acknowledged().expect("a refusal is told at once");
+            assert!(text.contains(&format!("{{\"key\": \"{key}\", \"requested\": \"{value}\", \"status\": \"bad\"")), "{text}");
+            assert!(!self.reset_requested(), "{key} raised a frame reset");
+        }
+    }
+
+    impl Drop for Boot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn row(key: &str, requested: &str, status: &str, effective: &str) -> String {
+        format!(
+            "{{\"key\": \"{key}\", \"requested\": \"{requested}\", \"status\": \"{status}\", \"effective\": \"{effective}\", \"error\": null}}"
+        )
+    }
+
+    fn in_a_boot_of_its_own(run: impl FnOnce()) {
+        const CHILD: &str = "LARP_TEST_INBOX_BOOT";
+        if std::env::var_os(CHILD).is_some() {
+            return run();
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]);
+        for (var, _) in std::env::vars_os() {
+            if var.to_string_lossy().starts_with("LARP_") {
+                child.env_remove(var);
+            }
+        }
+        let output = child.env(CHILD, "1").output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    fn path_tracing_built_in() {
+        assert!(larp_gpu::pt::install(|| Some((0, 1))));
+        larp_gpu::pt::publish();
+        larp_gpu::pt::hit_scene_hooked();
+        larp_gpu::pt::lights_hooked();
+    }
+
+    #[test]
+    fn standalone_ray_tracing_switches_wait_for_the_frame_reset_and_leave_nothing_asked() {
+        in_a_boot_of_its_own(|| {
+            use larp_gpu::pt;
+            let mut boot = Boot::new("standalone-switches");
+            for key in ["graphics.standalone_rtao", "diag.pt_gi_only", "graphics.path_tracing"] {
+                boot.refuses(key, if key.ends_with("path_tracing") { "full" } else { "on" });
+            }
+            path_tracing_built_in();
+            let asked = || (pt::rtao_asked(), pt::gi_only_asked(), pt::hit_scene_needed(), pt::uncapped_lights_enabled());
+            assert_eq!(asked(), (false, false, false, false));
+            for (key, on) in [
+                ("graphics.standalone_rtao", (true, false, false, false)),
+                ("diag.pt_gi_only", (false, true, true, true)),
+            ] {
+                boot.refuses(key, "perhaps");
+                assert_eq!(asked(), (false, false, false, false));
+                for (value, after) in [("on", on), ("off", (false, false, false, false)), ("on", on), ("off", (false, false, false, false))] {
+                    boot.ask(&format!("{key} = {value}"));
+                    assert_eq!(asked().0, after.0, "{key} is taken in the same frame");
+                    assert_eq!(asked().1, after.1, "{key} is taken in the same frame");
+                    assert_eq!(boot.acknowledged(), None, "{key} = {value} was acknowledged before its frame reset");
+                    boot.frame_reset();
+                    let text = boot.acknowledged().expect("the reset went by");
+                    let running = if key.ends_with("rtao") { pt::rtao_running() } else { pt::gi_only_running() };
+                    assert!(text.contains(&row(key, value, "reset", if running { "on" } else { "off" })), "{text}");
+                    assert_eq!(asked(), after, "{key} = {value}");
+                    assert!(!boot.reset_requested(), "one switch, one reset");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn path_tracing_and_standalone_gi_are_never_shown_or_asked_together() {
+        in_a_boot_of_its_own(|| {
+            use larp_gpu::pt;
+            use larp_ingame_ui::settings::value;
+            let mut boot = Boot::new("gi-or-pt");
+            path_tracing_built_in();
+            let shown = |boot: &Boot| overlay::shown(&boot.state, UiSettingId::PathTracing);
+            assert!(batch_requires_state(&parse_batch("diag.pt_gi_only = on")));
+            boot.ask("diag.pt_gi_only = on");
+            assert_eq!((shown(&boot), pt::gi_only_asked()), (Some(value::PT_OFF), true));
+            boot.frame_reset();
+            assert!(boot.acknowledged().is_some());
+
+            boot.ask("graphics.path_tracing = full");
+            assert_eq!((shown(&boot), pt::gi_only_asked()), (Some(value::PT_FULL), false));
+            boot.frame_reset();
+            let text = boot.acknowledged().expect("one reset takes the switch");
+            assert!(!text.contains("\"bad\"") && !pt::switch_pending(), "{text}");
+            assert_eq!(pt::suspended().map(|(mode, _)| mode), Some(2), "this boot has no ray reconstruction");
+
+            boot.ask("diag.pt_gi_only = on");
+            assert_eq!((shown(&boot), pt::gi_only_asked()), (Some(value::PT_OFF), true));
+            boot.frame_reset();
+            assert!(boot.acknowledged().is_some());
+            assert_eq!(pt::suspended(), None, "path tracing is off, not waiting");
+
+            boot.ask("diag.pt_gi_only = off");
+            boot.frame_reset();
+            assert!(boot.acknowledged().is_some());
+            assert_eq!((shown(&boot), pt::gi_only_asked(), pt::suspended()), (Some(value::PT_OFF), false, None));
+        });
+    }
+
+    #[test]
+    fn bounce_light_and_distant_shadow_switches_act_at_once() {
+        in_a_boot_of_its_own(|| {
+            use larp_gpu::pt;
+            let mut boot = Boot::new("live-switches");
+            let on = || [pt::real_bounce_asked(), pt::uncapped_lights_asked(), crate::rt_distant::is_full()];
+            let keys = ["diag.pt_real_bounce", "diag.pt_uncapped_lights", "graphics.rt_distant_full"];
+            for key in keys {
+                boot.refuses(key, "on");
+            }
+            assert_eq!(on(), [false; 3]);
+            path_tracing_built_in();
+            crate::rt_distant::hooked();
+            for (i, key) in keys.into_iter().enumerate() {
+                boot.refuses(key, "perhaps");
+                assert_eq!(on(), [false; 3]);
+                for value in ["on", "off", "on", "off"] {
+                    boot.takes_now(key, value, value);
+                    assert_eq!(on(), std::array::from_fn(|other| other == i && value == "on"), "{key}");
+                }
+            }
+            assert!(!pt::hit_scene_needed() && !pt::uncapped_lights_enabled() && !pt::switch_pending());
+        });
+    }
+
+    #[test]
+    fn wave_two_switches_start_off_and_each_acts_alone_at_once() {
+        in_a_boot_of_its_own(|| {
+            use larp_gpu::pt;
+            let mut boot = Boot::new("wave-two-switches");
+            let on = || {
+                [
+                    rrdecode::specular_motion_enabled(),
+                    pt::rtao_half_res_enabled(),
+                    pt::pt_bounce_full_estimator_enabled(),
+                    pt::retire_probe_resolve_requested(),
+                    pt::sun_stats_enabled(),
+                    pt::pt_reservoirs_enabled(),
+                    pt::pt_radiance_cache_enabled(),
+                ]
+            };
+            let keys = [
+                "diag.rr_specular_motion",
+                "diag.rtao_half_res",
+                "diag.pt_bounce_full_estimator",
+                "diag.pt_retire_probe_resolve",
+                "diag.pt_sun_stats",
+                "diag.pt_reservoirs",
+                "diag.pt_radiance_cache",
+            ];
+            assert_eq!(on(), [false; 7]);
+            for (i, key) in keys.into_iter().enumerate() {
+                boot.refuses(key, "perhaps");
+                assert_eq!(on(), [false; 7], "{key}");
+                for value in ["on", "off", "on"] {
+                    boot.takes_now(key, value, value);
+                    assert_eq!(on(), std::array::from_fn(|other| other == i && value == "on"), "{key} = {value}");
+                }
+                boot.refuses(key, "perhaps");
+                assert_eq!(on(), std::array::from_fn(|other| other == i), "{key} kept its value");
+                boot.takes_now(key, "off", "off");
+            }
+            assert_eq!(on(), [false; 7]);
+        });
+    }
+
+    #[test]
+    fn the_exposure_knee_starts_on_and_changes_without_a_reset() {
+        in_a_boot_of_its_own(|| {
+            const KEY: &str = "diag.rr_exposure_knee";
+            let mut boot = Boot::new("exposure-knee");
+            assert!(rrdecode::frontdoor::exposure_knee_enabled());
+            boot.refuses(KEY, "perhaps");
+            assert!(rrdecode::frontdoor::exposure_knee_enabled());
+            for value in ["off", "on", "off"] {
+                boot.takes_now(KEY, value, value);
+                assert_eq!(rrdecode::frontdoor::exposure_knee_enabled(), value == "on");
+                assert!(!boot.reset_requested());
+            }
+        });
+    }
+
+    #[test]
+    fn plant_shadows_start_on_and_change_without_a_reset() {
+        in_a_boot_of_its_own(|| {
+            use larp_gpu::pt::plants::plant_shadows_enabled;
+            const KEY: &str = "diag.pt_plant_shadows";
+            let mut boot = Boot::new("plant-shadows");
+            assert!(plant_shadows_enabled());
+            boot.refuses(KEY, "perhaps");
+            assert!(plant_shadows_enabled());
+            for value in ["off", "on", "off"] {
+                boot.takes_now(KEY, value, value);
+                assert_eq!(plant_shadows_enabled(), value == "on");
+                assert!(!boot.reset_requested());
+            }
+        });
+    }
+
+    #[test]
+    fn the_reflection_cut_is_acknowledged_off_while_a_ray_prepass_runs_on_stock_noise() {
+        in_a_boot_of_its_own(|| {
+            const KEY: &str = "diag.rr_reflection_cut";
+            let mut boot = Boot::new("reflection-cut-latch");
+            for value in ["on", "off", "on"] {
+                boot.takes_now(KEY, value, value);
+            }
+            rrhit::RR_HASHED_FALLBACK.fetch_add(1, Ordering::Relaxed);
+            for value in ["on", "off", "on"] {
+                boot.takes_now(KEY, value, "off");
+                assert_eq!(rrhit::reflection_cut_enabled(), value == "on");
+            }
+        });
+    }
+
+    #[test]
+    fn the_reflection_rate_is_acknowledged_once_the_title_runs_it() {
+        in_a_boot_of_its_own(|| {
+            const KEY: &str = "diag.rr_full_rate";
+            let mut boot = Boot::new("reflection-rate");
+            boot.refuses(KEY, "full");
+            let title = crate::rtultra::testing::ReflectionTitle::booted(None);
+            let stock = title.rows();
+            boot.refuses(KEY, "double");
+            for (value, runs) in [("full", "full"), ("0", "half"), ("grid", "grid"), ("1", "full"), ("half", "half")] {
+                boot.ask(&format!("{KEY} = {value}"));
+                assert_eq!(boot.acknowledged(), None, "{value}");
+                boot.frame_reset();
+                title.frame_reset();
+                let text = boot.acknowledged().expect("the reset went by");
+                assert!(text.contains(&row(KEY, value, "reset", runs)), "{text}");
+                assert!(!boot.reset_requested(), "one switch, one reset");
+            }
+            assert_eq!(title.rows(), stock);
+        });
+    }
+
+    fn opaque_reflection_rate_roundtrip(enable: &str, pt: bool) {
+        let mut boot = Boot::sr_first("opaque-rate-switch");
+        let title = crate::rtultra::testing::ReflectionTitle::booted_from_env();
+        let stock = title.rows();
+        assert_eq!(crate::rtultra::reflection_rate(), ReflectionRate::Half);
+        assert_eq!(stock.0.map(|row| row[0]), [1; 3]);
+        if pt {
+            path_tracing_built_in();
+            title.enable_q3();
+            larp_gpu::pt::pickable().unwrap();
+        }
+
+        for (setting, rate, shift) in [
+            (enable, ReflectionRate::Full, 0),
+            ("graphics.ray_reconstruction = off", ReflectionRate::Half, 1),
+        ] {
+            boot.ask(setting);
+            assert!(
+                crate::rtultra::reflection_rate_pending(),
+                "{setting}: opaque rate stayed at {}, acknowledgement: {:?}",
+                crate::rtultra::reflection_rate().as_str(),
+                boot.acknowledged(),
+            );
+            assert_ne!(crate::rtultra::reflection_rate(), rate, "{setting}");
+            boot.frame_reset();
+            assert_eq!(boot.acknowledged(), None, "{setting}: reflection reset still pending");
+            title.frame_reset();
+            assert_eq!(crate::rtultra::reflection_rate(), rate, "{setting}");
+            assert_eq!(title.rows().0.map(|row| row[0]), [shift; 3], "{setting}");
+            assert_eq!(rrhit::full_res_reflections(), shift == 0, "{setting}");
+            boot.acknowledged().unwrap();
+        }
+        assert_eq!(title.rows(), stock);
+    }
+
+    #[test]
+    fn menu_switches_take_the_latched_opaque_rate_in_one_reset() {
+        use crate::rtultra::{reflection_rate, reflection_rate_pending, testing::ReflectionTitle};
+        use ReflectionRate::{Full, Grid, Half};
+        in_a_boot_of_its_own(|| {
+            larp_gpu::slfg::ready_for_test();
+            for (env, sr, rr) in [("auto", Half, Full), ("half", Half, Half), ("grid", Grid, Grid), ("full", Full, Full)] {
+                unsafe { std::env::set_var("LARP_RR_FULL_RATE", env) };
+                let mut boot = Boot::new("menu-rate");
+                dlss::ask_upscaler(Some(dlss::DLSS_RR));
+                boot.frame_reset();
+                let title = ReflectionTitle::booted_from_env();
+                assert_eq!(reflection_rate(), rr);
+                for (mode, expected) in [(dlss::DLSS, sr), (dlss::DLSS_RR, rr)] {
+                    dlss::ask_upscaler(Some(mode));
+                    assert!(!reflection_rate_pending());
+                    boot.frame_reset();
+                    assert_eq!(dlss::upscaler_mode(), mode);
+                    title.frame_reset();
+                    let (rows, culls, upscale) = title.rows();
+                    let shift = u32::from(expected == Half);
+                    assert_eq!(rows.map(|row| row[0]), [shift; 3]);
+                    assert_eq!(culls, [if expected == Full { [-1.0, -0.5] } else { [0.0, 0.25] }; 4]);
+                    assert_eq!(upscale, shift as u8);
+                    assert_eq!(reflection_rate(), expected);
+                    assert!(!reflection_rate_pending() && !boot.reset_requested());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn opaque_reflection_rate_follows_sr_rr_at_the_reset() {
+        in_a_boot_of_its_own(|| opaque_reflection_rate_roundtrip("graphics.ray_reconstruction = on", false));
+    }
+
+    #[test]
+    fn opaque_reflection_rate_follows_sr_pt_at_the_reset() {
+        in_a_boot_of_its_own(|| opaque_reflection_rate_roundtrip("graphics.path_tracing = full", true));
+    }
+
+    #[test]
+    fn opaque_reflection_rate_keeps_overrides_across_rr_toggles() {
+        use ReflectionRate::{Full, Grid, Half};
+        in_a_boot_of_its_own(|| {
+            const KEY: &str = "diag.rr_full_rate";
+            const ON: &str = "graphics.ray_reconstruction = on";
+            const OFF: &str = "graphics.ray_reconstruction = off";
+            for (env, [sr, rr], diag) in [
+                ("full", [Full, Full], Half),
+                ("half", [Half, Half], Full),
+                ("grid", [Grid, Grid], Half),
+                ("auto", [Half, Full], Half),
+            ] {
+                unsafe { std::env::set_var("LARP_RR_FULL_RATE", env) };
+                let mut boot = Boot::sr_first("opaque-rate-override");
+                let title = crate::rtultra::testing::ReflectionTitle::booted_from_env();
+                assert_eq!(crate::rtultra::reflection_rate(), sr, "{env}");
+
+                for (batch, rate) in [
+                    (ON.to_owned(), rr),
+                    (format!("{KEY} = {}", diag.as_str()), diag),
+                    (OFF.to_owned(), diag),
+                    (ON.to_owned(), diag),
+                    (format!("{KEY} = auto\n{OFF}"), sr),
+                    (format!("{ON}\n{KEY} = default"), rr),
+                ] {
+                    let changes = crate::rtultra::reflection_rate() != rate;
+                    boot.ask(&batch);
+                    assert_eq!(crate::rtultra::reflection_rate_pending(), changes, "{env}: {batch}");
+                    if changes {
+                        boot.frame_reset();
+                    } else {
+                        dlss::resetting();
+                    }
+                    title.frame_reset();
+                    assert_eq!(crate::rtultra::reflection_rate(), rate, "{env}: {batch}");
+                    boot.acknowledged().unwrap();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_pane_cut_disabled_in_the_boot_environment_stays_off_until_it_is_asked_for() {
+        in_a_boot_of_its_own(|| {
+            unsafe { std::env::set_var("LARP_RR_GLASS_CUT", "0") };
+            unsafe { std::env::set_var("LARP_RR_WATER_CUT", " off ") };
+            assert!(!rrhit::glass_cut_enabled() && !rrhit::water_cut_enabled());
+            let mut boot = Boot::new("pane-cuts-disabled-at-boot");
+            for (key, on) in [("diag.rr_glass_cut", [true, false]), ("diag.rr_water_cut", [true, true])] {
+                boot.refuses(key, "perhaps");
+                boot.takes_now(key, "on", "on");
+                assert_eq!([rrhit::glass_cut_enabled(), rrhit::water_cut_enabled()], on, "{key}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_pane_cut_is_acknowledged_once_its_full_rate_targets_are_made() {
+        in_a_boot_of_its_own(|| {
+            let mut boot = Boot::new("pane-rates");
+            let title = crate::rtultra::testing::ReflectionTitle::booted(None);
+            let stock = title.pane_shifts();
+            for key in ["diag.rr_glass_cut", "diag.rr_water_cut"] {
+                boot.takes_now(key, "on", "on");
+                boot.takes_now(key, "off", "off");
+            }
+            dlss::ask_upscaler(Some(dlss::DLSS_RR));
+            dlss::resetting();
+            for (key, pane) in [("diag.rr_glass_cut", 0), ("diag.rr_water_cut", 1)] {
+                for value in ["on", "off", "on"] {
+                    boot.ask(&format!("{key} = {value}"));
+                    assert_eq!(boot.acknowledged(), None, "{key} {value}");
+                    boot.frame_reset();
+                    title.frame_reset();
+                    assert_eq!(boot.acknowledged(), None, "the targets are not made yet");
+                    title.recreates();
+                    let text = boot.acknowledged().expect("the targets were made");
+                    assert!(text.contains(&row(key, value, "reset", value)), "{text}");
+                    assert!(!boot.reset_requested(), "one switch, one reset");
+                    boot.takes_now(key, value, value);
+                }
+                assert_eq!(title.pane_shifts()[pane], [0; 4]);
+            }
+            for key in ["diag.rr_glass_cut", "diag.rr_water_cut"] {
+                boot.ask(&format!("{key} = off"));
+                boot.frame_reset();
+                title.recreates();
+                boot.acknowledged().expect("the reset went by");
+            }
+            assert_eq!(title.pane_shifts(), stock);
+
+            boot.ask("diag.rr_glass_cut = on");
+            boot.frame_reset();
+            title.frame_reset();
+            crate::rtultra::panes_recreated([false; 2]);
+            let text = boot.acknowledged().expect("the targets were made at another size");
+            assert!(text.contains(&row("diag.rr_glass_cut", "on", "reset", "off")), "{text}");
+        });
+    }
+
+    #[test]
+    fn the_pane_cuts_start_on_and_are_acknowledged_once_they_are_seen_running() {
+        in_a_boot_of_its_own(|| {
+            const KEYS: [&str; 2] = ["diag.rr_glass_cut", "diag.rr_water_cut"];
+            assert!(rrhit::glass_cut_enabled() && rrhit::water_cut_enabled());
+            let mut boot = Boot::new("pane-cuts-from-boot");
+            let title = crate::rtultra::testing::ReflectionTitle::booted(None);
+            dlss::ask_upscaler(Some(dlss::DLSS_RR));
+            dlss::resetting();
+            title.frame_reset();
+            crate::rtultra::panes_recreated([false; 2]);
+            let mut runs = ["off"; 2];
+            for pane in [GLASS, WATER] {
+                for (key, runs) in KEYS.into_iter().zip(runs) {
+                    boot.takes_now(key, "on", runs);
+                }
+                crate::rtultra::pane_seen_whole(pane);
+                runs[pane] = "on";
+            }
+            for key in KEYS {
+                boot.takes_now(key, "on", "on");
+            }
+            assert!(!boot.reset_requested());
+        });
+    }
+
+    static TITLE_TIER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
+    static BUILT_TIER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
+
+    fn title_takes_its_settings(own: u32) {
+        assert!(super::super::QUEUED.swap(false, Ordering::AcqRel));
+        TITLE_TIER.store(super::super::asked_bvh_tier().map_or(own, |tier| tier as u32), Ordering::Release);
+    }
+
+    fn bvh_tiers_read_back(forced: bool) {
+        super::super::set_bvh_tier_readers(super::super::BvhTierReaders {
+            set: || Some(TITLE_TIER.load(Ordering::Acquire)),
+            running: || Some(BUILT_TIER.load(Ordering::Acquire)),
+            forced,
+        });
+    }
+
+    #[test]
+    fn every_bvh_tier_is_switched_live_and_acknowledged_once_it_is_built() {
+        in_a_boot_of_its_own(|| {
+            const KEY: &str = "raw_block.bvh_quality";
+            const OWN: u32 = 2;
+            let mut boot = Boot::new("bvh-tier");
+            bvh_tiers_read_back(false);
+            boot.refuses(KEY, "highest");
+            for (value, tier) in [
+                ("low", 0),
+                ("medium", 1),
+                ("high", 2),
+                ("ultra", 3),
+                ("ultra+", 4),
+                ("low", 0),
+                ("default", OWN),
+                ("ultra+", 4),
+                ("default", OWN),
+            ] {
+                boot.ask(&format!("{KEY} = {value}"));
+                assert_eq!(boot.acknowledged(), None, "the title has not taken {value}");
+                super::super::follow_bvh_tier();
+                assert!(!boot.reset_requested(), "no reset before the title has the tier");
+                title_takes_its_settings(OWN);
+                assert_eq!(boot.acknowledged(), None, "{value} is not built");
+                super::super::follow_bvh_tier();
+                boot.frame_reset();
+                BUILT_TIER.store(TITLE_TIER.load(Ordering::Acquire), Ordering::Release);
+                let text = boot.acknowledged().expect("the tier is built");
+                let runs = if value == "default" { "high" } else { value };
+                assert!(text.contains(&row(KEY, value, "reset", runs)), "{text}");
+                assert_eq!(BUILT_TIER.load(Ordering::Acquire), tier);
+                super::super::follow_bvh_tier();
+                assert!(!boot.reset_requested(), "one switch, one reset");
+            }
+        });
+    }
+
+    #[test]
+    fn a_bvh_tier_forced_at_launch_refuses_the_inbox() {
+        in_a_boot_of_its_own(|| {
+            let mut boot = Boot::new("bvh-forced");
+            bvh_tiers_read_back(true);
+            boot.refuses("raw_block.bvh_quality", "low");
+            assert_eq!(super::super::asked_bvh_tier(), None);
+            assert_eq!(overlay::lock_reason(&boot.state, UiSettingId::RawBvhQuality), Some(larp_ingame_ui::host::LockReason::Launch));
+        });
+    }
+
+    #[test]
+    fn unified_inbox_supports_restart_preset_scope_and_ephemeral_isolation() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("unified-preset-restart");
         let lmb = dir.join("lmb.toml");
         let seed = "[graphics]\nlod_scale = \"4\"\nupscaler_mode = \"quality\"\n\n[display]\nframe_rate = 90\n";
         std::fs::write(&lmb, seed).unwrap();
         lmb_config::set_active_path(Some(lmb.clone()));
         let mut s = fresh_state(dir.join("settings.ini"));
 
-        // 1. @persist = false: graphics.rr_raw and preset = ps5_pro report Start without writing lmb.toml;
-        //    display.hdr_paper_white = 550 is rejected (aligned 80..=500 range); bare rr_raw is Ambiguous.
         let eph = parse_batch(
             "
             @persist = false
-            graphics.rr_raw = on
+            graphics.rt_gi_ultra = on
             preset = ps5_pro
             preset = does_not_exist
             display.hdr_paper_white = 550
-            rr_raw = 1
+            rt_gi_ultra = 1
             ",
         );
         let (res, _) = apply_batch(&eph, Some(&mut s));
-        assert_eq!(res[0].key, "graphics.rr_raw");
-        assert_eq!(res[0].status, ApplyStatus::Start);
+        assert_eq!(res[0].key, "graphics.rt_gi_ultra");
+        assert_eq!(res[0].status, ApplyStatus::Reset);
         assert_eq!(res[1].key, "preset");
-        assert_eq!(res[1].status, ApplyStatus::Start);
+        assert_eq!(res[1].status, ApplyStatus::Reset);
         assert_eq!(res[1].effective.as_deref(), Some("ps5_pro"));
         assert_eq!(res[2].status, ApplyStatus::Bad);
         assert_eq!(res[3].status, ApplyStatus::Bad);
-        assert_eq!(res[4].status, ApplyStatus::Bad);
-        assert!(res[4].error.as_deref().unwrap_or("").contains("ambiguous"));
+        assert_eq!((res[4].key.as_str(), res[4].status), ("graphics.rt_gi_ultra", ApplyStatus::Reset));
         assert_eq!(std::fs::read_to_string(&lmb).unwrap(), seed, "@persist = false must not mutate lmb.toml");
 
-        // 2. @persist = true: graphics.rr_raw persists to lmb.toml.
-        let p1 = parse_batch("@persist = true\ngraphics.rr_raw = on\n");
+        let p1 = parse_batch("@persist = true\ngraphics.rt_gi_ultra = on\n");
         let (r1, _) = apply_batch(&p1, Some(&mut s));
-        assert_eq!(r1[0].status, ApplyStatus::Start);
-        let after_rr = larp_settings_core::toml::LmbDoc::parse(&std::fs::read_to_string(&lmb).unwrap());
-        assert_eq!(after_rr.get("graphics", "rr_raw"), Some(&LmbValue::Bool(true)));
+        assert_eq!(r1[0].status, ApplyStatus::Reset);
+        let after_gi = larp_settings_core::toml::LmbDoc::parse(&std::fs::read_to_string(&lmb).unwrap());
+        assert_eq!(after_gi.get("graphics", "rt_gi_ultra"), Some(&LmbValue::Bool(true)));
 
-        // 3. @persist = true: PS5 Pro enables Beer RR, clears leaked LOD scale,
-        //    and preserves the user's frame rate cap.
         let p2 = parse_batch("@persist = true\npreset = ps5_pro\n");
         let (r2, _) = apply_batch(&p2, Some(&mut s));
-        assert_eq!(r2[0].status, ApplyStatus::Start);
+        assert_eq!(r2[0].status, ApplyStatus::Reset);
         assert_eq!(r2[0].effective.as_deref(), Some("ps5_pro"));
         let after_preset = larp_settings_core::toml::LmbDoc::parse(&std::fs::read_to_string(&lmb).unwrap());
         assert_eq!(after_preset.get("graphics", "lod_scale"), None, "preset must clear leaked lod_scale");
-        assert_eq!(after_preset.get("graphics", "rr_raw"), Some(&LmbValue::Bool(true)));
+        assert_eq!(after_preset.get("graphics", "rt_gi_ultra"), Some(&LmbValue::Bool(false)));
         assert_eq!(after_preset.get("graphics", "rt_ultra").and_then(LmbValue::as_str), Some("crisp"));
-        assert_eq!(after_preset.get("graphics", "rr_rt_blend").and_then(LmbValue::as_str), Some("off"));
         assert_eq!(
             after_preset.get("meta", "profile").and_then(LmbValue::as_str),
             Some("ps5_pro")
@@ -3285,6 +5055,55 @@ bad_line_without_equals
         );
 
         lmb_config::set_active_path(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_controller_and_memory_settings_reach_the_file_and_session_ones_do_not() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lmb_guard = ActiveLmbGuard(lmb_config::active_path());
+        let dir = scratch("persist-live-arms");
+        let lmb = dir.join("lmb.toml");
+        std::fs::write(&lmb, "[display]\nframe_rate = 90\n").unwrap();
+        lmb_config::set_active_path(Some(lmb.clone()));
+        let mut s = fresh_state(dir.join("settings.ini"));
+        let kept = crate::modules::gameinput::mixed_input_enabled();
+
+        for id in [
+            CoreId::DsHapticsGain,
+            CoreId::DsSpeakerGain,
+            CoreId::DsSpeaker,
+            CoreId::DsPoliceRadio,
+            CoreId::DsTriggerStrength,
+            CoreId::DsTriggerRumble,
+            CoreId::DsLightbar,
+            CoreId::MixedInput,
+            CoreId::VramLimit,
+        ] {
+            let def = REGISTRY.iter().find(|def| def.id == id).unwrap();
+            let tokens: Vec<String> = match def.kind {
+                Kind::Bool => vec!["on".into(), "off".into()],
+                Kind::Enum(choices) => choices.iter().map(|c| c.text.to_owned()).collect(),
+                Kind::IntRange { min, max, .. } => vec![min.to_string(), max.to_string()],
+                Kind::FloatStep { .. } | Kind::Text => vec![def.default.to_owned()],
+            };
+            let other = tokens.iter().find(|token| !token.eq_ignore_ascii_case(def.default)).unwrap_or(&tokens[0]);
+            let read = || {
+                let text = std::fs::read_to_string(&lmb).unwrap();
+                larp_settings_core::toml::LmbDoc::parse(&text).get(def.section, def.key).cloned()
+            };
+            for (persist, want) in [(false, None), (true, typed_registry_value(def, other))] {
+                let batch = parse_batch(&format!("@persist = {persist}\n{}.{} = {other}\n", def.section, def.key));
+                let (results, _) = apply_batch(&batch, Some(&mut s));
+                assert_eq!((results[0].status, results[0].error.as_deref()), (ApplyStatus::Now, None), "{}", def.key);
+                assert_eq!(read(), want, "{} = {other}, persist {persist}", def.key);
+            }
+        }
+        assert!(!crate::modules::gameinput::mixed_input_enabled());
+        assert_eq!(overlay::chosen(&s.opts[overlay::opt(&s, "vram_limit").unwrap()]), Some("50%"));
+
+        crate::modules::gameinput::set_mixed_input_enabled(kept);
+        larp_gpu::cardmem::ask_percent(0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

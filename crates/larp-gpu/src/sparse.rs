@@ -207,6 +207,21 @@ unsafe impl Send for Registry {}
 static SPARSE: Mutex<Registry> =
     Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
 
+pub(crate) fn rt_reset_memory() -> [[u64; 4]; 2] {
+    let registry = registry();
+    [Class::Structures, Class::Positions].map(|class| {
+        let mut totals = [0; 4];
+        for entry in registry.buffers.values().filter(|entry| entry.class == class) {
+            totals[0] += 1;
+            totals[1] += entry.width;
+            totals[2] += entry.chunks.len() as u64 * entry.chunk;
+            totals[3] += entry.chunks.values().filter(|chunk| chunk.mapped).count() as u64
+                * (entry.chunk / 65536);
+        }
+        totals
+    })
+}
+
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -232,8 +247,13 @@ static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
+/// Unlike counts(), a snapshot must not consume any frame counters.
+pub(crate) fn geometry_mapped_chunks() -> u64 {
+    MAPPED[Class::Geometry as usize].load(Ordering::Relaxed)
+}
+
 /// The device's tiled resources tier (0 where it is not known).
-fn tier(device: &ID3D12Device) -> i32 {
+pub(crate) fn tier(device: &ID3D12Device) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
     if known >= 0 {
         return known;

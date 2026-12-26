@@ -18,11 +18,13 @@ use super::{
     ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, GROUP_TEXTURE, Group, LAYOUT_COPY_DEST,
     LAYOUT_COPY_SOURCE, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED,
     LAYOUT_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_NONE, SYNC_RENDER_TARGET,
-    TextureRecord, WHOLE, known_zero_elided_count, s3_fast_clear_enabled, title_groups,
+    TextureRecord, WHOLE, title_groups,
 };
 use crate::host::{Host, HostList, host, wait_test_support};
 use crate::object::{S_OK, This};
 use crate::resource::{self, HostTexture};
+
+mod discard_rule;
 
 const DISCARD: u32 = 1;
 const NOTHING: (u32, u32, u32) = (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
@@ -440,16 +442,9 @@ struct FormatCase {
     has_alpha: bool,
 }
 
-/// Live D3D12 / Blackwell GB202 verification of S3 hardware ROP fast-clear and
-/// the Blackwell same-list L2 UAV cache-flush invariant across `R32_TYPELESS`,
-/// `RGBA16F`, `RGBA8_UNORM`, `R11G11B10_FLOAT`, and `R32_UINT` (castable).
 #[test]
 #[ignore = "requires hardware/Wine D3D12 enhanced barriers; run in isolation"]
 fn s3_blackwell_same_list_uav_canary_discard_partial_write_readback() {
-    assert!(
-        s3_fast_clear_enabled(),
-        "run with LARP_S3_FAST_CLEAR=1 (default)"
-    );
     crate::host::on_failure(|msg| panic!("HOST FAIL: {msg}"));
     // Exercise committed clearless UAV zeroing explicitly. Narrowed Auto skips it.
     unsafe {
@@ -579,36 +574,23 @@ fn s3_blackwell_same_list_uav_canary_discard_partial_write_readback() {
     ];
 
     let pool_base = alloc_alias_pool_region(64 << 20);
-    for (idx, c) in cases.iter().enumerate() {
-        let addr = pool_base + idx * (8 << 20);
-        // Title creates a UAV-only alias-pool texture (NO ALLOW_RENDER_TARGET, NO clear value).
+    let uav_only = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let target_uav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    for (idx, (c, flags)) in cases.iter().flat_map(|c| [(c, uav_only), (c, target_uav)]).enumerate() {
+        let addr = pool_base + idx * (6 << 20);
         let tex = AliasTex::create(
             addr,
             u64::from(W),
             H,
             c.res_fmt,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            flags,
             LAYOUT_UNDEFINED,
             None,
         );
-        assert!(
-            tex.1.s3_upgraded_rtv(),
-            "{}: expected S3 ALLOW_RENDER_TARGET upgrade",
-            c.name
-        );
-        assert!(
-            tex.1
-                .desc()
-                .Flags
-                .contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
-            "{}: host desc missing ALLOW_RENDER_TARGET",
-            c.name
-        );
-        assert!(
-            tex.1.ensure_clear_rtvs().is_some(),
-            "{}: ensure_clear_rtvs failed",
-            c.name
-        );
+        assert_eq!(tex.1.desc().Flags, host.caps.committed_flags(flags), "{}: committed host flags", c.name);
+        if flags == target_uav {
+            assert!(tex.1.ensure_clear_rtvs().is_some(), "{}: ensure_clear_rtvs failed", c.name);
+        }
 
         let uav_tex_h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr };
         let uav_stats_h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + step };
@@ -693,8 +675,8 @@ fn s3_blackwell_same_list_uav_canary_discard_partial_write_readback() {
                     pBufferBarriers: b0.as_ptr(),
                 },
             }];
-            list.list7.Barrier(&g0);
-            list.list.CopyBufferRegion(&stats_gpu, 0, &stats_zero, 0, 64);
+            list.list7().Barrier(&g0);
+            list.list().CopyBufferRegion(&stats_gpu, 0, &stats_zero, 0, 64);
             let b1 = [D3D12_BUFFER_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_COPY,
                 SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
@@ -711,7 +693,7 @@ fn s3_blackwell_same_list_uav_canary_discard_partial_write_readback() {
                     pBufferBarriers: b1.as_ptr(),
                 },
             }];
-            list.list7.Barrier(&g1);
+            list.list7().Barrier(&g1);
         };
         let copy_stats_out = |list: &HostList| unsafe {
             let b = [D3D12_BUFFER_BARRIER {
@@ -730,16 +712,16 @@ fn s3_blackwell_same_list_uav_canary_discard_partial_write_readback() {
                     pBufferBarriers: b.as_ptr(),
                 },
             }];
-            list.list7.Barrier(&g);
-            list.list.CopyBufferRegion(&stats_rb, 0, &stats_gpu, 0, 64);
+            list.list7().Barrier(&g);
+            list.list().CopyBufferRegion(&stats_rb, 0, &stats_gpu, 0, 64);
         };
         let bind_compute = |list: &HostList| unsafe {
-            list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
-            list.list.SetComputeRootSignature(&rs);
-            list.list
+            list.list().SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.list().SetComputeRootSignature(&rs);
+            list.list()
                 .SetComputeRoot32BitConstants(0, 4, consts.as_ptr().cast(), 0);
-            list.list.SetComputeRootDescriptorTable(1, gpu_uav_table);
-            list.list.SetComputeRootDescriptorTable(2, gpu_srv_table);
+            list.list().SetComputeRootDescriptorTable(1, gpu_uav_table);
+            list.list().SetComputeRootDescriptorTable(2, gpu_srv_table);
         };
 
         // --- PATH A: Same-list tracked (`PriorInList::Uniform(LAYOUT_UNORDERED_ACCESS)`) ---
@@ -752,8 +734,8 @@ fn s3_blackwell_same_list_uav_canary_discard_partial_write_readback() {
             title_barrier(&list, tex.entry(NOTHING, UAV_STATE, DISCARD));
             super::flush(&list);
             unsafe {
-                list.list.SetPipelineState(pso_fill);
-                list.list.Dispatch(W / 8, H / 8, 1);
+                list.list().SetPipelineState(pso_fill);
+                list.list().Dispatch(W / 8, H / 8, 1);
             }
 
             // BLACKWELL L2 HAZARD: same-list DISCARD over dirty UAV L2 cache!
@@ -767,14 +749,14 @@ fn s3_blackwell_same_list_uav_canary_discard_partial_write_readback() {
             );
             super::flush(&list);
             unsafe {
-                list.list.SetPipelineState(pso_part);
-                list.list.Dispatch(W / 8, H / 8, 1);
+                list.list().SetPipelineState(pso_part);
+                list.list().Dispatch(W / 8, H / 8, 1);
             }
             title_barrier(&list, tex.entry(UAV_STATE, SRV_STATE, 0));
             super::flush(&list);
             unsafe {
-                list.list.SetPipelineState(pso_ver);
-                list.list.Dispatch(W / 8, H / 8, 1);
+                list.list().SetPipelineState(pso_ver);
+                list.list().Dispatch(W / 8, H / 8, 1);
             }
             copy_stats_out(&list);
             list.close();
@@ -789,7 +771,7 @@ fn s3_blackwell_same_list_uav_canary_discard_partial_write_readback() {
                 "{} Path A (same-list tracked): [pre_nz={}, wr_err={}, zero_err={}, ok_wr={}, ok_zero={}]",
                 c.name, s[0], s[1], s[2], s[3], s[4]
             );
-            eprintln!("[S3-VERIFY] {} Path A (same-list tracked): PASS ({TOTAL} px, 0 err)", c.name);
+            eprintln!("[S3-VERIFY] {} {flags:?} Path A (same-list tracked): PASS ({TOTAL} px, 0 err)", c.name);
         }
 
         // --- PATH B: Same-list UNTRACKED (`PriorInList::Untouched` -> `FLUSH_FOR_RT_CLEAR`) ---
@@ -807,8 +789,8 @@ fn s3_blackwell_same_list_uav_canary_discard_partial_write_readback() {
             reset_stats(&list2);
             bind_compute(&list2);
             unsafe {
-                list2.list.SetPipelineState(pso_fill);
-                list2.list.Dispatch(W / 8, H / 8, 1);
+                list2.list().SetPipelineState(pso_fill);
+                list2.list().Dispatch(W / 8, H / 8, 1);
             }
             title_barrier(
                 &list2,
@@ -820,14 +802,14 @@ fn s3_blackwell_same_list_uav_canary_discard_partial_write_readback() {
             );
             super::flush(&list2);
             unsafe {
-                list2.list.SetPipelineState(pso_part);
-                list2.list.Dispatch(W / 8, H / 8, 1);
+                list2.list().SetPipelineState(pso_part);
+                list2.list().Dispatch(W / 8, H / 8, 1);
             }
             title_barrier(&list2, tex.entry(UAV_STATE, SRV_STATE, 0));
             super::flush(&list2);
             unsafe {
-                list2.list.SetPipelineState(pso_ver);
-                list2.list.Dispatch(W / 8, H / 8, 1);
+                list2.list().SetPipelineState(pso_ver);
+                list2.list().Dispatch(W / 8, H / 8, 1);
             }
             copy_stats_out(&list2);
             list2.close();
@@ -842,7 +824,7 @@ fn s3_blackwell_same_list_uav_canary_discard_partial_write_readback() {
                 "{} Path B (same-list untracked): [pre_nz={}, wr_err={}, zero_err={}, ok_wr={}, ok_zero={}]",
                 c.name, s[0], s[1], s[2], s[3], s[4]
             );
-            eprintln!("[S3-VERIFY] {} Path B (same-list untracked): PASS ({TOTAL} px, 0 err)", c.name);
+            eprintln!("[S3-VERIFY] {} {flags:?} Path B (same-list untracked): PASS ({TOTAL} px, 0 err)", c.name);
         }
 
         // --- PATH C: Cross-list back-to-back in ONE ExecuteCommandLists submission ---
@@ -853,8 +835,8 @@ fn s3_blackwell_same_list_uav_canary_discard_partial_write_readback() {
             title_barrier(&list1, tex.entry(SRV_STATE, UAV_STATE, 0));
             super::flush(&list1);
             unsafe {
-                list1.list.SetPipelineState(pso_fill);
-                list1.list.Dispatch(W / 8, H / 8, 1);
+                list1.list().SetPipelineState(pso_fill);
+                list1.list().Dispatch(W / 8, H / 8, 1);
             }
             list1.close();
 
@@ -865,14 +847,14 @@ fn s3_blackwell_same_list_uav_canary_discard_partial_write_readback() {
             title_barrier(&list2, tex.entry(NOTHING, UAV_STATE, DISCARD));
             super::flush(&list2);
             unsafe {
-                list2.list.SetPipelineState(pso_part);
-                list2.list.Dispatch(W / 8, H / 8, 1);
+                list2.list().SetPipelineState(pso_part);
+                list2.list().Dispatch(W / 8, H / 8, 1);
             }
             title_barrier(&list2, tex.entry(UAV_STATE, SRV_STATE, 0));
             super::flush(&list2);
             unsafe {
-                list2.list.SetPipelineState(pso_ver);
-                list2.list.Dispatch(W / 8, H / 8, 1);
+                list2.list().SetPipelineState(pso_ver);
+                list2.list().Dispatch(W / 8, H / 8, 1);
             }
             copy_stats_out(&list2);
             list2.close();
@@ -889,8 +871,399 @@ fn s3_blackwell_same_list_uav_canary_discard_partial_write_readback() {
                 "{} Path C (cross-list overlap): [pre_nz={}, wr_err={}, zero_err={}, ok_wr={}, ok_zero={}]",
                 c.name, s[0], s[1], s[2], s[3], s[4]
             );
-            eprintln!("[S3-VERIFY] {} Path C (cross-list overlap): PASS ({TOTAL} px, 0 err)", c.name);
+            eprintln!("[S3-VERIFY] {} {flags:?} Path C (cross-list overlap): PASS ({TOTAL} px, 0 err)", c.name);
         }
+    }
+}
+
+const HLSL_UINT_READS: &str = r#"
+cbuffer Params : register(b0) {
+    uint width;
+    uint height;
+    uint expected;
+};
+RWTexture2D<uint> stored : register(u0);
+RWByteAddressBuffer stats : register(u1);
+Texture2D<uint> source : register(t0);
+
+[numthreads(8, 8, 1)]
+void store(uint3 tid : SV_DispatchThreadID) {
+    stored[tid.xy] = expected;
+}
+
+[numthreads(8, 8, 1)]
+void compare(uint3 tid : SV_DispatchThreadID) {
+    stats.InterlockedAdd(source.Load(int3(tid.xy, 0)) == expected ? 0 : 4, 1);
+}
+"#;
+
+const HLSL_READS: &str = r#"
+cbuffer Params : register(b0) {
+    uint width;
+    uint height;
+    float expected;
+    float tolerance;
+};
+RWTexture2D<float4> stored : register(u0);
+RWByteAddressBuffer stats : register(u1);
+Texture2D<float4> source : register(t0);
+
+[numthreads(8, 8, 1)]
+void store(uint3 tid : SV_DispatchThreadID) {
+    stored[tid.xy] = expected.xxxx;
+}
+
+[numthreads(8, 8, 1)]
+void compare(uint3 tid : SV_DispatchThreadID) {
+    stats.InterlockedAdd(abs(source.Load(int3(tid.xy, 0)).x - expected) <= tolerance ? 0 : 4, 1);
+}
+"#;
+
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and relaxed format casting; run in isolation"]
+fn concrete_depth_and_srgb_storage_read_through_their_casts_on_hardware() {
+    check_cast_views(false);
+}
+
+#[test]
+fn native_depth_uav_and_fallback_use_the_physical_backing_for_barriers() {
+    let Some(host) = host() else {
+        assert!(std::env::var_os("LARP_TEST_REQUIRE_GPU").is_none(), "no D3D12 device");
+        return;
+    };
+    let flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let mut bytes = vec![0u8; 1 << 20];
+    for fmt in [40, 55, 45, 20, 118] {
+        let tex = AliasTex::create(bytes.as_mut_ptr() as usize, 64, 64, DXGI_FORMAT(fmt), flags, UAV_STATE.2, None);
+        let direct = host.caps.depth_casts(fmt as u32, 1).is_some() && crate::formatviews::casting().is_some();
+        assert_eq!(resource::host_side(tex.guest()).unwrap().1.is_none(), direct, "format {fmt}");
+        assert_eq!(tex.1.flags() & 6, if direct { 6 } else { 2 });
+        let mut read = super::Read::default();
+        read.texture(&tex.entry(UAV_STATE, SRV_STATE, 0));
+        assert_eq!(read.textures[0].layout[0], if direct { UAV_STATE.2 } else { super::LAYOUT_COMMON });
+        assert_eq!(read.twins.is_empty(), direct);
+        assert_eq!(read.kept.is_empty(), direct);
+    }
+}
+
+#[test]
+#[ignore = "requires Agility 621, depth UAVs, Debug Layer and GBV in an isolated process"]
+fn native_depth_uav_readback_on_hardware() {
+    check_cast_views(true);
+}
+
+// Render at depth zero with a read-only LESS test. The preceding clear to zero
+// must fail this test. Only the subsequent UAV store can make all samples pass.
+fn depth_probe(
+    host: &Host, rs: &ID3D12RootSignature, format: DXGI_FORMAT, vs: &[u8],
+) -> ID3D12PipelineState {
+    let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: unsafe { std::mem::transmute_copy(rs) },
+        VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        },
+        DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: true.into(),
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+            DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+            ..Default::default()
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        DSVFormat: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    unsafe { host.device.CreateGraphicsPipelineState(&desc) }.expect("depth test pipeline")
+}
+
+fn check_cast_views(native: bool) {
+    const W: u32 = 256;
+    const H: u32 = 256;
+    const DEPTH_WRITE: (u32, u32, u32) =
+        (super::SYNC_DEPTH_STENCIL, super::ACCESS_DEPTH_STENCIL_WRITE, super::LAYOUT_DEPTH_STENCIL_WRITE);
+    crate::host::on_failure(|msg| panic!("HOST FAIL: {msg}"));
+    unsafe { std::env::set_var("LARP_ALIAS_SHARE", "0") };
+    let host = host().expect("D3D12 host with enhanced barriers");
+    assert!(crate::formatviews::casting().is_some(), "relaxed format casting");
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let callback = Callback::listen(host, &ERROR);
+    let rs = make_root_sig(&host.device);
+    let probe = native.then(|| {
+        assert!(crate::host::d3d12_debug_on() && crate::host::d3d12_gbv_on() && callback.is_some());
+        eprintln!("depth UAV device {:?}", host.caps);
+        // The SM 6.6 fixture is host::PLANE_CORNERS compiled with dxc -E corner -T vs_6_6.
+        let vs = std::env::var_os("LARP_PC_PIN_DIR")
+            .map(|dir| std::path::PathBuf::from(dir).join("depth-corner.vs.dxil"))
+            .filter(|path| path.is_file())
+            .map(|path| std::fs::read(path).unwrap());
+        let sm66 = vs.is_some();
+        let vs = vs.unwrap_or_else(|| crate::host::compile(
+            crate::host::PLANE_CORNERS, windows::core::s!("corner"), windows::core::s!("vs_5_1"),
+        ).unwrap());
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        unsafe { host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count: 1, NodeMask: 0,
+        }, &mut queries) }.unwrap();
+        (vs, queries.unwrap(), sm66)
+    });
+    let pipelines = |source| (
+        make_pso(&host.device, &rs, &compile_cs(source, "store")),
+        make_pso(&host.device, &rs, &compile_cs(source, "compare")),
+    );
+    let float = pipelines(HLSL_READS);
+    let uint = native.then(|| pipelines(HLSL_UINT_READS));
+    let heap: ID3D12DescriptorHeap = unsafe {
+        host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 3,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })
+    }
+    .expect("shader-visible descriptor heap");
+    let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+    let cpu = |n: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr + n * step,
+    };
+    let gpu = |n: usize| D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: unsafe { heap.GetGPUDescriptorHandleForHeapStart() }.ptr + (n * step) as u64,
+    };
+    let stats = host.uav_buffer(crate::hostmem::Pool::Textures, 64).unwrap();
+    if native {
+        assert!(host.caps.tight_alignment_tier >= 1);
+        assert!(unsafe { stats.GetDesc() }.Flags.contains(crate::capabilities::USE_TIGHT_ALIGNMENT));
+        eprintln!("tight alignment on committed buffer verified");
+    }
+    let stats_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: 16,
+                StructureByteStride: 0,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+            },
+        },
+    };
+    let zero = create_buffer(
+        &host.device,
+        D3D12_HEAP_TYPE_UPLOAD,
+        64,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    );
+    let back = create_buffer(
+        &host.device,
+        D3D12_HEAP_TYPE_READBACK,
+        72,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let buffer_barrier = |list: &HostList, before: (u32, u32), after: (u32, u32)| unsafe {
+        let barriers = [D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(before.0 as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(after.0 as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(before.1 as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(after.1 as i32),
+            pResource: std::mem::transmute_copy(&stats),
+            Offset: 0,
+            Size: u64::MAX,
+        }];
+        list.list7().Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr() },
+        }]);
+    };
+    let texture_2d = |format: u32, mapping: u32| {
+        if mapping == 0 { [format, 4, 0, 0, 0, 0, 0, 0, 0, 0] } else { [format, 4, mapping, 0, 0, 1, 0, 0, 0, 0] }
+    };
+    const DEFAULT_MAPPING: u32 = 5768;
+    let pool = alloc_alias_pool_region(32 << 20);
+    let depth = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    let storage = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let direct = depth | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let cases: &[_] = if native {
+        &[
+            (40, direct, 41, 0.25, 0.25), (55, direct, 56, 1.0, 1.0),
+            (39, direct, 41, 0.75, 0.75), (53, direct, 56, 1.0, 1.0),
+            // R32_UINT stores the float depth bits. R16_UINT stores the raw UNORM code.
+            (40, direct, 42, 0.375, 0.375), (55, direct, 57, 42330.0, 42330.0),
+            (39, direct, 42, 0.625, 0.625), (53, direct, 57, 23130.0, 23130.0),
+        ]
+    } else { &[
+        (40, depth, 41, 0.5f32, 0.5f32),
+        (55, depth, 56, 0.5, 0.5),
+        (29, storage, 29, 0.5, 0.214_041),
+        (29, storage, 28, 0.5, 0.5),
+    ] };
+    for (n, &(format, flags, view, written, expected)) in cases.iter().enumerate() {
+        let physical = match format {
+            39 | 40 => 40,
+            53 | 55 => 55,
+            _ => format as u32,
+        };
+        let (store, compare) = if matches!(view, 42 | 57) { uint.as_ref().unwrap() } else { &float };
+        let payload = |value: f32| if view == 57 { value as u32 } else { value.to_bits() };
+        let tex = AliasTex::create(
+            pool + n * (4 << 20),
+            u64::from(W),
+            H,
+            DXGI_FORMAT(format),
+            flags,
+            if native { DEPTH_WRITE.2 } else { LAYOUT_UNDEFINED },
+            native.then_some((DXGI_FORMAT(physical as i32), [0.0; 4])),
+        );
+        assert_eq!(tex.1.desc().Format, DXGI_FORMAT(physical as i32));
+        assert_eq!(tex.1.casts()[0], physical);
+        let barrier = |list: &HostList, from, to| {
+            let entry = tex.entry(from, to, 0);
+            if native {
+                let mut translated = super::Read::default();
+                translated.texture(&entry);
+                assert!(translated.kept.is_empty() && translated.twins.is_empty());
+                assert_eq!(translated.textures.len(), 1);
+                assert_eq!(translated.textures[0].layout, entry.layout);
+                assert!(!entry.layout.contains(&super::LAYOUT_COMMON));
+            }
+            title_barrier(list, entry);
+            super::flush(list);
+        };
+        if native {
+            assert!(tex.1.desc().Flags.contains(crate::capabilities::USE_TIGHT_ALIGNMENT));
+            assert_eq!(tex.1.flags() & 6, 6);
+            assert_eq!(tex.1.casts(), [physical, physical + 1, physical + 2]);
+            assert!(resource::host_side(tex.guest()).unwrap().1.is_none());
+        }
+        let title = tex.guest() as usize;
+        let read = crate::descriptor::View::shader(title, Some(texture_2d(view, DEFAULT_MAPPING)));
+        let _kept_read = crate::descriptor::host::make(&read, cpu(2)).expect("a shader view");
+        unsafe { host.device.CreateUnorderedAccessView(&stats, None, Some(&stats_desc), cpu(1)) };
+
+        let list = host.new_list().unwrap();
+        list.mark_work();
+        buffer_barrier(&list, (SYNC_NONE, ACCESS_NO_ACCESS), (SYNC_COPY, ACCESS_COPY_DEST));
+        unsafe { list.list().CopyBufferRegion(&stats, 0, &zero, 0, 64) };
+        buffer_barrier(&list, (SYNC_COPY, ACCESS_COPY_DEST), (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS));
+        let bind = |value: f32| unsafe {
+            list.list().SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.list().SetComputeRootSignature(&rs);
+            let constants = [W, H, payload(value), if native { 0 } else { 0.004f32.to_bits() }];
+            list.list().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.list().SetComputeRootDescriptorTable(1, gpu(0));
+            list.list().SetComputeRootDescriptorTable(2, gpu(2));
+        };
+        let _kept_store;
+        let depth_pso;
+        let state = if let Some((vs, queries, _)) = &probe {
+            let write = crate::descriptor::View::unordered(title, 0, Some(texture_2d(view, 0)));
+            _kept_store = crate::descriptor::host::make(&write, cpu(0)).expect("direct UAV");
+            let target = host.dsv(&tex.1.texture, None).expect("DSV");
+            unsafe { list.list().ClearDepthStencilView(target, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None) };
+            barrier(&list, DEPTH_WRITE, UAV_STATE);
+            let dispatch = || {
+                bind(written);
+                unsafe {
+                    list.list().SetPipelineState(store);
+                    list.list().Dispatch(W / 8, H / 8, 1);
+                }
+            };
+            dispatch();
+            let read = (super::SYNC_DEPTH_STENCIL, super::ACCESS_DEPTH_STENCIL_READ, super::LAYOUT_DEPTH_STENCIL_READ);
+            barrier(&list, UAV_STATE, read);
+            depth_pso = depth_probe(host, &rs, tex.1.desc().Format, vs);
+            let dsv = host.dsv(&tex.1.texture, Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                Format: tex.1.desc().Format,
+                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                Flags: D3D12_DSV_FLAG_READ_ONLY_DEPTH,
+                ..Default::default()
+            })).unwrap();
+            unsafe {
+                let l = list.list();
+                l.SetGraphicsRootSignature(&rs);
+                l.SetPipelineState(&depth_pso);
+                l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                l.RSSetViewports(&[D3D12_VIEWPORT { Width: W as f32, Height: H as f32, MaxDepth: 1.0, ..Default::default() }]);
+                l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { right: W as i32, bottom: H as i32, ..Default::default() }]);
+                l.OMSetRenderTargets(0, None, false, Some(&dsv));
+                l.BeginQuery(queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
+                l.DrawInstanced(3, 1, 0, 0);
+                l.EndQuery(queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
+                l.OMSetRenderTargets(0, None, false, None);
+            }
+            barrier(&list, read, DEPTH_WRITE);
+            let target = host.dsv(&tex.1.texture, None).unwrap();
+            unsafe { list.list().ClearDepthStencilView(target, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None) };
+            barrier(&list, DEPTH_WRITE, UAV_STATE);
+            dispatch();
+            UAV_STATE
+        } else if flags == depth {
+            unsafe {
+                let null = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                };
+                host.device.CreateUnorderedAccessView(None, None, Some(&null), cpu(0));
+            }
+            title_barrier(&list, tex.entry(NOTHING, DEPTH_WRITE, DISCARD));
+            super::flush(&list);
+            let target = host.dsv(&tex.1.texture, None).expect("a depth view");
+            unsafe { list.list().ClearDepthStencilView(target, D3D12_CLEAR_FLAG_DEPTH, written, 0, None) };
+            DEPTH_WRITE
+        } else {
+            let write = crate::descriptor::View::unordered(title, 0, Some(texture_2d(28, 0)));
+            _kept_store = crate::descriptor::host::make(&write, cpu(0)).expect("an unordered view");
+            title_barrier(&list, tex.entry(NOTHING, UAV_STATE, DISCARD));
+            super::flush(&list);
+            bind(written);
+            unsafe {
+                list.list().SetPipelineState(store);
+                list.list().Dispatch(W / 8, H / 8, 1);
+            }
+            UAV_STATE
+        };
+        barrier(&list, state, SRV_STATE);
+        bind(expected);
+        unsafe {
+            list.list().SetPipelineState(compare);
+            list.list().Dispatch(W / 8, H / 8, 1);
+        }
+        buffer_barrier(&list, (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS), (SYNC_COPY, ACCESS_COPY_SOURCE));
+        unsafe {
+            list.list().CopyBufferRegion(&back, 0, &stats, 0, 64);
+            if let Some((_, queries, _)) = &probe {
+                list.list().ResolveQueryData(queries, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, &back, 64);
+            }
+        }
+        list.close();
+        host.execute(&[&list]);
+        drop(list);
+        let mut mapped: *mut c_void = null_mut();
+        let counts = unsafe {
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let counts = mapped.cast::<[u32; 2]>().read();
+            if native {
+                assert_eq!(mapped.cast::<u64>().add(8).read(), u64::from(W * H), "DSV samples");
+                eprintln!("depth={physical} view={view} guest={format} DSV={} exact SRV={counts:?} expected={:#x} twin=0 common=0 globals=0", W * H, payload(expected));
+            }
+            back.Unmap(0, None);
+            counts
+        };
+        if let Some(callback) = &callback {
+            callback.assert_clean();
+        }
+        assert_eq!(counts, [W * H, 0], "format {format} read as {view}");
+    }
+    if let Some((_, _, true)) = probe {
+        eprintln!("PASS SM 6.6 depth-test VS draws={} rejects=0", cases.len());
     }
 }
 
@@ -899,7 +1272,7 @@ fn readback_bytes(host: &Host, tex: &AliasTex, from_state: (u32, u32, u32)) -> V
     list.mark_work();
     title_barrier(&list, tex.entry(from_state, COPY_FROM, 0));
     super::flush(&list);
-    let (buffer, placed) = crate::capture::read_back(&host.device, &list.list, &tex.1.texture)
+    let (buffer, placed) = crate::capture::read_back(&host.device, list.list(), &tex.1.texture)
         .expect("read_back");
     let shape = placed.Footprint;
     let bpp = match shape.Format {
@@ -915,15 +1288,9 @@ fn readback_bytes(host: &Host, tex: &AliasTex, from_state: (u32, u32, u32)) -> V
     out
 }
 
-/// Verifies every selected discard-clear executes with KnownZero birth elision disabled,
-/// including fresh committed textures, previously written textures, and title clear colors.
 #[test]
 #[ignore = "requires hardware/Wine D3D12 enhanced barriers; run in isolation"]
-fn s3_known_zero_birth_elision_stays_disabled_on_hardware() {
-    assert!(
-        s3_fast_clear_enabled(),
-        "run with LARP_S3_FAST_CLEAR=1 (default)"
-    );
+fn every_selected_target_discard_clears_on_hardware() {
     crate::host::on_failure(|msg| panic!("HOST FAIL: {msg}"));
     // Exercise committed clearless UAV zeroing explicitly. Narrowed Auto skips it.
     unsafe {
@@ -942,22 +1309,17 @@ fn s3_known_zero_birth_elision_stays_disabled_on_hardware() {
 
     let pool_base = alloc_alias_pool_region(32 << 20);
 
-    // 1. Fresh committed alias-pool texture: both the first DISCARD and the
-    //    second DISCARD after an RTV write execute their selected S3 clear.
     let tex_a = AliasTex::create(
         pool_base,
         128,
         64,
         DXGI_FORMAT_R8G8B8A8_UNORM,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         LAYOUT_UNDEFINED,
         None,
     );
     assert!(!tex_a.1.pooled(), "committed texture expected");
-    assert!(tex_a.1.s3_upgraded_rtv());
-    assert_eq!(tex_a.1.clear_color(), None, "S3 creation clear is absent from title metadata");
-    assert!(!tex_a.1.is_known_zero_at_birth());
-    let before = known_zero_elided_count();
+    assert_eq!(tex_a.1.clear_color(), None);
     {
         let list = host.new_list().unwrap();
         list.mark_work();
@@ -966,60 +1328,51 @@ fn s3_known_zero_birth_elision_stays_disabled_on_hardware() {
         list.close();
         host.execute(&[&list]);
     }
-    assert_eq!(known_zero_elided_count(), before, "first DISCARD must execute the selected S3 clear");
     let bytes = readback_bytes(host, &tex_a, UAV_STATE);
     assert!(bytes.iter().all(|&b| b == 0), "fresh committed texture must read bit-exact zero after DISCARD");
     check_cb();
 
-    let before2 = known_zero_elided_count();
     {
         let list = host.new_list().unwrap();
         list.mark_work();
         title_barrier(&list, tex_a.entry(COPY_FROM, RT_STATE, 0));
         super::flush(&list);
         let rtv = host.rtv(0, Some(&tex_a.1.texture), None);
-        unsafe { list.list.ClearRenderTargetView(rtv, &[1.0, 0.5, 0.25, 1.0], None) };
+        unsafe { list.list().ClearRenderTargetView(rtv, &[1.0, 0.5, 0.25, 1.0], None) };
         title_barrier(&list, tex_a.entry(NOTHING, UAV_STATE, DISCARD));
         super::flush(&list);
         list.close();
         host.execute(&[&list]);
     }
-    assert_eq!(known_zero_elided_count(), before2, "second DISCARD must NOT elide");
     let bytes = readback_bytes(host, &tex_a, UAV_STATE);
     assert!(bytes.iter().all(|&b| b == 0), "dirty texture after second DISCARD must read bit-exact zero");
     check_cb();
 
-    // 2. Pre-written before first DISCARD: transition without DISCARD -> write non-zero -> first DISCARD
-    //    MUST NOT elide and MUST clear to zero!
     let tex_b = AliasTex::create(
         pool_base + (4 << 20),
         128,
         64,
         DXGI_FORMAT_R8G8B8A8_UNORM,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         LAYOUT_UNDEFINED,
         None,
     );
-    assert!(!tex_b.1.is_known_zero_at_birth());
-    let before_b = known_zero_elided_count();
     {
         let list = host.new_list().unwrap();
         list.mark_work();
         title_barrier(&list, tex_b.entry(NOTHING, RT_STATE, 0));
         super::flush(&list);
         let rtv = host.rtv(0, Some(&tex_b.1.texture), None);
-        unsafe { list.list.ClearRenderTargetView(rtv, &[1.0, 0.75, 0.5, 1.0], None) };
+        unsafe { list.list().ClearRenderTargetView(rtv, &[1.0, 0.75, 0.5, 1.0], None) };
         title_barrier(&list, tex_b.entry(NOTHING, UAV_STATE, DISCARD));
         super::flush(&list);
         list.close();
         host.execute(&[&list]);
     }
-    assert_eq!(known_zero_elided_count(), before_b, "pre-written texture must NEVER elide first DISCARD");
     let bytes = readback_bytes(host, &tex_b, UAV_STATE);
     assert!(bytes.iter().all(|&b| b == 0), "pre-written texture must read bit-exact zero after first DISCARD");
     check_cb();
 
-    // 3. Non-zero creation clear color: birth zeros do NOT match clear_color, so KnownZero must NOT elide!
     let tex_c = AliasTex::create(
         pool_base + (8 << 20),
         128,
@@ -1029,7 +1382,6 @@ fn s3_known_zero_birth_elision_stays_disabled_on_hardware() {
         LAYOUT_UNDEFINED,
         Some((DXGI_FORMAT_R8G8B8A8_UNORM, [1.0, 0.0, 1.0, 1.0])),
     );
-    let before_c = known_zero_elided_count();
     {
         let list = host.new_list().unwrap();
         list.mark_work();
@@ -1038,24 +1390,17 @@ fn s3_known_zero_birth_elision_stays_disabled_on_hardware() {
         list.close();
         host.execute(&[&list]);
     }
-    assert_eq!(known_zero_elided_count(), before_c, "non-zero clear_color must not elide via KnownZero");
     let bytes = readback_bytes(host, &tex_c, SRV_STATE);
     for px in bytes.chunks_exact(4) {
         assert_eq!(px, &[255, 0, 255, 255], "non-zero clear color must be applied");
     }
     check_cb();
-    eprintln!("[S3-VERIFY] KnownZero birth elision disabled with zero and non-zero clear colors: PASS");
+    eprintln!("[S3-VERIFY] target discard clears with zero and non-zero clear colors: PASS");
 }
 
-/// Verifies `LARP_S3_FAST_CLEAR=0` disables RTV upgrade & KnownZero and keeps
-/// the legacy UAV-only `Taken::Copied` (`ZeroCopyPlan`) path cleanly.
 #[test]
-#[ignore = "run in a dedicated process with LARP_S3_FAST_CLEAR=0"]
-fn s3_disabled_fallback_keeps_uav_only_copy_path() {
-    if s3_fast_clear_enabled() {
-        eprintln!("skip: run this test with LARP_S3_FAST_CLEAR=0");
-        return;
-    }
+#[ignore = "requires hardware/Wine D3D12 enhanced barriers; run in isolation"]
+fn uav_only_discard_zeroes_by_copy_on_hardware() {
     crate::host::on_failure(|msg| panic!("HOST FAIL: {msg}"));
     // Exercise committed clearless UAV zeroing explicitly. Narrowed Auto skips it.
     unsafe {
@@ -1076,15 +1421,13 @@ fn s3_disabled_fallback_keeps_uav_only_copy_path() {
         LAYOUT_UNDEFINED,
         None,
     );
-    assert!(!tex.1.s3_upgraded_rtv(), "S3 off must not upgrade UAV-only");
     assert!(
         !tex.1
             .desc()
             .Flags
             .contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
-        "S3 off host desc must remain UAV-only"
+        "host desc must remain UAV-only"
     );
-    assert!(!tex.1.is_known_zero_at_birth(), "S3 off must disable KnownZero");
 
     let list = host.new_list().unwrap();
     list.mark_work();
@@ -1115,37 +1458,30 @@ fn s3_disabled_fallback_keeps_uav_only_copy_path() {
             },
         },
     };
-    unsafe { list.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None) };
+    unsafe { list.list().CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None) };
     title_barrier(&list, tex.entry(NOTHING, UAV_STATE, DISCARD));
     super::flush(&list);
     assert!(
         tex.1.cached_zero_copy_plan().is_some(),
-        "S3 off UAV-only discard must use ZeroCopyPlan (Taken::Copied)"
+        "a UAV-only discard must use ZeroCopyPlan (Taken::Copied)"
     );
     list.close();
     host.execute(&[&list]);
     drop(list);
 
     let bytes = readback_bytes(host, &tex, UAV_STATE);
-    assert!(bytes.iter().all(|&b| b == 0), "S3 off Taken::Copied must zero all bytes");
+    assert!(bytes.iter().all(|&b| b == 0), "Taken::Copied must zero all bytes");
     if let Some(cb) = &callback {
         cb.assert_clean();
     }
-    eprintln!("[S3-VERIFY] LARP_S3_FAST_CLEAR=0 fallback (Taken::Copied): PASS");
+    eprintln!("[S3-VERIFY] UAV-only discard (Taken::Copied): PASS");
 }
 
 
-/// Hardware regression test for pooled alias siblings and pending barriers:
-/// 1. Pooled alias siblings (`LARP_ALIAS_SHARE=1`): A enters UAV -> SRV, pooled
-///    sibling B on the exact same heap bytes enters RT and clears to non-zero,
-///    then A re-enters UAV via DISCARD in the SAME command list without calling
-///    `flush()` after intermediate barriers (exercising pending-barrier flush +
-///    pooled `Ambiguous` fallback -> `FLUSH_FOR_RT_CLEAR` + `UNDEFINED/DISCARD -> RT`).
 #[test]
 #[ignore = "requires hardware/Wine D3D12 enhanced barriers; run in isolation with LARP_ALIAS_SHARE=1"]
 fn s3_pooled_alias_sibling_same_list_reentry_and_pending_barriers() {
     crate::host::on_failure(|msg| panic!("HOST FAIL: {msg}"));
-    assert!(s3_fast_clear_enabled(), "run with LARP_S3_FAST_CLEAR=1");
     unsafe {
         std::env::set_var("LARP_ALIAS_SHARE", "1");
         std::env::set_var("LARP_DISCARD_ZERO", "auto");
@@ -1206,9 +1542,7 @@ fn s3_pooled_alias_sibling_same_list_reentry_and_pending_barriers() {
     let tex_a = AliasTex(raw_a.clone(), resource::host_copy(raw_a.as_raw().cast()).unwrap());
     let tex_b = AliasTex(raw_b.clone(), resource::host_copy(raw_b.as_raw().cast()).unwrap());
     assert!(tex_a.1.pooled() && tex_b.1.pooled(), "both siblings must be pooled in shared heap");
-    assert!(tex_a.1.s3_upgraded_rtv(), "UAV-only pooled sibling A must be S3-upgraded");
-    assert_eq!(tex_a.1.clear_color(), None, "S3 creation clear is absent from title metadata");
-    assert!(!tex_a.1.is_known_zero_at_birth(), "pooled texture must NEVER be known_zero_at_birth");
+    assert_eq!(tex_a.1.desc().Flags, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 
     // Same-list sequence (pooled alias sibling re-entry with NO manual flush between A->SRV and B->RT, exercising pending barriers):
     // 1. A: UNDEFINED -> UAV + DISCARD
@@ -1222,14 +1556,14 @@ fn s3_pooled_alias_sibling_same_list_reentry_and_pending_barriers() {
     title_barrier(&list, tex_b.entry(NOTHING, RT_STATE, DISCARD));
     super::flush(&list);
     let rtv_b = host.rtv(0, Some(&tex_b.1.texture), None);
-    unsafe { list.list.ClearRenderTargetView(rtv_b, &[1.0, 0.75, 0.5, 1.0], None) };
+    unsafe { list.list().ClearRenderTargetView(rtv_b, &[1.0, 0.75, 0.5, 1.0], None) };
     title_barrier(&list, tex_a.entry(NOTHING, UAV_STATE, DISCARD));
     super::flush(&list);
     list.close();
     host.execute(&[&list]);
     drop(list);
 
-    assert!(tex_a.1.cached_zero_copy_plan().is_none(), "pooled Auto must use S3 ROP fast-clear");
+    assert!(tex_a.1.cached_zero_copy_plan().is_some(), "a pooled UAV-only discard is zeroed by copy");
     let bytes = readback_bytes(host, &tex_a, UAV_STATE);
     assert!(
         bytes.iter().all(|&b| b == 0),
@@ -1257,7 +1591,7 @@ fn store_provenance_direct_dispatch_canary() {
         unsafe {
             D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut sdk).unwrap();
             let factory: ID3D12DeviceFactory = sdk.unwrap()
-                .CreateDeviceFactory(620, windows::core::s!(".\\D3D12\\")).unwrap();
+                .CreateDeviceFactory(621, windows::core::s!(".\\D3D12\\")).unwrap();
             factory.ApplyToGlobalState().unwrap();
         }
     }
@@ -1328,10 +1662,10 @@ fn store_provenance_direct_dispatch_canary() {
     }
     let list = host.new_list().unwrap();
     unsafe {
-        list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
-        list.list.SetComputeRootSignature(&rs);
-        list.list.SetComputeRootDescriptorTable(1, gpu(0));
-        list.list.SetComputeRootDescriptorTable(2, gpu(4));
+        list.list().SetDescriptorHeaps(&[Some(heap.clone())]);
+        list.list().SetComputeRootSignature(&rs);
+        list.list().SetComputeRootDescriptorTable(1, gpu(0));
+        list.list().SetComputeRootDescriptorTable(2, gpu(4));
     }
     let global = |barrier: super::Global| {
         let entry = BufferRecord {
@@ -1346,8 +1680,8 @@ fn store_provenance_direct_dispatch_canary() {
         super::flush_for_shader_dispatch(&list, resource_free);
         super::mark_dispatch(&list, read_only, resource_free);
         unsafe {
-            list.list.SetPipelineState(pso);
-            list.list.Dispatch(1, 1, 1);
+            list.list().SetPipelineState(pso);
+            list.list().Dispatch(1, 1, 1);
         }
     };
     title_barrier(&list, image.entry(NOTHING, UAV_STATE, 0));
@@ -1394,9 +1728,9 @@ fn store_provenance_direct_dispatch_canary() {
     super::flush(&list);
     list.mark_work();
     unsafe {
-        list.list.SetComputeRootDescriptorTable(1, gpu(2));
-        list.list.SetPipelineState(&verify.0);
-        list.list.ExecuteIndirect(&indirect.unwrap(), 1, args, offset, None, 0);
+        list.list().SetComputeRootDescriptorTable(1, gpu(2));
+        list.list().SetPipelineState(&verify.0);
+        list.list().ExecuteIndirect(&indirect.unwrap(), 1, args, offset, None, 0);
     }
     global(super::Global {
         sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
@@ -1404,7 +1738,7 @@ fn store_provenance_direct_dispatch_canary() {
     });
     super::flush(&list);
     list.mark_work();
-    unsafe { list.list.CopyBufferRegion(&rb, 0, &out, 0, 4) };
+    unsafe { list.list().CopyBufferRegion(&rb, 0, &out, 0, 4) };
     list.close();
     host.execute(&[&list]);
     drop(list);

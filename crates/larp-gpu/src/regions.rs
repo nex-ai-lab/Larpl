@@ -370,6 +370,12 @@ impl<const INLINE: usize> RangeSet<INLINE> {
         true
     }
 
+    fn inline_contains(&self, count: usize, at: usize, end: usize) -> bool {
+        self.slots[..count.min(INLINE)].iter().any(|(base, stop)| {
+            base.load(Relaxed) <= at && end <= stop.load(Relaxed)
+        })
+    }
+
     /// Whether all of `[at, at + len)` lies inside one range; `len == 0` asks
     /// about the single byte at `at`.
     #[inline]
@@ -379,13 +385,8 @@ impl<const INLINE: usize> RangeSet<INLINE> {
             return false;
         }
         let end = at.saturating_add(len.max(1));
-        let inline = count.min(INLINE);
-        for i in 0..inline {
-            let b = self.slots[i].0.load(Relaxed);
-            let e = self.slots[i].1.load(Relaxed);
-            if b <= at && end <= e {
-                return true;
-            }
+        if self.inline_contains(count, at, end) {
+            return true;
         }
         if count <= INLINE {
             return false;
@@ -397,6 +398,17 @@ impl<const INLINE: usize> RangeSet<INLINE> {
             .any(|&(b, e)| b <= at && end <= e)
     }
 
+    fn inline_meets(&self, count: usize, at: usize, end: usize) -> bool {
+        self.slots[..count.min(INLINE)].iter().any(|(base, stop)| {
+            base.load(Relaxed) < end && at < stop.load(Relaxed)
+        })
+    }
+
+    fn known_disjoint(&self, at: usize, end: usize) -> bool {
+        let count = self.count.load(Acquire);
+        count <= INLINE && !self.inline_meets(count, at, end)
+    }
+
     /// Whether any byte of `[at, at + len)` lies inside a range; `len == 0`
     /// asks about the single byte at `at`.
     #[inline]
@@ -406,13 +418,8 @@ impl<const INLINE: usize> RangeSet<INLINE> {
             return false;
         }
         let end = at.saturating_add(len.max(1));
-        let inline = count.min(INLINE);
-        for i in 0..inline {
-            let b = self.slots[i].0.load(Relaxed);
-            let e = self.slots[i].1.load(Relaxed);
-            if b < end && at < e {
-                return true;
-            }
+        if self.inline_meets(count, at, end) {
+            return true;
         }
         if count <= INLINE {
             return false;
@@ -542,14 +549,114 @@ pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
     COMMITTED.contains(at, len)
 }
 
+/// A coherent descriptor-heap range committed for the run. Unknown,
+/// overflowed, guarded and demand-committed ranges are refused here.
+pub(crate) fn descriptor_bytes_committed(at: usize, len: usize) -> bool {
+    let Some(end) = at.checked_add(len) else { return false };
+    COMMITTED.inline_contains(COMMITTED.count.load(Acquire), at, end)
+        && WC_HEAPS.known_disjoint(at, end)
+        && GUARDED.known_disjoint(at, end)
+}
+
+/// Host protection mask including `PAGE_GUARD` (bit 8, matching `xmem::HOST_PROTECTION`).
+const HOST_PROTECTION: u32 = 0x1ff;
+const PAGE_GUARD: u32 = 0x100;
+
+/// Reservations carrying `PAGE_GUARD`: must never be read via direct/assembly
+/// copies (which do not trap `EXCEPTION_GUARD_PAGE` and would strip the guard).
+static GUARDED: RangeSet<HEAP_INLINE> = RangeSet::new();
+
+/// Whether any byte of `[at, at + len)` lies in a reservation marked with
+/// `PAGE_GUARD`; a `len` of 0 asks about the byte at `at`.
+#[inline]
+pub(crate) fn meets_guarded(at: usize, len: usize) -> bool {
+    GUARDED.meets(at, len)
+}
+
+fn guarded(base: usize, len: usize, protect: u32) {
+    if protect & PAGE_GUARD != 0 {
+        GUARDED.add(base, len);
+    }
+}
+
+static LAYOUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static EPOCH_BEFORE_RESERVATION_PUBLISH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+pub(crate) fn layout_epoch() -> u64 {
+    LAYOUT_EPOCH.load(Acquire)
+}
+
+pub(crate) fn protection_changed() {
+    LAYOUT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+pub(crate) fn reservation_holding(at: usize, len: usize) -> Option<(usize, usize)> {
+    let end = at.checked_add(len.max(1))?;
+    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    let holder = smallest(&regions, at)?;
+    let stop = holder.base + holder.len;
+    (end <= stop).then_some((holder.base, stop))
+}
+
+// Exact payloads of live list uploads and XMemAllocDefault blocks. Keep these
+// out of REGIONS: they are neither VM reservations nor graphics owners.
+static LIVE_READ_SOURCES: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+static LIVE_READ_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Publishes a live heap or slab payload for kernel copies.
+///
+/// # Safety
+/// The entire range must be committed, must never acquire PAGE_GUARD while
+/// registered, and must be forgotten before the allocator can reuse it.
+pub unsafe fn note_live_read_source(base: usize, len: usize) {
+    if len != 0 && let Some(end) = base.checked_add(len) {
+        LIVE_READ_SOURCES.write().unwrap_or_else(|e| e.into_inner()).insert(base, end);
+    }
+}
+
+/// Retires the payload at its exact base before releasing the allocation.
+pub fn forget_live_read_source(base: usize) {
+    let mut sources = LIVE_READ_SOURCES.write().unwrap_or_else(|e| e.into_inner());
+    if sources.remove(&base).is_some() {
+        LIVE_READ_EPOCH.fetch_add(1, Release);
+    }
+}
+
+/// Repeated reads of the same payload take no lock. Only retirement can
+/// invalidate a positive answer, so unrelated allocations leave it warm.
+pub(crate) fn in_live_read_source(at: usize, len: usize) -> bool {
+    thread_local! {
+        static LAST: std::cell::Cell<(usize, usize, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+    }
+    let Some(end) = at.checked_add(len.max(1)) else { return false };
+    let epoch = LIVE_READ_EPOCH.load(Acquire);
+    LAST.with(|last| {
+        let (base, stop, seen) = last.get();
+        if seen == epoch && base <= at && end <= stop {
+            return true;
+        }
+        let sources = LIVE_READ_SOURCES.read().unwrap_or_else(|e| e.into_inner());
+        let Some((&base, &stop)) = sources.range(..=at).next_back().filter(|&(_, &stop)| end <= stop) else {
+            return false;
+        };
+        last.set((base, stop, LIVE_READ_EPOCH.load(Relaxed)));
+        true
+    })
+}
+
 /// A reservation of `[base, base + len)` with these arguments: noted if it
 /// is the write-combined heap's or one labelled GPU coherent, and the call
-/// commits it readable and writable.
+/// commits it readable and writable without `PAGE_GUARD`.
 fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
     const MEM_COMMIT: u32 = 0x1000;
     const PAGE_READWRITE: u32 = 4;
     let heap = (kind, flags, protect) == WC_HEAP || protect & GPU_COHERENT != 0;
-    if !heap || kind & MEM_COMMIT == 0 || protect & 0xff != PAGE_READWRITE {
+    if !heap || kind & MEM_COMMIT == 0 || protect & HOST_PROTECTION != PAGE_READWRITE {
         return;
     }
     COMMITTED.add(base, len);
@@ -757,6 +864,7 @@ pub(crate) fn untake(start: usize) -> bool {
     if crate::uma_harvest::on() {
         crate::uma_harvest::untaken(start);
     }
+    crate::rt::staging_released(start, end);
     true
 }
 
@@ -1081,8 +1189,11 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     own(base, len, kind, flags, protect, title_placed);
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
+    guarded(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    EPOCH_BEFORE_RESERVATION_PUBLISH.set(Some(layout_epoch()));
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
     } else {
@@ -1098,6 +1209,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     if seqlock_on() {
         publish_regions(&EXEC_READ_FAST, &GRAPHICS_FAST, &regions);
     }
+    protection_changed();
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -1759,6 +1871,482 @@ pub(crate) fn log(frames: f64) {
     }
 }
 
+/// Which kind of memory a title reservation is, by its XMem flags and console protection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservationClass {
+    CpuOnly,
+    GpuProtect,
+    GraphicsFlag,
+    Alloc32Bit,
+}
+
+const CLASSES: usize = 4;
+const XMEM_GPU_REACHES: u64 = 2;
+const XMEM_ADDRESS_32BIT: u64 = 4;
+const CONSOLE_GPU_PROTECTION: u32 = 0x7_f800;
+
+impl ReservationClass {
+    /// Classifies `XMemVirtualAlloc` flags and protection: 32-bit memory first, then memory the
+    /// GPU reaches by flag, then memory with console GPU protection bits (0x800 to 0x40000).
+    pub const fn of(flags: u64, protect: u32) -> Self {
+        if flags & XMEM_ADDRESS_32BIT != 0 {
+            Self::Alloc32Bit
+        } else if flags & XMEM_GPU_REACHES != 0 {
+            Self::GraphicsFlag
+        } else if protect & CONSOLE_GPU_PROTECTION != 0 {
+            Self::GpuProtect
+        } else {
+            Self::CpuOnly
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The class as the census logs name it.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CpuOnly => "cpu_only",
+            Self::GpuProtect => "gpu_protect",
+            Self::GraphicsFlag => "graphics_flag",
+            Self::Alloc32Bit => "alloc_32bit",
+        }
+    }
+}
+
+/// A reservation's boot-stable identity for `LARP_XMEM_LP_ARENAS`: its size, XMem flags and
+/// console protection, written `<size>:<flags>:<protect>` in hex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LpSignature {
+    pub len: usize,
+    pub flags: u64,
+    pub protect: u32,
+}
+
+impl LpSignature {
+    /// Parses a comma-separated list of signatures, skipping malformed entries.
+    pub fn parse_list(value: &str) -> Vec<Self> {
+        value.split(',').filter_map(|entry| Self::parse(entry.trim())).collect()
+    }
+
+    fn parse(entry: &str) -> Option<Self> {
+        let mut parts = entry.split(':');
+        let hex = |part: Option<&str>| {
+            let part = part?.trim();
+            u64::from_str_radix(part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")).unwrap_or(part), 16).ok()
+        };
+        let (len, flags, protect) = (hex(parts.next())?, hex(parts.next())?, hex(parts.next())?);
+        if parts.next().is_some() || len == 0 {
+            return None;
+        }
+        Some(Self { len: usize::try_from(len).ok()?, flags, protect: u32::try_from(protect).ok()? })
+    }
+}
+
+impl std::fmt::Display for LpSignature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#x}:{:#x}:{:#x}", self.len, self.flags, self.protect)
+    }
+}
+
+/// A reservation `larp_hle` made at an address of its choosing, for the census.
+#[derive(Clone, Copy, Debug)]
+pub struct CensusReservation {
+    pub base: usize,
+    pub len: usize,
+    pub committed: usize,
+    pub class: ReservationClass,
+    pub dropped_watch: bool,
+    pub large_pages: bool,
+    pub aligned_2m: bool,
+    pub alloc_kind: u32,
+    pub flags: u64,
+    pub protect: u32,
+    pub write_watch: bool,
+    pub lp_eligible: bool,
+}
+
+/// High bit of [`CensusEntry::committed_and_asked`] marks the reservation asked,
+/// linearizing first-ask against concurrent commits without double-counting.
+const CENSUS_ASKED_BIT: u64 = 1u64 << 63;
+
+struct CensusEntry {
+    end: usize,
+    class: ReservationClass,
+    committed_and_asked: AtomicU64,
+    dropped_watch: bool,
+    misses: AtomicU64,
+    ordinal: u64,
+    upfront: usize,
+    large_pages: bool,
+    alloc_kind: u32,
+    flags: u64,
+    protect: u32,
+    write_watch: bool,
+    lp_eligible: bool,
+    asked_calls: AtomicU64,
+    asked_bytes: AtomicU64,
+}
+
+struct ClassCounts {
+    reservations: AtomicU64,
+    committed: AtomicU64,
+    asked_reservations: AtomicU64,
+    asked_committed: AtomicU64,
+}
+
+static CENSUS_DETAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static CENSUS: RwLock<BTreeMap<usize, CensusEntry>> = RwLock::new(BTreeMap::new());
+static CLASS_COUNTS: [ClassCounts; CLASSES] = [const {
+    ClassCounts {
+        reservations: AtomicU64::new(0),
+        committed: AtomicU64::new(0),
+        asked_reservations: AtomicU64::new(0),
+        asked_committed: AtomicU64::new(0),
+    }
+}; CLASSES];
+static DROPPED_WATCH_BYTES: AtomicU64 = AtomicU64::new(0);
+static LARGE_PAGE_BYTES: AtomicU64 = AtomicU64::new(0);
+static ALIGNED_2M_BYTES: AtomicU64 = AtomicU64::new(0);
+static WATCH_MISS_UNWATCHED: AtomicU64 = AtomicU64::new(0);
+static SLAB_UNDER_SHADOW: AtomicU64 = AtomicU64::new(0);
+static UNANSWERED_OTHER: AtomicU64 = AtomicU64::new(0);
+static CENSUS_PRESENTS: AtomicU64 = AtomicU64::new(0);
+static CENSUS_ORDINAL: AtomicU64 = AtomicU64::new(0);
+static CENSUS_EXTRA: std::sync::OnceLock<fn(&'static str)> = std::sync::OnceLock::new();
+const RESERVATION_ROWS_MOST: usize = 64;
+const REGION_WALK_MOST: usize = 4096;
+
+/// Bytes of physical pages mapped at exactly one address and at several, `None` while the
+/// mapping table is busy.
+pub type SectionSharing = fn() -> Option<(u64, u64)>;
+
+static SECTION_SHARING: std::sync::OnceLock<SectionSharing> = std::sync::OnceLock::new();
+
+/// `larp_hle` gives the way to measure how its physical sections are aliased.
+pub fn section_sharing_from(sharing: SectionSharing) {
+    let _ = SECTION_SHARING.set(sharing);
+}
+
+/// `larp_hle` gives rows it logs after each `xmem_lp_reservations` table, such as its sections.
+pub fn census_extra_from(extra: fn(&'static str)) {
+    let _ = CENSUS_EXTRA.set(extra);
+}
+
+/// Records a reservation for the census, forgetting earlier ones it overlaps: the title
+/// released those itself.
+pub fn census_reserved(r: CensusReservation) {
+    if r.len == 0 {
+        return;
+    }
+    // Resolve the option before a journal caller can see a census row.
+    census_detail();
+    let end = r.base.saturating_add(r.len);
+    {
+        let mut census = CENSUS.write().unwrap_or_else(|e| e.into_inner());
+        let stale: Vec<usize> =
+            census.range(..end).rev().take_while(|(_, e)| e.end > r.base).map(|(&at, _)| at).collect();
+        for at in stale {
+            census.remove(&at);
+        }
+        census.insert(
+            r.base,
+            CensusEntry {
+                end,
+                class: r.class,
+                committed_and_asked: AtomicU64::new((r.committed as u64) & !CENSUS_ASKED_BIT),
+                dropped_watch: r.dropped_watch,
+                misses: AtomicU64::new(0),
+                ordinal: CENSUS_ORDINAL.fetch_add(1, Relaxed),
+                upfront: r.committed,
+                large_pages: r.large_pages,
+                alloc_kind: r.alloc_kind,
+                flags: r.flags,
+                protect: r.protect,
+                write_watch: r.write_watch,
+                lp_eligible: r.lp_eligible,
+                asked_calls: AtomicU64::new(0),
+                asked_bytes: AtomicU64::new(0),
+            },
+        );
+    }
+    let counts = &CLASS_COUNTS[r.class.index()];
+    counts.reservations.fetch_add(1, Relaxed);
+    counts.committed.fetch_add(r.committed as u64, Relaxed);
+    if r.dropped_watch {
+        DROPPED_WATCH_BYTES.fetch_add(r.committed as u64, Relaxed);
+    }
+    if r.large_pages {
+        LARGE_PAGE_BYTES.fetch_add(r.committed as u64, Relaxed);
+    }
+    if r.aligned_2m {
+        ALIGNED_2M_BYTES.fetch_add(r.len as u64, Relaxed);
+    }
+}
+
+fn census_meeting(census: &BTreeMap<usize, CensusEntry>, start: usize, end: usize) -> impl Iterator<Item = (usize, &CensusEntry)> {
+    census.range(..end).rev().map(|(&base, e)| (base, e)).take_while(move |(_, e)| e.end > start)
+}
+
+pub(crate) fn census_asked(start: usize, end: usize) {
+    if CENSUS_DETAIL.get() != Some(&true) {
+        return;
+    }
+    let census = CENSUS.read().unwrap_or_else(|e| e.into_inner());
+    for (base, e) in census_meeting(&census, start, end) {
+        e.asked_calls.fetch_add(1, Relaxed);
+        e.asked_bytes.fetch_add(end.min(e.end).saturating_sub(start.max(base)) as u64, Relaxed);
+        let prev = e.committed_and_asked.fetch_or(CENSUS_ASKED_BIT, Relaxed);
+        if prev & CENSUS_ASKED_BIT == 0 {
+            let counts = &CLASS_COUNTS[e.class.index()];
+            counts.asked_reservations.fetch_add(1, Relaxed);
+            counts.asked_committed.fetch_add(prev, Relaxed);
+        }
+    }
+}
+
+/// Records `bytes` committed at `at` inside a reservation the census already holds.
+pub fn census_committed(at: usize, bytes: usize) {
+    let census = CENSUS.read().unwrap_or_else(|e| e.into_inner());
+    let Some((_, e)) = census_meeting(&census, at, at.saturating_add(1)).next() else {
+        return;
+    };
+    let added = (bytes as u64) & !CENSUS_ASKED_BIT;
+    let prev = e.committed_and_asked.fetch_add(added, Relaxed);
+    let counts = &CLASS_COUNTS[e.class.index()];
+    counts.committed.fetch_add(added, Relaxed);
+    if prev & CENSUS_ASKED_BIT != 0 {
+        counts.asked_committed.fetch_add(added, Relaxed);
+    }
+}
+
+pub(crate) fn census_unanswered(start: usize, end: usize) {
+    let census = CENSUS.read().unwrap_or_else(|e| e.into_inner());
+    let mut dropped = false;
+    for (_, e) in census_meeting(&census, start, end).filter(|(_, e)| e.dropped_watch) {
+        e.misses.fetch_add(1, Relaxed);
+        dropped = true;
+    }
+    drop(census);
+    if dropped {
+        WATCH_MISS_UNWATCHED.fetch_add(1, Relaxed);
+    } else if larp_core::large_pages::overlaps_guest_slab(start, end) {
+        SLAB_UNDER_SHADOW.fetch_add(1, Relaxed);
+    } else {
+        UNANSWERED_OTHER.fetch_add(1, Relaxed);
+    }
+}
+
+/// Refreshes asked of memory whose write watch the census policy dropped. Any is a policy bug.
+pub fn watch_miss_unwatched() -> u64 {
+    WATCH_MISS_UNWATCHED.load(Relaxed)
+}
+
+/// The census misses of the reservation starting at `base`, `None` if it is not recorded.
+pub fn census_misses_at(base: usize) -> Option<u64> {
+    let census = CENSUS.read().unwrap_or_else(|e| e.into_inner());
+    census.get(&base).map(|e| e.misses.load(Relaxed))
+}
+
+/// Counts a present and logs the census at the first one.
+pub fn census_tick() {
+    let presents = CENSUS_PRESENTS.fetch_add(1, Relaxed) + 1;
+    if presents == 1 {
+        log_census("first_present");
+    } else if presents >= 1024 && presents.is_power_of_two() && crate::perf_flags::uma_census() {
+        log_census("periodic");
+        if census_detail() {
+            log_census_reservations("periodic");
+        }
+    }
+}
+
+/// One live census reservation as the `xmem_lp_reservation` rows report it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReservationRow {
+    pub ordinal: u64,
+    pub base: usize,
+    pub len: usize,
+    pub committed: u64,
+    pub upfront: usize,
+    pub class: ReservationClass,
+    pub alloc_kind: u32,
+    pub flags: u64,
+    pub protect: u32,
+    pub write_watch: bool,
+    pub dropped_watch: bool,
+    pub large_pages: bool,
+    pub lp_eligible: bool,
+    pub asked: bool,
+    pub asked_calls: u64,
+    pub asked_bytes: u64,
+    pub misses: u64,
+}
+
+impl ReservationRow {
+    /// The row's identity for `LARP_XMEM_LP_ARENAS`.
+    pub const fn signature(&self) -> LpSignature {
+        LpSignature { len: self.len, flags: self.flags, protect: self.protect }
+    }
+}
+
+/// The reservations the census holds now, in address order.
+pub fn census_rows() -> Vec<ReservationRow> {
+    let census = CENSUS.read().unwrap_or_else(|e| e.into_inner());
+    census
+        .iter()
+        .map(|(&base, e)| {
+            let committed_and_asked = e.committed_and_asked.load(Relaxed);
+            ReservationRow {
+                ordinal: e.ordinal,
+                base,
+                len: e.end - base,
+                committed: committed_and_asked & !CENSUS_ASKED_BIT,
+                upfront: e.upfront,
+                class: e.class,
+                alloc_kind: e.alloc_kind,
+                flags: e.flags,
+                protect: e.protect,
+                write_watch: e.write_watch,
+                dropped_watch: e.dropped_watch,
+                large_pages: e.large_pages,
+                lp_eligible: e.lp_eligible,
+                asked: committed_and_asked & CENSUS_ASKED_BIT != 0,
+                asked_calls: e.asked_calls.load(Relaxed),
+                asked_bytes: e.asked_bytes.load(Relaxed),
+                misses: e.misses.load(Relaxed),
+            }
+        })
+        .collect()
+}
+
+/// Logs one `xmem_lp_reservations` header and an `xmem_lp_reservation` row per live census
+/// reservation, with its committed bytes and 2 MiB backing measured now, then `larp_hle`'s rows.
+pub fn log_census_reservations(when: &'static str) {
+    let rows = census_rows();
+    let mib = |v: u64| v as f64 / (1u64 << 20) as f64;
+    let arena = larp_core::large_pages::mimalloc_arena_fresh_probe();
+    tracing::info!(
+        when,
+        rows = rows.len(),
+        shown = rows.len().min(RESERVATION_ROWS_MOST),
+        lp_arenas = lp_arena_signatures().len(),
+        mimalloc_arena_mib = arena.arena_len >> 20,
+        mimalloc_fresh_64k_in_arena = arena.inside[0],
+        mimalloc_fresh_1m_in_arena = arena.inside[1],
+        mimalloc_fresh_8m_in_arena = arena.inside[2],
+        "xmem_lp_reservations"
+    );
+    for row in rows.iter().take(RESERVATION_ROWS_MOST) {
+        let live = larp_core::large_pages::allocation_state(row.base, row.len, REGION_WALK_MOST);
+        let proof = larp_core::large_pages::verify_large_page_va(row.base as *const u8, row.len);
+        tracing::info!(
+            when,
+            idx = row.ordinal,
+            base = format_args!("{:#x}", row.base),
+            reserved_mib = mib(row.len as u64),
+            committed_mib = mib(row.committed),
+            committed_now_mib = mib(live.committed as u64),
+            upfront_commit_mib = mib(row.upfront as u64),
+            regions = live.regions,
+            walk_truncated = live.truncated,
+            alive = live.alive,
+            class = row.class.label(),
+            write_watch = row.write_watch,
+            dropped_watch = row.dropped_watch,
+            large_pages = row.large_pages,
+            lp_large_slots = proof.large_slots,
+            lp_small_slots = proof.small_slots,
+            lp_eligible = row.lp_eligible,
+            asked = row.asked,
+            asked_calls = row.asked_calls,
+            asked_traffic_mib = mib(row.asked_bytes),
+            misses = row.misses,
+            alloc_kind = format_args!("{:#x}", row.alloc_kind),
+            alloc_flags = format_args!("{:#x}", row.flags),
+            alloc_protect = format_args!("{:#x}", row.protect),
+            sig = %row.signature(),
+            "xmem_lp_reservation"
+        );
+    }
+    if let Some(extra) = CENSUS_EXTRA.get() {
+        extra(when);
+    }
+    if let Some(probe) = larp_core::large_pages::placeholder_probe_once() {
+        tracing::info!(
+            when,
+            write_watch = %probe.write_watch.label(),
+            commit_after_reserve = %probe.commit_after_reserve.label(),
+            replace_private = %probe.replace_private.label(),
+            replace_section_view = %probe.replace_section_view.label(),
+            section_view = %probe.section_view.label(),
+            "xmem_lp_placeholder_probe"
+        );
+    }
+}
+
+/// Whether the heavy per-reservation census rows are wanted: `LARP_XMEM_LP_CENSUS_DETAIL` is on or
+/// `LARP_XMEM_LP_ARENAS` is set.
+pub fn census_detail() -> bool {
+    *CENSUS_DETAIL.get_or_init(|| {
+        census_detail_on(
+            std::env::var("LARP_XMEM_LP_CENSUS_DETAIL").ok().as_deref(),
+            std::env::var("LARP_XMEM_LP_ARENAS").ok().as_deref(),
+        )
+    })
+}
+
+fn census_detail_on(detail: Option<&str>, lp_arenas: Option<&str>) -> bool {
+    crate::perf_flags::flag_on_with_default(detail, false) || lp_arenas.is_some_and(|v| !v.trim().is_empty())
+}
+
+/// The signatures `LARP_XMEM_LP_ARENAS` selects for 2 MiB arenas, empty when it is unset.
+pub fn lp_arena_signatures() -> &'static [LpSignature] {
+    static SIGNATURES: std::sync::OnceLock<Vec<LpSignature>> = std::sync::OnceLock::new();
+    SIGNATURES.get_or_init(|| std::env::var("LARP_XMEM_LP_ARENAS").map(|v| LpSignature::parse_list(&v)).unwrap_or_default())
+}
+
+/// Logs one `xmem_lp_census` line.
+pub fn log_census(when: &'static str) {
+    let pruned_slabs = larp_core::large_pages::prune_released_guest_slabs();
+    let mib = |v: u64| v as f64 / (1u64 << 20) as f64;
+    let class = |c: ReservationClass| {
+        let counts = &CLASS_COUNTS[c.index()];
+        (
+            counts.reservations.load(Relaxed),
+            mib(counts.committed.load(Relaxed)),
+            counts.asked_reservations.load(Relaxed),
+            mib(counts.asked_committed.load(Relaxed)),
+        )
+    };
+    let (cpu_n, cpu_mib, cpu_asked_n, cpu_asked_mib) = class(ReservationClass::CpuOnly);
+    let (gp_n, gp_mib, gp_asked_n, gp_asked_mib) = class(ReservationClass::GpuProtect);
+    let (gf_n, gf_mib, gf_asked_n, gf_asked_mib) = class(ReservationClass::GraphicsFlag);
+    let (lo_n, lo_mib, lo_asked_n, lo_asked_mib) = class(ReservationClass::Alloc32Bit);
+    let sections = SECTION_SHARING.get().and_then(|sharing| sharing());
+    let live = CENSUS.read().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        when,
+        live,
+        asked_tracking = census_detail(),
+        cpu_only_n = cpu_n, cpu_only_committed_mib = cpu_mib, cpu_only_asked_n = cpu_asked_n, cpu_only_asked_mib = cpu_asked_mib,
+        gpu_protect_n = gp_n, gpu_protect_committed_mib = gp_mib, gpu_protect_asked_n = gp_asked_n, gpu_protect_asked_mib = gp_asked_mib,
+        graphics_flag_n = gf_n, graphics_flag_committed_mib = gf_mib, graphics_flag_asked_n = gf_asked_n, graphics_flag_asked_mib = gf_asked_mib,
+        alloc_32bit_n = lo_n, alloc_32bit_committed_mib = lo_mib, alloc_32bit_asked_n = lo_asked_n, alloc_32bit_asked_mib = lo_asked_mib,
+        dropped_watch_mib = mib(DROPPED_WATCH_BYTES.load(Relaxed)),
+        large_page_arena_mib = mib(LARGE_PAGE_BYTES.load(Relaxed)),
+        aligned_2m_mib = mib(ALIGNED_2M_BYTES.load(Relaxed)),
+        watch_miss_unwatched = WATCH_MISS_UNWATCHED.load(Relaxed),
+        slab_under_shadow = SLAB_UNDER_SHADOW.load(Relaxed),
+        unanswered_other = UNANSWERED_OTHER.load(Relaxed),
+        section_single_mib = sections.map(|s| mib(s.0)),
+        section_aliased_mib = sections.map(|s| mib(s.1)),
+        pruned_slabs,
+        "xmem_lp_census"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2045,5 +2633,223 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+    }
+}
+
+#[cfg(test)]
+mod census_tests {
+    use super::*;
+
+    #[test]
+    fn reservation_class_puts_32bit_then_gpu_flag_then_gpu_protection_before_cpu_only() {
+        assert_eq!(ReservationClass::of(1, 0x4), ReservationClass::CpuOnly);
+        assert_eq!(ReservationClass::of(0, 0x4), ReservationClass::CpuOnly);
+        assert_eq!(ReservationClass::of(1, 0x404), ReservationClass::CpuOnly);
+        for gpu_bit in [0x800, 0x1000, 0x2000, 0x4000, 0x8000, 0x1_0000, 0x2_0000, 0x4_0000] {
+            assert_eq!(ReservationClass::of(1, 0x4 | gpu_bit), ReservationClass::GpuProtect, "{gpu_bit:#x}");
+        }
+        assert_eq!(ReservationClass::of(1, 0x8_0004), ReservationClass::CpuOnly);
+        assert_eq!(ReservationClass::of(2, 0x4), ReservationClass::GraphicsFlag);
+        assert_eq!(ReservationClass::of(3, 0x2404), ReservationClass::GraphicsFlag);
+        assert_eq!(ReservationClass::of(0x283, 0x2000_0004), ReservationClass::GraphicsFlag);
+        assert_eq!(ReservationClass::of(3 | 4, 0x4), ReservationClass::Alloc32Bit);
+        assert_eq!(ReservationClass::of(1 | 4, 0x1004), ReservationClass::Alloc32Bit);
+    }
+
+    fn reservation(base: usize, len: usize, class: ReservationClass, dropped_watch: bool) -> CensusReservation {
+        CensusReservation {
+            base,
+            len,
+            committed: len,
+            class,
+            dropped_watch,
+            large_pages: false,
+            aligned_2m: false,
+            alloc_kind: 0x3000,
+            flags: 3,
+            protect: 0x4,
+            write_watch: !dropped_watch,
+            lp_eligible: true,
+        }
+    }
+
+    fn row_at(base: usize) -> ReservationRow {
+        census_rows().into_iter().find(|r| r.base == base).expect("row recorded")
+    }
+
+    #[test]
+    fn reservation_rows_keep_identity_upfront_commit_and_count_asks_by_overlap() {
+        const CHILD: &str = "LARP_TEST_RESERVATION_ASKS_CHILD";
+        let Ok(mode) = std::env::var(CHILD) else {
+            let name = concat!(module_path!(), "::reservation_rows_keep_identity_upfront_commit_and_count_asks_by_overlap")
+                .split_once("::").unwrap().1;
+            for mode in ["0", "1"] {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name, "--nocapture"])
+                    .env(CHILD, mode).env("LARP_XMEM_LP_CENSUS_DETAIL", mode).env_remove("LARP_XMEM_LP_ARENAS")
+                    .output().unwrap();
+                assert!(
+                    result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                    "detail={mode}: {}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr),
+                );
+            }
+            return;
+        };
+        let detail = mode == "1";
+        let base = 0x7e40_0000_0000usize;
+        let mib = 1 << 20;
+        census_reserved(CensusReservation {
+            committed: 0,
+            alloc_kind: 0x2000,
+            flags: 0x283,
+            protect: 0x2000_0004,
+            lp_eligible: false,
+            ..reservation(base, 64 * mib, ReservationClass::GraphicsFlag, false)
+        });
+        census_reserved(reservation(base + 64 * mib, 8 * mib, ReservationClass::CpuOnly, false));
+        assert_eq!(CENSUS_DETAIL.get(), Some(&detail), "reservations prewarm detail");
+        let (first, second) = (row_at(base), row_at(base + 64 * mib));
+        assert!(second.ordinal > first.ordinal);
+        assert_eq!((first.len, first.upfront, first.committed), (64 * mib, 0, 0));
+        assert_eq!((first.alloc_kind, first.flags, first.protect), (0x2000, 0x283, 0x2000_0004));
+        assert_eq!(first.class, ReservationClass::GraphicsFlag);
+        assert!(first.write_watch && !first.lp_eligible && !first.asked);
+
+        census_committed(base + 4 * mib, 2 * mib);
+        let committed = row_at(base);
+        assert_eq!((committed.upfront, committed.committed), (0, 2 * mib as u64));
+
+        census_asked(base + 62 * mib, base + 66 * mib);
+        census_asked(base + 63 * mib, base + 64 * mib);
+        let (first, second) = (row_at(base), row_at(base + 64 * mib));
+        let tracked = u64::from(detail);
+        assert_eq!((first.asked, second.asked), (detail, detail));
+        assert_eq!((first.asked_calls, first.asked_bytes), (2 * tracked, 3 * mib as u64 * tracked));
+        assert_eq!((second.asked_calls, second.asked_bytes), (tracked, 2 * mib as u64 * tracked));
+        assert_eq!(second.committed, 8 * mib as u64);
+        assert!(!row_at(base + 64 * mib).dropped_watch);
+    }
+
+    #[test]
+    fn reservation_epoch_advances_after_region_publication() {
+        const CHILD: &str = "LARP_TEST_RESERVATION_EPOCH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = concat!(module_path!(), "::reservation_epoch_advances_after_region_publication")
+                .split_once("::").unwrap().1;
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"]).env(CHILD, "1").output().unwrap();
+            assert!(
+                result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr),
+            );
+            return;
+        }
+        let base = 0x7e41_0000_0000;
+        let old = layout_epoch();
+        reserved(base, 4096, 0x2000, 0, 4, false);
+        assert_eq!(EPOCH_BEFORE_RESERVATION_PUBLISH.get(), Some(old));
+        assert_eq!(layout_epoch(), old + 1);
+        assert_eq!(reservation_holding(base, 4096), Some((base, base + 4096)));
+    }
+
+    #[test]
+    fn lp_signatures_round_trip_and_skip_malformed_entries() {
+        let sig = LpSignature { len: 0x4000_0000, flags: 0x283, protect: 0x2000_0004 };
+        assert_eq!(sig.to_string(), "0x40000000:0x283:0x20000004");
+        assert_eq!(LpSignature::parse_list(&sig.to_string()), vec![sig]);
+        assert_eq!(
+            LpSignature::parse_list(" 0x200000:3:4 , bogus, 0x0:3:4, 1:2, 1:2:3:4, 0X400000:0x1:0x4"),
+            vec![
+                LpSignature { len: 0x20_0000, flags: 3, protect: 4 },
+                LpSignature { len: 0x40_0000, flags: 1, protect: 4 },
+            ]
+        );
+        assert!(LpSignature::parse_list("").is_empty());
+        let row = ReservationRow {
+            ordinal: 0,
+            base: 0,
+            len: 0x20_0000,
+            committed: 0,
+            upfront: 0,
+            class: ReservationClass::CpuOnly,
+            alloc_kind: 0,
+            flags: 1,
+            protect: 4,
+            write_watch: true,
+            dropped_watch: false,
+            large_pages: false,
+            lp_eligible: true,
+            asked: false,
+            asked_calls: 0,
+            asked_bytes: 0,
+            misses: 0,
+        };
+        assert_eq!(row.signature().to_string(), "0x200000:0x1:0x4");
+    }
+
+    #[test]
+    fn census_detail_is_opt_in_and_follows_lp_arenas() {
+        assert!(!census_detail_on(None, None));
+        for off in ["", "0", "off", "false", "no", "2"] {
+            assert!(!census_detail_on(Some(off), None), "{off:?}");
+        }
+        for on in ["1", "on", "true", " TRUE ", "On", "yes"] {
+            assert!(census_detail_on(Some(on), None), "{on:?}");
+        }
+        assert!(!census_detail_on(None, Some("")));
+        assert!(!census_detail_on(None, Some("  ")));
+        assert!(census_detail_on(None, Some("0x400000:0x2:0x20000004")));
+        assert!(census_detail_on(None, Some("bogus")));
+        assert!(census_detail_on(Some("0"), Some("0x400000:0x2:0x20000004")));
+    }
+
+    #[test]
+    fn class_labels_name_each_census_class() {
+        assert_eq!(
+            [ReservationClass::CpuOnly, ReservationClass::GpuProtect, ReservationClass::GraphicsFlag, ReservationClass::Alloc32Bit]
+                .map(ReservationClass::label),
+            ["cpu_only", "gpu_protect", "graphics_flag", "alloc_32bit"]
+        );
+    }
+
+    #[test]
+    fn census_counts_misses_only_on_dropped_watch_entries_and_forgets_overlapped_ones() {
+        let base = 0x7e00_0000_0000usize;
+        let mib = 1 << 20;
+        census_reserved(reservation(base, 4 * mib, ReservationClass::CpuOnly, true));
+        census_reserved(reservation(base + 8 * mib, 4 * mib, ReservationClass::GraphicsFlag, false));
+        census_unanswered(base + mib, base + 2 * mib);
+        census_unanswered(base + 8 * mib, base + 9 * mib);
+        assert_eq!(census_misses_at(base), Some(1));
+        assert_eq!(census_misses_at(base + 8 * mib), Some(0));
+        census_reserved(reservation(base + 2 * mib, 8 * mib, ReservationClass::CpuOnly, false));
+        assert_eq!(census_misses_at(base), None);
+        assert_eq!(census_misses_at(base + 8 * mib), None);
+        assert_eq!(census_misses_at(base + 2 * mib), Some(0));
+    }
+
+    #[test]
+    fn committed_heap_rejects_page_guard_and_noaccess_and_marks_guarded() {
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const PAGE_NOACCESS: u32 = 0x1;
+        const PAGE_READWRITE: u32 = 0x4;
+        let base = 0x7f10_0000_0000usize;
+        let len = 0x10000usize;
+        reserved(base, len, MEM_RESERVE | MEM_COMMIT, 0x183, GPU_COHERENT | PAGE_READWRITE | PAGE_GUARD, false);
+        assert!(!in_committed_heap(base, len), "PAGE_GUARD reservation must not enter COMMITTED");
+        assert!(meets_guarded(base, 64), "PAGE_GUARD reservation must be tracked in GUARDED");
+        assert!(meets_guarded(base + len - 1, 1));
+        assert!(!meets_guarded(base + len, 64));
+
+        let noaccess = base + 0x20000;
+        reserved(noaccess, len, MEM_RESERVE | MEM_COMMIT, 0x183, GPU_COHERENT | PAGE_NOACCESS, false);
+        assert!(!in_committed_heap(noaccess, len), "PAGE_NOACCESS reservation must not enter COMMITTED");
+        assert!(!meets_guarded(noaccess, len));
+
+        let ok = base + 0x40000;
+        reserved(ok, len, MEM_RESERVE | MEM_COMMIT, 0x183, GPU_COHERENT | PAGE_READWRITE, false);
+        assert!(in_committed_heap(ok, len), "plain committed coherent RW reservation enters COMMITTED");
+        assert!(!meets_guarded(ok, len));
     }
 }

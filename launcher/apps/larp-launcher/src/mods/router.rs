@@ -1,6 +1,6 @@
 //! Universal Smart Auto-Router for drag-and-drop and "+ Add Mod..." imports.
 //!
-//! Routes VISE bundles, `.luau`/`.lua` scripts, `.asi` plugins, RAGE9 stream overrides,
+//! Routes VISE bundles, `.luau`/`.lua` scripts, `.asi` plugins, game stream overrides,
 //! `.addon64` ReShade add-ons, ReShade presets, `dxgi.dll` (with `d3d12.dll` alias when
 //! occupied), standalone x64 `.dll`s, and multi-mod `.zip`/folder trees safely while
 //! rejecting protected engine files, 32-bit DLLs, Zip-Slip, symlinks, installers, and
@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{atomic, clean, inside, no_link};
 use anyhow::{Context, Result, bail, ensure};
+use larp_settings_core::{FNV1A_64_OFFSET_BASIS, fnv1a_64_update};
 use larp_settings::lmb_config::LmbConfig;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -47,8 +48,10 @@ fn is_companion_ext(ext: &str) -> bool {
 pub fn protected_engine_reason(file_name: &str) -> Option<&'static str> {
     let lower = file_name.to_ascii_lowercase();
     if (lower.starts_with("larp") && lower.ends_with(".exe"))
-        || lower == "play gta vi.exe"
-        || lower == "larp-launcher.exe"
+        || lower == "play the game.exe"
+        // Keep protecting the default executable name from older packages.
+        || (lower.starts_with("play ")
+            && fnv1a_64_update(FNV1A_64_OFFSET_BASIS, lower.as_bytes()) == 0x94d2_54c8_e608_f76c)
     {
         return Some("Cannot replace protected engine or launcher executables");
     }
@@ -490,7 +493,7 @@ fn route_single_file_bytes(
                 Ok(None)
             } else {
                 bail!(
-                    "Unsupported file type '{file_name}'. Drop .zip, .luau, .lua, .asi, .dll, .addon64, ReShade preset .ini, or RAGE9 stream assets."
+                    "Unsupported file type '{file_name}'. Drop .zip, .luau, .lua, .asi, .dll, .addon64, ReShade preset .ini, or game stream assets."
                 );
             }
         }
@@ -1073,7 +1076,7 @@ mod tests {
 
         // 6. Stream asset -> bin/mods/stream/
         let ztd = drop_dir.join("custom_car.ztd");
-        fs::write(&ztd, b"RAGE9STREAM")?;
+        fs::write(&ztd, b"STREAM_ASSET")?;
         import_paths(&root, &[ztd], &cfg)?;
         assert!(root.join("bin/mods/stream/custom_car.ztd").is_file());
 

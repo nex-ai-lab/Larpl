@@ -589,7 +589,7 @@ mod tests {
 
     #[test]
     fn promised_pass_survives_concurrent_heap_switch_until_submission() {
-        // Reproduces Sol R2 P1:
+        // Reproduces a heap placement regression:
         // 1. Worker starts building pass 1 for heap A.
         // 2. Recorder B tries to switch to heap B and blocks while pass 1 runs.
         // 3. Recorder A concurrently calls serves(A), gets Some(pass_a), and skips inline refresh.

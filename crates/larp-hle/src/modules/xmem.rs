@@ -7,8 +7,8 @@
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::alloc::{Layout, alloc, dealloc};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::alloc::{GlobalAlloc, Layout, System, alloc, dealloc};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
@@ -24,6 +24,7 @@ use windows_sys::Win32::System::Memory::{
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
+
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
     PROCESS_MEMORY_COUNTERS,
@@ -32,6 +33,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
+use larp_core::large_pages::{self, DEFAULT_LARGE_PAGE_BYTES, GuestPageFallback};
 
 const MIB: usize = 1 << 20;
 
@@ -63,13 +65,6 @@ const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 /// so AMD's `amdxc64.dll` cannot exhaust the low 4 GiB before the title's
 /// `ADDRESS_32BIT` `XMemVirtualAlloc` (185 MiB descriptor heap) runs.
 static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
-static LOW4G_WINDOW: OnceLock<(usize, usize)> = OnceLock::new();
-
-/// The span first reserved below 4 GiB for 32-bit title allocations, as `(start, bytes)`; kept after a 32-bit
-/// allocation takes it over.
-pub fn low4g_window() -> Option<(usize, usize)> {
-    LOW4G_WINDOW.get().copied()
-}
 
 /// Reserves a 512 MiB virtual-only (`MEM_RESERVE`, zero commit) cushion below
 /// 4 GiB before the host D3D12 device is created. Released automatically if a
@@ -102,12 +97,12 @@ pub fn reserve_low4g_cushion() {
         };
         if !at.is_null() {
             *slot = Some(at as usize);
-            let _ = LOW4G_WINDOW.set((at as usize, mb * MIB));
             tracing::info!(
                 at = format_args!("{at:p}"),
                 size_mb = mb,
                 "xmem: reserved low-4GiB cushion for 32-bit title allocations"
             );
+            larp_gpu::log_startup_commit("guest address space reserved");
             return;
         }
     }
@@ -166,12 +161,118 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopedWatch {
+    Off,
+    Auto,
+    On,
+}
+
+fn parse_scoped_watch(value: Option<&str>) -> ScopedWatch {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("auto") => ScopedWatch::Auto,
+        Some("1" | "on" | "true" | "yes") => ScopedWatch::On,
+        _ => ScopedWatch::Off,
+    }
+}
+
+fn parse_align_2m(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ReservePolicy {
+    align_2m: bool,
+    scoped: ScopedWatch,
+    lp_arenas: &'static [larp_gpu::regions::LpSignature],
+}
+
+impl ReservePolicy {
+    fn from_env() -> Self {
+        static POLICY: OnceLock<ReservePolicy> = OnceLock::new();
+        *POLICY.get_or_init(|| ReservePolicy {
+            align_2m: parse_align_2m(std::env::var("LARP_XMEM_ALIGN_2M").ok().as_deref()),
+            scoped: parse_scoped_watch(std::env::var("LARP_XMEM_SCOPED_WATCH").ok().as_deref()),
+            lp_arenas: larp_gpu::regions::lp_arena_signatures(),
+        })
+    }
+}
+
+fn wants_2m_alignment(constrained: bool, placeholder: bool, flags: u64, size: usize) -> bool {
+    constrained && !placeholder && flags & ADDRESS_32BIT == 0 && size >= DEFAULT_LARGE_PAGE_BYTES
+}
+
+fn scoped_watch_candidate(constrained: bool, placeholder: bool, on_demand: bool, kind: u32, flags: u64, protect: u32, size: usize) -> bool {
+    constrained
+        && !placeholder
+        && !on_demand
+        && kind & MEM_COMMIT != 0
+        && size >= DEFAULT_LARGE_PAGE_BYTES
+        && larp_gpu::regions::ReservationClass::of(flags, protect) == larp_gpu::regions::ReservationClass::CpuOnly
+}
+
+fn lp_eligible(constrained: bool, placeholder: bool, on_demand: bool, kind: u32, flags: u64, protect: u32, size: usize) -> bool {
+    constrained
+        && !placeholder
+        && !on_demand
+        && kind & MEM_COMMIT != 0
+        && flags & ADDRESS_32BIT == 0
+        && protect == PAGE_READWRITE
+        && size >= DEFAULT_LARGE_PAGE_BYTES
+        && size.is_multiple_of(DEFAULT_LARGE_PAGE_BYTES)
+}
+
+fn lp_selected(policy: ReservePolicy, eligible: bool, size: usize, flags: u64, asked_protect: u32) -> bool {
+    eligible && policy.lp_arenas.contains(&larp_gpu::regions::LpSignature { len: size, flags, protect: asked_protect })
+}
+
+fn virtual_alloc2(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+    requirements: Option<MEM_ADDRESS_REQUIREMENTS>,
+) -> Result<*mut c_void, u32> {
+    let mut requirements = requirements;
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    let parameters = match requirements.as_mut() {
+        Some(r) => {
+            parameter.Anonymous2.Pointer = (r as *mut MEM_ADDRESS_REQUIREMENTS).cast();
+            &raw mut parameter
+        }
+        None => std::ptr::null_mut(),
+    };
+    // SAFETY: the title's own arguments, cleaned of console bits; the
+    // parameter points at `requirements`, which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(GetCurrentProcess(), base, size, kind, protect, parameters, u32::from(!parameters.is_null()))
+    };
+    if at.is_null() {
+        // SAFETY: read this thread's error before any logging or cleanup.
+        Err(unsafe { GetLastError() })
+    } else {
+        Ok(at)
+    }
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
     kind: u32,
     flags: u64,
     protect: u32,
+) -> *mut c_void {
+    virtual_alloc(base, size, kind, flags, protect, ReservePolicy::from_env())
+}
+
+fn virtual_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+    policy: ReservePolicy,
 ) -> *mut c_void {
     let (asked_kind, asked_protect) = (kind, protect);
     let (lowest, highest) = address_range(flags);
@@ -212,45 +313,43 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
-    let mut parameter = MEM_EXTENDED_PARAMETER::default();
-    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
-    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
+    let align_2m = policy.align_2m && requirements.Alignment == 0 && wants_2m_alignment(constrained, placeholder, flags, size);
+    if align_2m {
+        requirements.Alignment = DEFAULT_LARGE_PAGE_BYTES;
+    }
+    let scoped = policy.scoped != ScopedWatch::Off
+        && scoped_watch_candidate(constrained, placeholder, on_demand, kind, flags, asked_protect, size);
+    let eligible = lp_eligible(constrained, placeholder, on_demand, kind, flags, protect, size);
+    let selected = lp_selected(policy, eligible, size, flags, asked_protect);
+    let arena = (((scoped && protect == PAGE_READWRITE) || selected) && large_pages::can_auto_promote_arena(size))
+        .then(|| large_pages::try_guest_arena(size, lowest, highest).ok())
+        .flatten();
+    let drop_watch = arena.is_some() || (scoped && policy.scoped == ScopedWatch::On);
     if constrained {
         kind |= MEM_RESERVE;
         // The GPU side copies only the pages the title wrote since its last
         // copy (`larp_gpu`, decision 0007); placeholders cannot be
         // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        if kind & MEM_RESERVE_PLACEHOLDER == 0 && !drop_watch {
             kind |= MEM_WRITE_WATCH;
         }
     }
-    let at = match allocate_with_cushion(&LOW4G_CUSHION, base, flags, || {
-        // SAFETY: the title's own arguments, cleaned of console bits; the
-        // parameter points at `requirements`, which outlives the call.
-        let at = unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                base,
-                size,
-                kind,
-                protect,
-                if constrained {
-                    &mut parameter
-                } else {
-                    std::ptr::null_mut()
-                },
-                constrained.into(),
-            )
-        };
-        if at.is_null() {
-            // SAFETY: read this thread's error before any logging or cleanup.
-            Err(unsafe { GetLastError() })
-        } else {
-            Ok(at)
-        }
-    }) {
+    let allocated = match arena {
+        Some((at, _)) => Ok(at.as_ptr().cast::<c_void>()),
+        None => allocate_with_cushion(&LOW4G_CUSHION, base, flags, || {
+            let wanted = constrained.then_some(requirements);
+            match virtual_alloc2(base, size, kind, protect, wanted) {
+                Err(_) if align_2m => {
+                    let unaligned = MEM_ADDRESS_REQUIREMENTS { Alignment: 0, ..requirements };
+                    virtual_alloc2(base, size, kind, protect, Some(unaligned))
+                }
+                other => other,
+            }
+        }),
+    };
+    let at = match allocated {
         Ok(at) => at,
         Err(error) => {
             tracing::warn!(
@@ -284,11 +383,57 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() {
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
+        let committed = if kind & MEM_COMMIT != 0 { size } else { 0 };
+        if constrained {
+            if arena.is_none() {
+                large_pages::forget_guest_slabs_in(at as usize, at as usize + size);
+            }
+            larp_gpu::regions::census_reserved(larp_gpu::regions::CensusReservation {
+                base: at as usize,
+                len: size,
+                committed,
+                class: larp_gpu::regions::ReservationClass::of(flags, asked_protect),
+                dropped_watch: drop_watch,
+                large_pages: arena.is_some(),
+                aligned_2m: align_2m && (at as usize).is_multiple_of(DEFAULT_LARGE_PAGE_BYTES),
+                alloc_kind: asked_kind,
+                flags,
+                protect: asked_protect,
+                write_watch: kind & MEM_WRITE_WATCH != 0,
+                lp_eligible: eligible,
+            });
+        } else if committed != 0 {
+            larp_gpu::regions::census_committed(at as usize, committed);
+        }
         // Fixed coherent heaps still rely on write-watch. Existing reserves,
         // guards, placeholders and on-demand commits keep their original API.
-        if constrained && kind & MEM_COMMIT != 0 {
-            larp_core::large_pages::record_guest_commit(size, 0, None);
+        if constrained && kind & MEM_COMMIT != 0 && arena.is_none() {
+            large_pages::record_guest_commit(size, 0, None);
         }
+    }
+    if guest_allocation_log() {
+        let reason = if on_demand {
+            "write_combined_on_demand"
+        } else if placeholder {
+            "physical_placeholder"
+        } else if !constrained {
+            "fixed_address"
+        } else if kind & MEM_COMMIT == 0 {
+            "reserve_only"
+        } else if arena.is_some() {
+            "large_page_arena"
+        } else if drop_watch {
+            "scoped_unwatched"
+        } else {
+            "write_watch"
+        };
+        tracing::info!(
+            allocator = "XMemVirtualAlloc", reason, size, asked_kind, kind, flags,
+            asked_protect, protect, base = at as usize,
+            large_mib = arena.map_or(0.0, |(_, rounded)| rounded as f64 / MIB as f64),
+            small_4k_mib = if kind & MEM_COMMIT != 0 && arena.is_none() { size as f64 / MIB as f64 } else { 0.0 },
+            "xmem guest allocation"
+        );
     }
     if on_demand && !at.is_null() {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
@@ -392,9 +537,8 @@ const ALLOC_32BIT: u64 = 1 << 33;
 /// Our block header: the block's size and alignment, just below the
 /// pointer handed out.
 const HEADER: usize = 2 * size_of::<usize>();
-// Keep slab bases out of the header-prefixed heap allocation path. Returning
-// the base lets an exact 2 MiB multiple fit without pinning an extra page.
-static GUEST_SLABS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+// The rest of the alignment word is a power of two of at least 16.
+const SYSTEM_HEAP: usize = 1;
 
 fn layout(size: usize, attributes: u64) -> Option<Layout> {
     // An alignment of at least 16 leaves room for the header.
@@ -474,15 +618,35 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
-    alloc_guest_block(size, layout, larp_core::large_pages::try_guest_slab)
+    alloc_guest_block(size, layout, large_pages::try_guest_slab)
+}
+
+fn guest_allocation_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LARGE_PAGES_GUEST_LOG").as_deref() == Ok("1"))
+}
+
+fn log_guest_allocation(allocator: &str, reason: &str, size: usize, large: usize, fallback: Option<GuestPageFallback>) {
+    if guest_allocation_log() {
+        tracing::info!(
+            allocator, reason, size, ?fallback,
+            large_mib = large as f64 / MIB as f64,
+            small_4k_mib = if fallback.is_some_and(|reason| reason != GuestPageFallback::Disabled) { size as f64 / MIB as f64 } else { 0.0 },
+            "xmem guest allocation"
+        );
+    }
+}
+
+fn wants_pageable_fallback(reason: GuestPageFallback) -> bool {
+    !matches!(reason, GuestPageFallback::Disabled | GuestPageFallback::PrivilegeUnavailable(_))
 }
 
 fn alloc_guest_block(
     size: usize,
     layout: Layout,
-    try_slab: impl FnOnce(usize) -> Result<(std::ptr::NonNull<u8>, usize), larp_core::large_pages::GuestPageFallback>,
+    try_slab: impl FnOnce(usize) -> Result<(std::ptr::NonNull<u8>, usize), GuestPageFallback>,
 ) -> *mut c_void {
-    use larp_core::large_pages::{DEFAULT_LARGE_PAGE_BYTES, record_guest_commit};
+    use larp_core::large_pages::record_guest_commit;
 
     // These general-allocator blocks are independently backed and only
     // released whole by XMemFreeDefault. The VM API above serves allocations
@@ -490,23 +654,35 @@ fn alloc_guest_block(
     let fallback = if size >= DEFAULT_LARGE_PAGE_BYTES && layout.align() <= DEFAULT_LARGE_PAGE_BYTES {
         match try_slab(size) {
             Ok((ptr, rounded)) => {
-                GUEST_SLABS.lock().unwrap_or_else(|e| e.into_inner()).insert(ptr.as_ptr() as usize);
+                // SAFETY: the callback returned a whole private reservation.
+                unsafe {
+                    large_pages::track_guest_slab(ptr.as_ptr() as usize, rounded);
+                    larp_gpu::regions::note_live_read_source(ptr.as_ptr() as usize, size);
+                }
                 record_guest_commit(0, rounded, None);
+                log_guest_allocation("XMemAllocDefault", "whole_release", size, rounded, None);
                 return ptr.as_ptr().cast();
             }
             Err(reason) => Some(reason),
         }
     } else {
+        log_guest_allocation("XMemAllocDefault", "size_or_alignment", size, 0, None);
         None
     };
 
-    // SAFETY: the layout has a non-zero size.
-    let block = unsafe { alloc(layout) };
+    // An opted-in fallback must use pageable backing even when the global
+    // mimalloc allocator itself is configured to use large OS pages.
+    let use_system = fallback.is_some_and(wants_pageable_fallback);
+    // SAFETY: layout has non-zero size and room for the header.
+    let block = unsafe {
+        if use_system { System.alloc(layout) } else { alloc(layout) }
+    };
     if block.is_null() {
         return block.cast();
     }
     if fallback.is_some() {
         record_guest_commit(layout.size(), 0, fallback);
+        log_guest_allocation("XMemAllocDefault", "whole_release_fallback", size, 0, fallback);
     }
     // SAFETY: the block holds the alignment (at least the header) and then
     // the payload.
@@ -514,7 +690,10 @@ fn alloc_guest_block(
         let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<[usize; 2]>()
-            .write([layout.size(), layout.align()]);
+            .write([layout.size(), layout.align() | usize::from(use_system)]);
+        // This exact payload stays committed and unguarded in either allocator
+        // until XMemFreeDefault retires it, including pageable fallback blocks.
+        larp_gpu::regions::note_live_read_source(user as usize, size);
         user.cast()
     }
 }
@@ -533,19 +712,22 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             }
             return;
         }
-        if (address as usize).is_multiple_of(larp_core::large_pages::DEFAULT_LARGE_PAGE_BYTES)
-            && GUEST_SLABS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize))
+        larp_gpu::regions::forget_live_read_source(address as usize);
+        if (address as usize).is_multiple_of(DEFAULT_LARGE_PAGE_BYTES)
+            && large_pages::release_guest_slab(address as usize)
         {
-            larp_core::large_pages::free_virtual_alloc_large(std::ptr::NonNull::new_unchecked(address.cast()));
             return;
         }
         let user = address.cast::<u8>();
-        let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        let [size, align_and_source] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        let align = align_and_source & !SYSTEM_HEAP;
         let base = user.sub(align);
-        dealloc(
-            base,
-            Layout::from_size_align_unchecked(size, align),
-        );
+        let layout = Layout::from_size_align_unchecked(size, align);
+        if align_and_source & SYSTEM_HEAP != 0 {
+            System.dealloc(base, layout);
+        } else {
+            dealloc(base, layout);
+        }
     }
 }
 
@@ -695,8 +877,6 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
-        // Retire any GPU in-place heap/placed buffers opened on this section before closing the handle.
-        larp_gpu::inplace::section_gone(self.0 as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.0) };
     }
@@ -880,8 +1060,8 @@ fn lazy_commit_on() -> bool {
     })
 }
 
-fn reserve_section(pool: bool, lazy_commit: bool, inplace_needs_whole: bool) -> bool {
-    pool || (lazy_commit && !inplace_needs_whole)
+fn reserve_section(pool: bool, lazy_commit: bool) -> bool {
+    pool || lazy_commit
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -899,9 +1079,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         return 0;
     };
     // A pagefile-backed section of `size` bytes. Ordinary reserved
-    // sections commit as their views are mapped (`commit`). In-place GPU
-    // access needs the whole section committed. Windows charges that at
-    // creation, so fall back to committing views if the host denies it.
+    // sections commit as their views are mapped (`commit`). Windows charges
+    // whole-section commit at creation, so fall back to committing views
+    // if the host denies it.
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -916,11 +1096,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(Ordering::Relaxed);
-    let used_sec_commit = !reserve_section(
-        pool,
-        lazy_commit_on(),
-        larp_gpu::inplace::needs_whole_section(),
-    );
+    let used_sec_commit = !reserve_section(pool, lazy_commit_on());
     if !pool && !used_sec_commit {
         static LOG_POLICY: std::sync::Once = std::sync::Once::new();
         LOG_POLICY.call_once(|| {
@@ -945,7 +1121,18 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     }
-    larp_gpu::inplace::section_made(handle as usize, size as u64, whole);
+    static FIRST_SECTIONS: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+    FIRST_SECTIONS[usize::from(pool)].call_once(|| {
+        larp_gpu::log_startup_commit(if pool { "guest alias pool reserved" } else { "first guest physical section created" });
+    });
+    if guest_allocation_log() {
+        tracing::info!(
+            allocator = "XMemAllocatePhysicalPages", size, flags, pool, whole,
+            small_4k_mib = if whole { size as f64 / MIB as f64 } else { 0.0 },
+            reason = "physical_section",
+            "xmem guest allocation"
+        );
+    }
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
@@ -1156,6 +1343,111 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
         }
     }
     true
+}
+
+fn section_sharing() -> Option<(u64, u64)> {
+    let physical = match PHYSICAL.try_lock() {
+        Ok(physical) => physical,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(sharing_of(physical.views.values().map(|(len, slice)| (Arc::as_ptr(&slice.section) as usize, slice.index, len / PAGE))))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SectionRow {
+    size: usize,
+    whole: bool,
+    pool: bool,
+    views: usize,
+    mapped: usize,
+    single: usize,
+    aliased: usize,
+    first_at: Option<usize>,
+}
+
+const SECTION_ROWS_MOST: usize = 32;
+
+fn section_rows(physical: &Physical) -> Vec<SectionRow> {
+    let blank = |section: &Section| SectionRow { size: section.2, whole: section.4, pool: section.5, ..SectionRow::default() };
+    let mut rows: HashMap<usize, (SectionRow, HashMap<usize, u32>)> = HashMap::new();
+    for page in physical.pages.values() {
+        rows.entry(Arc::as_ptr(&page.section) as usize).or_insert_with(|| (blank(&page.section), HashMap::new()));
+    }
+    for (&at, (len, slice)) in &physical.views {
+        let (row, shown) = rows.entry(Arc::as_ptr(&slice.section) as usize).or_insert_with(|| (blank(&slice.section), HashMap::new()));
+        row.views += 1;
+        row.mapped += len / PAGE * PAGE;
+        row.first_at = Some(row.first_at.map_or(at, |first| first.min(at)));
+        for page in slice.index..slice.index + len / PAGE {
+            *shown.entry(page).or_default() += 1;
+        }
+    }
+    let mut rows: Vec<SectionRow> = rows
+        .into_values()
+        .map(|(row, shown)| {
+            let aliased = shown.values().filter(|&&n| n > 1).count();
+            SectionRow { single: (shown.len() - aliased) * PAGE, aliased: aliased * PAGE, ..row }
+        })
+        .collect();
+    rows.sort_by_key(|row| (std::cmp::Reverse(row.size), row.first_at));
+    rows
+}
+
+fn log_section_rows(when: &'static str) {
+    let rows = match PHYSICAL.try_lock() {
+        Ok(physical) => section_rows(&physical),
+        Err(std::sync::TryLockError::Poisoned(e)) => section_rows(&e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            tracing::info!(when, busy = true, "xmem_lp_sections");
+            return;
+        }
+    };
+    let mib = |bytes: usize| bytes as f64 / MIB as f64;
+    tracing::info!(
+        when,
+        busy = false,
+        sections = rows.len(),
+        shown = rows.len().min(SECTION_ROWS_MOST),
+        size_mib = mib(rows.iter().map(|r| r.size).sum()),
+        single_mib = mib(rows.iter().map(|r| r.single).sum()),
+        aliased_mib = mib(rows.iter().map(|r| r.aliased).sum()),
+        "xmem_lp_sections"
+    );
+    for (idx, row) in rows.iter().take(SECTION_ROWS_MOST).enumerate() {
+        tracing::info!(
+            when,
+            idx,
+            size_mib = mib(row.size),
+            whole_commit = row.whole,
+            pool = row.pool,
+            views = row.views,
+            mapped_mib = mib(row.mapped),
+            single_mib = mib(row.single),
+            aliased_mib = mib(row.aliased),
+            first_at = format_args!("{:#x}", row.first_at.unwrap_or(0)),
+            "xmem_lp_section"
+        );
+    }
+}
+
+fn log_census_at_exit() {
+    larp_gpu::regions::log_census("shutdown");
+    if larp_gpu::regions::census_detail() {
+        larp_gpu::regions::log_census_reservations("shutdown");
+    }
+}
+
+fn sharing_of(views: impl Iterator<Item = (usize, usize, usize)>) -> (u64, u64) {
+    let mut shown: HashMap<(usize, usize), u32> = HashMap::new();
+    for (section, index, pages) in views {
+        for page in index..index + pages {
+            *shown.entry((section, page)).or_default() += 1;
+        }
+    }
+    let aliased = shown.values().filter(|&&n| n > 1).count() as u64;
+    let single = shown.len() as u64 - aliased;
+    (single * PAGE as u64, aliased * PAGE as u64)
 }
 
 /// Whether every page of `pages` is shown at `base` on, page after page, by
@@ -1573,6 +1865,12 @@ fn commit(base: usize, len: usize, slice: &Slice) -> Result<(), u32> {
         for i in pages {
             committed[i / 64].fetch_or(1 << (i % 64), Release);
         }
+        if guest_allocation_log() {
+            tracing::info!(
+                allocator = "XMemMapPhysicalPages", reason = "partial_section_commit", base, len,
+                "xmem guest mapping commit"
+            );
+        }
         return Ok(());
     }
     // SAFETY: VirtualAlloc just failed on this thread.
@@ -1796,6 +2094,9 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 
 pub(crate) fn module() -> HleModule {
     larp_gpu::regions::mapped_pages_from(mapped_pages);
+    larp_gpu::regions::section_sharing_from(section_sharing);
+    larp_gpu::regions::census_extra_from(log_section_rows);
+    crate::modules::lifecycle::log_at_exit(log_census_at_exit);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],
@@ -1821,7 +2122,6 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod guest_page_tests {
     use super::*;
-    use larp_core::large_pages::{DEFAULT_LARGE_PAGE_BYTES, GuestPageFallback};
 
     #[test]
     fn guest_large_pages_live_probe_and_release() {
@@ -1834,16 +2134,60 @@ mod guest_page_tests {
             user.add(size - 1).write(0xa5);
             assert_eq!(user.add(size - 1).read(), 0xa5);
         }
-        let large = GUEST_SLABS.lock().unwrap().contains(&(block as usize));
+        let large = large_pages::overlaps_guest_slab(block as usize, block as usize + size);
         println!("guest slab: {}", if large { "2 MiB pages" } else { "standard fallback" });
         if large {
             assert!((block as usize).is_multiple_of(DEFAULT_LARGE_PAGE_BYTES));
         }
         XMemFreeDefault(block, 0);
-        assert!(!GUEST_SLABS.lock().unwrap().contains(&(block as usize)));
+        assert!(!large_pages::overlaps_guest_slab(block as usize, block as usize + size));
         if std::env::var("LARP_GUEST_LARGE_PAGES").as_deref() == Ok("0") {
             assert!(!large);
         }
+    }
+
+    #[test]
+    fn guest_slabs_below_minimum_or_above_maximum_alignment_keep_the_ordinary_allocator() {
+        for (size, attributes) in [
+            (DEFAULT_LARGE_PAGE_BYTES - 1, 0),
+            (DEFAULT_LARGE_PAGE_BYTES, 22 << ALIGNMENT_SHIFT),
+        ] {
+            let layout = layout(size, attributes).unwrap();
+            let ptr = alloc_guest_block(size, layout, |_| panic!("unexpected slab attempt"));
+            assert!(!ptr.is_null());
+            assert!((ptr as usize).is_multiple_of(layout.align()));
+            assert!(!large_pages::overlaps_guest_slab(ptr as usize, ptr as usize + size));
+            XMemFreeDefault(ptr, attributes);
+        }
+    }
+
+    #[test]
+    fn guest_slab_uses_exact_base_and_whole_release() {
+        let size = DEFAULT_LARGE_PAGE_BYTES;
+        let ptr = alloc_guest_block(size, layout(size, 0).unwrap(), |bytes| {
+            let mut requirements = MEM_ADDRESS_REQUIREMENTS { Alignment: size, ..Default::default() };
+            let mut parameter = MEM_EXTENDED_PARAMETER::default();
+            parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+            parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+            let base = unsafe {
+                VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), bytes,
+                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &mut parameter, 1)
+            };
+            Ok((std::ptr::NonNull::new(base.cast()).expect("aligned test reservation"), bytes))
+        });
+        let base = ptr as usize;
+        assert!(large_pages::overlaps_guest_slab(base + 4096, base + 8192));
+        assert!(!large_pages::overlaps_guest_slab(base - 4096, base));
+        assert!(!large_pages::overlaps_guest_slab(base + size, base + size + 4096));
+        // A lookup by interior address must leave the allocation intact.
+        assert!(!unsafe { large_pages::release_guest_slab(base + 4096) });
+        XMemFreeDefault(ptr, 0);
+        assert!(!large_pages::overlaps_guest_slab(base, base + size));
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        assert_ne!(unsafe {
+            VirtualQueryEx(GetCurrentProcess(), ptr, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        }, 0);
+        assert_eq!(info.State, windows_sys::Win32::System::Memory::MEM_FREE);
     }
 
     #[test]
@@ -1859,13 +2203,34 @@ mod guest_page_tests {
         // SAFETY: the block owns size bytes and the header directly before it.
         unsafe {
             let user = block.cast::<u8>();
-            assert_eq!(user.sub(HEADER).cast::<usize>().read(), layout.size());
+            assert_eq!(user.sub(HEADER).cast::<[usize; 2]>().read(), [layout.size(), layout.align() | SYSTEM_HEAP]);
             user.write(0xa5);
             user.add(size - 1).write(0x5a);
             assert_eq!(user.read(), 0xa5);
             assert_eq!(user.add(size - 1).read(), 0x5a);
         }
         XMemFreeDefault(block, 0);
+    }
+
+    #[test]
+    fn unprivileged_guest_blocks_stay_in_the_global_allocator() {
+        let size = DEFAULT_LARGE_PAGE_BYTES;
+        let layout = layout(size, 0).unwrap();
+        let block = alloc_guest_block(size, layout, |_| {
+            Err(GuestPageFallback::PrivilegeUnavailable(large_pages::ERROR_NOT_ALL_ASSIGNED_CODE))
+        });
+        assert!(!block.is_null());
+        unsafe {
+            let user = block.cast::<u8>();
+            assert_eq!(user.sub(HEADER).cast::<[usize; 2]>().read(), [layout.size(), layout.align()]);
+            user.add(size - 1).write(0x3c);
+            assert_eq!(user.add(size - 1).read(), 0x3c);
+        }
+        XMemFreeDefault(block, 0);
+        assert!(!wants_pageable_fallback(GuestPageFallback::Disabled));
+        assert!(!wants_pageable_fallback(GuestPageFallback::PrivilegeUnavailable(0)));
+        assert!(wants_pageable_fallback(GuestPageFallback::CapacityLimit));
+        assert!(wants_pageable_fallback(GuestPageFallback::AllocationFailed(1450)));
     }
 
     #[test]
@@ -1994,6 +2359,26 @@ mod physical_page_tests {
     }
 
     #[test]
+    fn section_rows_split_each_sections_single_and_aliased_pages_and_list_unmapped_ones() {
+        let (a, b) = (test_section(), test_section());
+        let mut table = Physical::default();
+        table.pages.insert(1, Page { section: a.clone(), place: None });
+        table.pages.insert(2, Page { section: b.clone(), place: None });
+        table.views.insert(8 * PAGE, (4 * PAGE, Slice { section: a.clone(), index: 0 }));
+        table.views.insert(2 * PAGE, (2 * PAGE, Slice { section: a.clone(), index: 2 }));
+        let rows = section_rows(&table);
+        assert_eq!(rows.len(), 2);
+        let mapped = rows.iter().find(|r| r.views > 0).expect("mapped section");
+        assert_eq!(
+            *mapped,
+            SectionRow { size: PAGE, whole: false, pool: true, views: 2, mapped: 6 * PAGE, single: 2 * PAGE, aliased: 2 * PAGE, first_at: Some(2 * PAGE) }
+        );
+        let unmapped = rows.iter().find(|r| r.views == 0).expect("unmapped section");
+        assert_eq!(*unmapped, SectionRow { size: PAGE, pool: true, ..SectionRow::default() });
+        assert!(section_rows(&Physical::default()).is_empty());
+    }
+
+    #[test]
     fn empty_clears_exclude_adjacent_views_but_never_skip_an_intersection() {
         let section = test_section();
         let mut table = Physical::default();
@@ -2032,17 +2417,13 @@ mod physical_page_tests {
 
     #[test]
     fn physical_section_commit_policy() {
-        for (pool, lazy_commit, inplace_needs_whole, reserve) in [
-            (false, false, false, false),
-            (false, false, true, false),
-            (false, true, false, true),
-            (false, true, true, false),
-            (true, false, false, true),
-            (true, false, true, true),
-            (true, true, false, true),
-            (true, true, true, true),
+        for (pool, lazy_commit, reserve) in [
+            (false, false, false),
+            (false, true, true),
+            (true, false, true),
+            (true, true, true),
         ] {
-            assert_eq!(reserve_section(pool, lazy_commit, inplace_needs_whole), reserve);
+            assert_eq!(reserve_section(pool, lazy_commit), reserve);
         }
     }
 
@@ -2054,7 +2435,7 @@ mod physical_page_tests {
         assert_eq!(count, pages.len());
         let section = physical().pages[&pages[0]].section.clone();
         assert!(!section.5);
-        if reserve_section(false, lazy_commit_on(), larp_gpu::inplace::needs_whole_section()) {
+        if reserve_section(false, lazy_commit_on()) {
             assert!(!section.4);
         }
         let initial_bits = section.1[0].load(Ordering::Acquire);
@@ -2094,7 +2475,6 @@ mod physical_page_tests {
         assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
         assert_ne!(XMemFreePhysicalPages(count, pages.as_ptr()), 0);
     }
-
     #[test]
     fn placeholder_reservations_prune_overlaps_and_remove_on_release() {
         let mut phys = Physical::default();
@@ -2108,5 +2488,193 @@ mod physical_page_tests {
         phys.remove_reservation(0x10_0000 + PAGE);
         assert!(phys.reservations.is_empty());
         assert_eq!(phys.wanted(0x10_0000 + 2 * PAGE), None);
+    }
+}
+
+#[cfg(test)]
+mod reserve_policy_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+
+    const CPU_ONLY: u64 = 1;
+    const ON: ReservePolicy = ReservePolicy { align_2m: true, scoped: ScopedWatch::On, lp_arenas: &[] };
+    const OFF: ReservePolicy = ReservePolicy { align_2m: true, scoped: ScopedWatch::Off, lp_arenas: &[] };
+
+    fn write_watched(at: *mut c_void, len: usize) -> bool {
+        let mut pages = [std::ptr::null_mut::<c_void>(); 1];
+        let (mut count, mut granularity) = (pages.len(), 0u32);
+        unsafe { GetWriteWatch(0, at, len, pages.as_mut_ptr(), &mut count, &mut granularity) == 0 }
+    }
+
+    fn release(at: *mut c_void) {
+        assert!(!at.is_null());
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn reserve_switches_default_to_aligned_and_unscoped() {
+        assert_eq!(parse_scoped_watch(None), ScopedWatch::Off);
+        for (word, mode) in [("0", ScopedWatch::Off), ("off", ScopedWatch::Off), ("x", ScopedWatch::Off),
+            (" AUTO ", ScopedWatch::Auto), ("1", ScopedWatch::On), ("on", ScopedWatch::On), ("yes", ScopedWatch::On)] {
+            assert_eq!(parse_scoped_watch(Some(word)), mode, "{word:?}");
+        }
+        assert!(parse_align_2m(None));
+        assert!(parse_align_2m(Some("1")));
+        for word in ["0", "off", " FALSE ", "no"] {
+            assert!(!parse_align_2m(Some(word)), "{word:?}");
+        }
+    }
+
+    #[test]
+    fn scoped_watch_candidates_are_big_cpu_only_commits_we_place() {
+        let commit = MEM_RESERVE | MEM_COMMIT;
+        let big = 4 * MIB;
+        assert!(scoped_watch_candidate(true, false, false, commit, CPU_ONLY, PAGE_READWRITE, big));
+        assert!(scoped_watch_candidate(true, false, false, commit, 0, PAGE_READWRITE, DEFAULT_LARGE_PAGE_BYTES));
+        assert!(!scoped_watch_candidate(false, false, false, commit, CPU_ONLY, PAGE_READWRITE, big));
+        assert!(!scoped_watch_candidate(true, true, false, commit, CPU_ONLY, PAGE_READWRITE, big));
+        assert!(!scoped_watch_candidate(true, false, true, commit, CPU_ONLY, PAGE_READWRITE, big));
+        assert!(!scoped_watch_candidate(true, false, false, MEM_RESERVE, CPU_ONLY, PAGE_READWRITE, big));
+        assert!(!scoped_watch_candidate(true, false, false, commit, CPU_ONLY, PAGE_READWRITE, DEFAULT_LARGE_PAGE_BYTES - 1));
+        assert!(!scoped_watch_candidate(true, false, false, commit, GRAPHICS, PAGE_READWRITE, big));
+        assert!(!scoped_watch_candidate(true, false, false, commit, 2, PAGE_READWRITE, big));
+        assert!(!scoped_watch_candidate(true, false, false, commit, CPU_ONLY, PAGE_READWRITE | 0x1000, big));
+        assert!(!scoped_watch_candidate(true, false, false, commit, CPU_ONLY | ADDRESS_32BIT, PAGE_READWRITE, big));
+    }
+
+    #[test]
+    fn host_placed_reservations_of_2mib_or_more_are_2mib_aligned_outside_32bit_memory() {
+        for (size, kind) in [(DEFAULT_LARGE_PAGE_BYTES, MEM_RESERVE), (3 * MIB, MEM_RESERVE | MEM_COMMIT), (64 * MIB, MEM_RESERVE)] {
+            let at = virtual_alloc(std::ptr::null_mut(), size, kind, 0, PAGE_READWRITE, ON);
+            assert!(!at.is_null(), "{size:#x}");
+            assert!((at as usize).is_multiple_of(DEFAULT_LARGE_PAGE_BYTES), "{at:p}");
+            assert!(at as usize >= 1 << 32);
+            release(at);
+        }
+        let low = virtual_alloc(std::ptr::null_mut(), 4 * MIB, MEM_RESERVE | MEM_COMMIT, GRAPHICS | ADDRESS_32BIT, PAGE_READWRITE, ON);
+        assert!(!low.is_null());
+        assert!((low as usize) < u32::MAX as usize);
+        release(low);
+    }
+
+    #[test]
+    fn scoped_watch_drops_the_watch_of_a_cpu_only_commit() {
+        let size = 4 * MIB;
+        let at = virtual_alloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, CPU_ONLY, PAGE_READWRITE, ON);
+        assert!(!at.is_null());
+        assert!(!write_watched(at, size));
+        assert!((at as usize).is_multiple_of(DEFAULT_LARGE_PAGE_BYTES));
+        assert_eq!(larp_gpu::regions::census_misses_at(at as usize), Some(0));
+        unsafe { at.cast::<u8>().add(size - 1).write(0x5a) };
+        if large_pages::overlaps_guest_slab(at as usize, at as usize + size) {
+            assert_eq!(large_pages::verify_large_page_va(at.cast(), size).small_slots, 0);
+        }
+        release(at);
+        let kept = virtual_alloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, CPU_ONLY, PAGE_READWRITE, OFF);
+        assert!(write_watched(kept, size));
+        release(kept);
+    }
+
+    #[test]
+    fn scoped_watch_keeps_the_watch_of_gpu_and_32bit_reservations() {
+        let size = 4 * MIB;
+        for (flags, protect) in [(GRAPHICS, PAGE_READWRITE), (2, PAGE_READWRITE), (CPU_ONLY, PAGE_READWRITE | 0x1000),
+            (CPU_ONLY, PAGE_READWRITE | 0x800), (CPU_ONLY | ADDRESS_32BIT, PAGE_READWRITE)] {
+            let at = virtual_alloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, flags, protect, ON);
+            assert!(!at.is_null(), "{flags:#x} {protect:#x}");
+            assert!(write_watched(at, size), "{flags:#x} {protect:#x}");
+            assert!(!large_pages::overlaps_guest_slab(at as usize, at as usize + size));
+            release(at);
+        }
+    }
+
+    #[test]
+    fn lp_eligible_reservations_are_whole_2mib_read_write_commits_we_place() {
+        let commit = MEM_RESERVE | MEM_COMMIT;
+        let big = 4 * MIB;
+        assert!(lp_eligible(true, false, false, commit, GRAPHICS, PAGE_READWRITE, big));
+        assert!(lp_eligible(true, false, false, commit, CPU_ONLY, PAGE_READWRITE, DEFAULT_LARGE_PAGE_BYTES));
+        assert!(!lp_eligible(false, false, false, commit, GRAPHICS, PAGE_READWRITE, big));
+        assert!(!lp_eligible(true, true, false, commit, GRAPHICS, PAGE_READWRITE, big));
+        assert!(!lp_eligible(true, false, true, commit, GRAPHICS, PAGE_READWRITE, big));
+        assert!(!lp_eligible(true, false, false, MEM_RESERVE, GRAPHICS, PAGE_READWRITE, big));
+        assert!(!lp_eligible(true, false, false, commit, GRAPHICS | ADDRESS_32BIT, PAGE_READWRITE, big));
+        assert!(!lp_eligible(true, false, false, commit, GRAPHICS, PAGE_READWRITE | 0x100, big));
+        assert!(!lp_eligible(true, false, false, commit, GRAPHICS, 0x2, big));
+        assert!(!lp_eligible(true, false, false, commit, GRAPHICS, PAGE_READWRITE, 3 * MIB));
+        assert!(!lp_eligible(true, false, false, commit, GRAPHICS, PAGE_READWRITE, DEFAULT_LARGE_PAGE_BYTES - 4096));
+    }
+
+    #[test]
+    fn lp_selection_needs_an_eligible_reservation_with_a_listed_signature() {
+        static LISTED: [larp_gpu::regions::LpSignature; 1] =
+            [larp_gpu::regions::LpSignature { len: 4 << 20, flags: GRAPHICS, protect: 0x2000_0004 }];
+        let policy = ReservePolicy { lp_arenas: &LISTED, ..OFF };
+        assert!(lp_selected(policy, true, 4 * MIB, GRAPHICS, 0x2000_0004));
+        assert!(!lp_selected(policy, false, 4 * MIB, GRAPHICS, 0x2000_0004));
+        assert!(!lp_selected(policy, true, 6 * MIB, GRAPHICS, 0x2000_0004));
+        assert!(!lp_selected(policy, true, 4 * MIB, CPU_ONLY, 0x2000_0004));
+        assert!(!lp_selected(policy, true, 4 * MIB, GRAPHICS, PAGE_READWRITE));
+        assert!(!lp_selected(OFF, true, 4 * MIB, GRAPHICS, 0x2000_0004));
+    }
+
+    fn census_row(at: *mut c_void) -> larp_gpu::regions::ReservationRow {
+        larp_gpu::regions::census_rows().into_iter().find(|r| r.base == at as usize).expect("census row")
+    }
+
+    #[test]
+    fn a_selected_signature_gets_a_whole_large_page_arena_or_keeps_its_watch() {
+        static LISTED: [larp_gpu::regions::LpSignature; 2] = [
+            larp_gpu::regions::LpSignature { len: 4 << 20, flags: GRAPHICS, protect: 0x2000_0004 },
+            larp_gpu::regions::LpSignature { len: 3 << 20, flags: GRAPHICS, protect: 0x2000_0004 },
+        ];
+        let policy = ReservePolicy { lp_arenas: &LISTED, ..OFF };
+        let size = 4 * MIB;
+        let at = virtual_alloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, GRAPHICS, 0x2000_0004, policy);
+        assert!(!at.is_null());
+        let row = census_row(at);
+        assert_eq!(row.signature(), LISTED[0]);
+        assert_eq!((row.class, row.upfront, row.lp_eligible), (larp_gpu::regions::ReservationClass::GraphicsFlag, size, true));
+        let arena = large_pages::overlaps_guest_slab(at as usize, at as usize + size);
+        assert_eq!((row.large_pages, row.write_watch, row.dropped_watch), (arena, !arena, arena));
+        assert_eq!(write_watched(at, size), !arena);
+        unsafe { at.cast::<u8>().add(size - 1).write(0x5a) };
+        if arena {
+            assert_eq!(large_pages::verify_large_page_va(at.cast(), size).small_slots, 0);
+        }
+        release(at);
+
+        let odd = virtual_alloc(std::ptr::null_mut(), 3 * MIB, MEM_RESERVE | MEM_COMMIT, GRAPHICS, 0x2000_0004, policy);
+        assert!(write_watched(odd, 3 * MIB));
+        assert!(!large_pages::overlaps_guest_slab(odd as usize, odd as usize + 3 * MIB));
+        assert!(!census_row(odd).lp_eligible);
+        release(odd);
+
+        let unlisted = virtual_alloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE, policy);
+        assert!(write_watched(unlisted, size));
+        assert!(!large_pages::overlaps_guest_slab(unlisted as usize, unlisted as usize + size));
+        let row = census_row(unlisted);
+        assert!(row.lp_eligible && row.write_watch && !row.large_pages);
+        release(unlisted);
+    }
+
+    #[test]
+    fn reserve_only_reservations_are_never_lp_eligible_and_keep_their_watch() {
+        static LISTED: [larp_gpu::regions::LpSignature; 1] = [larp_gpu::regions::LpSignature { len: 4 << 20, flags: GRAPHICS, protect: 0x4 }];
+        let policy = ReservePolicy { lp_arenas: &LISTED, ..OFF };
+        let at = virtual_alloc(std::ptr::null_mut(), 4 * MIB, MEM_RESERVE, GRAPHICS, PAGE_READWRITE, policy);
+        assert!(!at.is_null());
+        let row = census_row(at);
+        assert!(!row.lp_eligible && row.write_watch && !row.large_pages);
+        assert_eq!((row.upfront, row.committed), (0, 0));
+        release(at);
+    }
+
+    #[test]
+    fn section_sharing_splits_pages_shown_once_from_pages_shown_at_several_addresses() {
+        let page = PAGE as u64;
+        assert_eq!(sharing_of(std::iter::empty()), (0, 0));
+        assert_eq!(sharing_of([(1, 0, 4)].into_iter()), (4 * page, 0));
+        assert_eq!(sharing_of([(1, 0, 4), (1, 2, 4), (2, 0, 1)].into_iter()), (5 * page, 2 * page));
     }
 }

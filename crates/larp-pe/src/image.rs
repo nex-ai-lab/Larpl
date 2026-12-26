@@ -143,7 +143,7 @@ impl ImageInfo {
             )));
         }
 
-        let sections = file
+        let sections: Vec<SectionInfo> = file
             .section_table()
             .iter()
             .map(|s| SectionInfo {
@@ -162,7 +162,16 @@ impl ImageInfo {
         };
 
         let imports = match file.import_table()? {
-            Some(table) => parse_imports(&table, opt.size_of_image())?,
+            Some(table) => match parse_imports(&table, opt.size_of_image()) {
+                Ok(mods) => mods,
+                Err(_) => parse_imports_cross_section(
+                    data,
+                    &sections,
+                    file.data_directory(dir::IMPORT)
+                        .map_or(0, |d| d.virtual_address.get(LE)),
+                    opt.size_of_image(),
+                )?,
+            },
             None => Vec::new(),
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
@@ -273,6 +282,124 @@ fn parse_imports(
                 table.import::<ImageNtHeaders64>(t)
             })?,
         });
+    }
+    Ok(modules)
+}
+
+
+fn slice_at_rva<'a>(data: &'a [u8], sections: &[SectionInfo], rva: u32) -> Option<&'a [u8]> {
+    sections.iter().find_map(|s| {
+        let delta = rva.checked_sub(s.rva)?;
+        let backed = match s.virtual_size {
+            0 => s.file_size,
+            vs => vs.min(s.file_size),
+        };
+        if delta >= backed {
+            return None;
+        }
+        let start = s.file_offset.checked_add(delta)? as usize;
+        let end = s.file_offset.checked_add(backed)? as usize;
+        data.get(start..end)
+    })
+}
+
+fn read_cstr_at_rva(data: &[u8], sections: &[SectionInfo], rva: u32) -> Result<String, PeError> {
+    let slice = slice_at_rva(data, sections, rva).ok_or_else(|| {
+        PeError::Malformed(format!("import string RVA {rva:#x} is not backed by any section"))
+    })?;
+    let nul = slice
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| PeError::Malformed(format!("unterminated import string at RVA {rva:#x}")))?;
+    Ok(utf8(&slice[..nul]))
+}
+
+/// Cross-section PE32+ import parser for images whose `IMAGE_IMPORT_DESCRIPTOR`
+/// array lives in a separate section (e.g. `.nvi`) from INT/name strings (e.g. `.rdata`).
+fn parse_imports_cross_section(
+    data: &[u8],
+    sections: &[SectionInfo],
+    import_dir_rva: u32,
+    size_of_image: u32,
+) -> Result<Vec<ImportModule>, PeError> {
+    if import_dir_rva == 0 {
+        return Ok(Vec::new());
+    }
+    let desc_slice = slice_at_rva(data, sections, import_dir_rva).ok_or_else(|| {
+        PeError::Malformed(format!("import directory RVA {import_dir_rva:#x} is not section-backed"))
+    })?;
+    let mut modules = Vec::new();
+    let mut off = 0usize;
+    while off + 20 <= desc_slice.len() {
+        let d = &desc_slice[off..off + 20];
+        let oft = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+        let name_rva = u32::from_le_bytes([d[12], d[13], d[14], d[15]]);
+        let iat_rva = u32::from_le_bytes([d[16], d[17], d[18], d[19]]);
+        if oft == 0 && name_rva == 0 && iat_rva == 0 {
+            break;
+        }
+        let dll = read_cstr_at_rva(data, sections, name_rva)?;
+        let int_rva = if oft != 0 { oft } else { iat_rva };
+        let thunk_slice = slice_at_rva(data, sections, int_rva).ok_or_else(|| {
+            PeError::Malformed(format!("import thunk table RVA {int_rva:#x} for {dll} is not section-backed"))
+        })?;
+        let mut mod_entries = Vec::new();
+        let mut toff = 0usize;
+        while toff + 8 <= thunk_slice.len() {
+            let val = u64::from_le_bytes([
+                thunk_slice[toff],
+                thunk_slice[toff + 1],
+                thunk_slice[toff + 2],
+                thunk_slice[toff + 3],
+                thunk_slice[toff + 4],
+                thunk_slice[toff + 5],
+                thunk_slice[toff + 6],
+                thunk_slice[toff + 7],
+            ]);
+            if val == 0 {
+                break;
+            }
+            let iat_slot_rva = u32::try_from(mod_entries.len() * 8)
+                .ok()
+                .and_then(|delta| iat_rva.checked_add(delta))
+                .filter(|&rva| rva.checked_add(8).is_some_and(|end| end <= size_of_image))
+                .ok_or_else(|| {
+                    PeError::Malformed(format!("IAT at {iat_rva:#x} runs outside the image"))
+                })?;
+            let symbol = if val & (1u64 << 63) != 0 {
+                ImportSymbol::Ordinal((val & 0xFFFF) as u16)
+            } else {
+                let ibn_rva = u32::try_from(val & 0x7FFF_FFFF).map_err(|_| {
+                    PeError::Malformed(format!("import-by-name RVA overflow for {dll}"))
+                })?;
+                let ibn = slice_at_rva(data, sections, ibn_rva).ok_or_else(|| {
+                    PeError::Malformed(format!("import-by-name RVA {ibn_rva:#x} for {dll} not section-backed"))
+                })?;
+                if ibn.len() < 3 {
+                    return Err(PeError::Malformed(format!(
+                        "truncated IMAGE_IMPORT_BY_NAME at RVA {ibn_rva:#x} for {dll}"
+                    )));
+                }
+                let hint = u16::from_le_bytes([ibn[0], ibn[1]]);
+                let nul = ibn[2..].iter().position(|&b| b == 0).ok_or_else(|| {
+                    PeError::Malformed(format!("unterminated import name at RVA {ibn_rva:#x} for {dll}"))
+                })?;
+                ImportSymbol::Name {
+                    hint,
+                    name: utf8(&ibn[2..2 + nul]),
+                }
+            };
+            mod_entries.push(ImportEntry {
+                symbol,
+                iat_slot_rva,
+            });
+            toff += 8;
+        }
+        modules.push(ImportModule {
+            dll,
+            entries: mod_entries,
+        });
+        off += 20;
     }
     Ok(modules)
 }

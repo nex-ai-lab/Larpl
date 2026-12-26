@@ -6,7 +6,10 @@
 //! hardware decompression.
 
 pub mod abc;
+#[cfg(feature = "bcpack")]
 pub mod bcpack;
 pub mod gfx;
+pub mod texpack;
 pub mod texture;
+pub mod ttpf;
 pub mod xma;

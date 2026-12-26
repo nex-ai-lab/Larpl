@@ -40,7 +40,7 @@ const REFRESH: [Option<u32>; 5] = [Some(60), Some(120), Some(144), Some(240), No
 
 const STREAMLINE: [&str; 5] = ["sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"];
 
-const SPLIT: [&str; 10] = [
+const SPLIT: [&str; 11] = [
     "bin/streamline/sl.interposer.dll",
     "bin/streamline/sl.common.dll",
     "bin/streamline/sl.dlss_g.dll",
@@ -48,6 +48,7 @@ const SPLIT: [&str; 10] = [
     "bin/streamline/sl.pcl.dll",
     "bin/dlss/nvngx_dlssg.dll",
     "bin/xess/libxess_fg.dll",
+    "bin/xess/libxell.dll",
     "bin/mfg/winmm.dll",
     "bin/dlssnr/fp8/nvngx_dlssnr.dll",
     "bin/dlssnr/fp16/nvngx_dlssnr.dll",
@@ -60,7 +61,7 @@ fn layouts() -> Vec<(&'static str, Vec<String>)> {
     let colocated = STREAMLINE
         .iter()
         .map(|dll| format!("bin/{dll}"))
-        .chain(["bin/nvngx_dlssg.dll", "bin/libxess_fg.dll", "bin/MFGUnlocker.dll", "bin/dlssnr/standard/nvngx_dlssnr.dll"].map(str::to_owned))
+        .chain(["bin/nvngx_dlssg.dll", "bin/libxess_fg.dll", "bin/libxell.dll", "bin/MFGUnlocker.dll", "bin/dlssnr/standard/nvngx_dlssnr.dll"].map(str::to_owned))
         .collect();
     let in_dlss = STREAMLINE.iter().map(|dll| format!("bin/dlss/{dll}")).chain(["bin/dlss/nvngx_dlssg.dll".to_owned()]).collect();
     vec![
@@ -109,7 +110,7 @@ fn engine_caps(root: &Path, machine: Machine, hdr: Option<bool>, refresh: Option
         hdr_capable: hdr,
         vrr_capable: hdr,
     });
-    hardware_probe_caps(&root.join("bin"), display, || machine.arch, true, None, None, None, refresh)
+    hardware_probe_caps(&root.join("bin"), display, || machine.arch, true, None, None, None, None, refresh)
 }
 
 fn launcher_caps(root: &Path, machine: Machine, hdr: Option<bool>, refresh: Option<u32>) -> SystemCaps {
@@ -126,7 +127,7 @@ fn launcher_caps(root: &Path, machine: Machine, hdr: Option<bool>, refresh: Opti
     })
 }
 
-fn caps_fields(caps: &SystemCaps) -> [(&'static str, String); 13] {
+fn caps_fields(caps: &SystemCaps) -> [(&'static str, String); 14] {
     [
         ("gpu_vendor", format!("{:?}", caps.gpu_vendor)),
         ("nvidia_arch", format!("{:?}", caps.nvidia_arch)),
@@ -135,6 +136,7 @@ fn caps_fields(caps: &SystemCaps) -> [(&'static str, String); 13] {
         ("has_streamline_dll", caps.has_streamline_dll.to_string()),
         ("has_dlssg_dll", caps.has_dlssg_dll.to_string()),
         ("has_mfg_unlocker_dll", caps.has_mfg_unlocker_dll.to_string()),
+        ("has_sm86_fg_dll", caps.has_sm86_fg_dll.to_string()),
         ("has_xess_fg_dll", caps.has_xess_fg_dll.to_string()),
         ("has_dlss5_fp8", caps.has_dlss5_fp8.to_string()),
         ("has_dlss5_fp16", caps.has_dlss5_fp16.to_string()),
@@ -247,6 +249,7 @@ fn pipeline_fields(effective: &EffectivePipeline) -> Vec<(&'static str, String)>
         ("ray_reconstruction", format!("{:?}", effective.ray_reconstruction)),
         ("frame_gen", format!("{:?}", effective.frame_gen)),
         ("mfg_unlocker", format!("{:?}", effective.mfg_unlocker)),
+        ("sm86_fg", format!("{:?}", effective.sm86_fg)),
         ("dlss5_nr", format!("{:?}", effective.dlss5_nr)),
         ("latency", format!("{:?}", effective.latency)),
         ("frame_warp", format!("{:?}", effective.frame_warp)),
@@ -313,6 +316,9 @@ const OVERRIDE_VALUES: &[(&str, &[&str])] = &[
     ("LARP_HDR", &["1", "0", "on"]),
     ("LARP_VSYNC", &["1", "0"]),
     ("LARP_MFG_UNLOCKER", &["1", "0", "on", "auto"]),
+    ("LARP_SM86_FG", &["1", "0", "on", "off"]),
+    ("LARP_SM86_FG_ENGINE", &["xess", "dlss"]),
+    ("LARP_SM86_FG_HUD", &["1", "0"]),
     ("LARP_FRAME_WARP_WITH_FG", &["1", "0"]),
     ("LARP_DLSS_NR", &["1", "0"]),
     ("LARP_DLSS_NR_BUILD", &["fp8", "fp16"]),

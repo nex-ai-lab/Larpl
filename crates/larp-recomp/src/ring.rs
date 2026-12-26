@@ -11,11 +11,10 @@
 //! to divide `(ptr - ring_base)` by the 256 KiB page size. Here the entire
 //! fast path (optional 256-byte CBV alignment raise, top-down bump allocation,
 //! and power-of-two shift page-refcount increment) is collapsed into one
-//! inlined Rust function, falling back to the title's page-acquisition slow
-//! path (`+0x4d9f450` / `+0x4e32460`) only when a 256 KiB page runs out.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{Relaxed, Release}};
 
+use super::tally::{self, Tally};
 use super::{FunctionTarget, RecompStatus};
 
 // ---------------------------------------------------------------------------
@@ -30,8 +29,9 @@ pub const SET_BOUND_SRV_ENC_RVA: usize = 0x4d9_dcb0;
 pub const SET_BOUND_SRV_DIR_RVA: usize = 0x000_4430;
 pub const SET_BOUND_CBV_DIR_RVA: usize = 0x000_6b10;
 
-const RING_SLOW_GFX_RVA: usize = 0x4d9_f450;
-const RING_SLOW_CMP_RVA: usize = 0x4e3_2460;
+const RING_REFILL_GFX_RVA: usize = 0x000_49b0;
+const RING_REFILL_CMP_RVA: usize = 0x003_1b90;
+const RING_RETIRE_RVA: usize = 0x4d9_f4f0;
 const CHECK_FLUSH_NEEDED_RVA: usize = 0x4e8_8f60;
 const SUBMIT_AND_RELEASE_RING_RVA: usize = 0x005_6cb0;
 const WAIT_GFX_FLUSH_RVA: usize = 0x003_7a50;
@@ -88,52 +88,212 @@ pub(crate) const SET_BOUND_CBV_DIR_PROLOGUE: &[u8] = &[
 ];
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static OWNS_ALLOCATORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MIN_ALIGN: AtomicU32 = AtomicU32::new(1);
+pub(crate) const UPLOAD_TAIL_BYTES: u32 = 16;
 
-// ---------------------------------------------------------------------------
-// Zero-TLS cache-line-padded sharded telemetry.
+struct RingTails {
+    base: u64,
+    page_bytes: usize,
+    page_shift: Option<u32>,
+    ends: Box<[AtomicU32]>,
+    pages: Box<[RingPage]>,
+}
+
+#[repr(C, align(64))]
+struct RingPage {
+    generation: AtomicU64,
+    descriptors: AtomicU64,
+    first_written: OwnLine<AtomicU32>,
+}
 
 #[repr(align(64))]
-struct RingShard {
-    fast: AtomicU64,
-    slow: AtomicU64,
-    incs: AtomicU64,
+struct OwnLine<T>(T);
+
+const FIRST_GENERATION: u64 = 1 << 32;
+
+impl RingTails {
+    const EMPTY: u32 = u32::MAX;
+
+    fn new(base: u64, pages: u32, page_bytes: u32) -> Option<Self> {
+        if page_bytes == 0 || page_bytes % 16 != 0 || page_bytes >= (u32::MAX >> 4) {
+            return None;
+        }
+        let page_bytes = page_bytes as usize;
+        let cells = (pages as usize).checked_mul(page_bytes / 16)?;
+        Some(Self {
+            base,
+            page_bytes,
+            page_shift: page_bytes.is_power_of_two().then(|| page_bytes.trailing_zeros()),
+            ends: (0..cells).map(|_| AtomicU32::new(Self::EMPTY)).collect(),
+            pages: (0..pages).map(|_| RingPage {
+                generation: AtomicU64::new(0),
+                descriptors: AtomicU64::new(0),
+                first_written: OwnLine(AtomicU32::new(Self::EMPTY)),
+            }).collect(),
+        })
+    }
+
+    #[inline]
+    fn page(&self, address: u64) -> Option<(&RingPage, usize, usize)> {
+        let offset = usize::try_from(address.checked_sub(self.base)?).ok()?;
+        let (index, within) = match self.page_shift {
+            Some(shift) => (offset >> shift, offset & (self.page_bytes - 1)),
+            None => (offset / self.page_bytes, offset % self.page_bytes),
+        };
+        Some((self.pages.get(index)?, (offset - within) >> 4, within))
+    }
+
+    fn reset_page(&self, address: u64) {
+        if let Some((page, start, 0)) = self.page(address) {
+            let count = self.page_bytes / 16;
+            let generation = page.generation.swap(0, std::sync::atomic::Ordering::AcqRel);
+            let head = page.descriptors.swap(u64::MAX, std::sync::atomic::Ordering::AcqRel);
+            retire_descriptors(if head == u64::MAX { 0 } else { head }, generation != 0);
+            let first = page.first_written.0.swap(Self::EMPTY, Relaxed) as usize;
+            if first < count {
+                for end in &self.ends[start + first..start + count] {
+                    end.store(Self::EMPTY, Relaxed);
+                }
+            }
+        }
+    }
+
+    fn descriptor_page(&self, address: u64, bytes: u64) -> Option<&RingPage> {
+        let (page, _, offset) = self.page(address)?;
+        let bytes = usize::try_from(bytes).ok()?;
+        (bytes != 0 && offset.checked_add(bytes)? <= self.page_bytes).then_some(page)
+    }
+
+    fn publish(&self, address: u64, bytes: u32) {
+        if let Some((page, cell, start)) = self.page(address) {
+            let end = start + bytes as usize;
+            if end + UPLOAD_TAIL_BYTES as usize <= self.page_bytes {
+                if page.generation.load(Relaxed) == 0 {
+                    static NEXT: AtomicU64 = AtomicU64::new(FIRST_GENERATION);
+                    let Ok(next) = NEXT.fetch_update(Relaxed, Relaxed, |next| next.checked_add(1)) else { return };
+                    page.descriptors.store(0, Relaxed);
+                    page.generation.store(next, Release);
+                }
+                self.ends[cell + end / 16].store((start as u32) << 4 | (end % 16) as u32, Release);
+                page.first_written.0.store((end / 16) as u32, Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn tail_generation(&self, address: u64, bytes: u32) -> Option<u64> {
+        use std::sync::atomic::Ordering::Acquire;
+        let (page, cell, start) = self.page(address)?;
+        let end = start as u64 + u64::from(bytes);
+        if bytes == 0 || end + u64::from(UPLOAD_TAIL_BYTES) > self.page_bytes as u64 {
+            return None;
+        }
+        let generation = page.generation.load(Acquire);
+        if generation == 0 {
+            return None;
+        }
+        let end = end as usize;
+        let allocation = self.ends.get(cell + end / 16)?.load(Acquire);
+        (allocation != Self::EMPTY && (allocation & 15) == (end % 16) as u32
+            && (allocation >> 4) <= start as u32 && page.generation.load(Acquire) == generation)
+            .then_some(generation)
+    }
+
+    #[inline]
+    fn stands(&self, address: u64, generation: u64) -> bool {
+        self.page(address).is_some_and(|(page, ..)| page.generation.load(std::sync::atomic::Ordering::Acquire) == generation)
+    }
 }
 
-impl RingShard {
-    #[allow(clippy::declare_interior_mutable_const)]
-    const ZERO: Self = Self {
-        fast: AtomicU64::new(0),
-        slow: AtomicU64::new(0),
-        incs: AtomicU64::new(0),
-    };
+#[cfg(not(test))]
+static TAILS: std::sync::atomic::AtomicPtr<RingTails> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+#[cfg(not(test))]
+pub(crate) unsafe fn set_tail_arena(base: u64, pages: u32, page_bytes: u32) {
+    let new = RingTails::new(base, pages, page_bytes).filter(|_| pages != 0)
+        .map_or(std::ptr::null_mut(), |arena| Box::into_raw(Box::new(arena)));
+    let old = TAILS.swap(new, std::sync::atomic::Ordering::AcqRel);
+    if !old.is_null() {
+        let mut retired = unsafe { Box::from_raw(old) };
+        for page in &mut retired.pages {
+            let head = *page.descriptors.get_mut();
+            retire_descriptors(if head == u64::MAX { 0 } else { head }, page.generation.load(Relaxed) != 0);
+        }
+    }
 }
 
-static SHARDS: [RingShard; 16] = [RingShard::ZERO; 16];
+#[cfg(not(test))]
+#[inline]
+fn tails() -> Option<&'static RingTails> {
+    unsafe { TAILS.load(std::sync::atomic::Ordering::Acquire).as_ref() }
+}
 
-#[inline(always)]
-fn count_ring(fast: u64, slow: u64, incs: u64) {
-    let stack_probe = 0u8;
-    let s = &SHARDS[((&stack_probe as *const u8 as usize) >> 16) & 15];
-    if fast != 0 {
-        s.fast.fetch_add(fast, Relaxed);
+#[cfg(test)]
+thread_local! {
+    static TEST_TAILS: std::cell::Cell<Option<&'static RingTails>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn tails() -> Option<&'static RingTails> {
+    TEST_TAILS.get()
+}
+
+#[cfg(test)]
+pub(crate) fn test_tail_arena(base: u64, pages: u32, page_bytes: u32) {
+    TEST_TAILS.set(Some(Box::leak(Box::new(RingTails::new(base, pages, page_bytes).unwrap()))));
+}
+
+static RETIRE_DESCRIPTORS: std::sync::OnceLock<fn(u64)> = std::sync::OnceLock::new();
+
+pub(crate) fn on_descriptor_retirement(retire: fn(u64)) {
+    let _ = RETIRE_DESCRIPTORS.set(retire);
+}
+
+pub(crate) fn retire_descriptors(head: u64, certified: bool) {
+    if (head != 0 || certified) && let Some(retire) = RETIRE_DESCRIPTORS.get() {
+        retire(head);
     }
-    if slow != 0 {
-        s.slow.fetch_add(slow, Relaxed);
+}
+
+pub(crate) fn with_descriptor_chain(address: u64, bytes: u64, publish: &mut dyn FnMut(&AtomicU64, &AtomicU64)) -> bool {
+    let Some(page) = tails().and_then(|arena| arena.descriptor_page(address, bytes)) else { return false };
+    publish(&page.descriptors, &page.generation);
+    true
+}
+
+pub(crate) fn forget_page(base: u64) {
+    if let Some(arena) = tails() {
+        arena.reset_page(base);
     }
-    if incs != 0 {
-        s.incs.fetch_add(incs, Relaxed);
-    }
+}
+
+#[inline]
+pub(crate) fn tail_generation(address: u64, bytes: u32) -> Option<u64> {
+    tails()?.tail_generation(address, bytes)
+}
+
+#[inline]
+pub(crate) fn certifies(generation: u64) -> bool {
+    generation >= FIRST_GENERATION
+}
+
+#[inline]
+pub(crate) fn stands([first, second]: [Option<u64>; 2], generation: u64) -> bool {
+    let Some(arena) = tails() else { return false };
+    first.is_some_and(|cpu| arena.stands(cpu, generation)) || second.is_some_and(|cpu| arena.stands(cpu, generation))
+}
+
+pub(crate) fn holds_start(address: u64) -> bool {
+    tails().is_some_and(|arena| arena.page(address).is_some())
+}
+
+pub(crate) fn holds_page(address: u64, bytes: u64) -> bool {
+    tails().is_some_and(|arena| arena.descriptor_page(address, bytes).is_some())
 }
 
 pub(crate) fn ring_stats() -> (u64, u64, u64) {
-    let (mut fast, mut slow, mut incs) = (0, 0, 0);
-    for s in &SHARDS {
-        fast += s.fast.load(Relaxed);
-        slow += s.slow.load(Relaxed);
-        incs += s.incs.load(Relaxed);
-    }
-    (fast, slow, incs)
+    (tally::total(Tally::RingFast), tally::total(Tally::RingSlow), tally::total(Tally::RingUsers))
 }
 
 // ---------------------------------------------------------------------------
@@ -166,6 +326,54 @@ pub(crate) unsafe fn bump_alloc_fast_inner(ctx_ring: *mut u8, size: u32, align: 
     }
 }
 
+#[inline(always)]
+pub(crate) unsafe fn bump_upload(ctx: *mut u8, size: u32, align: u32, base: u64) -> *mut u8 {
+    let Some(room) = size.checked_add(UPLOAD_TAIL_BYTES) else { return std::ptr::null_mut() };
+    let ptr = unsafe { bump_alloc_fast_inner(ctx, room, align, base) };
+    if !ptr.is_null() {
+        unsafe { clear_tail(ptr, size) };
+        if let Some(arena) = tails().filter(|arena| arena.base == base) {
+            arena.publish(ptr as u64, size);
+        }
+    }
+    ptr
+}
+
+#[inline(always)]
+pub(crate) unsafe fn clear_tail(ptr: *mut u8, size: u32) {
+    unsafe { ptr.add(size as usize).cast::<[u8; UPLOAD_TAIL_BYTES as usize]>().write([0; UPLOAD_TAIL_BYTES as usize]) };
+}
+
+pub(crate) type RingRefillFn = unsafe extern "win64" fn(u64, *mut u64, *mut u64) -> u64;
+pub(crate) type RingRetireFn = unsafe extern "win64" fn(u64, u64);
+
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn refill_upload(
+    ctx: *mut u8, size: u32, align: u32, ring_base: u64, ctx_delta: usize,
+    refill: RingRefillFn, retire: RingRetireFn,
+) -> *mut u8 {
+    unsafe {
+        let owner = ctx.wrapping_sub(ctx_delta) as u64;
+        let current = ctx.add(0x88).cast::<u64>();
+        let old = current.read();
+        let (mut page, mut available) = (0, 0);
+        let next = refill(owner, &mut page, &mut available);
+        if next == 0 {
+            return std::ptr::null_mut();
+        }
+        forget_page(page);
+        current.write(next);
+        ctx.add(0x90).cast::<u64>().write(page + available);
+        ctx.add(0x98).cast::<u32>().write(available as u32);
+        let ptr = bump_upload(ctx, size, align, ring_base);
+        if old != 0 {
+            retire(owner, old);
+        }
+        ptr
+    }
+}
+
 /// Increments the page-user count for `ptr` inside the constant ring, replacing
 /// the title's 64-bit `div` with a single-cycle shift whenever `page_size` is
 /// a power of two (always true for 256 KiB pages).
@@ -187,31 +395,68 @@ pub(crate) unsafe fn inc_page_users_inner(ptr: *mut u8, ring_base: u64, page_siz
     }
 }
 
-type SlowAllocFn = unsafe extern "win64" fn(*mut u8, u32, u32) -> *mut u8;
+const CONSTANT_ALIGNMENT: u32 = 0x100;
 
 #[inline(always)]
-unsafe fn ring_alloc_entry(base_ctx: *mut u8, size: u32, align: u32, ctx_offset: usize, slow_rva: usize) -> *mut u8 {
+pub(crate) unsafe fn upload_constants(take: SlowAllocFn, context: *mut u8, data: *const u8, bytes: usize) -> *mut u8 {
+    let Ok(asked) = u32::try_from(bytes) else { return std::ptr::null_mut() };
+    let Some(owned) = asked.checked_next_multiple_of(16) else { return std::ptr::null_mut() };
+    unsafe {
+        let taken = take_upload(take, context, owned, CONSTANT_ALIGNMENT);
+        if !taken.is_null() {
+            if bytes != 0 {
+                std::ptr::copy(data, taken, bytes);
+            }
+            std::ptr::write_bytes(taken.add(bytes), 0, (owned - asked) as usize);
+        }
+        taken
+    }
+}
+
+type SlowAllocFn = unsafe extern "win64" fn(*mut u8, u32, u32) -> *mut u8;
+
+#[inline]
+pub(crate) unsafe fn take_upload(take: SlowAllocFn, ctx: *mut u8, bytes: u32, align: u32) -> *mut u8 {
+    if OWNS_ALLOCATORS.load(Relaxed) {
+        return unsafe { take(ctx, bytes, align) };
+    }
+    let Some(room) = bytes.checked_add(UPLOAD_TAIL_BYTES) else { return std::ptr::null_mut() };
+    let ptr = unsafe { take(ctx, room, align) };
+    if !ptr.is_null() {
+        unsafe { clear_tail(ptr, bytes) };
+        if let Some(arena) = tails() {
+            arena.publish(ptr as u64, bytes);
+        }
+    }
+    ptr
+}
+
+#[inline(always)]
+unsafe fn ring_alloc_entry(base_ctx: *mut u8, size: u32, align: u32, ctx_offset: usize, refill_rva: usize) -> *mut u8 {
+    if size > u32::MAX - UPLOAD_TAIL_BYTES {
+        return std::ptr::null_mut();
+    }
     let base = IMAGE_BASE.load(Relaxed);
-    let min_align = MIN_ALIGN.load(Relaxed);
-    let eff_align = align.max(min_align);
-    // SAFETY: globals live inside the mapped title image; `base_ctx` is a valid context.
+    let eff_align = align.max(MIN_ALIGN.load(Relaxed));
     unsafe {
         let ring_base = *((base + RING_BASE_GLOBAL_RVA) as *const u64);
-        let ctx_ring = base_ctx.wrapping_add(ctx_offset);
-        let mut ptr = bump_alloc_fast_inner(ctx_ring, size, eff_align, ring_base);
-        let slow_hit = if ptr.is_null() {
-            let slow: SlowAllocFn = std::mem::transmute(base + slow_rva);
-            ptr = slow(ctx_ring, size, eff_align);
-            1u64
+        let ctx_ring = base_ctx.add(ctx_offset);
+        let fast = bump_upload(ctx_ring, size, eff_align, ring_base);
+        let slow = fast.is_null();
+        let ptr = if slow {
+            let refill = std::mem::transmute::<usize, RingRefillFn>(base + refill_rva);
+            let retire = std::mem::transmute::<usize, RingRetireFn>(base + RING_RETIRE_RVA);
+            refill_upload(ctx_ring, size, eff_align, ring_base, ctx_offset, refill, retire)
         } else {
-            0u64
+            fast
         };
         if !ptr.is_null() {
             let page_size = *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *const u32);
             let records_base = *((base + RING_RECORDS_GLOBAL_RVA) as *const usize);
             inc_page_users_inner(ptr, ring_base, page_size, records_base);
+            tally::add(Tally::RingUsers);
         }
-        count_ring(1 - slow_hit, slow_hit, 1);
+        tally::add(if slow { Tally::RingSlow } else { Tally::RingFast });
         ptr
     }
 }
@@ -225,7 +470,7 @@ unsafe extern "win64" fn recomp_ring_bump_fast(ctx_ring: *mut u8, size: u32, ali
     // SAFETY: `IMAGE_BASE` is set before detours are installed.
     unsafe {
         let ring_base = *((base + RING_BASE_GLOBAL_RVA) as *const u64);
-        bump_alloc_fast_inner(ctx_ring, size, align, ring_base)
+        bump_upload(ctx_ring, size, align, ring_base)
     }
 }
 
@@ -238,14 +483,14 @@ unsafe extern "win64" fn recomp_ring_inc_users(ptr: *mut u8) {
         let page_size = *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *const u32);
         let records_base = *((base + RING_RECORDS_GLOBAL_RVA) as *const usize);
         inc_page_users_inner(ptr, ring_base, page_size, records_base);
-        count_ring(0, 0, 1);
+        tally::add(Tally::RingUsers);
     }
 }
 
 /// Replacement for `vic_ConstantRingAllocGraphics` (`+0x4d9f3e0`).
 unsafe extern "win64" fn recomp_ring_alloc_gfx(base_ctx: *mut u8, size: u32, align: u32) -> *mut u8 {
     // SAFETY: verified against `+0x4d9f3e0` -> `+0x4d9f400` -> `+0x4d9f410` -> `+0x4d9f450`.
-    unsafe { ring_alloc_entry(base_ctx, size, align, GFX_RING_CTX_OFFSET, RING_SLOW_GFX_RVA) }
+    unsafe { ring_alloc_entry(base_ctx, size, align, GFX_RING_CTX_OFFSET, RING_REFILL_GFX_RVA) }
 }
 
 /// Decrements the page-user count for `ptr` inside the constant ring
@@ -347,7 +592,7 @@ unsafe fn set_bound_ring_ptr_inner(
 /// Replacement for `vic_ConstantRingAllocCompute` (`+0x4e32420`).
 unsafe extern "win64" fn recomp_ring_alloc_cmp(base_ctx: *mut u8, size: u32, align: u32) -> *mut u8 {
     // SAFETY: verified against `+0x4e32420` -> `+0x4e32440` -> `+0x4e32450` -> `+0x4e32460`.
-    unsafe { ring_alloc_entry(base_ctx, size, align, CMP_RING_CTX_OFFSET, RING_SLOW_CMP_RVA) }
+    unsafe { ring_alloc_entry(base_ctx, size, align, CMP_RING_CTX_OFFSET, RING_REFILL_CMP_RVA) }
 }
 
 /// Replacement for `MEM_ReleaseConstantRingPageForPtr` (`+0x4da9f50`).
@@ -488,24 +733,9 @@ pub(crate) unsafe fn check_alloc(
 // ---------------------------------------------------------------------------
 // Installer.
 
-/// Installs the constant-ring surgical recompilations.
-/// Returns `(replaced_count, entries_owned)` where `entries_owned` is true
-/// when both `+0x4d9f3e0` and `+0x4e32420` were replaced.
-///
-/// # Safety
-/// The title image of `size` bytes at `base` stays mapped and no thread runs
-/// its code yet.
 #[cfg(windows)]
-pub(crate) unsafe fn install(
-    base: usize,
-    size: usize,
-    cbv_min_align: u32,
-    pool: &mut super::DetourPool,
-) -> (usize, bool) {
-    IMAGE_BASE.store(base, Release);
-    MIN_ALIGN.store(cbv_min_align.max(1), Release);
-
-    let targets = [
+fn targets() -> [FunctionTarget; 8] {
+    [
         FunctionTarget {
             name: "vic_ConstantRingBumpAllocFast",
             offset: RING_BUMP_FAST_RVA,
@@ -554,7 +784,41 @@ pub(crate) unsafe fn install(
             prologue: SET_BOUND_CBV_DIR_PROLOGUE,
             replacement: recomp_set_bound_cbv_dir as *const () as usize,
         },
-    ];
+    ]
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn install_baked(base: usize, size: usize, pool: &mut super::DetourPool) -> Result<(), &'static str> {
+    let targets = targets();
+    let allocations = targets.iter().filter(|target| {
+        matches!(target.offset, RING_BUMP_FAST_RVA | RING_ALLOC_GFX_RVA | RING_ALLOC_CMP_RVA)
+    });
+    for target in allocations.clone() {
+        if unsafe { super::verify_target(base, size, target) } != RecompStatus::Done {
+            return Err("constant ring allocation entry did not match the supported image");
+        }
+    }
+    IMAGE_BASE.store(base, Release);
+    for target in allocations {
+        if unsafe { super::install_detour(base, size, pool, target) } != RecompStatus::Done {
+            return Err("constant ring allocation detour failed");
+        }
+    }
+    OWNS_ALLOCATORS.store(true, Release);
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn install(
+    base: usize,
+    size: usize,
+    cbv_min_align: u32,
+    pool: &mut super::DetourPool,
+) -> (usize, bool) {
+    IMAGE_BASE.store(base, Release);
+    MIN_ALIGN.store(cbv_min_align.max(1), Release);
+
+    let targets = targets();
 
     let mut replaced = 0usize;
     let mut gfx_ok = false;
@@ -577,6 +841,7 @@ pub(crate) unsafe fn install(
         }
     }
 
+    OWNS_ALLOCATORS.store(gfx_ok && cmp_ok, Release);
     (replaced, gfx_ok && cmp_ok)
 }
 
@@ -652,70 +917,212 @@ mod tests {
         assert_eq!(count, 1);
     }
 
+    #[test]
+    fn ring_wrap_rejects_stale_generations_and_keeps_four_crossing_dwords_zero() {
+        let mut memory = [0xaau8; 512];
+        let base = memory.as_mut_ptr() as u64;
+        test_tail_arena(base, 2, 256);
+        let mut context = [0u64; 20];
+        for offset in [0, 256, 0] {
+            memory[offset..offset + 256].fill(0xab);
+            forget_page(base + offset as u64);
+            context[18] = base + (offset + 224) as u64;
+            context[19] = 224;
+            let ctx = context.as_mut_ptr().cast::<u8>();
+            let first = unsafe { bump_upload(ctx, 48, 16, base) } as u64;
+            let second = unsafe { bump_upload(ctx, 48, 16, base) } as u64;
+            let generation = tail_generation(first, 48).unwrap();
+            if offset == 0 && context[0] != 0 {
+                assert_ne!(generation, context[0]);
+            }
+            if context[0] == 0 {
+                context[0] = generation;
+            }
+            let index = (first - base) as usize;
+            assert_eq!(tail_generation(second, 48), Some(generation));
+            assert_eq!(tail_generation(first + 16, 32), Some(generation));
+            assert_eq!(tail_generation(first, 44), None);
+            assert_eq!(tail_generation(first + 4, 48), None);
+            assert_eq!(tail_generation(second, 112), None);
+            for outside in 0..=4 {
+                let start = index + 48 - 4 * (4 - outside);
+                let mut expected = [0xabu8; 16];
+                expected[4 * (4 - outside)..].fill(0);
+                assert_eq!(&memory[start..start + 16], &expected);
+            }
+            assert_eq!(memory[index + 64], 0xab);
+        }
+        forget_page(base);
+        assert_eq!(tail_generation(base + 160, 48), None);
+    }
+
+    #[test]
+    fn reused_pages_detach_only_their_own_descriptor_chain() {
+        let arena = RingTails::new(0x1000, 2, 256).unwrap();
+        let first = &arena.descriptor_page(0x1040, 48).unwrap().descriptors;
+        let second = &arena.descriptor_page(0x1140, 48).unwrap().descriptors;
+        arena.publish(0x1040, 48);
+        arena.publish(0x1140, 48);
+        first.store(11, Relaxed);
+        second.store(12, Relaxed);
+        assert!(arena.descriptor_page(0x10f0, 32).is_none());
+        arena.reset_page(0x1000);
+        assert_eq!(first.load(Relaxed), u64::MAX);
+        assert_eq!(second.load(Relaxed), 12);
+        arena.publish(0x1040, 48);
+        assert_eq!(first.load(Relaxed), 0);
+        assert_eq!(second.load(Relaxed), 12);
+    }
+
+    #[test]
+    fn a_record_stands_exactly_as_long_as_its_tail_can_be_proven() {
+        const PAGES: usize = 3;
+        const PAGE: u64 = 4096;
+        const BASE: u64 = 0x10_0000;
+        let arena = RingTails::new(BASE, PAGES as u32, PAGE as u32).unwrap();
+        let mut cursors = [PAGE; PAGES];
+        let mut records: Vec<(u64, u32, u64)> = Vec::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |most: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % most
+        };
+        let (mut stood, mut ended) = (0, 0);
+        for _ in 0..4000 {
+            let page = next(PAGES as u64) as usize;
+            let base = BASE + page as u64 * PAGE;
+            let size = 4 * (1 + next(80)) as u32;
+            let room = u64::from(size + UPLOAD_TAIL_BYTES);
+            if cursors[page] < room || next(40) == 0 {
+                arena.reset_page(base);
+                cursors[page] = PAGE;
+            }
+            cursors[page] = (cursors[page] - room) & !15;
+            let address = base + cursors[page];
+            arena.publish(address, size);
+            for skipped in [0, 4 * next(u64::from(size) / 4) as u32] {
+                let (start, len) = (address + u64::from(skipped), size - skipped);
+                let generation = arena.tail_generation(start, len).unwrap();
+                assert!(certifies(generation));
+                records.push((start, len, generation));
+            }
+            for &(start, len, generation) in &records {
+                let stands = arena.stands(start, generation);
+                assert_eq!(stands, arena.tail_generation(start, len) == Some(generation), "{start:#x}+{len}");
+                *if stands { &mut stood } else { &mut ended } += 1;
+            }
+            if records.len() > 400 {
+                records.drain(..200);
+            }
+        }
+        assert!(stood > 1000 && ended > 1000);
+        assert!(!arena.stands(BASE - 1, FIRST_GENERATION) && !arena.stands(BASE + PAGE * PAGES as u64, FIRST_GENERATION));
+    }
+
+    #[test]
+    fn pages_of_the_ring_share_no_cache_line() {
+        let arena = RingTails::new(0x1000, 4, 256).unwrap();
+        let line = |at: *const u8| at as usize / 64;
+        let mut lines: Vec<usize> = arena.pages.iter()
+            .flat_map(|page| [line((&raw const page.generation).cast()), line((&raw const page.first_written.0).cast())]).collect();
+        lines.dedup();
+        assert_eq!(lines.len(), 8);
+    }
+
+    #[test]
+    fn tail_lookup_keeps_page_offsets_for_both_geometries() {
+        for size in [256, 240] {
+            let arena = RingTails::new(0x1000, 3, size).unwrap();
+            let base = 0x1000 + u64::from(size);
+            arena.publish(base + 32, 64);
+            let live = arena.tail_generation(base + 32, 64).unwrap();
+            assert_eq!(arena.tail_generation(base + 48, 48), Some(live));
+            assert_eq!(arena.tail_generation(base - 1, 64), None);
+            assert_eq!(arena.tail_generation(0x1000 + 3 * u64::from(size), 4), None);
+            arena.reset_page(0x1000);
+            assert_eq!(arena.tail_generation(base + 32, 64), Some(live));
+            arena.reset_page(base);
+            assert_eq!(arena.tail_generation(base + 32, 64), None);
+        }
+    }
+
     #[cfg(windows)]
     #[test]
-    fn ring_alloc_entry_fast_path_min_align_and_slow_fallback() {
-        use std::sync::atomic::AtomicUsize;
+    fn ring_alloc_entry_pads_graphics_and_compute_fast_and_refill_paths() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
 
-        static SLOW_CALLS: AtomicUsize = AtomicUsize::new(0);
-        static SLOW_ALIGN_SEEN: AtomicU32 = AtomicU32::new(0);
-        static SLOW_RET: AtomicUsize = AtomicUsize::new(0);
+        static REFILL_PAGE: AtomicUsize = AtomicUsize::new(0);
+        static RETIRED: AtomicU64 = AtomicU64::new(0);
+        const PAGE: usize = 512;
 
-        extern "win64" fn fake_slow_gfx(_ctx_ring: *mut u8, _size: u32, align: u32) -> *mut u8 {
-            SLOW_CALLS.fetch_add(1, Relaxed);
-            SLOW_ALIGN_SEEN.store(align, Relaxed);
-            SLOW_RET.load(Relaxed) as *mut u8
+        unsafe extern "win64" fn refill(_: u64, base: *mut u64, available: *mut u64) -> u64 {
+            unsafe {
+                base.write(REFILL_PAGE.load(Relaxed) as u64);
+                available.write(PAGE as u64);
+            }
+            2
         }
 
-        let img_size = 0x800_0000usize;
+        unsafe extern "win64" fn retire(_: u64, page: u64) {
+            RETIRED.store(page, Relaxed);
+        }
+
         unsafe {
-            let base = VirtualAlloc(std::ptr::null(), img_size, MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            let base = VirtualAlloc(std::ptr::null(), 0x800_0000, MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
             assert_ne!(base, 0);
-            for rva in [RING_SLOW_GFX_RVA, RING_BASE_GLOBAL_RVA] {
+            for rva in [RING_REFILL_GFX_RVA, RING_REFILL_CMP_RVA, RING_RETIRE_RVA, RING_BASE_GLOBAL_RVA] {
                 let page = (base + rva) & !0xfff;
-                assert!(!VirtualAlloc(page as *const _, 0x2000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+                assert!(!VirtualAlloc(page as *const _, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+            }
+            for (rva, entry) in [
+                (RING_REFILL_GFX_RVA, refill as *const () as usize),
+                (RING_REFILL_CMP_RVA, refill as *const () as usize),
+                (RING_RETIRE_RVA, retire as *const () as usize),
+            ] {
+                let stub = super::super::tail_jump_stub(entry);
+                std::ptr::copy_nonoverlapping(stub.as_ptr(), (base + rva) as *mut u8, stub.len());
             }
 
-            let stub = super::super::tail_jump_stub(fake_slow_gfx as *const () as usize);
-            std::ptr::copy_nonoverlapping(stub.as_ptr(), (base + RING_SLOW_GFX_RVA) as *mut u8, stub.len());
-
-            let ring_base = 0x34e1_0000u64;
-            let page_size = 0x40000u32;
-            let records = vec![0u8; 8 * PAGE_RECORD_STRIDE];
+            let mut arena = [0xcdu8; PAGE * 2];
+            let ring_base = arena.as_mut_ptr() as u64;
+            let mut records = [0u64; 2 * PAGE_RECORD_STRIDE / 8];
             *((base + RING_BASE_GLOBAL_RVA) as *mut u64) = ring_base;
-            *((base + RING_RECORDS_GLOBAL_RVA) as *mut usize) = records.as_ptr() as usize;
-            *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *mut u32) = page_size;
-
-            let mut full_ctx = vec![0u8; GFX_RING_CTX_OFFSET + 0x100];
-            let ctx_ring = full_ctx.as_mut_ptr().add(GFX_RING_CTX_OFFSET);
-            // Start on page 2 with 512 bytes left.
-            *(ctx_ring.add(0x90) as *mut u64) = ring_base + 2 * u64::from(page_size) + 512;
-            *(ctx_ring.add(0x98) as *mut u32) = 512;
+            *((base + RING_RECORDS_GLOBAL_RVA) as *mut usize) = records.as_mut_ptr() as usize;
+            *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *mut u32) = PAGE as u32;
+            REFILL_PAGE.store(ring_base as usize + PAGE, Relaxed);
 
             let prev_base = IMAGE_BASE.swap(base, Release);
             let prev_align = MIN_ALIGN.swap(256, Release);
+            for (offset, take) in [(GFX_RING_CTX_OFFSET, recomp_ring_alloc_gfx as SlowAllocFn), (CMP_RING_CTX_OFFSET, recomp_ring_alloc_cmp as SlowAllocFn)] {
+                arena.fill(0xcd);
+                records.fill(0);
+                let mut full_ctx = vec![0u64; (offset + 0x100) / 8];
+                let ctx = full_ctx.as_mut_ptr().cast::<u8>();
+                let ring = ctx.add(offset);
+                ring.add(0x88).cast::<u64>().write(1);
+                ring.add(0x90).cast::<u64>().write(ring_base + PAGE as u64);
+                ring.add(0x98).cast::<u32>().write(PAGE as u32);
 
-            // Fast path: request 48 bytes at align 16 -> raised to 256, succeeds from page 2.
-            let p1 = recomp_ring_alloc_gfx(full_ctx.as_mut_ptr(), 48, 16);
-            assert_eq!(p1 as u64, ring_base + 2 * u64::from(page_size) + 256);
-            assert_eq!((p1 as u64) % 256, 0);
-            assert_eq!(SLOW_CALLS.load(Relaxed), 0);
-            assert_eq!(*(records.as_ptr().add(2 * PAGE_RECORD_STRIDE + PAGE_RECORD_USERS_OFF) as *const u32), 1);
+                assert_eq!(take(ctx, 48, 16) as u64, ring_base + 256);
+                assert_eq!(ring.add(0x98).cast::<u32>().read(), 256);
+                assert_eq!(arena[304..320], [0; 16]);
+                assert_eq!(arena[320], 0xcd);
 
-            // Slow path: request 512 bytes when only 256 remain -> calls slow_gfx with align=256,
-            // increments page 3 users on returned pointer.
-            let slow_ptr = (ring_base + 3 * u64::from(page_size) + 0x1000) as usize;
-            SLOW_RET.store(slow_ptr, Relaxed);
-            let p2 = recomp_ring_alloc_gfx(full_ctx.as_mut_ptr(), 512, 16);
-            assert_eq!(p2 as usize, slow_ptr);
-            assert_eq!(SLOW_CALLS.load(Relaxed), 1);
-            assert_eq!(SLOW_ALIGN_SEEN.load(Relaxed), 256);
-            assert_eq!(*(records.as_ptr().add(3 * PAGE_RECORD_STRIDE + PAGE_RECORD_USERS_OFF) as *const u32), 1);
-
+                assert_eq!(take(ctx, 256, 16) as u64, ring_base + PAGE as u64);
+                assert_eq!(ring.add(0x98).cast::<u32>().read(), 0);
+                assert_eq!(arena[PAGE + 256..PAGE + 272], [0; 16]);
+                assert_eq!(arena[PAGE + 255], 0xcd);
+                assert_eq!(RETIRED.load(Relaxed), 1);
+                for page in 0..2 {
+                    assert_eq!((records.as_ptr().cast::<u8>().add(PAGE_RECORD_STRIDE * page + PAGE_RECORD_USERS_OFF).cast::<u32>()).read(), 1);
+                }
+            }
             IMAGE_BASE.store(prev_base, Release);
             MIN_ALIGN.store(prev_align, Release);
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
     }
+
 }

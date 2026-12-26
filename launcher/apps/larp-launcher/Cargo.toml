@@ -1,7 +1,7 @@
 [package]
 name="larp-launcher"
 edition="2024"
-version="0.8.1"
+version="0.9.0"
 
 [dependencies]
 larp-settings-core.workspace=true
@@ -26,7 +26,7 @@ wait-timeout="0.2"
 fs2="0.4"
 [target.'cfg(windows)'.dependencies]
 windows-sys={version="0.61",features=["Win32_UI_Input_XboxController"]}
-windows={version="0.62.2",features=["Wdk_System_SystemInformation","Wdk_System_SystemServices","Win32_Graphics_Dxgi_Common","Win32_Graphics_Gdi","Win32_Graphics_Dwm","Win32_UI_HiDpi","Win32_UI_Input_KeyboardAndMouse","Win32_System_LibraryLoader","Win32_UI_Shell_Common","Win32_System_Power","Win32_System_Registry","Win32_System_Threading","Win32_UI_Shell","Win32_Storage_FileSystem","Win32_UI_WindowsAndMessaging","Win32_System_Com","Win32_Security","Win32_Security_Authentication_Identity","Win32_Security_Authorization","Win32_Security_WinTrust","Win32_Security_Cryptography","Win32_Security_Cryptography_Catalog","Win32_Security_Cryptography_Sip","Win32_System_SystemInformation","Win32_System_JobObjects","Win32_System_Memory","Win32_System_ProcessStatus"]}
+windows={version="0.62.2",features=["Wdk_System_SystemInformation","Wdk_System_SystemServices","Win32_Graphics_Dxgi_Common","Win32_Graphics_Gdi","Win32_Graphics_Dwm","Win32_UI_HiDpi","Win32_UI_Input_KeyboardAndMouse","Win32_System_LibraryLoader","Win32_UI_Shell_Common","Win32_System_Power","Win32_System_Registry","Win32_System_Threading","Win32_UI_Shell","Win32_Storage_FileSystem","Win32_UI_WindowsAndMessaging","Win32_System_Com","Win32_System_DataExchange","Win32_System_Ole","Win32_Security","Win32_Security_Authentication_Identity","Win32_Security_Authorization","Win32_Security_WinTrust","Win32_Security_Cryptography","Win32_Security_Cryptography_Catalog","Win32_Security_Cryptography_Sip","Win32_System_SystemInformation","Win32_System_JobObjects","Win32_System_Memory","Win32_System_ProcessStatus"]}
 
 [target.'cfg(unix)'.dependencies]
 rustix={version="1",features=["fs"]}

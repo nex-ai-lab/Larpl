@@ -187,7 +187,7 @@ fn find_dll_dir(
 }
 
 fn probed_builds(s: &Settings) -> Vec<&str> {
-    let blackwell = crate::host::host().is_some_and(crate::host::Host::is_nvidia_blackwell)
+    let blackwell = crate::host::host_if_initialized().is_some_and(crate::host::Host::is_nvidia_blackwell)
         || matches!(crate::mfg::arch(), crate::mfg::Arch::Blackwell);
     build_folders(&s.build, s.build_named, blackwell)
 }
@@ -484,7 +484,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
     if size[0] == 0 || size[1] == 0 {
         return;
     }
-    let raw = list.list.as_raw();
+    let raw = list.list().as_raw();
     let cached = MADE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -521,13 +521,13 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
     let [read_there, read_back] =
         crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_SHADER_RESOURCE);
     crate::cardzones::own(list, "layer: DLSS 5 neural rendering");
-    let l = &list.list;
+    let l = list.list();
     // SAFETY: open command list; output and copy remain live until list execution finishes.
     unsafe {
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
+        crate::barriers::record_textures_q(l, &[output_there, copy_there], list.is_compute());
         l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
-        crate::barriers::record_textures(l, &[read_there]);
+        crate::barriers::record_textures_q(l, &[output_back, copy_back], list.is_compute());
+        crate::barriers::record_textures_q(l, &[read_there], list.is_compute());
     }
     let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
     let result = {
@@ -573,7 +573,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
             (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null())
         })
     };
-    crate::barriers::record_textures(l, &[read_back]);
+    crate::barriers::record_textures_q(l, &[read_back], list.is_compute());
     list.keep(&copy);
     list.hold(Box::new(feature));
     state.after_foreign(list);
@@ -620,6 +620,35 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PROBE_CHILD: &str = "LARP_NR_TEST_PROBE_CHILD";
+
+    #[test]
+    fn finding_the_model_folder_leaves_the_host_unmade() {
+        let name = "nr::tests::finding_the_model_folder_leaves_the_host_unmade";
+        if std::env::var_os(PROBE_CHILD).is_some() {
+            assert!(wanted());
+            let _ = ngx_dir();
+            assert!(!crate::host::host_started(), "the model folder probe made the D3D12 host");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+            .env(PROBE_CHILD, "1")
+            .env("LARP_DLSS_NR", "1")
+            .env_remove("LARP_DLSS_NR_BUILD")
+            .env_remove("LARP_DLSS_NR_PATH")
+            .env_remove("LARP_DLSS_NR_DIR")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
 
     #[test]
     fn strict_opt_in_and_option_parsing() {

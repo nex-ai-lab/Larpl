@@ -312,6 +312,144 @@ impl Host {
         }
     }
 
+    /// Creates the universal 31-DWORD Phase 2 PC root signature directly from
+    /// [`super::pc_root_blob::universal_pc_root_blob`].
+    pub fn universal_pc_root_signature(&self) -> Result<ID3D12RootSignature, String> {
+        let bytes = super::pc_root_blob::universal_pc_root_blob();
+        // SAFETY: `bytes` is a validated D3D12 Version 1.1 RTS0 root signature blob.
+        unsafe { self.device.CreateRootSignature(0, &bytes) }.map_err(err)
+    }
+
+    /// Serializes `larp_shader_abi::pc::UNIVERSAL_PC_ROOT_PARAMS` through
+    /// `D3D12SerializeVersionedRootSignature` (Version 1.1) for parity tests
+    /// against [`super::pc_root_blob::universal_pc_root_blob`].
+    pub fn universal_pc_root_d3d12_serialized() -> Result<Vec<u8>, String> {
+        use larp_shader_abi::pc::{
+            PcRootParamKind, UNIVERSAL_PC_ROOT_FLAGS, UNIVERSAL_PC_ROOT_PARAMS,
+            PC_STATIC_VIEW_FLAGS, PC_STATIC_VIEW_SRV_FLAGS, PC_STATIC_VIEW_SPACE, PC_STATIC_VIEW_SRVS, PC_STATIC_VIEW_UAVS,
+            UNIVERSAL_PC_STATIC_SAMPLER_COUNT, universal_static_sampler,
+        };
+        let mut nvapi_range = [D3D12_DESCRIPTOR_RANGE1::default(); 1];
+        let static_ranges = [
+            (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, PC_STATIC_VIEW_SRVS, 0, PC_STATIC_VIEW_SRV_FLAGS),
+            (D3D12_DESCRIPTOR_RANGE_TYPE_UAV, PC_STATIC_VIEW_UAVS, PC_STATIC_VIEW_SRVS, PC_STATIC_VIEW_FLAGS),
+        ].map(|(kind, count, offset, flags)| D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: kind,
+            NumDescriptors: count,
+            BaseShaderRegister: 0,
+            RegisterSpace: PC_STATIC_VIEW_SPACE,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAGS(flags as i32),
+            OffsetInDescriptorsFromTableStart: offset,
+        });
+        let mut params = Vec::with_capacity(UNIVERSAL_PC_ROOT_PARAMS.len());
+        for p in &UNIVERSAL_PC_ROOT_PARAMS {
+            let vis = D3D12_SHADER_VISIBILITY(p.visibility as i32);
+            let param = match p.kind {
+                PcRootParamKind::RootCbv { flags } => D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: p.shader_register,
+                            RegisterSpace: p.register_space,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAGS(flags as i32),
+                        },
+                    },
+                    ShaderVisibility: vis,
+                },
+                PcRootParamKind::RootConstants { num_32bit_values } => D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: p.shader_register,
+                            RegisterSpace: p.register_space,
+                            Num32BitValues: num_32bit_values,
+                        },
+                    },
+                    ShaderVisibility: vis,
+                },
+                PcRootParamKind::DescriptorTableSingleUav {
+                    range_offset,
+                    flags,
+                    ..
+                } => {
+                    nvapi_range[0] = D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                        NumDescriptors: 1,
+                        BaseShaderRegister: p.shader_register,
+                        RegisterSpace: p.register_space,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAGS(flags as i32),
+                        OffsetInDescriptorsFromTableStart: range_offset,
+                    };
+                    D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                NumDescriptorRanges: 1,
+                                pDescriptorRanges: nvapi_range.as_ptr(),
+                            },
+                        },
+                        ShaderVisibility: vis,
+                    }
+                }
+                PcRootParamKind::StaticViewTable => D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: static_ranges.len() as u32,
+                            pDescriptorRanges: static_ranges.as_ptr(),
+                        },
+                    },
+                    ShaderVisibility: vis,
+                },
+            };
+            params.push(param);
+        }
+        let mut samplers = Vec::with_capacity(UNIVERSAL_PC_STATIC_SAMPLER_COUNT);
+        for idx in 0..UNIVERSAL_PC_STATIC_SAMPLER_COUNT {
+            let s = universal_static_sampler(idx).expect("static sampler index in bounds");
+            samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER(s.words[0] as i32),
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.words[1] as i32),
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.words[2] as i32),
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.words[3] as i32),
+                MipLODBias: f32::from_bits(s.words[4]),
+                MaxAnisotropy: s.words[5],
+                ComparisonFunc: D3D12_COMPARISON_FUNC(s.words[6] as i32),
+                BorderColor: D3D12_STATIC_BORDER_COLOR(s.words[7] as i32),
+                MinLOD: f32::from_bits(s.words[8]),
+                MaxLOD: f32::from_bits(s.words[9]),
+                ShaderRegister: s.shader_register,
+                RegisterSpace: s.register_space,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY(s.visibility as i32),
+            });
+        }
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: samplers.len() as u32,
+                    pStaticSamplers: samplers.as_ptr(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAGS(UNIVERSAL_PC_ROOT_FLAGS as i32),
+                },
+            },
+        };
+        // SAFETY: `desc` points to live stack/Vec slices for the duration of the call.
+        unsafe {
+            let mut blob = None;
+            let mut error = None;
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
+                .map_err(err)?;
+            let blob: ID3DBlob = blob.ok_or("no root signature blob")?;
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            Ok(bytes.to_vec())
+        }
+    }
+
     /// A compute pipeline; user data is root parameter 0.
     pub fn compute_pipeline(
         &self,

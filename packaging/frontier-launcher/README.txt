@@ -69,7 +69,7 @@ Memory mode (Performance tab)
   hitches. It sets `LARP_PREWARM_TIER=essential`, `LARP_KEEP_DRAWN_PIPELINES=1`,
   `LARP_KEEP_LASTING_PIPELINES=0`, `LARP_SHED_DXIL=1`,
   `LARP_INFLATE_CACHE_MB=0`, `LARP_TEX_UPLOAD_BOUND_MB=64`,
-  `LARP_COPY_SLABS_MB=64`, `LARP_WC_KEEP=16` and `MIMALLOC_PURGE_DELAY=10`.
+  `LARP_WC_KEEP=16` and `MIMALLOC_PURGE_DELAY=10`.
 - Applies at the next start. Quality presets never change it, and the old
   `memory_saver` key is still read but does nothing. A value for any of these
   variables in the shell or `env.ini` wins; an empty `env.ini` value leaves it

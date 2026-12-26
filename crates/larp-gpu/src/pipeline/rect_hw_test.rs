@@ -114,7 +114,7 @@ fn make_behind_camera_rect(x0: f32, y0: f32, x1: f32, y1: f32) -> [SynthVertex; 
 }
 
 fn blackwell_agility_gbv_device() -> (ID3D12Device, bool, bool, &'static str) {
-    // SAFETY: loads Agility SDK 1.620.2 (`.\D3D12\`) with Debug Layer + GBV on GB202.
+    // SAFETY: loads Agility SDK 1.621.0 (`.\D3D12\`) with Debug Layer + GBV on GB202.
     unsafe {
         let dxgi: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
         let mut i = 0;
@@ -136,7 +136,7 @@ fn blackwell_agility_gbv_device() -> (ID3D12Device, bool, bool, &'static str) {
                 if D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut config).is_ok()
                     && let Some(config) = config
                     && let Ok(factory) = config
-                        .CreateDeviceFactory::<_, ID3D12DeviceFactory>(620, s!(".\\D3D12\\"))
+                        .CreateDeviceFactory::<_, ID3D12DeviceFactory>(621, s!(".\\D3D12\\"))
                 {
                     let (debug_on, gbv_on) =
                         match factory.GetConfigurationInterface::<ID3D12Debug>(&CLSID_D3D12Debug) {
@@ -158,8 +158,8 @@ fn blackwell_agility_gbv_device() -> (ID3D12Device, bool, bool, &'static str) {
                     let mut device: Option<ID3D12Device> = None;
                     factory
                         .CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
-                        .expect("Agility 1.620.2 CreateDevice on GB202");
-                    return (device.unwrap(), debug_on, gbv_on, "agility-1.620.2");
+                        .expect("Agility 1.621.0 CreateDevice on GB202");
+                    return (device.unwrap(), debug_on, gbv_on, "agility-1.621.0");
                 }
                 let mut debug: Option<ID3D12Debug> = None;
                 let (debug_on, gbv_on) = if D3D12GetDebugInterface(&mut debug).is_ok()

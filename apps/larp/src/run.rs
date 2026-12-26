@@ -48,18 +48,7 @@ pub(crate) unsafe fn install_spin_and_recomp(hash: &str, base: usize, size: usiz
     unsafe { larp_recomp::sga_step4::apply_asked(base, size, Some(sga_step4_bridge())) };
     unsafe { larp_recomp::sga_step4b::apply_asked(base, size, Some(sga_step4b_bridge())) };
     // SAFETY: same mapped image and startup window as the host hooks.
-    unsafe { larp_recomp::apply_asked(base, size, 0, 256, mem_callbacks()) };
-}
-
-fn mem_callbacks() -> larp_recomp::mem::Callbacks {
-    if !larp_gpu::gut_uma::on() {
-        return larp_recomp::mem::Callbacks::default();
-    }
-    larp_recomp::mem::Callbacks {
-        on_place: larp_gpu::gut_uma::title_place as *const () as usize,
-        on_release: larp_gpu::gut_uma::title_release as *const () as usize,
-        ..larp_recomp::mem::Callbacks::default()
-    }
+    unsafe { larp_recomp::apply_asked(base, size, 0, 256, larp_recomp::mem::Callbacks::default()) };
 }
 
 fn sga_record_bridge() -> larp_recomp::sga_record::Bridge {
@@ -91,6 +80,10 @@ fn sga_record_bridge() -> larp_recomp::sga_record::Bridge {
     }
 
     sga::Bridge {
+        take_layout: gpu::take_layout,
+        apply_roots: gpu::apply_roots,
+        emits: gpu::emits,
+        emit_flush: gpu::emit_flush,
         draw_instanced: gpu::draw_instanced,
         draw_indexed_instanced: gpu::draw_indexed_instanced,
         dispatch: gpu::dispatch,
@@ -231,7 +224,7 @@ pub fn run(
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
-    larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
+    larp_hle::modules::hosted_dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = larp_loader::load(&prepared, &images)?;
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
@@ -322,6 +315,7 @@ pub fn run(
     }
     #[cfg(windows)]
     let _display_awake = KeepDisplayAwake::begin();
+    larp_hle::modules::gameinput::mouse::detect_native_kbm_mod(title_dir, deferred_mods.libraries());
     {
         use crate::prompt_switch::{self, Selection};
         use larp_game::prompts::{Style, hook::Looks};
@@ -365,7 +359,6 @@ pub fn run(
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
     larp_hle::modules::xmem::reserve_low4g_cushion();
-    larp_gpu::gut_uma::protect_low_4gib(larp_hle::modules::xmem::low4g_window().map(|(at, len)| (at as u64, len as u64)));
     // Release DualSense adaptive triggers and stop pad rumble if `run` returns
     // normally or unwinds after startup.
     struct PadReleaseGuard;
@@ -390,8 +383,7 @@ pub fn run(
             larp_gpu::log_rt_shutdown_stats();
             larp_gpu::slot_census::finish();
             larp_gpu::uma_harvest::finish();
-            larp_gpu::gut_uma::finish();
-            larp_hle::modules::dstorage::log_low_io_priority_summary();
+            larp_hle::modules::hosted_dstorage::log_low_io_priority_summary();
             larp_gpu::nvtex_store::shutdown();
             larp_recomp::sga_live::log_exit_summary();
         }
@@ -440,7 +432,6 @@ pub fn run(
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
     drop(original);
-    larp_gpu::gut_uma::arm();
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
@@ -449,7 +440,11 @@ pub fn run(
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     larp_core::phase::init();
     larp_core::flight::init();
-    larp_loader::start_rea_profiler(image.base(), image.info().size_of_image as usize);
+    larp_loader::start_rea_profiler(
+        image.base(),
+        image.info().size_of_image as usize,
+        larp_gpu::bench_score_window_source(),
+    );
     larp_gpu::slot_census::set_title(image.base(), image.info().size_of_image as usize);
     larp_gpu::uma_harvest::start();
     #[cfg(feature = "diagnostics")]
@@ -457,10 +452,11 @@ pub fn run(
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
-    crate::hooks::constant_uploads(&hash, image.base());
+    crate::constant_uploads::align(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
+    crate::buffer_deadline::install(&hash, image.base())?;
     crate::hooks::range_allocator(&hash, image.base());
     // More parallel-for batch contexts (prevents `int3` at title+0x8F67E7, LARP_JOBPOOL_SCALE=4)
     // and vehicle pool free-list cycle/OOB guards (prevents 30 s watchdog freeze, LARP_VEH_FREELIST_GUARD).
@@ -479,7 +475,9 @@ pub fn run(
         &hash,
         image.base(),
         image_size,
-        temp.with_file_name("tupdate-jobs.tsv"),
+        std::env::var_os("LARP_TUPDATE_TRACE_OUT")
+            .filter(|path| !path.is_empty())
+            .map_or_else(|| temp.with_file_name("tupdate-jobs.tsv"), std::path::PathBuf::from),
     );
     if trace_jobs {
         crate::tupdate_trace::install_push_observers(image.base(), image_size);
@@ -536,8 +534,11 @@ pub fn run(
     crate::hooks::tlas_audit(&hash, image.base());
     crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::aim_vignette(&hash, image.base());
+    crate::phone_exposure::install(&hash, image.base());
+    crate::frustum::install(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::spawn_spot::install(&hash, image.base(), &deferred_mods);
+    crate::pc_binds::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::rain::install(
         &hash,
@@ -575,6 +576,7 @@ pub fn run(
         // SAFETY: mapped title image of `size` bytes; no title thread runs yet.
         unsafe { larp_hle::recguard::install(image.base(), size, known) };
         crate::hair::install(image.base(), size);
+        crate::sunshadow::install(image.base(), size);
         if known {
             // SAFETY: mapped known image, before any title thread runs.
             unsafe { install_spin_and_recomp(&hash, image.base(), size) };
@@ -601,6 +603,12 @@ pub fn run(
     // hardware clzero/mwaitx; cleanly skipped on AMD Zen CPUs with native hardware support).
     larp_hle::modules::lifecycle::log_at_exit(larp_loader::patches_start(image.base()));
     larp_hle::modules::lifecycle::log_at_exit(larp_recomp::sga_live::log_exit_summary);
+    larp_recomp::view_pool::on_starved(larp_hle::slotfree::reclaim);
+    larp_hle::modules::lifecycle::log_at_exit(larp_recomp::view_pool::log_exit_summary);
+    larp_hle::modules::lifecycle::log_at_exit(larp_recomp::tables::log_exit_summary);
+    larp_hle::modules::lifecycle::log_at_exit(larp_hle::slotfree::log_exit_summary);
+    larp_hle::modules::lifecycle::log_at_exit(crate::subrender::log_fast_pop_exit_summary);
+    larp_hle::modules::lifecycle::log_at_exit(larp_gpu::pieces::log_answer_shared_exit_summary);
     // Title image writes are complete. These mods can now install their hooks.
     deferred_mods.load();
     // Start only after setup succeeds, immediately before title code runs.
@@ -710,27 +718,17 @@ mod pipeline_residency_tests {
     }
 }
 
-/// The title's calls into the console's ray-tracing structure builder
-/// (`XboxBvhBuilder.dll`) go to `larp_gpu::bvh`, which answers the prebuild with the host's
-/// sizes and the build, rehydrate and copy calls with host structures alone (the prebuild with
-/// the DLL's own when the host has no ray tracing), and the title's structure memory is the
-/// layer's buffers (`crate::hooks::bvh_memory`). Only if all four imports are there and both
-/// memory functions are detoured; else no import is touched (a detour placed runs the function
-/// as it was), and nothing builds the title's structures.
 fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
     use larp_hle::bvh;
     const DLL: &str = "xboxbvhbuilder";
-    const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
     let imports = [
-        (PREBUILD, bvh::prebuild as *const () as usize),
-        ("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::build as *const () as usize),
-        ("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::rehydrate as *const () as usize),
-        ("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@", bvh::copy as *const () as usize),
+        "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@",
+        "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@",
+        "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@",
+        "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@",
     ];
-    // All four first: one missing, or bound to nothing (the prebuild's is called without host
-    // ray tracing), leaves every slot as it was.
     let bound = |symbol: &str| image.bound_import(DLL, symbol).is_some_and(|(_, at)| at != 0);
-    if let Some((missing, _)) = imports.iter().find(|(symbol, _)| !bound(symbol)) {
+    if let Some(missing) = imports.iter().find(|symbol| !bound(symbol)) {
         tracing::warn!("hook: none for the ray-tracing structure builder: no bound import {missing}");
         return Ok(());
     }
@@ -738,19 +736,11 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
         tracing::warn!("hook: none for the ray-tracing structure builder: its structure memory's functions are not detoured");
         return Ok(());
     }
-    let mut console_prebuild = 0;
-    for (symbol, entry) in imports {
-        let original = image.hook_import(DLL, symbol, entry)?;
-        if symbol == PREBUILD {
-            console_prebuild = original.unwrap_or(0);
-        }
-        tracing::debug!("hook: {symbol} (host ray tracing)");
-    }
-    bvh::now_hooked(console_prebuild);
+    bvh::now_hooked();
     Ok(())
 }
 
-/// Unless `LARP_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
+/// The title's FidelityFX upscaler can be answered
 /// by DLSS, FSR or DittoSR (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
@@ -760,12 +750,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
-    if !dlss::wanted() {
-        if let Some(mode) = mode {
-            crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
-        }
-        return Ok(());
-    }
+    dlss::keep_own_until_asked();
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
         dlss::not_used(why);
@@ -779,10 +764,10 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         return Ok(());
     };
     let imports = [
-        ("ffxCreateContext", dlss::create_context as *const () as usize),
-        ("ffxDestroyContext", dlss::destroy_context as *const () as usize),
-        ("ffxDispatch", dlss::dispatch as *const () as usize),
-        ("ffxQuery", dlss::query as *const () as usize),
+        ("ffxCreateContext", larp_gpu::upscaler::hosted_shim::create_context as *const () as usize),
+        ("ffxDestroyContext", larp_gpu::upscaler::hosted_shim::destroy_context as *const () as usize),
+        ("ffxDispatch", larp_gpu::upscaler::hosted_shim::dispatch as *const () as usize),
+        ("ffxQuery", larp_gpu::upscaler::hosted_shim::query as *const () as usize),
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
         not_used(&format!("no import {missing}"));
@@ -814,6 +799,16 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     if !ready {
         not_used("neither DLSS, FSR nor DittoSR is there");
         return Ok(());
+    }
+    let f = &mode.mip_bias;
+    // The build identifies this entry and its two-width ABI before title threads start.
+    let hook = larp_gpu::sampler::upscaler_mip_bias as *const () as usize;
+    match unsafe { larp_loader::replace(image.base() + f.rva, f.entry, hook) } {
+        Ok(()) => tracing::info!(rva = f.rva, "upscaler mip bias: title function replaced"),
+        Err(error) => {
+            not_used(&format!("the upscaler mip bias at title+{:#x} was not placed: {error}", f.rva));
+            return Ok(());
+        }
     }
     // The imports first: only the FidelityFX path calls them, and it is not
     // taken until the pick is detoured. The console's FidelityFX code is
@@ -1056,375 +1051,7 @@ mod prompt_style_tests {
     }
 }
 
-pub(crate) const MENU_VARS: [(&str, &str, fn(&str) -> Option<&'static str>); 17] = [
-    ("controls", "LARP_CONTROLS", |v| match v {
-        "mnk" => Some("mnk"),
-        "pad" => Some("pad"),
-        _ => None,
-    }),
-    ("prompts", "LARP_PROMPTS", |v| match v {
-        "xbox" => Some("xbox"),
-        "playstation" => Some("playstation"),
-        "keys" => Some("keys"),
-        "steam" => Some("steam"),
-        _ => None,
-    }),
-    ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
-        "0" => Some("0"),
-        "1" => Some("1"),
-        _ => None,
-    }),
-    ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| match v {
-        "1" => Some("1"),
-        "0" => Some("0"),
-        _ => None,
-    }),
-    ("fg_camera", "LARP_FG_CAMERA", |v| match v {
-        "projection" => Some("projection"),
-        "synced" => Some("synced"),
-        "real" => Some("real"),
-        _ => None,
-    }),
-    ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
-    ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
-        "mini" => Some("mini"),
-        "1" | "medium" => Some("medium"),
-        _ => None,
-    }),
-    ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
-    ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
-    ("display_mode", "LARP_DISPLAY_MODE", |v| match v {
-        "borderless" => Some("borderless"),
-        "fullscreen" => Some("fullscreen"),
-        "windowed" => Some("windowed"),
-        _ => None,
-    }),
-    ("perf_overlay_style", "LARP_PERF_OVERLAY_STYLE", |v| match v {
-        "classic" | "v063" | "v0.6.3" | "legacy" => Some("classic"),
-        "modern" => Some("modern"),
-        _ => None,
-    }),
-    ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
-        "top-left" | "top_left" => Some("top-left"),
-        "top-center" | "top_center" => Some("top-center"),
-        "top-right" | "top_right" => Some("top-right"),
-        "bottom-left" | "bottom_left" => Some("bottom-left"),
-        "bottom-right" | "bottom_right" => Some("bottom-right"),
-        _ => None,
-    }),
-    ("shader_toast", "LARP_SHADER_TOAST", |v| match v {
-        "0" | "off" | "false" => Some("0"),
-        "1" | "on" | "true" => Some("1"),
-        _ => None,
-    }),
-    ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {
-        "0" => Some("0"),
-        "25" => Some("25"),
-        "75" => Some("75"),
-        "100" => Some("100"),
-        _ => None,
-    }),
-    ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
-    ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
-        "50" => Some("50"),
-        "60" => Some("60"),
-        "70" => Some("70"),
-        "80" => Some("80"),
-        "90" => Some("90"),
-        "110" => Some("110"),
-        "120" => Some("120"),
-        "130" => Some("130"),
-        "140" => Some("140"),
-        "150" => Some("150"),
-        _ => None,
-    }),
-    ("panel_color", "LARP_PANEL_COLOR", |v| match v {
-        "plum" => Some("plum"),
-        "graphite" => Some("graphite"),
-        "navy" => Some("navy"),
-        "petrol" => Some("petrol"),
-        "forest" => Some("forest"),
-        "wine" => Some("wine"),
-        "violet" => Some("violet"),
-        "brown" => Some("brown"),
-        "midnight" => Some("midnight"),
-        _ => None,
-    }),
-];
-
-fn saved_switch(value: &str) -> Option<&'static str> {
-    match value { "0" => Some("0"), "1" => Some("1"), _ => None }
-}
-
-const SHEET_VARS: [(&str, &str, fn(&str) -> Option<&'static str>); 9] = [
-    ("vsync", "LARP_VSYNC", saved_switch),
-    ("vignette", "LARP_VIGNETTE", saved_switch),
-    ("ds_haptics", "LARP_DS_HAPTICS", saved_switch),
-    ("rt_gi_ultra", "LARP_RT_GI_ULTRA", saved_switch),
-    ("hdr", "LARP_HDR", |v| (v == "1").then_some("1")),
-    ("rt_ultra", "LARP_RT_ULTRA", |v| match v {
-        "crisp" => Some("crisp"),
-        "max" => Some("max"),
-        "auto" => Some("auto"),
-        _ => None,
-    }),
-    ("dlss_preset", "LARP_DLSS_PRESET", |v| {
-        larp_hle::settings::lmb_config::dlss_preset_choice(v).filter(|p| !p.is_empty())
-    }),
-    ("frame_warp", "LARP_FRAME_WARP", |v| (v == "on").then_some("on")),
-    ("dlss_nr", "LARP_DLSS_NR", |v| (v == "1").then_some("1")),
-];
-
-/// The start options chosen in the settings menu (its own file beside the
-/// title's settings file, `larp_hle::settings`): each variable the
-/// environment does not set is set from it, each budget the command line
-/// does not give is taken from it. Run before startup probes, mods and the title.
-const PIPELINE_VARS: [&str; 15] = [
-    "LARP_UPSCALER",
-    "LARP_DLSS_RR",
-    "LARP_RR_RAW",
-    "LARP_RR_RAW_TITLE",
-    "LARP_FG_BACKEND",
-    "LARP_FRAME_GENERATOR",
-    "LARP_XESS_FG",
-    "LARP_FRAME_GENERATION",
-    "LARP_MFG_UNLOCKER",
-    "LARP_REFLEX",
-    "LARP_FRAME_WARP",
-    "LARP_FRAME_WARP_WITH_FG",
-    "LARP_DLSS_NR",
-    "LARP_DLSS_NR_BUILD",
-    "LARP_HDR",
-];
-
-fn claim_and_migrate(lmb_path: &Path) {
-    use larp_hle::settings::boot;
-    match boot::acquire_lock(lmb_path) {
-        Ok(boot::Claim::HeldBy(pid)) => {
-            println!(
-                "settings       {} is in use by larp process {pid}; this session reads it but will not save changes",
-                lmb_path.display()
-            );
-            return;
-        }
-        Ok(boot::Claim::Owned) => {}
-        Err(e) => tracing::warn!("settings: {} not created ({e})", boot::lock_path(lmb_path).display()),
-    }
-    match boot::migrate_file(lmb_path) {
-        Ok(Some(report)) => println!(
-            "settings       {} moved to the shared layout ({} keys moved, {} duplicates dropped); the original is {}",
-            lmb_path.display(),
-            report.moved_keys.len(),
-            report.removed_duplicates.len(),
-            boot::backup_path(lmb_path).display()
-        ),
-        Ok(None) => {}
-        Err(e) => tracing::warn!("settings: {} not migrated ({e})", lmb_path.display()),
-    }
-}
-
-fn enforce_pipeline_flag(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
-}
-
-fn should_enforce_pipeline(bench: bool, enforce_flag: Option<&str>) -> bool {
-    !bench || enforce_pipeline_flag(enforce_flag)
-}
-
-fn apply_pipeline(
-    doc: &larp_hle::settings::lmb_config::LmbDocument,
-    overridden: std::collections::BTreeSet<String>,
-    bench: bool,
-    enforce_pipeline: bool,
-    probe_caps: impl FnOnce(&Path) -> larp_hle::settings::boot::SystemCaps,
-) {
-    use larp_hle::settings::boot;
-    let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)).unwrap_or_default();
-    let caps = probe_caps(&exe_dir);
-    let canonical = doc.canonical_doc();
-    let (_, effective) = boot::resolve(&canonical, caps, overridden.clone());
-    let receipt = effective.format_boot_receipt();
-    tracing::info!("{receipt}");
-    for line in receipt.lines() {
-        println!("settings       {line}");
-    }
-    larp_hle::settings::audit::arm(bench);
-    if bench && !enforce_pipeline {
-        return;
-    }
-    let nr_override = boot::nr_override_dir();
-    let env = boot::pipeline_env(&effective, &exe_dir, nr_override.as_deref());
-    for (var, value) in env
-        .into_iter()
-        .chain(boot::beer_rr_env(&canonical, &effective))
-    {
-        if overridden.contains(var) {
-            continue;
-        }
-        unsafe { std::env::set_var(var, &value) };
-        larp_hle::settings::set_by_menu(var);
-        boot::note_pipeline_var(var);
-        println!("settings       pipeline: {var}={value}");
-    }
-}
-
-pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    menu_choices_with_probe(exe, stream, card, larp_hle::settings::boot::probe_caps)
-}
-
-fn menu_choices_with_probe(
-    exe: &Path,
-    stream: Option<u64>,
-    card: Option<u64>,
-    probe_caps: impl FnOnce(&Path) -> larp_hle::settings::boot::SystemCaps,
-) -> (Option<u64>, Option<u64>) {
-    let bench = larp_gpu::overlay::ingame::bench_mode(std::env::vars());
-    if let Some(lmb_path) = larp_hle::settings::lmb_config::active_path() {
-        let inherited: std::collections::BTreeSet<String> = PIPELINE_VARS
-            .iter()
-            .filter(|var| std::env::var_os(var).is_some())
-            .map(|var| (*var).to_owned())
-            .collect();
-        claim_and_migrate(&lmb_path);
-        let doc = match larp_hle::settings::lmb_config::LmbDocument::load_file(&lmb_path) {
-            Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                larp_hle::settings::lmb_config::LmbDocument::new()
-            }
-            Err(e) => {
-                tracing::warn!("settings: {} not read ({e})", lmb_path.display());
-                larp_hle::settings::lmb_config::LmbDocument::new()
-            }
-        };
-        let mut ach_cfg = larp_hle::settings::lmb_config::read_achievements_config(&doc);
-        if larp_hle::achievements::apply_env_override(
-            &mut ach_cfg,
-            std::env::var("LARP_ACHIEVEMENTS").ok().as_deref(),
-        ) {
-            larp_hle::settings::record_override("LARP_ACHIEVEMENTS");
-            println!("settings       override: LARP_ACHIEVEMENTS={}", u8::from(ach_cfg.enabled));
-        }
-        larp_hle::achievements::set_config(ach_cfg);
-        let enforce_pipeline = enforce_pipeline_flag(std::env::var("LARP_ENFORCE_PIPELINE").ok().as_deref());
-        let plan = larp_hle::settings::lmb_config::build_startup_plan(&doc, bench && !enforce_pipeline);
-        // The launcher can already have exported an explicit override. Preserve
-        // its ownership when the environment resolver correctly skips a duplicate.
-        for (key, value) in &plan.overrides {
-            if value.as_ref().is_some_and(|v| std::env::var(key).as_ref() == Ok(v)) {
-                larp_hle::settings::record_override(key);
-            }
-        }
-        let mut applied_lmb_vars: Vec<String> = Vec::new();
-        for change in plan.resolve(|var| std::env::var_os(var).is_some()) {
-            match change {
-                larp_hle::settings::lmb_config::StartupEnv::Unset(k) => {
-                    larp_hle::settings::record_override(&k);
-                    // SAFETY: single-threaded startup before worker threads spawn.
-                    unsafe { std::env::remove_var(&k) };
-                    println!("settings       override: unset {k}");
-                }
-                larp_hle::settings::lmb_config::StartupEnv::Override(k, val) => {
-                    larp_hle::settings::record_override(&k);
-                    // SAFETY: single-threaded startup before worker threads spawn.
-                    unsafe { std::env::set_var(&k, &val) };
-                    println!("settings       override: {k}={val}");
-                    applied_lmb_vars.push(k);
-                }
-                larp_hle::settings::lmb_config::StartupEnv::Menu(var, val) => {
-                    // SAFETY: single-threaded startup before worker threads spawn.
-                    unsafe { std::env::set_var(var, &val) };
-                    larp_hle::settings::set_by_menu(var);
-                    applied_lmb_vars.push(var.to_owned());
-                    println!("settings       lmb.toml: {var}={val}");
-                }
-            }
-        }
-        if !applied_lmb_vars.is_empty() {
-            larp_gpu::bug_bundle::note_lmb_vars(applied_lmb_vars);
-        }
-        if plan.heatwave_off && !plan.clears("LARP_SKIP_PIPELINES") {
-            let existing = std::env::var("LARP_SKIP_PIPELINES").ok();
-            let merged = larp_hle::settings::lmb_config::append_skip_pipelines(
-                existing.as_deref(),
-                larp_hle::settings::lmb_config::HEATWAVE_SKIP_HASHES,
-            );
-            // SAFETY: single-threaded startup before worker threads spawn.
-            unsafe { std::env::set_var("LARP_SKIP_PIPELINES", &merged) };
-            if existing.is_none() {
-                larp_hle::settings::set_by_menu("LARP_SKIP_PIPELINES");
-            }
-            println!("settings       lmb.toml: LARP_SKIP_PIPELINES={merged}");
-        }
-        let mut overridden = inherited;
-        overridden.extend(plan.overrides.iter().map(|(key, _)| key.clone()));
-        apply_pipeline(&doc, overridden, bench, enforce_pipeline, probe_caps);
-        larp_hle::settings::prime_frame_generation();
-        return (stream.or(plan.stream_budget_mb), card.or(plan.card_budget_mb));
-    }
-
-    let mut ach_cfg = larp_hle::achievements::AchievementsConfig::default();
-    if larp_hle::achievements::apply_env_override(
-        &mut ach_cfg,
-        std::env::var("LARP_ACHIEVEMENTS").ok().as_deref(),
-    ) {
-        larp_hle::settings::record_override("LARP_ACHIEVEMENTS");
-        larp_hle::achievements::set_config(ach_cfg);
-        println!("settings       override: LARP_ACHIEVEMENTS={}", u8::from(ach_cfg.enabled));
-    }
-
-    let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
-    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
-    let settings = storage.with_file_name("settings.ini");
-    let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    for (key, var, to) in MENU_VARS.into_iter().chain(SHEET_VARS) {
-        if !menu_sets(key, std::env::var_os(var).is_some(), bench) {
-            continue;
-        }
-        if let Some(to) = value(key).as_deref().and_then(to) {
-            // SAFETY: at the start, before any thread of ours reads the environment.
-            unsafe { std::env::set_var(var, to) };
-            larp_hle::settings::set_by_menu(var);
-            println!("settings       menu: {var}={to}");
-        }
-    }
-    if value("fg_backend").as_deref() == Some("mvfg")
-        && std::env::var_os("LARP_FG_BACKEND").is_none()
-        && std::env::var_os("LARP_FRAME_GENERATOR").is_none()
-    {
-        // SAFETY: single-threaded startup before worker threads spawn.
-        unsafe { std::env::set_var("LARP_FRAME_GENERATOR", "mvfg") };
-        larp_hle::settings::set_by_menu("LARP_FRAME_GENERATOR");
-        larp_hle::settings::boot::note_pipeline_var("LARP_FRAME_GENERATOR");
-    }
-    if std::env::var("LARP_FRAME_GENERATOR").as_deref() == Ok("mvfg") {
-        if std::env::var_os("LARP_FG_BACKEND").is_none() {
-            // SAFETY: single-threaded startup before worker threads spawn.
-            unsafe { std::env::set_var("LARP_FG_BACKEND", "mvfg") };
-            larp_hle::settings::set_by_menu("LARP_FG_BACKEND");
-        }
-        if std::env::var_os("LARP_FRAME_GENERATION").is_none()
-            && let Some(multiplier) = value("frame_generation")
-            && matches!(
-                multiplier.as_str(),
-                "off" | "2x" | "3x" | "4x" | "5x" | "6x"
-            )
-        {
-            // SAFETY: single-threaded startup before worker threads spawn.
-            unsafe { std::env::set_var("LARP_FRAME_GENERATION", &multiplier) };
-            larp_hle::settings::set_by_menu("LARP_FRAME_GENERATION");
-        }
-        larp_hle::settings::prime_frame_generation();
-    }
-    let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
-    (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
-}
-
-fn menu_sets(key: &str, in_env: bool, bench: bool) -> bool {
-    !in_env && !(bench && matches!(key, "perf_overlay" | "hdr" | "rt_ultra" | "dlss_preset" | "frame_warp" | "dlss_nr" | "vsync" | "vignette" | "ds_haptics" | "rt_gi_ultra"))
-}
+include!("startup_settings.rs");
 
 #[cfg(test)]
 mod output_tests {
@@ -1584,6 +1211,7 @@ mod menu_choice_tests {
     fn saved_native_window_prompt_and_switch_choices_reach_startup_without_toml() {
         for (key, values) in [
             ("display_mode", &["borderless", "fullscreen", "windowed"][..]),
+            ("fg_camera", &["projection", "real"]),
             ("prompts", &["steam", "keys", "xbox", "playstation"]),
             ("vsync", &["0", "1"]), ("ds_haptics", &["0", "1"]),
             ("rt_gi_ultra", &["0", "1"]), ("vignette", &["0", "1"]),
@@ -1591,6 +1219,10 @@ mod menu_choice_tests {
             let (_, _, decode) = super::MENU_VARS.into_iter().chain(super::SHEET_VARS)
                 .find(|(name, ..)| *name == key).unwrap();
             for &value in values { assert_eq!(decode(value), Some(value), "{key}"); }
+        }
+        let (_, _, fg_camera) = super::SHEET_VARS.into_iter().find(|(name, ..)| *name == "fg_camera").unwrap();
+        for (saved, camera) in [("synced", Some("real")), ("auto", Some("real")), ("", None), ("other", None)] {
+            assert_eq!(fg_camera(saved), camera, "{saved}");
         }
     }
 

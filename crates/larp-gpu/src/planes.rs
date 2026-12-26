@@ -639,4 +639,32 @@ mod tests {
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
     }
+
+    #[test]
+    fn a_16_9_buffer_on_a_32_9_client_is_pillarboxed_to_its_own_aspect() {
+        let vp = aspect_viewport_for([2560, 1440], [5120, 1440]).unwrap();
+        assert_eq!((vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height), (640.0, 0.0, 1280.0, 1440.0));
+        assert_eq!((vp.MinDepth, vp.MaxDepth), (0.0, 1.0));
+        assert!(near(picture_area_for([5120, 1440], (2560, 1440), false), [0.25, 0.0, 0.5, 1.0]));
+        assert!(near(picture_area_for([5120, 1440], (2560, 1440), true), [0.0, 0.0, 1.0, 1.0]));
+        assert!(near(interface_area_for([5120, 1440], (2560, 1440), (3840, 2160), false), [0.25, 0.0, 0.5, 1.0]));
+    }
+
+    #[test]
+    fn a_native_ultrawide_buffer_needs_no_bars() {
+        assert!(aspect_viewport_for([5120, 1440], [5120, 1440]).is_none());
+        assert!(aspect_viewport_for([3440, 1440], [3440, 1440]).is_none());
+        assert!(near(picture_area_for([5120, 1440], (5120, 1440), false), [0.0, 0.0, 1.0, 1.0]));
+        assert!(near(picture_area_for([3440, 1440], (3440, 1440), false), [0.0, 0.0, 1.0, 1.0]));
+    }
+
+    #[test]
+    fn a_16_9_buffer_on_a_21_9_client_is_pillarboxed() {
+        let vp = aspect_viewport_for([2560, 1440], [3440, 1440]).unwrap();
+        assert_eq!(vp.TopLeftY, 0.0);
+        assert_eq!(vp.Height, 1440.0);
+        let width = 2560.0 * (2560.0 / 1440.0) / (3440.0 / 1440.0);
+        assert!((vp.Width - width).abs() < 0.5);
+        assert!((vp.TopLeftX - (2560.0 - width) * 0.5).abs() < 0.5);
+    }
 }

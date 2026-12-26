@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+larp-shader-abi.workspace = true
 thiserror.workspace = true
 zlib-rs.workspace = true
 # Keys of the rules for single programs (`emit::by_hash`).
@@ -44,7 +45,7 @@ windows = { workspace = true, features = [
 # Host D3D12 pipeline checks (`emit::host`).
 host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).
-diagnostics = []
+diagnostics = ["larp-shader-abi/diagnostics"]
 # Linux/Unix Bitwuzla 0-ULP SMT verification tests only (never enabled on Windows builds).
 smt-verify = []
 

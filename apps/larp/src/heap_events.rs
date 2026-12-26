@@ -179,9 +179,6 @@ impl Marks {
 /// the job's (no other writer starts there), and its end is that heap's
 /// mark. Then the function.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
-    if let Some(done) = larp_gpu::gut_uma::written_back(address, len) {
-        return done;
-    }
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if larp_gpu::uma_harvest::on() {
@@ -191,8 +188,8 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
         return original(address, len);
     }
     if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
-            heapfeed::written(address, len, Event::WriteBack);
+        for (from, bytes) in crate::constant_slab::written_parts(address, len) {
+            heapfeed::written(from, bytes, Event::WriteBack);
         }
         let f = &t.frame_heaps;
         for (i, &heap) in f.written_back.iter().enumerate() {
@@ -221,6 +218,8 @@ extern "system" fn flipping() -> u64 {
     // Simulation-to-render handoff before RAGE's T_render wait: closes Reflex
     // SimulationEnd (1) early and publishes the tick's frame number to T_render.
     larp_hle::reflex::frame_built();
+    view_guard::flipped();
+    let slab = crate::constant_slab::retire();
     if !heapfeed::on() {
         return original();
     }
@@ -228,13 +227,17 @@ extern "system" fn flipping() -> u64 {
         // SAFETY: the table's globals of this image; the flip runs on the
         // update thread with the render thread idle, so each heap's base and
         // cursors are those of the ending frame.
-        unsafe { flip_ranges(t, *image) };
+        unsafe { flip_ranges(t, *image, slab) };
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
         if flips % FLIPS_PER_LINE == 0 {
             print_seen();
         }
     }
-    original()
+    let result = original();
+    if let Some((t, image)) = TABLE.get() {
+        unsafe { crate::constant_slab::after_flip(&t.frame_heaps, *image) };
+    }
+    result
 }
 
 /// The names of the frame heaps' buffers, by heap and buffer slot, for the
@@ -251,7 +254,7 @@ const FRAME_HEAP_BUFFERS: [[&str; 3]; 6] = [
 /// # Safety
 /// `t` is the table of the image at `image`, whose frame heaps and pool are
 /// laid out.
-unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
+unsafe fn flip_ranges(t: &HeapEvents, image: usize, slab: Option<crate::constant_slab::Retired>) {
     let f = &t.frame_heaps;
     for (i, &heap) in f.written_back.iter().enumerate() {
         // SAFETY: by the contract, eight bytes per heap each; the state's
@@ -264,8 +267,11 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
         };
         let start = MARKS.job_end(i, base).unwrap_or(base);
         let end = base + (state as u32) as usize;
-        if base != 0 && end > start {
-            heapfeed::written(start, end - start, Event::Flip);
+        if base == 0 {
+            continue;
+        }
+        for (from, to) in crate::constant_slab::flipped_parts(heap, base, slab, (start, end)) {
+            heapfeed::written(from, to.saturating_sub(from), Event::Flip);
         }
     }
     let mut cards = Vec::with_capacity(f.cards.len() * f.buffer_slots);

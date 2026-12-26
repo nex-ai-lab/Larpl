@@ -228,6 +228,9 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
             let record = slot[0];
             put::<u64>(buf + 0x38, record);
             let main = a.global(a.p.globals.device_main) as usize;
+            if record == 0 {
+                return true;
+            }
             if get::<u8>(main + 0x18) != 0 {
                 let view: [u64; 2] = [gpu, u64::from(rounded)];
                 // SAFETY: the title's main device; its method +0x88 writes a

@@ -1,0 +1,32 @@
+[package]
+name = "larp-baker"
+version = "0.1.0"
+edition = "2024"
+description = "Offline Asset De-Xboxer: NVTEX1 linear-BCn texture store baker, bit-exact mip-hash oracle, and shaders.rpf SGD5/FSSM offline indexer."
+
+[dependencies]
+anyhow = "1"
+blake3 = { version = "1.8", features = ["rayon"] }
+clap = { version = "4.5", features = ["derive"] }
+flate2 = "1.1"
+larp-formats = { path = "vendor/larp-formats" }
+memchr = "2.7"
+memmap2 = "0.9"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zlib-rs = "0.6"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[build-dependencies]
+cc = "1"
+
+[workspace]
+resolver = "3"

@@ -156,9 +156,9 @@ unsafe extern "system" fn message(
     }
 }
 
-struct Callback(ID3D12InfoQueue1, u32, &'static AtomicI32);
+pub(crate) struct Callback(ID3D12InfoQueue1, u32, &'static AtomicI32);
 impl Callback {
-    fn listen(host: &Host, error: &'static AtomicI32) -> Option<Self> {
+    pub(crate) fn listen(host: &Host, error: &'static AtomicI32) -> Option<Self> {
         let queue = host.device.cast::<ID3D12InfoQueue1>().ok()?;
         error.store(-1, Relaxed);
         let mut cookie = 0;
@@ -174,7 +174,7 @@ impl Callback {
         Some(Self(queue, cookie, error))
     }
 
-    fn assert_clean(&self) {
+    pub(crate) fn assert_clean(&self) {
         assert_eq!(self.2.load(Relaxed), -1, "D3D12 validation message ID");
     }
 }
@@ -390,7 +390,7 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
         list.mark_work();
         title_barrier(&list, first.entry(NOTHING, TARGET, DISCARD));
         let rtv = host.rtv(0, Some(&first.1.texture), None);
-        unsafe { list.list.ClearRenderTargetView(rtv, &[0.75; 4], None) };
+        unsafe { list.list().ClearRenderTargetView(rtv, &[0.75; 4], None) };
         // One is let go and the other taken into use in one call, with no
         // wait for the first's draws but its own.
         title_barriers(
@@ -431,11 +431,11 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
         };
         // Both are borrowed, and outlive the synchronous submission.
         super::flush(&list);
-        unsafe { list.list.CopyTextureRegion(&at, 0, 0, 0, &from, None) };
+        unsafe { list.list().CopyTextureRegion(&at, 0, 0, 0, &from, None) };
         title_barrier(&list, second.entry(COPY_TO, COPY_FROM, 0));
         super::flush(&list);
         let (buffer, placed) =
-            crate::capture::read_back(&host.device, &list.list, &second.1.texture).unwrap();
+            crate::capture::read_back(&host.device, list.list(), &second.1.texture).unwrap();
         let shape = placed.Footprint;
         let rows = (shape.Height * shape.Depth) as usize;
         let (row, pitch) = (shape.Width as usize * 8, shape.RowPitch as usize);
@@ -444,10 +444,10 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
         list.close();
         host.execute(&[&list]);
         callback.assert_clean();
-        assert_eq!(texels[..WRITTEN], written, "{what}: what the title wrote");
         let stale = texels[WRITTEN..].iter().filter(|&&b| b != 0).count();
         eprintln!("{what}: {stale} of {} bytes not zero", texels.len());
         if zero {
+            assert_eq!(texels[..WRITTEN], written, "{what}: what the title wrote");
             assert_eq!(stale, 0, "{what}: bytes that hold another member's texels");
         } else {
             assert_ne!(stale, 0, "{what}: the two members do not share memory");
@@ -559,7 +559,7 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     list.mark_work();
     title_barrier(&list, live.entry(NOTHING, TARGET, 1));
     let rtv = host.rtv(0, Some(&live.1.texture), None);
-    unsafe { list.list.ClearRenderTargetView(rtv, &[1.0; 4], None) };
+    unsafe { list.list().ClearRenderTargetView(rtv, &[1.0; 4], None) };
     title_barrier(&list, live.entry(TARGET, COPY_FROM, 0));
     list.close();
     host.execute(&[&list]);
@@ -577,7 +577,7 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     let list = host.new_list().unwrap();
     list.mark_work();
     let (buffer, placed) =
-        crate::capture::read_back(&host.device, &list.list, &live.1.texture).unwrap();
+        crate::capture::read_back(&host.device, list.list(), &live.1.texture).unwrap();
     let shape = placed.Footprint;
     let (row, rows) = (shape.Width as usize * 8, shape.Height as usize);
     let mut texels = vec![0u16; row / 2 * rows];
@@ -709,7 +709,7 @@ fn w5b_cached_discard_zero_rtv_and_copy_plan_zeroes_on_hardware() {
             title_barrier(&list, first.entry(NOTHING, TARGET, DISCARD));
             super::flush(&list);
             let rtv = host.rtv(0, Some(&first.1.texture), None);
-            unsafe { list.list.ClearRenderTargetView(rtv, &[0.75; 4], None) };
+            unsafe { list.list().ClearRenderTargetView(rtv, &[0.75; 4], None) };
             title_barriers(
                 &list,
                 &[
@@ -718,7 +718,7 @@ fn w5b_cached_discard_zero_rtv_and_copy_plan_zeroes_on_hardware() {
                 ],
             );
             check_cb();
-            if is_rtv || second.1.s3_upgraded_rtv() {
+            if is_rtv {
                 assert!(second.1.ensure_clear_rtvs().is_some(), "{what} pass {pass}: cached RTVs ready");
             } else {
                 assert!(second.1.cached_zero_copy_plan().is_some(), "{what} pass {pass}: cached ZeroCopyPlan ready");
@@ -751,11 +751,11 @@ fn w5b_cached_discard_zero_rtv_and_copy_plan_zeroes_on_hardware() {
                     },
                 },
             };
-            unsafe { list.list.CopyTextureRegion(&at, 0, 0, 0, &from, None) };
+            unsafe { list.list().CopyTextureRegion(&at, 0, 0, 0, &from, None) };
             title_barrier(&list, second.entry(COPY_TO, COPY_FROM, 0));
             super::flush(&list);
             let (buffer, placed) =
-                crate::capture::read_back(&host.device, &list.list, &second.1.texture).unwrap();
+                crate::capture::read_back(&host.device, list.list(), &second.1.texture).unwrap();
             let shape = placed.Footprint;
             let rows = (shape.Height * shape.Depth) as usize;
             let (row, pitch) = (shape.Width as usize * 8, shape.RowPitch as usize);

@@ -284,7 +284,14 @@ fn manifest(
                 let Some(&(idx, quad)) = jobs.get(at) else {
                     break;
                 };
-                match larp_gpu::shader_cache::manifest_entry(&containers[idx], quad) {
+                #[cfg(not(feature = "runtime-shader-compiler"))]
+                let entry_res: Result<larp_pipeline::cert::CertManifestEntry, String> = {
+                    let _ = (&containers[idx], quad);
+                    Err("this build has no shader translator (built without `runtime-shader-compiler`)".to_owned())
+                };
+                #[cfg(feature = "runtime-shader-compiler")]
+                let entry_res = larp_gpu::shader_cache::manifest_entry(&containers[idx], quad);
+                match entry_res {
                     Ok(entry) => entries.lock().unwrap_or_else(|e| e.into_inner()).push(entry),
                     Err(_) => {
                         failed.fetch_add(1, Ordering::Relaxed);

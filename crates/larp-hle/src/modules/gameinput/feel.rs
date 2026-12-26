@@ -74,7 +74,7 @@ fn entry_jump(at: usize, entry_len: usize, to: usize) -> Option<Vec<u8>> {
     Some(code)
 }
 
-fn playstation_open() -> bool {
+fn dualsense_open() -> bool {
     super::playstation::connected()
 }
 
@@ -85,7 +85,7 @@ extern "system" fn engine_lookup(class: u32) -> usize {
     let base = BASE.load(Ordering::Acquire);
     let find: extern "system" fn(u32) -> usize = unsafe { std::mem::transmute(base + FIND) };
     let mut last = 0;
-    for key in engine_keys(index, playstation_open()) {
+    for key in engine_keys(index, dualsense_open()) {
         last = find(key);
         if last != 0 {
             break;
@@ -102,7 +102,7 @@ fn submit(duration: i32, (heavy, light): (i32, i32), delay: i32) -> usize {
 }
 
 extern "system" fn shake(duration: i32, intensity: f32, delay: i32) -> usize {
-    if playstation_open() {
+    if dualsense_open() {
         return submit(duration, ps5_shake(intensity), delay);
     }
     // SAFETY: published before SHAKE is redirected, with the title's calling convention.
@@ -112,7 +112,7 @@ extern "system" fn shake(duration: i32, intensity: f32, delay: i32) -> usize {
 }
 
 extern "system" fn tracks(duration: i32, intensity: f32) -> usize {
-    if playstation_open() {
+    if dualsense_open() {
         return 0;
     }
     // SAFETY: published before TRACKS is redirected, with the title's calling convention.
@@ -165,6 +165,17 @@ pub(super) struct Placed {
 /// The image is mapped and none of its code runs yet.
 #[cfg(windows)]
 pub(super) unsafe fn install(base: usize, size: usize) -> Placed {
+    // The shared Sony input probe includes DS4. Even a forced feel setting
+    // must not replace the title's gain and shake hooks for that pad.
+    if !super::playstation::dualsense_present() {
+        return Placed::default();
+    }
+    // SAFETY: the caller supplies the mapped, not-yet-running image.
+    unsafe { install_hooks(base, size) }
+}
+
+#[cfg(windows)]
+unsafe fn install_hooks(base: usize, size: usize) -> Placed {
     let bytes = |at: usize, len: usize| {
         (at + len <= size).then(|| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) })
     };
@@ -295,7 +306,7 @@ mod tests {
     #[test]
     fn install_places_nothing_in_an_image_with_other_code() {
         let mut image = image_holding_the_lookup();
-        let placed = unsafe { install(image.as_mut_ptr() as usize, image.len()) };
+        let placed = unsafe { install_hooks(image.as_mut_ptr() as usize, image.len()) };
         assert_eq!(placed, Placed::default());
         assert!(image.iter().all(|&b| b == 0x90));
     }
@@ -306,7 +317,7 @@ mod tests {
         let mut image = image_holding_the_lookup();
         image[LOOKUP..LOOKUP + LOOKUP_ENTRY.len()].copy_from_slice(&LOOKUP_ENTRY);
         let base = image.as_mut_ptr() as usize;
-        let placed = unsafe { install(base, image.len()) };
+        let placed = unsafe { install_hooks(base, image.len()) };
         assert_eq!(placed, Placed { engine: true, ..Placed::default() });
         assert_eq!(image[LOOKUP], 0xe9);
         assert_eq!(&image[LOOKUP + 5..LOOKUP + LOOKUP_ENTRY.len()], &[0xcc, 0xcc]);

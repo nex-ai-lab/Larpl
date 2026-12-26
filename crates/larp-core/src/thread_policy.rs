@@ -542,8 +542,7 @@ pub fn is_intel_long_pause_cpu() -> bool {
 #[must_use]
 pub fn recommended_subrender_workers(logical_processors: usize) -> usize {
     match logical_processors {
-        0..=12 => 5,
-        13..=15 => 6,
+        0..=11 => 5,
         _ => 8,
     }
 }
@@ -570,7 +569,7 @@ pub fn recommended_hybrid_subrender_workers(p_phys_cores: usize, p_lps: usize) -
 
 /// Topology-aware Subrender worker budget: uses P-core/P-LP sizing on hybrid
 /// CPUs and preserves the exact logical-CPU rule on uniform CPUs (e.g. AMD
-/// `9800X3D` 8C/16T -> 8, 6C/12T -> 5).
+/// `9800X3D` 8C/16T -> 8).
 #[must_use]
 pub fn recommended_subrender_workers_for_topology(
     logical_processors: usize,
@@ -3303,7 +3302,8 @@ mod tests {
             ("Core Ultra 9 285K/275HX (8P/8T + 16E no-HT)", 8, 1, 16, 0, 6),
             ("i9-14900K (8P/16T + 16E)", 8, 2, 16, 0, 8),
             ("Ryzen 7 9800X3D (8C/16T uniform)", 8, 2, 0, 0, 8),
-            ("Ryzen 5 5600X / i5-12400F (6C/12T uniform)", 6, 2, 0, 0, 5),
+            ("Ryzen 5 5600X / i5-12400F (6C/12T uniform)", 6, 2, 0, 0, 8),
+            ("Ryzen 3 3300X (4C/8T uniform)", 4, 2, 0, 0, 5),
         ];
 
         for (name, p_cores, p_smt, ring_e, lpe, expected) in cases {

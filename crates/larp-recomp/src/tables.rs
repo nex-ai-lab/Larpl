@@ -17,6 +17,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 use super::{FunctionTarget, RecompStatus};
+use super::dynslots::{DYN_SLOT_TAG, NO_WINDOW};
+use super::mesh_producer::contract::{DrawRow, UNNAMED_ROW};
 
 /// Matches `victory_gpu::port_descriptors::Marks` (`#[repr(C)]`, 32 bytes).
 #[repr(C)]
@@ -120,6 +122,10 @@ static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static MARKS_PTR: AtomicPtr<Marks> = AtomicPtr::new(std::ptr::null_mut());
 static SKIP_SAME: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_image_base(base: usize) {
+    IMAGE_BASE.store(base, Release);
+}
 
 #[inline(always)]
 pub(crate) fn is_active() -> bool {
@@ -405,6 +411,55 @@ fn null_desc_index(entry: u32) -> usize {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ViewClass {
+    Srv,
+    Uav,
+    Cbv,
+}
+
+static MISSING_RECORDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[inline(always)]
+unsafe fn held_record(object: *const u8, record_at: usize, slot: usize, class: ViewClass) -> Option<*const u8> {
+    if object.is_null() {
+        return None;
+    }
+    let record = unsafe { *(object.add(record_at) as *const *const u8) };
+    if record.is_null() {
+        missing_record(object, slot, class);
+        return None;
+    }
+    Some(record)
+}
+
+#[cold]
+#[inline(never)]
+fn missing_record(object: *const u8, slot: usize, class: ViewClass) {
+    if MISSING_RECORDS[class as usize].fetch_add(1, Relaxed) == 0 {
+        let [vtable, owner, tag] = unsafe { (object as *const [usize; 3]).read_unaligned() };
+        tracing::warn!(
+            ?class,
+            slot = format_args!("{slot:#x}"),
+            object = format_args!("{object:p}"),
+            vtable = format_args!("{:#x}", vtable.wrapping_sub(IMAGE_BASE.load(Relaxed))),
+            owner = format_args!("{owner:#x}"),
+            tag = format_args!("{tag:#x}"),
+            "descriptor tables: a bound view has no record; the title's null view is used (said once a class)"
+        );
+    }
+}
+
+fn missing_records() -> [u64; 3] {
+    MISSING_RECORDS.each_ref().map(|count| count.load(Relaxed))
+}
+
+/// Logs how many bound views without a record were filled with the title's null view.
+pub fn log_exit_summary() {
+    let [srv, uav, cbv] = missing_records();
+    tracing::info!(srv, uav, cbv, "descriptor tables: bound views without a record");
+}
+
 /// Type of the title's lazy dirty-descriptor resolve callbacks
 /// (`+0x4d9f1f0`, `+0x4d9f500`, `+0x4eecb20`, `+0x4eecb30`).
 /// Note: verified from raw x86-64 disassembly that `r9` passes the dirty `u16`
@@ -474,10 +529,9 @@ unsafe fn fill_descriptor_table(
                 } else {
                     *obj_slot
                 };
-                let src = if !obj.is_null() {
-                    *(obj.add(0x18) as *const *const u8)
-                } else {
-                    *null_srv.add(null_desc_index(entry))
+                let src = match held_record(obj, 0x18, slot, ViewClass::Srv) {
+                    Some(record) => record,
+                    None => *null_srv.add(null_desc_index(entry)),
                 };
                 let dst = table_dst.add(((entry >> 11) & 0x7fe0) as usize);
                 let did_write = match whole_in_heap {
@@ -499,10 +553,9 @@ unsafe fn fill_descriptor_table(
                 entries = entries.add(1);
                 let slot = (entry & 0x7ff) as usize;
                 let obj = *ptr_base.add(slot);
-                let src = if !obj.is_null() {
-                    *(obj.add(0x18) as *const *const u8)
-                } else {
-                    *null_uav.add(null_desc_index(entry))
+                let src = match held_record(obj, 0x18, slot, ViewClass::Uav) {
+                    Some(record) => record,
+                    None => *null_uav.add(null_desc_index(entry)),
                 };
                 let dst = table_dst.add(((entry >> 11) & 0x7fe0) as usize);
                 let did_write = match whole_in_heap {
@@ -536,10 +589,9 @@ unsafe fn fill_descriptor_table(
                 } else {
                     *obj_slot
                 };
-                let src = if !obj.is_null() {
-                    *(obj.add(0x38) as *const *const u8)
-                } else {
-                    *null_cbv
+                let src = match held_record(obj, 0x38, slot, ViewClass::Cbv) {
+                    Some(record) => record,
+                    None => *null_cbv,
                 };
                 let dst = table_dst.add(((entry >> 11) & 0x7fe0) as usize);
                 let (did_write, mark_elided) = match whole_in_heap {
@@ -556,6 +608,58 @@ unsafe fn fill_descriptor_table(
     }
 }
 
+unsafe fn resolve_pending(ctx: *mut u8, layout: *const u8, base: usize, tl: TableLayout) {
+    unsafe {
+        let [srvs, uavs, cbvs] = [0x0b, 0x0d, 0x0f].map(|at| usize::from(*layout.add(at)));
+        let entries = layout.add(0x18) as *const u32;
+        let base_ctx = ctx.wrapping_sub(tl.base_sub);
+        let classes = [
+            (0, srvs, tl.srv_dirty_sub, tl.srv_ptr_sub, tl.resolve_srv_rva),
+            (srvs + uavs, cbvs, tl.cbv_dirty_sub, tl.cbv_ptr_sub, tl.resolve_cbv_rva),
+        ];
+        for (first, count, dirty_sub, ptr_sub, resolve_rva) in classes {
+            for at in first..first + count {
+                let slot = (*entries.add(at) & 0x7ff) as usize;
+                let pending = (ctx.wrapping_sub(dirty_sub) as *mut u16).add(slot);
+                let size = *pending;
+                if size == 0 {
+                    continue;
+                }
+                *pending = 0;
+                let resolve: ResolveFn = std::mem::transmute(base + resolve_rva);
+                let object = (ctx.wrapping_sub(ptr_sub) as *mut *mut u8).add(slot);
+                *object = resolve(base_ctx, slot, *object, usize::from(size));
+            }
+        }
+    }
+}
+
+const fn context_layout(compute: bool) -> TableLayout {
+    if compute { CMP_LAYOUT } else { GFX_LAYOUT }
+}
+
+pub(crate) unsafe fn resolve_context(image: usize, ctx: *mut u8, layout: *const u8, compute: bool) {
+    assert_ne!(image, 0, "descriptor resolve needs the title image base");
+    unsafe { resolve_pending(ctx, layout, image, context_layout(compute)) };
+}
+
+pub(crate) const CONTEXT_SLOT_WORDS: usize = 8;
+
+pub(crate) fn context_slots(image: usize, ctx: usize, compute: bool) -> [usize; CONTEXT_SLOT_WORDS] {
+    assert_ne!(image, 0, "descriptor slots need the title image base");
+    let tl = context_layout(compute);
+    [
+        ctx.wrapping_sub(tl.srv_ptr_sub),
+        ctx.wrapping_sub(tl.uav_ptr_sub),
+        ctx.wrapping_sub(tl.cbv_ptr_sub),
+        image + NULL_SRV_TABLE_RVA,
+        image + NULL_UAV_TABLE_RVA,
+        image + NULL_CBV_PTR_RVA,
+        0x18,
+        0x38,
+    ]
+}
+
 /// Direct Rust entry point for `recomp::render::vic_BindGraphicsDescriptorTables`.
 #[inline(always)]
 pub(crate) unsafe fn fill_graphics_direct(ctx: *mut u8, layout: *const u8, table_dst: *mut u8) {
@@ -568,6 +672,307 @@ pub(crate) unsafe fn fill_graphics_direct(ctx: *mut u8, layout: *const u8, table
 pub(crate) unsafe fn fill_compute_direct(ctx: *mut u8, layout: *const u8, table_dst: *mut u8) {
     let base = IMAGE_BASE.load(Relaxed);
     unsafe { fill_descriptor_table(ctx, layout, table_dst, base, CMP_LAYOUT, false) };
+}
+
+/// The first DWORD of a table entry that names its view record by its index in the title's view heap.
+pub const REFERENCE_TAG: u32 = u32::from_le_bytes(*b"vREF");
+
+/// The title's view heap as [`fill_references`] names records in it, and the words that say which material a table is
+/// filled for.
+#[derive(Clone, Copy, Debug)]
+pub struct References {
+    pub image: usize,
+    pub heap: u64,
+    pub records: u32,
+    pub material: [u32; 3],
+    pub signed: bool,
+}
+
+impl References {
+    fn entry(&self, src: *const u8) -> Option<[u32; 8]> {
+        let past = (src as u64).wrapping_sub(self.heap);
+        let index = past / 32;
+        (past.is_multiple_of(32) && index < u64::from(self.records)).then(|| {
+            let [low, high, generation] = self.material;
+            [REFERENCE_TAG, index as u32, low, high, generation, 0, 0, 0]
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Sign([u64; 2]);
+
+impl Sign {
+    const NEW: Self = Self([0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F]);
+
+    fn mixed(state: u64, word: u64, by: u64) -> u64 {
+        let wide = u128::from(state ^ word) * u128::from(by);
+        (wide as u64 ^ (wide >> 64) as u64).wrapping_add(state.rotate_left(23)).wrapping_add(word)
+    }
+
+    fn add(&mut self, word: u64) {
+        let [first, second] = self.0;
+        self.0 = [Self::mixed(first, word, 0xA076_1D64_78BD_642F), Self::mixed(second, word, 0xE703_7ED1_A0B4_28DB)];
+    }
+}
+
+struct Signs {
+    named: Sign,
+    copied: Sign,
+}
+
+impl Signs {
+    const NEW: Self = Self { named: Sign::NEW, copied: Sign::NEW };
+
+    fn add(&mut self, position: u32, record: &[u32; 8], named: bool) {
+        let place = u64::from(position) << 32;
+        if named {
+            self.named.add(place | u64::from(record[1]));
+        } else if let [tag @ DYN_SLOT_TAG, kind, window, ..] = *record && window != NO_WINDOW {
+            self.copied.add(place | u64::from(tag));
+            self.copied.add(u64::from(kind) << 32 | u64::from(window));
+        } else {
+            self.copied.add(place);
+            record.as_chunks::<2>().0.iter().for_each(|&[low, high]| self.copied.add(u64::from(low) | u64::from(high) << 32));
+        }
+    }
+
+    fn words(&self) -> [u32; 3] {
+        let folded = |word: u64| (word ^ word >> 32) as u32;
+        let ([named, more_named], [copied, more_copied]) = (self.named.0, self.copied.0);
+        [folded(named), folded(copied), folded(Sign::mixed(more_named, more_copied, 0xA076_1D64_78BD_642F)) | 1]
+    }
+}
+
+struct Group {
+    count_at: usize,
+    dirty: Option<(usize, usize)>,
+    objects: usize,
+    record_at: usize,
+    nulls: usize,
+    class: ViewClass,
+    constants: bool,
+}
+
+/// Fills a transient table as the title's fill does, its dirty objects resolved in the same order, but with a
+/// reference in place of a copy of each resource view record that lies in the title's view heap. A signed fill also
+/// puts the same three DWORDs last in each reference: equal in two tables only when both name the same records, and hold
+/// the same copies of any others, at the same entries. A slot record of [`super::dynslots`] in a window
+/// counts by its kind and that window: where in it the bytes lie, each table says for itself.
+///
+/// # Safety
+/// `ctx`, `layout` and `table` are what the title passes its fill, and `to.image` is where its image is mapped.
+pub unsafe fn fill_references(ctx: *mut u8, layout: *const u8, table: *mut u8, compute: bool, to: &References) {
+    let tl = if compute { CMP_LAYOUT } else { GFX_LAYOUT };
+    unsafe {
+        let first = layout.add(0x18) as *const u32;
+        let mut signs = Signs::NEW;
+        walk_table(ctx, layout, to.image, &tl, |Named { entry, constants, record: src, .. }| {
+            let dst = table.add(((entry >> 11) & 0x7fe0) as usize) as *mut [u32; 8];
+            let reference = if constants { None } else { to.entry(src.cast()) };
+            let record = reference.unwrap_or_else(|| src.read_unaligned());
+            dst.write_unaligned(record);
+            if to.signed && !constants {
+                signs.add(entry >> 16, &record, reference.is_some());
+            }
+        });
+        if to.signed {
+            let words = signs.words();
+            let views = usize::from(*layout.add(0x0b)) + usize::from(*layout.add(0x0d));
+            for at in 0..views {
+                let dst = table.add(((first.add(at).read_unaligned() >> 11) & 0x7fe0) as usize) as *mut u32;
+                if dst.read_unaligned() == REFERENCE_TAG {
+                    (dst.add(5) as *mut [u32; 3]).write_unaligned(words);
+                }
+            }
+        }
+    }
+}
+
+const fn table_groups(tl: &TableLayout) -> [Group; 3] {
+    [
+        Group {
+            count_at: 0x0b,
+            dirty: Some((tl.srv_dirty_sub, tl.resolve_srv_rva)),
+            objects: tl.srv_ptr_sub,
+            record_at: 0x18,
+            nulls: NULL_SRV_TABLE_RVA,
+            class: ViewClass::Srv,
+            constants: false,
+        },
+        Group {
+            count_at: 0x0d,
+            dirty: None,
+            objects: tl.uav_ptr_sub,
+            record_at: 0x18,
+            nulls: NULL_UAV_TABLE_RVA,
+            class: ViewClass::Uav,
+            constants: false,
+        },
+        Group {
+            count_at: 0x0f,
+            dirty: Some((tl.cbv_dirty_sub, tl.resolve_cbv_rva)),
+            objects: tl.cbv_ptr_sub,
+            record_at: 0x38,
+            nulls: NULL_CBV_PTR_RVA,
+            class: ViewClass::Cbv,
+            constants: true,
+        },
+    ]
+}
+
+struct Named {
+    entry: u32,
+    constants: bool,
+    object: *const u8,
+    record: *const DrawRow,
+}
+
+#[inline(always)]
+unsafe fn walk_table(ctx: *mut u8, layout: *const u8, image: usize, tl: &TableLayout, mut visit: impl FnMut(Named)) {
+    unsafe {
+        let mut entries = layout.add(0x18) as *const u32;
+        for group in &table_groups(tl) {
+            let objects = ctx.wrapping_sub(group.objects) as *mut *mut u8;
+            let nulls = image.wrapping_add(group.nulls) as *const *const u8;
+            for _ in 0..*layout.add(group.count_at) {
+                let entry = entries.read_unaligned();
+                entries = entries.add(1);
+                let slot = (entry & 0x7ff) as usize;
+                let held = objects.add(slot);
+                if let Some((dirty, resolve)) = group.dirty {
+                    let dirty = (ctx.wrapping_sub(dirty) as *mut u16).add(slot);
+                    let size = *dirty;
+                    if size != 0 {
+                        *dirty = 0;
+                        let resolve: ResolveFn = std::mem::transmute(image.wrapping_add(resolve));
+                        *held = resolve(ctx.wrapping_sub(tl.base_sub), slot, *held, usize::from(size));
+                    }
+                }
+                let object = *held;
+                let record = match held_record(object, group.record_at, slot, group.class) {
+                    Some(record) => record,
+                    None => *nulls.add(if group.constants { 0 } else { null_desc_index(entry) }),
+                };
+                visit(Named { entry, constants: group.constants, object, record: record.cast() });
+            }
+        }
+    }
+}
+
+pub(crate) const MAX_TABLE_ROWS: usize = 0x400;
+const CONTEXT_VIEWS_END: usize = 0x4_75a0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CapturedTable {
+    pub rows: u16,
+    pub names_context_view: bool,
+}
+
+#[derive(Default)]
+struct CapturePlan {
+    layout: usize,
+    identity: [u64; 2],
+    extent: u16,
+    sparse: u16,
+    holes: [u64; MAX_TABLE_ROWS / 64],
+}
+
+#[derive(Default)]
+pub(crate) struct CapturePlans {
+    plans: [CapturePlan; 32],
+    recompiles: u64,
+}
+
+impl CapturePlans {
+    pub(crate) fn take_recompiles(&mut self) -> u64 {
+        std::mem::take(&mut self.recompiles)
+    }
+
+    #[cold]
+    unsafe fn compile(&mut self, slot: usize, layout: *const u8, identity: [u64; 2]) {
+        self.recompiles += u64::from(self.plans[slot].layout == layout as usize);
+        self.plans[slot] = unsafe { CapturePlan::compile(layout, identity) };
+    }
+}
+
+fn ordinal(entry: u32) -> usize {
+    (entry >> 16) as usize & (MAX_TABLE_ROWS - 1)
+}
+
+impl CapturePlan {
+    unsafe fn compile(layout: *const u8, identity: [u64; 2]) -> Self {
+        let mut plan = Self { layout: layout as usize, identity, ..Self::default() };
+        unsafe {
+            let named: usize = table_groups(&GFX_LAYOUT).iter().map(|group| usize::from(*layout.add(group.count_at))).sum();
+            let entries = layout.add(0x18) as *const u32;
+            for i in 0..named {
+                let at = ordinal(entries.add(i).read_unaligned());
+                plan.extent = plan.extent.max(at as u16 + 1);
+                plan.holes[at / 64] |= 1 << (at % 64);
+            }
+        }
+        let rows = usize::from(plan.extent);
+        for i in 0..rows.div_ceil(64) {
+            let mask = u64::MAX >> (64 - (rows - i * 64).min(64));
+            plan.holes[i] ^= mask;
+            plan.sparse |= u16::from(plan.holes[i] != 0) << i;
+        }
+        plan
+    }
+
+    #[inline]
+    fn fill_holes(&self, out: &mut [DrawRow]) {
+        let mut sparse = self.sparse;
+        while sparse != 0 {
+            let i = sparse.trailing_zeros() as usize;
+            sparse &= sparse - 1;
+            let mut holes = self.holes[i];
+            while holes != 0 {
+                let at = holes.trailing_zeros() as usize;
+                let end = at + (holes >> at).trailing_ones() as usize;
+                out[i * 64 + at..i * 64 + end].fill([UNNAMED_ROW, 0, 0, 0, 0, 0, 0, 0]);
+                holes &= holes.wrapping_add(1 << at);
+            }
+        }
+    }
+}
+
+pub(crate) unsafe fn capture_table(
+    plans: &mut CapturePlans,
+    ctx: *mut u8,
+    layout: *const u8,
+    out: &mut [DrawRow],
+    heap: (u64, u32),
+    image: usize,
+) -> CapturedTable {
+    let context = ctx as usize - GFX_LAYOUT.base_sub;
+    let to = References { image, heap: heap.0, records: heap.1, material: [0; 3], signed: false };
+    unsafe {
+        let key = layout as usize;
+        let slot = ((key >> 3) ^ (key >> 9)) & 31;
+        let identity = layout.cast::<[u64; 2]>().read_unaligned();
+        let held = &plans.plans[slot];
+        if held.layout != key || held.identity != identity {
+            plans.compile(slot, layout, identity);
+        }
+        let plan = &plans.plans[slot];
+        let rows = usize::from(plan.extent);
+        let out = &mut out[..rows];
+        plan.fill_holes(out);
+        let mut names_context_view = false;
+        walk_table(ctx, layout, image, &GFX_LAYOUT, |Named { entry, constants, object, record }| {
+            let reference = if constants { None } else { to.entry(record.cast()) };
+            names_context_view |=
+                reference.is_some() && (object as usize).wrapping_sub(context) < CONTEXT_VIEWS_END;
+            out[ordinal(entry)] = match reference {
+                Some(row) => row,
+                None if record.is_null() => [0; 8],
+                None => record.read_unaligned(),
+            };
+        });
+        CapturedTable { rows: rows as u16, names_context_view }
+    }
 }
 
 /// Replacement for `vic_FillGraphicsDescriptorTable` (`+0x4d9efd0`).
@@ -607,11 +1012,9 @@ unsafe extern "win64" fn recomp_copy_srv_gated(table: *mut u8, entry_ptr: *const
     // SAFETY: verified against `+0x4fd2b50`.
     unsafe {
         let entry = *entry_ptr;
-        let src = if !obj.is_null() {
-            *(obj.add(0x18) as *const *const u8)
-        } else {
-            let null_srv = (base + NULL_SRV_TABLE_RVA) as *const *const u8;
-            *null_srv.add(null_desc_index(entry))
+        let src = match held_record(obj, 0x18, (entry & 0x7ff) as usize, ViewClass::Srv) {
+            Some(record) => record,
+            None => *((base + NULL_SRV_TABLE_RVA) as *const *const u8).add(null_desc_index(entry)),
         };
         let stride = *((base + DESC_STRIDE_RVA) as *const u32);
         let slot_off = ((entry >> 16) & 0x3ff).wrapping_mul(stride) as usize;
@@ -626,11 +1029,9 @@ unsafe extern "win64" fn recomp_copy_uav_gated(table: *mut u8, entry_ptr: *const
     // SAFETY: verified against `+0x4fd2c60`.
     unsafe {
         let entry = *entry_ptr;
-        let src = if !obj.is_null() {
-            *(obj.add(0x18) as *const *const u8)
-        } else {
-            let null_uav = (base + NULL_UAV_TABLE_RVA) as *const *const u8;
-            *null_uav.add(null_desc_index(entry))
+        let src = match held_record(obj, 0x18, (entry & 0x7ff) as usize, ViewClass::Uav) {
+            Some(record) => record,
+            None => *((base + NULL_UAV_TABLE_RVA) as *const *const u8).add(null_desc_index(entry)),
         };
         let stride = *((base + DESC_STRIDE_RVA) as *const u32);
         let slot_off = ((entry >> 16) & 0x3ff).wrapping_mul(stride) as usize;
@@ -645,10 +1046,9 @@ unsafe extern "win64" fn recomp_copy_cbv_gated(table_base: *mut u8, entry: u32, 
     let base = IMAGE_BASE.load(Relaxed);
     // SAFETY: verified against `+0x4fd2bf0`.
     unsafe {
-        let src = if !obj.is_null() {
-            *(obj.add(0x38) as *const *const u8)
-        } else {
-            *((base + NULL_CBV_PTR_RVA) as *const *const u8)
+        let src = match held_record(obj, 0x38, (entry & 0x7ff) as usize, ViewClass::Cbv) {
+            Some(record) => record,
+            None => *((base + NULL_CBV_PTR_RVA) as *const *const u8),
         };
         let stride = *((base + DESC_STRIDE_RVA) as *const u32);
         let slot_off = ((entry >> 16) & 0x3ff).wrapping_mul(stride) as usize;
@@ -821,7 +1221,7 @@ pub(crate) unsafe fn install(
         }
     }
 
-    IMAGE_BASE.store(base, Release);
+    set_image_base(base);
     MARKS_PTR.store(marks_addr as *mut Marks, Release);
     SKIP_SAME.store(skip_same, Release);
 
@@ -932,6 +1332,537 @@ mod tests {
         assert_eq!(after.calls - before.calls, 3);
         assert_eq!(after.exact - before.exact, 1);
         assert_eq!(after.mismatches - before.mismatches, 2);
+    }
+
+    #[test]
+    fn a_reference_fill_resolves_like_the_title_and_names_only_records_of_the_view_heap() {
+        const RECORDS: u32 = 8;
+        static HEAP: AtomicU64 = AtomicU64::new(0);
+        static RESOLVED: Mutex<Vec<(usize, usize, usize, usize)>> = Mutex::new(Vec::new());
+        static FRESH: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+        unsafe extern "win64" fn resolve(base: *mut u8, slot: usize, held: *mut u8, size: usize) -> *mut u8 {
+            RESOLVED.lock().unwrap().push((base as usize, slot, held as usize, size));
+            FRESH.as_ptr() as *mut u8
+        }
+        let _g = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut heap = vec![[0u32; 8]; RECORDS as usize + 1];
+        for (index, record) in heap.iter_mut().enumerate() {
+            *record = [index as u32 + 1; 8];
+        }
+        let record = |index: usize| (&raw const heap[index]) as usize;
+        HEAP.store(record(0) as u64, Relaxed);
+        FRESH[0x18 / 8].store(record(6), Relaxed);
+        for (compute, tl) in [(false, GFX_LAYOUT), (true, CMP_LAYOUT)] {
+            RESOLVED.lock().unwrap().clear();
+            let mut memory = vec![0u64; 0x20000 / 8];
+            let ctx = unsafe { (memory.as_mut_ptr() as *mut u8).add(0x18000) };
+            let object = |at: usize, index: usize| {
+                let mut object = [0usize; 8];
+                object[at / 8] = record(index);
+                object
+            };
+            let views = [object(0x18, 2), object(0x18, RECORDS as usize)];
+            let (store, block) = (object(0x18, 4), object(0x38, 5));
+            let put = |sub: usize, slot: usize, object: &[usize; 8]| unsafe {
+                *(ctx.wrapping_sub(sub) as *mut usize).add(slot) = object.as_ptr() as usize;
+            };
+            put(tl.srv_ptr_sub, 3, &views[0]);
+            put(tl.srv_ptr_sub, 7, &views[1]);
+            put(tl.srv_ptr_sub, 9, &views[0]);
+            put(tl.uav_ptr_sub, 4, &store);
+            put(tl.cbv_ptr_sub, 5, &block);
+            let dirty = unsafe { &mut *(ctx.wrapping_sub(tl.srv_dirty_sub) as *mut u16).add(9) };
+            *dirty = 0x40;
+            let mut layout = [0u8; 0x18 + 20];
+            (layout[0x0b], layout[0x0d], layout[0x0f]) = (3, 1, 1);
+            for (i, (slot, at)) in [(3u32, 0u32), (7, 1), (9, 2), (4, 3), (5, 4)].into_iter().enumerate() {
+                layout[0x18 + 4 * i..][..4].copy_from_slice(&(slot | at << 16).to_le_bytes());
+            }
+            let mut table = vec![[0xeeee_eeeeu32; 8]; 6];
+            let to = References {
+                image: (resolve as *const () as usize).wrapping_sub(tl.resolve_srv_rva),
+                heap: HEAP.load(Relaxed),
+                records: RECORDS,
+                material: [0x1000, 0x7, 9],
+                signed: false,
+            };
+            unsafe { fill_references(ctx, layout.as_ptr(), table.as_mut_ptr().cast(), compute, &to) };
+            let named = |index: u32| [REFERENCE_TAG, index, 0x1000, 0x7, 9, 0, 0, 0];
+            assert_eq!(table, [named(2), [RECORDS + 1; 8], named(6), named(4), [6; 8], [0xeeee_eeee; 8]]);
+            assert_eq!(*dirty, 0);
+            let base = ctx.wrapping_sub(tl.base_sub) as usize;
+            assert_eq!(*RESOLVED.lock().unwrap(), [(base, 9, views[0].as_ptr() as usize, 0x40)]);
+            assert_eq!(unsafe { *(ctx.wrapping_sub(tl.srv_ptr_sub) as *const usize).add(9) }, FRESH.as_ptr() as usize);
+        }
+    }
+
+    struct TableWorld {
+        heap: Vec<DrawRow>,
+        outside: Vec<DrawRow>,
+        image: Vec<u64>,
+        objects: Vec<[usize; 8]>,
+    }
+
+    impl TableWorld {
+        const RECORDS: u32 = 16;
+
+        fn new() -> Self {
+            let heap: Vec<DrawRow> = (1..=Self::RECORDS + 4).map(|n| [n; 8]).collect();
+            let outside: Vec<DrawRow> = vec![[0x77; 8], [DYN_SLOT_TAG, 2, 0x40, 9, 8, 7, 6, 5]];
+            let mut image = vec![0u64; 16];
+            for (i, word) in image.iter_mut().enumerate() {
+                *word = (&raw const heap[i % 5]) as u64;
+            }
+            image[(NULL_CBV_PTR_RVA - NULL_SRV_TABLE_RVA) / 8] = (&raw const outside[0]) as u64;
+            let object = |at: usize, record: *const DrawRow| {
+                let mut object = [0usize; 8];
+                object[at / 8] = record as usize;
+                object
+            };
+            let in_heap = (&raw const heap[7]) as usize;
+            let objects = vec![
+                object(0x18, &heap[5]),
+                object(0x18, &heap[Self::RECORDS as usize]),
+                object(0x18, &outside[1]),
+                object(0x18, (in_heap + 8) as *const DrawRow),
+                object(0x38, &heap[6]),
+                object(0x38, &outside[1]),
+                object(0x18, &heap[9]),
+            ];
+            Self { heap, outside, image, objects }
+        }
+
+        fn image(&self) -> usize {
+            (self.image.as_ptr() as usize).wrapping_sub(NULL_SRV_TABLE_RVA)
+        }
+
+        fn context(&self, slots: &[(usize, usize, usize)]) -> (Vec<u64>, *mut u8) {
+            let mut memory = vec![0u64; 0x4_8000 / 8];
+            let ctx = unsafe { (memory.as_mut_ptr() as *mut u8).add(GFX_LAYOUT.base_sub) };
+            for &(sub, slot, object) in slots {
+                unsafe { *(ctx.wrapping_sub(sub) as *mut usize).add(slot) = self.objects[object].as_ptr() as usize };
+            }
+            (memory, ctx)
+        }
+
+        fn heap(&self) -> (u64, u32) {
+            (self.heap.as_ptr() as u64, Self::RECORDS)
+        }
+    }
+
+    struct GfxSlots {
+        srv: usize,
+        uav: usize,
+        cbv: usize,
+    }
+
+    const GFX_SLOTS: GfxSlots =
+        GfxSlots { srv: GFX_LAYOUT.srv_ptr_sub, uav: GFX_LAYOUT.uav_ptr_sub, cbv: GFX_LAYOUT.cbv_ptr_sub };
+
+    fn table_layout(counts: [u8; 3], entries: &[u32]) -> Vec<u8> {
+        let mut layout = vec![0u8; 0x18];
+        (layout[0x0b], layout[0x0d], layout[0x0f]) = (counts[0], counts[1], counts[2]);
+        layout.extend(entries.iter().flat_map(|entry| entry.to_le_bytes()));
+        layout
+    }
+
+    unsafe fn reference_capture(
+        ctx: *mut u8,
+        layout: *const u8,
+        out: &mut [DrawRow],
+        heap: (u64, u32),
+        image: usize,
+    ) -> CapturedTable {
+        let ordinal = |entry: u32| (entry >> 16) as usize & (MAX_TABLE_ROWS - 1);
+        let context = ctx as usize - GFX_LAYOUT.base_sub;
+        let to = References { image, heap: heap.0, records: heap.1, material: [0; 3], signed: false };
+        unsafe {
+            let named: usize = table_groups(&GFX_LAYOUT).iter().map(|group| usize::from(*layout.add(group.count_at))).sum();
+            let entries = layout.add(0x18) as *const u32;
+            let rows = (0..named).map(|at| ordinal(entries.add(at).read_unaligned()) + 1).max().unwrap_or(0);
+            let out = &mut out[..rows];
+            out.fill([UNNAMED_ROW, 0, 0, 0, 0, 0, 0, 0]);
+            let mut names_context_view = false;
+            walk_table(ctx, layout, image, &GFX_LAYOUT, |Named { entry, constants, object, record }| {
+                let reference = if constants { None } else { to.entry(record.cast()) };
+                names_context_view |=
+                    reference.is_some() && (object as usize).wrapping_sub(context) < CONTEXT_VIEWS_END;
+                out[ordinal(entry)] = match reference {
+                    Some(row) => row,
+                    None if record.is_null() => [0; 8],
+                    None => record.read_unaligned(),
+                };
+            });
+            CapturedTable { rows: rows as u16, names_context_view }
+        }
+    }
+
+    type Resolved = (usize, usize, usize, usize);
+    static CAPTURE_RESOLVED: Mutex<Vec<Resolved>> = Mutex::new(Vec::new());
+    static CAPTURE_FRESH: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+
+    unsafe extern "win64" fn resolve_captured(base: *mut u8, slot: usize, held: *mut u8, size: usize) -> *mut u8 {
+        CAPTURE_RESOLVED.lock().unwrap().push((base as usize, slot, held as usize, size));
+        CAPTURE_FRESH.as_ptr() as *mut u8
+    }
+
+    const fn at(slot: u32, ordinal: u32) -> u32 {
+        slot | ordinal << 16
+    }
+
+    #[test]
+    fn a_captured_table_holds_at_every_ordinal_what_a_reference_fill_writes_there() {
+        let _g = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let world = TableWorld::new();
+        CAPTURE_FRESH[0x18 / 8].store((&raw const world.heap[11]) as usize, Relaxed);
+        CAPTURE_FRESH[0x38 / 8].store((&raw const world.heap[12]) as usize, Relaxed);
+        let GfxSlots { srv, uav, cbv } = GFX_SLOTS;
+        let slots = [(srv, 1, 0), (srv, 2, 1), (srv, 3, 2), (srv, 4, 3), (srv, 6, 0), (uav, 5, 6), (cbv, 7, 4), (cbv, 8, 5)];
+        let views = [at(1, 0), at(2, 9), at(3, 2), at(4, 3), at(6, 0x3ff)];
+        let nulls = [0u32, 1 << 12, 2 << 12, 3 << 12, 1 << 15];
+        let null_views = nulls.iter().zip(10..).map(|(&kind, ordinal)| at(0x20 | kind, ordinal));
+        let all: Vec<u32> = views
+            .into_iter()
+            .chain(null_views)
+            .chain([at(5, 20), at(0x21 | 1 << 12, 21), at(7, 30), at(8, 31), at(0x22, 32)])
+            .collect();
+        let resolver = |rva: usize| (resolve_captured as *const () as usize).wrapping_sub(rva);
+        type Case<'a> = (&'a str, [u8; 3], &'a [u32], usize, Option<(usize, usize)>);
+        let cases: [Case; 6] = [
+            ("dense", [2, 1, 1], &[at(1, 2), at(2, 1), at(5, 0), at(7, 3)], world.image(), None),
+            ("every kind of record", [10, 2, 3], &all, world.image(), None),
+            ("a dirty view", [3, 0, 0], &[at(1, 4), at(6, 0), at(2, 1)], resolver(RESOLVE_GFX_SRV_RVA), Some((GFX_LAYOUT.srv_dirty_sub, 6))),
+            ("a dirty constant block", [1, 1, 2], &[at(1, 0), at(5, 1), at(7, 2), at(8, 5)], resolver(RESOLVE_GFX_CBV_RVA), Some((GFX_LAYOUT.cbv_dirty_sub, 8))),
+            ("a view named twice", [2, 0, 0], &[at(1, 2), at(3, 2)], world.image(), None),
+            ("nothing", [0, 0, 0], &[], world.image(), None),
+        ];
+        for (name, counts, entries, image, dirty) in cases {
+            let layout = table_layout(counts, entries);
+            let run = |fill: &mut dyn FnMut(*mut u8)| {
+                let (memory, ctx) = world.context(&slots);
+                if let Some((sub, slot)) = dirty {
+                    unsafe { *(ctx.wrapping_sub(sub) as *mut u16).add(slot) = 0x40 };
+                }
+                CAPTURE_RESOLVED.lock().unwrap().clear();
+                fill(ctx);
+                let base = memory.as_ptr() as usize;
+                let resolved: Vec<_> = CAPTURE_RESOLVED
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|&(ctx, slot, held, size)| (ctx - base, slot, held, size))
+                    .collect();
+                assert_eq!(resolved.len(), usize::from(dirty.is_some()), "{name}");
+                (memory, resolved)
+            };
+            let mut table = vec![[0xeeee_eeeeu32; 8]; MAX_TABLE_ROWS];
+            let heap = world.heap();
+            let to = References { image, heap: heap.0, records: heap.1, material: [0; 3], signed: false };
+            let filled = run(&mut |ctx| unsafe {
+                fill_references(ctx, layout.as_ptr(), table.as_mut_ptr().cast(), false, &to)
+            });
+            let mut rows = vec![[0xeeee_eeeeu32; 8]; MAX_TABLE_ROWS];
+            let mut captured = CapturedTable::default();
+            let mut reference = rows.clone();
+            let expected = run(&mut |ctx| unsafe {
+                captured = reference_capture(ctx, layout.as_ptr(), &mut reference, heap, image);
+            });
+            assert_eq!(expected, filled, "{name}");
+            let mut plans = CapturePlans::default();
+            for poison in [0xeeee_eeee, 0xabcd_1234] {
+                rows.fill([poison; 8]);
+                let seen = run(&mut |ctx| unsafe {
+                    assert_eq!(capture_table(&mut plans, ctx, layout.as_ptr(), &mut rows, heap, image), captured);
+                });
+                let last = usize::from(captured.rows);
+                assert_eq!(seen, expected, "{name}");
+                assert_eq!(rows[..last], reference[..last], "{name}");
+                assert!(rows[last..].iter().all(|row| *row == [poison; 8]));
+            }
+            let last = entries.iter().map(|entry| (entry >> 16) + 1).max().unwrap_or(0);
+            assert_eq!(captured, CapturedTable { rows: last as u16, names_context_view: false }, "{name}");
+            for (ordinal, (row, record)) in rows.iter().zip(&table).enumerate() {
+                let named = entries.iter().any(|entry| (entry >> 16) as usize == ordinal);
+                let expected = match (named, ordinal < last as usize) {
+                    (true, _) => *record,
+                    (false, true) => [UNNAMED_ROW, 0, 0, 0, 0, 0, 0, 0],
+                    (false, false) => [0xabcd_1234; 8],
+                };
+                assert_eq!(*row, expected, "{name}, ordinal {ordinal}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_layout_replaced_at_the_same_address_is_compiled_again() {
+        let _g = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let world = TableWorld::new();
+        let GfxSlots { srv, uav, cbv } = GFX_SLOTS;
+        let slots = [(srv, 1, 0), (srv, 2, 1), (srv, 3, 2), (uav, 5, 6), (cbv, 7, 4), (cbv, 8, 5)];
+        let (_memory, ctx) = world.context(&slots);
+        let named = |identity: u64, counts, entries: &[u32]| {
+            let mut layout = table_layout(counts, entries);
+            layout[..8].copy_from_slice(&identity.to_le_bytes());
+            layout
+        };
+        let first = named(0xa1, [2, 0, 1], &[at(1, 0), at(2, 2), at(7, 1)]);
+        let second = named(0xb2, [3, 1, 2], &[at(3, 1), at(1, 4), at(2, 70), at(5, 6), at(7, 9), at(8, 3)]);
+        let mut held = vec![0u8; first.len().max(second.len())];
+        let mut plans = CapturePlans::default();
+        let mut capture = |layout: *const u8| {
+            let mut rows = vec![[0xeeee_eeeeu32; 8]; MAX_TABLE_ROWS];
+            let mut reference = rows.clone();
+            let (seen, expected) = unsafe {
+                (
+                    capture_table(&mut plans, ctx, layout, &mut rows, world.heap(), world.image()),
+                    reference_capture(ctx, layout, &mut reference, world.heap(), world.image()),
+                )
+            };
+            assert_eq!(seen, expected);
+            assert_eq!(rows, reference);
+            (seen.rows, plans.take_recompiles())
+        };
+        held[..first.len()].copy_from_slice(&first);
+        assert_eq!(capture(held.as_ptr()), (3, 0));
+        held[..second.len()].copy_from_slice(&second);
+        assert_eq!(capture(held.as_ptr()), (71, 1));
+        assert_eq!(capture(held.as_ptr()), (71, 0));
+    }
+
+    #[test]
+    fn a_captured_view_without_a_record_is_the_titles_null_view_and_counted() {
+        let _g = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut world = TableWorld::new();
+        world.objects.push([0; 8]);
+        let empty = world.objects.len() - 1;
+        let GfxSlots { srv, uav, cbv } = GFX_SLOTS;
+        let (_memory, ctx) = world.context(&[(srv, 1, empty), (uav, 3, empty), (cbv, 2, empty)]);
+        let layout = table_layout([1, 1, 1], &[at(1 | 2 << 12, 0), at(3 | 1 << 12, 1), at(2, 2)]);
+        let uav_null = ((NULL_UAV_TABLE_RVA - NULL_SRV_TABLE_RVA) / 8 + 1) % 5;
+        let named = |index: usize| [REFERENCE_TAG, index as u32, 0, 0, 0, 0, 0, 0];
+        let expected = [named(2), named(uav_null), world.outside[0]];
+
+        let before = missing_records();
+        let mut rows = [[0xeeee_eeeeu32; 8]; 4];
+        let captured = unsafe {
+            capture_table(&mut CapturePlans::default(), ctx, layout.as_ptr(), &mut rows, world.heap(), world.image())
+        };
+        assert_eq!(captured, CapturedTable { rows: 3, names_context_view: false });
+        assert_eq!(rows, [expected[0], expected[1], expected[2], [0xeeee_eeee; 8]]);
+        assert_eq!(missing_records(), before.map(|count| count + 1));
+
+        let (heap, records) = world.heap();
+        let to = References { image: world.image(), heap, records, material: [0; 3], signed: false };
+        let mut table = [[0u32; 8]; 3];
+        unsafe { fill_references(ctx, layout.as_ptr(), table.as_mut_ptr().cast(), false, &to) };
+        assert_eq!(table, expected);
+    }
+
+    #[test]
+    fn a_captured_view_is_a_zero_row_while_the_title_has_no_null_view() {
+        let _g = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut world = TableWorld::new();
+        world.image.fill(0);
+        let (_memory, ctx) = world.context(&[]);
+        let layout = table_layout([1, 0, 1], &[at(1, 0), at(2, 1)]);
+        let mut rows = [[0xeeee_eeeeu32; 8]; 3];
+        unsafe { capture_table(&mut CapturePlans::default(), ctx, layout.as_ptr(), &mut rows, world.heap(), world.image()) };
+        assert_eq!(rows, [[0; 8], [0; 8], [0xeeee_eeee; 8]]);
+    }
+
+    #[test]
+    fn only_a_context_view_named_by_index_is_reported() {
+        let _g = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let world = TableWorld::new();
+        let layout = table_layout([1, 0, 0], &[at(3, 0)]);
+        for (record, owned, reported) in
+            [(&raw const world.heap[4], true, true), (&raw const world.outside[0], true, false), (&raw const world.heap[4], false, false)]
+        {
+            let (mut memory, ctx) = world.context(&[]);
+            let mut foreign = [0usize; 8];
+            let home = if owned {
+                unsafe { memory.as_mut_ptr().byte_add(0x3_21a0 + 32 * 3) as *mut usize }
+            } else {
+                foreign.as_mut_ptr()
+            };
+            let mut rows = [[0u32; 8]; 1];
+            let captured = unsafe {
+                *home.add(3) = record as usize;
+                *(ctx.wrapping_sub(GFX_SLOTS.srv) as *mut usize).add(3) = home as usize;
+                capture_table(&mut CapturePlans::default(), ctx, layout.as_ptr(), &mut rows, world.heap(), world.image())
+            };
+            assert_eq!(captured, CapturedTable { rows: 1, names_context_view: reported });
+        }
+    }
+
+    #[test]
+    fn a_reference_fill_names_the_null_views_the_title_would_copy() {
+        let _g = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let heap: Vec<[u32; 8]> = (1..=9).map(|n| [n; 8]).collect();
+        let mut image = vec![0u64; 16];
+        for (i, word) in image.iter_mut().enumerate() {
+            *word = (&raw const heap[i % 9]) as u64;
+        }
+        let first = NULL_SRV_TABLE_RVA;
+        let at = |rva: usize| (rva - first) / 8;
+        image[at(NULL_CBV_PTR_RVA)] = (&raw const heap[8]) as u64;
+        let mut memory = vec![0u64; 0x20000 / 8];
+        let ctx = unsafe { (memory.as_mut_ptr() as *mut u8).add(0x18000) };
+        let entries = [1u32 | 2 << 12, 2 | 1 << 15 | 1 << 16, 3 | 1 << 12 | 2 << 16, 4 | 3 << 16];
+        let mut layout = [0u8; 0x18 + 16];
+        (layout[0x0b], layout[0x0d], layout[0x0f]) = (2, 1, 1);
+        for (i, entry) in entries.into_iter().enumerate() {
+            layout[0x18 + 4 * i..][..4].copy_from_slice(&entry.to_le_bytes());
+        }
+        let to = References {
+            image: (image.as_ptr() as usize).wrapping_sub(first),
+            heap: heap.as_ptr() as u64,
+            records: 9,
+            material: [0; 3],
+            signed: false,
+        };
+        let mut table = [[0u32; 8]; 4];
+        unsafe { fill_references(ctx, layout.as_ptr(), table.as_mut_ptr().cast(), false, &to) };
+        let named = |index: usize| [REFERENCE_TAG, index as u32, 0, 0, 0, 0, 0, 0];
+        assert_eq!(table, [named(2), named(4), named(at(NULL_UAV_TABLE_RVA) + 1), [9; 8]]);
+    }
+
+    #[test]
+    fn a_view_without_a_record_is_filled_with_the_titles_null_view_and_counted() {
+        let _g = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let heap: Vec<[u32; 8]> = (1..=9).map(|n| [n; 8]).collect();
+        let mut image = vec![0u64; 16];
+        for (i, word) in image.iter_mut().enumerate() {
+            *word = (&raw const heap[i % 9]) as u64;
+        }
+        let first = NULL_SRV_TABLE_RVA;
+        image[(NULL_CBV_PTR_RVA - first) / 8] = (&raw const heap[8]) as u64;
+        let base = (image.as_ptr() as usize).wrapping_sub(first);
+        let entries = [0x258u32 | 2 << 12, 0x522 | 1 << 15 | 1 << 16, 3 | 1 << 12 | 2 << 16, 4 | 3 << 16];
+        let mut layout = [0u8; 0x18 + 16];
+        (layout[0x0b], layout[0x0d], layout[0x0f]) = (2, 1, 1);
+        for (i, entry) in entries.into_iter().enumerate() {
+            layout[0x18 + 4 * i..][..4].copy_from_slice(&entry.to_le_bytes());
+        }
+        let released = [0usize; 8];
+        let live = {
+            let mut object = [0usize; 8];
+            object[0x18 / 8] = (&raw const heap[5]) as usize;
+            object
+        };
+        let nulls = [2, 4, (NULL_UAV_TABLE_RVA - first) / 8 + 1, 8];
+        for (compute, tl) in [(false, GFX_LAYOUT), (true, CMP_LAYOUT)] {
+            let mut memory = vec![0u64; 0x20000 / 8];
+            let ctx = unsafe { (memory.as_mut_ptr() as *mut u8).add(0x18000) };
+            let put = |sub: usize, slot: usize, object: &[usize; 8]| unsafe {
+                *(ctx.wrapping_sub(sub) as *mut usize).add(slot) = object.as_ptr() as usize;
+            };
+            put(tl.srv_ptr_sub, 0x258, &released);
+            put(tl.srv_ptr_sub, 0x522, &released);
+            put(tl.uav_ptr_sub, 3, &released);
+            put(tl.cbv_ptr_sub, 4, &released);
+            let to = References { image: base, heap: heap.as_ptr() as u64, records: 9, material: [0; 3], signed: false };
+            let mut table = [[0u32; 8]; 4];
+
+            let before = missing_records();
+            unsafe { fill_references(ctx, layout.as_ptr(), table.as_mut_ptr().cast(), compute, &to) };
+            let named = |index: usize| [REFERENCE_TAG, index as u32, 0, 0, 0, 0, 0, 0];
+            assert_eq!(table, [named(nulls[0]), named(nulls[1]), named(nulls[2]), heap[nulls[3]]]);
+            let counted = |before: [u64; 3]| std::array::from_fn::<u64, 3, _>(|i| missing_records()[i] - before[i]);
+            assert_eq!(counted(before), [2, 1, 1]);
+
+            let before = missing_records();
+            let mut table = vec![[0u32; 8]; 0x8000 / 32];
+            unsafe { fill_descriptor_table(ctx, layout.as_ptr(), table.as_mut_ptr().cast(), base, tl, !compute) };
+            assert_eq!(table[..4], nulls.map(|index| heap[index]));
+            assert_eq!(counted(before), [2, 1, 1]);
+
+            let before = missing_records();
+            put(tl.srv_ptr_sub, 0x258, &live);
+            let mut table = [[0u32; 8]; 4];
+            unsafe { fill_references(ctx, layout.as_ptr(), table.as_mut_ptr().cast(), compute, &to) };
+            assert_eq!(table[0], named(5));
+            assert_eq!(counted(before), [1, 1, 1]);
+        }
+    }
+
+    #[test]
+    fn a_signed_reference_fill_signs_what_its_views_name_and_where_but_not_its_constants() {
+        let _g = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const RECORDS: usize = 8;
+        let heap: Vec<[u32; 8]> = (1..=RECORDS as u32 + 2).map(|n| [n; 8]).collect();
+        let fill = |views: [usize; 2], constant: usize, places: [u32; 3], signed: bool| -> [[u32; 8]; 4] {
+            let mut memory = vec![0u64; 0x20000 / 8];
+            let ctx = unsafe { (memory.as_mut_ptr() as *mut u8).add(0x18000) };
+            let object = |at: usize, index: usize| {
+                let mut object = [0usize; 8];
+                object[at / 8] = (&raw const heap[index]) as usize;
+                object
+            };
+            let objects = [object(0x18, views[0]), object(0x18, views[1]), object(0x38, constant)];
+            for (sub, slot, object) in [
+                (GFX_LAYOUT.srv_ptr_sub, 1, &objects[0]),
+                (GFX_LAYOUT.srv_ptr_sub, 2, &objects[1]),
+                (GFX_LAYOUT.cbv_ptr_sub, 3, &objects[2]),
+            ] {
+                unsafe { *(ctx.wrapping_sub(sub) as *mut usize).add(slot) = object.as_ptr() as usize };
+            }
+            let mut layout = [0u8; 0x18 + 12];
+            (layout[0x0b], layout[0x0f]) = (2, 1);
+            for (i, place) in places.into_iter().enumerate() {
+                layout[0x18 + 4 * i..][..4].copy_from_slice(&((i as u32 + 1) | place << 16).to_le_bytes());
+            }
+            let to = References { image: 0, heap: heap.as_ptr() as u64, records: RECORDS as u32, material: [0x1000, 0, 1], signed };
+            let mut table = [[0u32; 8]; 4];
+            unsafe { fill_references(ctx, layout.as_ptr(), table.as_mut_ptr().cast(), false, &to) };
+            table
+        };
+        let sign = |table: [[u32; 8]; 4], at: usize| -> [u32; 3] { table[at][5..].try_into().unwrap() };
+        let first = fill([2, 5], 1, [0, 1, 2], true);
+        assert_ne!(sign(first, 0), [0; 3]);
+        assert_eq!(sign(first, 0), sign(first, 1));
+        assert_eq!((first[0][..5].to_vec(), first[2]), (vec![REFERENCE_TAG, 2, 0x1000, 0, 1], [2; 8]));
+        assert_eq!(sign(fill([2, 5], 7, [0, 1, 2], true), 0), sign(first, 0), "constants are compared, not signed");
+        let others = [
+            fill([5, 2], 1, [0, 1, 2], true),
+            fill([2, 6], 1, [0, 1, 2], true),
+            fill([2, 5], 1, [0, 3, 2], true),
+            fill([2, RECORDS], 1, [0, 1, 2], true),
+            fill([2, RECORDS + 1], 1, [0, 1, 2], true),
+        ];
+        let mut signs: Vec<_> = others.iter().map(|table| sign(*table, 0)).chain([sign(first, 0)]).collect();
+        signs.sort_unstable();
+        signs.dedup();
+        assert_eq!(signs.len(), others.len() + 1, "another view, order, place or copy signs otherwise");
+        assert_eq!(others[3][1], [RECORDS as u32 + 1; 8], "a copy is never signed itself");
+        assert_eq!(sign(fill([2, 5], 1, [0, 1, 2], false), 0), [0; 3]);
+    }
+
+    #[test]
+    fn a_signature_tells_named_records_from_copies_and_never_where_a_slots_bytes_lie() {
+        let signed = |records: &[([u32; 8], bool)]| {
+            let mut signs = Signs::NEW;
+            records.iter().enumerate().for_each(|(at, (record, named))| signs.add(at as u32, record, *named));
+            signs.words()
+        };
+        let slot = |kind: u32, window: u32, offset: u32, at: u32| [DYN_SLOT_TAG, kind, window, offset, 256, 48, at, 1];
+        let (named, copy) = ([REFERENCE_TAG, 5, 0, 0, 0, 0, 0, 0], [7; 8]);
+        let first = signed(&[(named, true), (slot(1, 2, 0x40, 0x9000), false), (copy, false)]);
+        assert_eq!(first, signed(&[(named, true), (slot(1, 2, 0x80, 0x9040), false), (copy, false)]));
+        let [names, copies, _] = first;
+        let renamed = signed(&[([REFERENCE_TAG, 6, 0, 0, 0, 0, 0, 0], true), (slot(1, 2, 0x40, 0x9000), false), (copy, false)]);
+        assert_eq!((renamed[0] != names, renamed[1]), (true, copies));
+        let unfed = |at: u32| signed(&[(named, true), (slot(1, NO_WINDOW, 0, at), false), (copy, false)]);
+        assert_ne!(unfed(0x9000)[1], unfed(0x9040)[1]);
+        for other in [
+            [(named, true), (slot(3, 2, 0x40, 0x9000), false), (copy, false)],
+            [(named, true), (slot(1, 3, 0x40, 0x9000), false), (copy, false)],
+            [(named, true), (slot(1, 2, 0x40, 0x9000), false), ([7, 7, 7, 7, 7, 7, 7, 8], false)],
+            [(named, true), (copy, false), (slot(1, 2, 0x40, 0x9000), false)],
+        ] {
+            let other = signed(&other);
+            assert_eq!((other[0], other[1] != copies), (names, true));
+        }
     }
 
     #[test]
@@ -1201,6 +2132,130 @@ mod tests {
             MARKS_PTR.store(prev_marks, Release);
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pending_sizes_resolved_ahead_of_a_fill_are_resolved_once_and_in_table_order() {
+        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::AtomicUsize;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SEEN: [[AtomicUsize; 4]; 3] = [const { [const { AtomicUsize::new(0) }; 4] }; 3];
+        static OBJECTS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+        static VIEW_RECORD: [u8; 32] = [0x91u8; 32];
+        static CONSTANT_RECORD: [u8; 32] = [0x73u8; 32];
+
+        fn seen(class: usize, slot: usize, old: *mut u8, size: usize) -> *mut u8 {
+            let call = CALLS.fetch_add(1, Relaxed);
+            for (at, word) in [class, slot, old as usize, size].into_iter().enumerate() {
+                SEEN[call.min(2)][at].store(word, Relaxed);
+            }
+            OBJECTS[class].load(Relaxed) as *mut u8
+        }
+        extern "win64" fn resolve_view(_ctx: *mut u8, slot: usize, old: *mut u8, size: usize) -> *mut u8 {
+            seen(0, slot, old, size)
+        }
+        extern "win64" fn resolve_constant(_ctx: *mut u8, slot: usize, old: *mut u8, size: usize) -> *mut u8 {
+            seen(1, slot, old, size)
+        }
+
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 0x800_0000, MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            for rva in [RESOLVE_GFX_SRV_RVA, RESOLVE_GFX_CBV_RVA, RESOLVE_CMP_SRV_RVA, NULL_SRV_TABLE_RVA] {
+                let page = ((base + rva) & !0xfff) as *const _;
+                assert!(!VirtualAlloc(page, 0x2000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+            }
+            for (rva, resolver) in [
+                (RESOLVE_GFX_SRV_RVA, resolve_view as *const () as usize),
+                (RESOLVE_GFX_CBV_RVA, resolve_constant as *const () as usize),
+                (RESOLVE_CMP_SRV_RVA, resolve_view as *const () as usize),
+                (RESOLVE_CMP_CBV_RVA, resolve_constant as *const () as usize),
+            ] {
+                let stub = super::super::tail_jump_stub(resolver);
+                assert!(stub.len() <= RESOLVE_CMP_CBV_RVA - RESOLVE_CMP_SRV_RVA);
+                std::ptr::copy_nonoverlapping(stub.as_ptr(), (base + rva) as *mut u8, stub.len());
+            }
+            let null_record = [0u8; 32];
+            for at in 0..5 {
+                *((base + NULL_SRV_TABLE_RVA) as *mut *const u8).add(at) = null_record.as_ptr();
+                *((base + NULL_UAV_TABLE_RVA) as *mut *const u8).add(at) = null_record.as_ptr();
+            }
+            *((base + NULL_CBV_PTR_RVA) as *mut *const u8) = null_record.as_ptr();
+
+            let mut view = [0usize; 8];
+            view[0x18 / 8] = VIEW_RECORD.as_ptr() as usize;
+            OBJECTS[0].store(view.as_mut_ptr() as usize, Relaxed);
+            let mut constant = [0usize; 10];
+            constant[0x38 / 8] = CONSTANT_RECORD.as_ptr() as usize;
+            OBJECTS[1].store(constant.as_mut_ptr() as usize, Relaxed);
+
+            let prev_base = IMAGE_BASE.swap(0, Relaxed);
+            for compute in [false, true] {
+                let tl = context_layout(compute);
+                CALLS.store(0, Relaxed);
+                let mut memory = vec![0u8; 0x20000];
+                let ctx = memory.as_mut_ptr().add(0x18000);
+                let pending = |sub: usize, slot: usize| ctx.wrapping_sub(sub).add(2 * slot) as *mut u16;
+                let object = |sub: usize, slot: usize| ctx.wrapping_sub(sub).add(8 * slot) as *mut usize;
+                *pending(tl.srv_dirty_sub, 2) = 0x80;
+                *object(tl.srv_ptr_sub, 2) = 0xDEAD;
+                *pending(tl.cbv_dirty_sub, 7) = 0x40;
+                *object(tl.cbv_ptr_sub, 7) = 0xBEEF;
+
+                let mut layout = vec![0u8; 0x18 + 4 * 4];
+                (layout[0x0b], layout[0x0d], layout[0x0f]) = (2, 1, 1);
+                let entries = layout.as_mut_ptr().add(0x18) as *mut u32;
+                for (at, entry) in [2, 2 | 1 << 16, 1 | 2 << 16, 7 | 3 << 16].into_iter().enumerate() {
+                    *entries.add(at) = entry;
+                }
+
+                resolve_context(base, ctx, layout.as_ptr(), compute);
+                let calls = |call: usize| SEEN[call].each_ref().map(|word| word.load(Relaxed));
+                assert_eq!(CALLS.load(Relaxed), 2, "a slot two entries read is resolved once, and no store is resolved");
+                assert_eq!((calls(0), calls(1)), ([0, 2, 0xDEAD, 0x80], [1, 7, 0xBEEF, 0x40]), "views first, then constants");
+                assert_eq!((*pending(tl.srv_dirty_sub, 2), *pending(tl.cbv_dirty_sub, 7)), (0, 0));
+
+                let slots = context_slots(base, ctx as usize, compute);
+                let named = |objects: usize, slot: usize, record: usize| *((*((objects + 8 * slot) as *const usize) + record) as *const usize);
+                assert_eq!(named(slots[0], 2, slots[6]), VIEW_RECORD.as_ptr() as usize, "the slots name what was resolved");
+                assert_eq!(named(slots[2], 7, slots[7]), CONSTANT_RECORD.as_ptr() as usize);
+                assert_eq!(slots[1], object(tl.uav_ptr_sub, 0) as usize);
+                assert_eq!(slots[3..6], [NULL_SRV_TABLE_RVA, NULL_UAV_TABLE_RVA, NULL_CBV_PTR_RVA].map(|rva| base + rva));
+
+                let mut table = vec![0u8; 4 * 32];
+                fill_descriptor_table(ctx, layout.as_ptr(), table.as_mut_ptr(), base, tl, !compute);
+                assert_eq!(CALLS.load(Relaxed), 2, "the fill that follows resolves nothing again");
+                assert_eq!((&table[..32], &table[32..64], &table[96..]), (&VIEW_RECORD[..], &VIEW_RECORD[..], &CONSTANT_RECORD[..]));
+            }
+
+            assert_eq!(IMAGE_BASE.swap(prev_base, Relaxed), 0, "nothing here published an image base");
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "descriptor resolve needs the title image base")]
+    fn resolving_a_context_without_an_image_base_panics_before_any_read() {
+        unsafe { resolve_context(0, std::ptr::null_mut(), std::ptr::null(), false) };
+    }
+
+    #[test]
+    #[should_panic(expected = "descriptor slots need the title image base")]
+    fn context_slots_without_an_image_base_panic() {
+        context_slots(0, 0x18000, true);
+    }
+
+    #[test]
+    fn a_baked_startup_publishes_the_image_base_and_refuses_a_missing_one() {
+        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = IMAGE_BASE.swap(0, Relaxed);
+        assert!(crate::baked_sga::publish_image_base(0).is_err());
+        assert_eq!(IMAGE_BASE.load(Relaxed), 0);
+        assert_eq!(crate::baked_sga::publish_image_base(0x1_4000_0000), Ok(()));
+        assert_eq!(IMAGE_BASE.swap(previous, Relaxed), 0x1_4000_0000);
     }
 
     #[cfg(windows)]

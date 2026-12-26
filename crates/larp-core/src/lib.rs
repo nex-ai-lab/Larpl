@@ -14,8 +14,10 @@ pub mod phase;
 pub mod policy;
 pub mod large_pages;
 pub mod ram_hooks;
+pub mod signatures;
 pub mod switch;
 pub mod thread_policy;
+pub mod thread_tally;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

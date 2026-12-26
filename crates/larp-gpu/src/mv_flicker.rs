@@ -2169,7 +2169,7 @@ pub(crate) fn inspect_hdr(
         let (in_base, in_gpu) = eng.shared.alloc_table();
         let (out_base, out_gpu) = eng.shared.alloc_table();
 
-        let l = &list.list;
+        let l = list.list();
         list.foreign(|| unsafe {
             // Table for clear + hdr_in
             if let Some((res, fmt, _)) = in_info {
@@ -2262,7 +2262,7 @@ pub(crate) fn inspect_hdr(
             if let Some((res, _, tex_sz)) = out_info {
                 let [there, back] =
                     crate::barriers::around(res, FIRST_SUBRESOURCE, LAYOUT_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE);
-                crate::barriers::record_textures(l, &[there]);
+                crate::barriers::record_textures_q(l, &[there], list.is_compute());
                 let scan_w = output_wh[0].min(tex_sz[0]).max(1);
                 let scan_h = output_wh[1].min(tex_sz[1]).max(1);
                 let c_out = Constants {
@@ -2274,7 +2274,7 @@ pub(crate) fn inspect_hdr(
                 l.SetComputeRoot32BitConstants(0, CONSTANTS_WORDS, (&raw const c_out).cast(), 0);
                 l.SetComputeRootDescriptorTable(1, out_gpu);
                 l.Dispatch(scan_w.div_ceil(16), scan_h.div_ceil(16), 1);
-                crate::barriers::record_textures(l, &[back]);
+                crate::barriers::record_textures_q(l, &[back], list.is_compute());
             }
 
             // Copy 128-byte HDR scan pair into async readback slot and restore UAV state

@@ -1048,7 +1048,7 @@ pub(crate) fn draw_bytes(
             list.mark_work();
             // SAFETY: an open list; both buffers live, the ranges inside
             // them (cut above).
-            unsafe { list.list.CopyBufferRegion(&bytes.buffer, slot * BYTES_SLOT, &buffer, offset, n) };
+            unsafe { list.list().CopyBufferRegion(&bytes.buffer, slot * BYTES_SLOT, &buffer, offset, n) };
             Ok((slot, n, format!("{what}+{offset:#x}")))
         });
         reads.push(ByteRead { label: v.label, address: v.address, len, note: v.note, title, host });
@@ -1274,9 +1274,9 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
         cells.next += n;
         (cells.buffer.clone(), cells.next - n)
     };
-    const RENDER_TARGET: u32 = 0x4;
     // The target is bound, so in the render target layout.
-    let [read, back] = crate::barriers::read_first(texture, RENDER_TARGET, false)?;
+    let bound = (crate::barriers::LAYOUT_RENDER_TARGET, None);
+    let [read, back] = crate::barriers::copy_read(texture, [0, 0, 0, 0, 0, 0], bound, false)?;
     // SAFETY: an open list; locations naming live resources.
     unsafe {
         crate::barriers::record_textures(list, &[read]);
@@ -1392,8 +1392,8 @@ fn dump_one(
     // and the dump's list takes it to where a copy reads it and back.
     let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
     let read = {
-        crate::barriers::record_textures7(&list.list7, &there);
-        let read = read_back(&host.device, &list.list, texture);
+        crate::barriers::record_textures7(list.list7(), &there);
+        let read = read_back(&host.device, list.list(), texture);
         // The stencil plane of a depth-stencil target, which the title's
         // lighting reads (material class in the low bits; 0x08 "inside a
         // room", which the lamps of a room are multiplied by): the plane
@@ -1401,9 +1401,9 @@ fn dump_one(
         let stencil = (matches!(d.Format.0, 19..=22 | 44..=47)
             && d.MipLevels == 1
             && d.DepthOrArraySize == 1)
-            .then(|| read_back_of(&host.device, &list.list, texture, 1))
+            .then(|| read_back_of(&host.device, list.list(), texture, 1))
             .flatten();
-        crate::barriers::record_textures7(&list.list7, &back);
+        crate::barriers::record_textures7(list.list7(), &back);
         (read, stencil)
     };
     let (read, stencil) = read;

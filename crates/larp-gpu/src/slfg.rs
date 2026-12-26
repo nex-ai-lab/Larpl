@@ -39,10 +39,11 @@
 
 pub(crate) mod abi;
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -55,9 +56,13 @@ pub(crate) const PROJECT_ID: &CStr = c"4e1b7a3c-52d9-4f60-8c2e-91a7d3b5f04c";
 const ENGINE_VERSION: &CStr = c"larp 0.1";
 /// Frame generation wants viewport 0.
 const VIEWPORT_FG: u32 = 0;
+pub(crate) const VIEWPORT_SUPER_RESOLUTION: u32 = 1;
+pub(crate) const VIEWPORT_RAY_RECONSTRUCTION: u32 = 2;
 /// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`: the state of rest of
 /// the input copies of `crate::dlssfg`.
 const INPUT_STATE: u32 = 0x40;
+const HUDLESS_STATE: u32 = crate::hudless::COPY_REST.0 as u32;
+const COVERAGE_STATE: u32 = crate::ui_coverage::TAG_STATE.0 as u32;
 
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
@@ -73,13 +78,7 @@ struct BackendInputs {
     xefg: bool,
     upscaler_off: bool,
     external_mfg: bool,
-    /// Frame generation is asked for at startup (a multiplier above 1x). On D3D12,
-    /// loading `sl.interposer.dll` and proxying the device, the direct queue and the
-    /// swap chain adds measurable CPU and GPU frame time and startup latency even with
-    /// `DLSSGMode::eOff`: 1.6% to 4.3% lower FPS across CPU-bound, GPU-bound and
-    /// real-world scenes on an RTX 5090, and about 10 s more startup. So Streamline is
-    /// initialized only when this is set, and enabling frame generation after a start
-    /// without it takes a restart.
+    /// Frame generation is asked for at startup (a multiplier above 1x).
     fg_asked: bool,
     dlss_generator: bool,
     nvidia: bool,
@@ -182,11 +181,11 @@ pub fn backend_streamline() -> bool {
         } else if active && ask == BackendAsk::Streamline {
             tracing::info!(external_mfg, fg_asked, "frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
         } else if active && (preferred || external_mfg) {
-            tracing::info!(external_mfg, fg_asked, "frame generation: Streamline backend armed for external MFG Unlocker");
+            tracing::info!(external_mfg, fg_asked, "frame generation: Streamline backend armed for {}", crate::mfg::external_name());
         } else if active {
             tracing::info!("frame generation: Streamline backend picked by default (LARP_FG_BACKEND=ngx keeps the native NGX path)");
         } else if skipped_while_fg_is_off(ask, inputs) {
-            tracing::info!(?ask, "frame generation: Streamline skipped at startup (FG is off; restart after enabling FG to use Streamline)");
+            tracing::info!(?ask, "frame generation: off at startup, so Streamline is asked for DLSS upscaling alone (restart after enabling FG to use its frame generation)");
         } else {
             tracing::info!(?ask, fg_asked = inputs.fg_asked, external_mfg = inputs.external_mfg, dlss_generator = inputs.dlss_generator, nvidia = inputs.nvidia, wine = inputs.wine, runtime_found = inputs.runtime_found, "frame generation: native NGX backend");
         }
@@ -237,6 +236,7 @@ struct Sl {
     init: abi::SlInit,
     is_feature_supported: abi::SlIsFeatureSupported,
     set_tag_for_frame: abi::SlSetTagForFrame,
+    evaluate_feature: abi::SlEvaluateFeature,
     get_feature_requirements: abi::SlGetFeatureRequirements,
     get_feature_version: abi::SlGetFeatureVersion,
     upgrade_interface: abi::SlUpgradeInterface,
@@ -244,22 +244,225 @@ struct Sl {
     get_feature_function: abi::SlGetFeatureFunction,
     get_new_frame_token: abi::SlGetNewFrameToken,
     set_d3d_device: abi::SlSetD3DDevice,
+    free_resources: abi::SlFreeResources,
+    shutdown: abi::SlShutdown,
 }
 
 static SL: OnceLock<Sl> = OnceLock::new();
 
 #[derive(Default)]
 struct Functions {
+    dlss_set_options: Option<abi::SlDlssSetOptions>,
+    dlss_get_optimal_settings: Option<abi::SlDlssGetOptimalSettings>,
+    dlss_get_state: Option<abi::SlDlssGetState>,
+    dlssd_set_options: Option<abi::SlDlssdSetOptions>,
+    dlssd_get_optimal_settings: Option<abi::SlDlssdGetOptimalSettings>,
+    dlssd_get_state: Option<abi::SlDlssdGetState>,
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
     reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
+    present_begins: Option<abi::SlHookPresent>,
+    present_ended: Option<abi::SlHookAfterPresent>,
 }
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
-/// slInit said DLSS-G and Reflex are supported on this adapter.
-static SUPPORTED: AtomicBool = AtomicBool::new(false);
+const HAS_FRAME_GENERATION: u32 = 1;
+const HAS_REFLEX: u32 = 1 << 1;
+const HAS_SUPER_RESOLUTION: u32 = 1 << 2;
+const HAS_RAY_RECONSTRUCTION: u32 = 1 << 3;
+
+static SUPPORTED: AtomicU32 = AtomicU32::new(0);
+static SUPER_RESOLUTION_READY: AtomicBool = AtomicBool::new(false);
+static RAY_RECONSTRUCTION_READY: AtomicBool = AtomicBool::new(false);
+static BUILT_FRAME: AtomicU64 = AtomicU64::new(0);
+static RECORDING_FRAME: AtomicU64 = AtomicU64::new(0);
+static LAST_UPSCALE_FRAME: AtomicU64 = AtomicU64::new(0);
+static UNPACED_UPSCALES: AtomicU32 = AtomicU32::new(0);
+static UPSCALED: AtomicBool = AtomicBool::new(false);
+static API: Mutex<()> = Mutex::new(());
+
+fn serialized<R>(call: impl FnOnce() -> R) -> R {
+    let _api = API.lock().unwrap_or_else(|e| e.into_inner());
+    call()
+}
+
+const fn keeps_streamline(supported: u32) -> bool {
+    let frame_generation = HAS_FRAME_GENERATION | HAS_REFLEX;
+    supported & HAS_SUPER_RESOLUTION != 0 || supported & frame_generation == frame_generation
+}
+
+pub(crate) fn super_resolution_ready() -> bool {
+    SUPER_RESOLUTION_READY.load(Acquire)
+}
+
+/// Simulate both upscalers in isolated tests without a driver.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn ready_for_test() {
+    SUPER_RESOLUTION_READY.store(true, Release);
+    RAY_RECONSTRUCTION_READY.store(true, Release);
+}
+
+pub(crate) fn ray_reconstruction_ready() -> bool {
+    RAY_RECONSTRUCTION_READY.load(Acquire)
+}
+
+pub(crate) fn upscaling_refused() -> String {
+    WHY_NOT.get().cloned().unwrap_or_else(|| {
+        "Streamline did not ready DLSS Super Resolution (sl.dlss.dll and nvngx_dlss.dll belong beside sl.interposer.dll)".to_owned()
+    })
+}
+
+pub(crate) fn ray_reconstruction_refused() -> String {
+    WHY_NO_RAY_RECONSTRUCTION.get().or_else(|| WHY_NOT.get()).cloned().unwrap_or_else(|| {
+        format!("Streamline did not ready DLSS Ray Reconstruction ({RAY_RECONSTRUCTION_PLUGIN} belongs beside {INTERPOSER})")
+    })
+}
+
+fn names_ray_reconstruction(absent: &str) -> bool {
+    absent.contains(RAY_RECONSTRUCTION_PLUGIN)
+}
+
+fn finish_frame(begins: abi::SlHookPresent, ended: abi::SlHookAfterPresent) -> i32 {
+    let mut skip = false;
+    serialized(|| unsafe {
+        let code = begins(std::ptr::null_mut(), 0, 0, &mut skip);
+        if code < 0 { code } else { ended(0) }
+    })
+}
+
+fn finish_unproxied_frame() {
+    if !UPSCALED.load(Relaxed) || live() {
+        return;
+    }
+    let Some((begins, ended)) = FUNCTIONS.get().and_then(|f| f.present_begins.zip(f.present_ended)) else { return };
+    let code = finish_frame(begins, ended);
+    if code < 0 {
+        once!(warn, code, "Streamline: its end of frame failed; memory of released upscalers may stay in use");
+    }
+}
+
+pub(crate) fn render_frame_begins(token: u64) {
+    finish_unproxied_frame();
+    let built = BUILT_FRAME.swap(0, AcqRel);
+    if token == 0 {
+        RECORDING_FRAME.store(built, Release);
+    }
+}
+
+pub(crate) fn recording_frame() -> u64 {
+    RECORDING_FRAME.load(Acquire)
+}
+
+fn upscale_index(recording: u64, last: &AtomicU64, unpaced: &AtomicU32) -> u32 {
+    if recording != 0 && last.swap(recording, AcqRel) != recording {
+        return index(recording);
+    }
+    0x8000_0000 | (unpaced.fetch_add(1, Relaxed).wrapping_add(1) & 0x7fff_ffff)
+}
+
+pub(crate) struct Upscaling {
+    sl: &'static Sl,
+    functions: &'static Functions,
+    _api: std::sync::MutexGuard<'static, ()>,
+}
+
+pub(crate) fn upscaling() -> Option<Upscaling> {
+    let (sl, functions) = (SL.get()?, FUNCTIONS.get()?);
+    let _api = API.lock().unwrap_or_else(|e| e.into_inner());
+    Some(Upscaling { sl, functions, _api })
+}
+
+impl Upscaling {
+    pub(crate) fn token(&self, simulation: u64) -> Option<*mut abi::FrameToken> {
+        frame_token(self.sl, upscale_index(simulation, &LAST_UPSCALE_FRAME, &UNPACED_UPSCALES))
+    }
+
+    pub(crate) fn set_constants(&self, token: *mut abi::FrameToken, viewport: u32, constants: &abi::Constants) -> i32 {
+        unsafe { (self.sl.set_constants)(constants, token, &abi::ViewportHandle::new(viewport)) }
+    }
+
+    pub(crate) fn tag(
+        &self,
+        token: *mut abi::FrameToken,
+        viewport: u32,
+        tags: &[abi::ResourceTag],
+        list: &ID3D12GraphicsCommandList,
+    ) -> i32 {
+        let viewport = abi::ViewportHandle::new(viewport);
+        unsafe { (self.sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, list.as_raw()) }
+    }
+
+    pub(crate) fn set_super_resolution(&self, viewport: u32, options: &abi::DlssOptions) -> i32 {
+        let Some(set) = self.functions.dlss_set_options else { return abi::RESULT_FEATURE_NOT_SUPPORTED };
+        unsafe { set(&abi::ViewportHandle::new(viewport), options) }
+    }
+
+    pub(crate) fn set_ray_reconstruction(&self, viewport: u32, options: &abi::DlssdOptions) -> i32 {
+        let Some(set) = self.functions.dlssd_set_options else { return abi::RESULT_FEATURE_NOT_SUPPORTED };
+        unsafe { set(&abi::ViewportHandle::new(viewport), options) }
+    }
+
+    pub(crate) fn super_resolution_range(&self, options: &abi::DlssOptions) -> Option<abi::DlssOptimalSettings> {
+        let mut settings = abi::DlssOptimalSettings::default();
+        let get = self.functions.dlss_get_optimal_settings?;
+        (unsafe { get(options, &mut settings) } == abi::RESULT_OK).then_some(settings)
+    }
+
+    pub(crate) fn ray_reconstruction_range(&self, options: &abi::DlssdOptions) -> Option<abi::DlssdOptimalSettings> {
+        let mut settings = abi::DlssdOptimalSettings::default();
+        let get = self.functions.dlssd_get_optimal_settings?;
+        (unsafe { get(options, &mut settings) } == abi::RESULT_OK).then_some(settings)
+    }
+
+    pub(crate) fn evaluate(
+        &self,
+        feature: u32,
+        token: *mut abi::FrameToken,
+        viewport: u32,
+        list: &ID3D12GraphicsCommandList,
+    ) -> i32 {
+        let viewport = abi::ViewportHandle::new(viewport);
+        let inputs = [std::ptr::from_ref(&viewport.base)];
+        UPSCALED.store(true, Relaxed);
+        unsafe { (self.sl.evaluate_feature)(feature, token, inputs.as_ptr(), inputs.len() as u32, list.as_raw()) }
+    }
+
+    pub(crate) fn free(&self, feature: u32, viewport: u32) -> i32 {
+        unsafe { (self.sl.free_resources)(feature, &abi::ViewportHandle::new(viewport)) }
+    }
+
+    pub(crate) fn vram_bytes(&self, feature: u32, viewport: u32) -> u64 {
+        let viewport = abi::ViewportHandle::new(viewport);
+        if feature == abi::FEATURE_DLSS_RR {
+            let mut state = abi::DlssdState::default();
+            let code = self.functions.dlssd_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut state) });
+            if code == abi::RESULT_OK { state.estimated_vram_usage_in_bytes } else { 0 }
+        } else {
+            let mut state = abi::DlssState::default();
+            let code = self.functions.dlss_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut state) });
+            if code == abi::RESULT_OK { state.estimated_vram_usage_in_bytes } else { 0 }
+        }
+    }
+}
+
+pub(crate) fn upscale_skipped() {
+    FORCE_RESET.store(true, Release);
+    if !live() {
+        return;
+    }
+    let recording = RECORDING_FRAME.load(Acquire);
+    let Some(sl) = SL.get().filter(|_| recording != 0) else { return };
+    let Some(token) = frame_token(sl, index(recording)) else { return };
+    let (tags, count) = clear_null_tags(true, crate::hudless::ui_alpha_enabled());
+    let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) };
+    if code != abi::RESULT_OK {
+        once!(warn, "Streamline: clearing a skipped frame's tags: {} ({code})", abi::result_name(code));
+    }
+}
+
 /// The device was handed over and the functions found.
 static FG_READY: AtomicBool = AtomicBool::new(false);
 static REFLEX_READY: AtomicBool = AtomicBool::new(false);
@@ -267,6 +470,7 @@ static REFLEX_READY: AtomicBool = AtomicBool::new(false);
 static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// Why Streamline is not in, for the menu's status.
 static WHY_NOT: OnceLock<String> = OnceLock::new();
+static WHY_NO_RAY_RECONSTRUCTION: OnceLock<String> = OnceLock::new();
 
 /// Frame generation through Streamline can run: device registered and swap chain
 /// is Streamline's factory-proxied swap chain.
@@ -401,20 +605,17 @@ pub(crate) fn check_plugins(dir: PathBuf) -> Result<PathBuf, MissingFile> {
     }
 }
 
-/// Loads Streamline and asks for DLSS-G, Reflex and PCL; call once, before
-/// the host device is made, and only with [`backend_streamline`] (the
-/// caller checks; this checks again). Fails soft: logged, and the plain
-/// present stays.
 pub(crate) fn init() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if !backend_streamline() {
-            return;
-        }
         match load_and_init() {
             Ok(()) => {}
             Err(why) => {
-                tracing::warn!("Streamline frame generation (LARP_FG_BACKEND=streamline): {why}; larp's own present stays");
+                if backend_streamline() {
+                    tracing::warn!("Streamline: {why}; DLSS upscaling and its frame generation stay off, and larp's own present stays");
+                } else {
+                    tracing::info!("Streamline: {why}; DLSS upscaling stays off");
+                }
                 let _ = WHY_NOT.set(why);
             }
         }
@@ -422,6 +623,60 @@ pub(crate) fn init() {
 }
 
 const NVIDIA_VENDOR_ID: u32 = 0x10de;
+
+const UPSCALING_FEATURES: [u32; 2] = [abi::FEATURE_DLSS, abi::FEATURE_DLSS_RR];
+const FEATURES: [u32; 5] =
+    [abi::FEATURE_DLSS, abi::FEATURE_REFLEX, abi::FEATURE_PCL, abi::FEATURE_DLSS_G, abi::FEATURE_DLSS_RR];
+
+const fn features_to_load(frame_generation: bool) -> &'static [u32] {
+    if frame_generation { &FEATURES } else { &UPSCALING_FEATURES }
+}
+
+const COMMON_PLUGIN: &str = "sl.common.dll";
+const SUPER_RESOLUTION_PLUGIN: &str = "sl.dlss.dll";
+const RAY_RECONSTRUCTION_PLUGIN: &str = "sl.dlss_d.dll";
+const FRAME_GENERATION_PLUGINS: [&str; 3] = ["sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"];
+
+const SUPER_RESOLUTION_MODEL: &str = "nvngx_dlss.dll";
+const RAY_RECONSTRUCTION_MODEL: &str = "nvngx_dlssd.dll";
+
+fn model_file(dirs: &[PathBuf], file: &str) -> Option<PathBuf> {
+    dirs.iter().map(|dir| dir.join(file)).find(|path| path.is_file())
+}
+
+fn log_model_files(dirs: &[PathBuf]) {
+    for (plugin, file) in [(SUPER_RESOLUTION_PLUGIN, SUPER_RESOLUTION_MODEL), (RAY_RECONSTRUCTION_PLUGIN, RAY_RECONSTRUCTION_MODEL)] {
+        match model_file(dirs, file) {
+            Some(path) => tracing::info!(plugin, path = %path.display(), "Streamline: NGX model file"),
+            None => tracing::warn!(plugin, file, ?dirs, "Streamline: NGX model file is in none of the folders"),
+        }
+    }
+}
+
+fn check_startup_plugins(dirs: &[PathBuf], frame_generation: bool) -> Result<Vec<String>, String> {
+    let missing = |file: &str| !dirs.iter().any(|dir| dir.join(file).is_file());
+    let searched = || dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>().join(", ");
+    if missing(COMMON_PLUGIN) {
+        return Err(format!("no {COMMON_PLUGIN} (looked in: {})", searched()));
+    }
+    let mut absent = Vec::new();
+    let upscales = !missing(SUPER_RESOLUTION_PLUGIN);
+    if !upscales {
+        absent.push(format!("no {SUPER_RESOLUTION_PLUGIN}, so no DLSS Super Resolution or Ray Reconstruction (looked in: {})", searched()));
+    }
+    let mut generates = frame_generation;
+    for file in FRAME_GENERATION_PLUGINS.into_iter().filter(|file| frame_generation && missing(file)) {
+        generates = false;
+        absent.push(format!("no {file}, so no DLSS Frame Generation (looked in: {})", searched()));
+    }
+    if !upscales && !generates {
+        return Err(absent.join("; "));
+    }
+    if upscales && missing(RAY_RECONSTRUCTION_PLUGIN) {
+        absent.push(format!("no {RAY_RECONSTRUCTION_PLUGIN}, so no DLSS Ray Reconstruction (looked in: {})", searched()));
+    }
+    Ok(absent)
+}
 
 /// Returns whether any enumerated hardware adapter belongs to NVIDIA (`0x10de`).
 /// Keeps Streamline (`sl.interposer.dll`) from loading or calling `slInit` on
@@ -477,16 +732,8 @@ fn load_and_init() -> Result<(), String> {
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in {}", dir.display()));
     }
-    let verify = !std::env::var("LARP_STREAMLINE_VERIFY").is_ok_and(|v| v.trim() == "0");
-    if verify {
-        verify_signature(&path)?;
-    } else {
-        tracing::warn!("Streamline: DLL signatures are not checked (LARP_STREAMLINE_VERIFY=0)");
-    }
-    let loaded = load(&path)?;
-    let _ = SL.set(loaded);
-    let sl = SL.get().ok_or("Streamline was loaded twice")?;
-    let dlss_dir = crate::dlss::model_folder().map(PathBuf::from).filter(|d| d.is_dir());
+    let frame_generation = backend_streamline();
+    let dlss_dir = crate::upscaler::control::model_folder().map(PathBuf::from).filter(|d| d.is_dir());
     let latewarp_dir = crate::framewarp::ngx_dir().filter(|d| d.is_dir());
     let nr_dir = crate::nr::ngx_dir().filter(|d| d.is_dir());
     let mut extras: Vec<&Path> = Vec::new();
@@ -500,11 +747,29 @@ fn load_and_init() -> Result<(), String> {
         extras.push(d);
     }
     let search_dirs = plugin_search_paths_with_extras(&dir, &extras);
+    let absent = check_startup_plugins(&search_dirs, frame_generation)
+        .inspect_err(|why| tracing::warn!("Streamline: not loaded: {why}"))?;
+    for why in absent {
+        tracing::warn!("Streamline: {why}");
+        if names_ray_reconstruction(&why) {
+            let _ = WHY_NO_RAY_RECONSTRUCTION.set(why);
+        }
+    }
+    log_model_files(&search_dirs);
+    let verify = !std::env::var("LARP_STREAMLINE_VERIFY").is_ok_and(|v| v.trim() == "0");
+    if verify {
+        verify_signature(&path)?;
+    } else {
+        tracing::warn!("Streamline: DLL signatures are not checked (LARP_STREAMLINE_VERIFY=0)");
+    }
+    let loaded = load(&path)?;
+    let _ = SL.set(loaded);
+    let sl = SL.get().ok_or("Streamline was loaded twice")?;
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
     let log_dir = std::env::var_os("LARP_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
     let log_wide = log_dir.as_deref().map(wide);
-    let features = [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
+    let features = features_to_load(frame_generation);
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
         show_console: false,
@@ -529,7 +794,11 @@ fn load_and_init() -> Result<(), String> {
         render_api: abi::RENDER_API_D3D12,
     };
     let code = init_with_prepared_provider(
-        || prepare_ada_provider(&search_dirs, verify),
+        || {
+            if frame_generation {
+                prepare_ada_provider(&search_dirs, verify);
+            }
+        },
         // SAFETY: a filled preferences structure; the library copies what it keeps.
         || unsafe { (sl.init)(&preferences, abi::SDK_VERSION) },
     );
@@ -539,6 +808,9 @@ fn load_and_init() -> Result<(), String> {
     let adapter = streamline_adapter();
     let luid = adapter.as_ref().map(|a| a.luid);
     let supported = |feature: u32, name: &str| -> bool {
+        if !features.contains(&feature) {
+            return false;
+        }
         let Some(luid) = luid else { return false };
         let info = abi::AdapterInfo {
             base: abi::BaseStructure::new(abi::ADAPTER_INFO, 1),
@@ -564,22 +836,35 @@ fn load_and_init() -> Result<(), String> {
                 ""
             };
             tracing::warn!(requirements = needs, "Streamline: {name} is not supported here: {} ({code}){hint}{legacy_hint}", abi::result_name(code));
+            if feature == abi::FEATURE_DLSS_RR {
+                let _ = WHY_NO_RAY_RECONSTRUCTION.set(format!("{name} is not supported here: {} ({code}){hint}", abi::result_name(code)));
+            }
             false
         }
     };
+    let super_resolution = supported(abi::FEATURE_DLSS, "DLSS Super Resolution");
+    let ray_reconstruction = supported(abi::FEATURE_DLSS_RR, "DLSS Ray Reconstruction");
     let framegen = supported(abi::FEATURE_DLSS_G, "DLSS Frame Generation");
     let reflex = supported(abi::FEATURE_REFLEX, "Reflex");
+    let has = |on: bool, bit: u32| if on { bit } else { 0 };
+    let all = has(super_resolution, HAS_SUPER_RESOLUTION)
+        | has(ray_reconstruction, HAS_RAY_RECONSTRUCTION)
+        | has(framegen, HAS_FRAME_GENERATION)
+        | has(reflex, HAS_REFLEX);
     tracing::info!(
         library = %path.display(),
         adapter = adapter.as_ref().map_or("?", |a| a.name.as_str()),
+        super_resolution,
+        ray_reconstruction,
         framegen,
         reflex,
         "Streamline loaded (manual hooking, no downloads)"
     );
-    if !(framegen && reflex) {
-        return Err("DLSS Frame Generation or Reflex is not supported on this adapter (see above)".into());
+    if !keeps_streamline(all) {
+        shut_down(sl);
+        return Err("neither DLSS Super Resolution nor DLSS Frame Generation is supported on this adapter (see above)".into());
     }
-    SUPPORTED.store(true, Release);
+    SUPPORTED.store(all, Release);
     Ok(())
 }
 
@@ -594,6 +879,13 @@ fn provider_is_prepared_before_streamline_can_cache_the_limit() {
 fn init_with_prepared_provider(prepare: impl FnOnce(), init: impl FnOnce() -> i32) -> i32 {
     prepare();
     init()
+}
+
+fn shut_down(sl: &Sl) {
+    let code = unsafe { (sl.shutdown)() };
+    if code != abi::RESULT_OK {
+        tracing::warn!("Streamline: slShutdown: {} ({code})", abi::result_name(code));
+    }
 }
 
 const MAX_OTA_DLSSG_PRELOADS: usize = 32;
@@ -1026,6 +1318,7 @@ fn load(path: &Path) -> Result<Sl, String> {
     Ok(Sl {
         init: get!(c"slInit", abi::SlInit),
         is_feature_supported: get!(c"slIsFeatureSupported", abi::SlIsFeatureSupported),
+        evaluate_feature: get!(c"slEvaluateFeature", abi::SlEvaluateFeature),
         set_tag_for_frame: get!(c"slSetTagForFrame", abi::SlSetTagForFrame),
         get_feature_requirements: get!(c"slGetFeatureRequirements", abi::SlGetFeatureRequirements),
         get_feature_version: get!(c"slGetFeatureVersion", abi::SlGetFeatureVersion),
@@ -1034,6 +1327,8 @@ fn load(path: &Path) -> Result<Sl, String> {
         get_feature_function: get!(c"slGetFeatureFunction", abi::SlGetFeatureFunction),
         get_new_frame_token: get!(c"slGetNewFrameToken", abi::SlGetNewFrameToken),
         set_d3d_device: get!(c"slSetD3DDevice", abi::SlSetD3DDevice),
+        free_resources: get!(c"slFreeResources", abi::SlFreeResources),
+        shutdown: get!(c"slShutdown", abi::SlShutdown),
         _library: library,
     })
 }
@@ -1055,7 +1350,8 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
 /// the device and direct command queue stay native, matching Streamline manual
 /// hooking). Ada MFG unlock runs before and after `slSetD3DDevice`.
 pub(crate) fn device_made(device: &ID3D12Device) {
-    if !SUPPORTED.load(Acquire) {
+    let supported = SUPPORTED.load(Acquire);
+    if supported == 0 {
         return;
     }
     let Some(sl) = SL.get() else { return };
@@ -1068,10 +1364,15 @@ pub(crate) fn device_made(device: &ID3D12Device) {
         || unsafe { (sl.set_d3d_device)(device.as_raw()) },
     );
     if code != 0 {
-        tracing::warn!("Streamline: slSetD3DDevice failed: {} ({code}); frame generation through it stays off", abi::result_name(code));
+        tracing::warn!("Streamline: slSetD3DDevice failed: {} ({code}); everything through it stays off", abi::result_name(code));
+        let _ = WHY_NOT.set(format!("slSetD3DDevice failed: {} ({code})", abi::result_name(code)));
+        shut_down(sl);
         return;
     }
-    let function = |feature: u32, name: &CStr| -> Option<*mut c_void> {
+    let function = |bit: u32, feature: u32, name: &CStr| -> Option<*mut c_void> {
+        if supported & bit == 0 {
+            return None;
+        }
         let mut f = std::ptr::null_mut();
         // SAFETY: a NUL-terminated name and an out pointer.
         let code = unsafe { (sl.get_feature_function)(feature, name.as_ptr(), &mut f) };
@@ -1082,25 +1383,60 @@ pub(crate) fn device_made(device: &ID3D12Device) {
         Some(f)
     };
     macro_rules! f {
-        ($feature:expr, $name:literal, $t:ty) => {
+        ($bit:expr, $feature:expr, $name:literal, $t:ty) => {
             // SAFETY: the function of that name has the header's signature.
-            function($feature, $name).map(|f| unsafe { std::mem::transmute::<*mut c_void, $t>(f) })
+            function($bit, $feature, $name).map(|f| unsafe { std::mem::transmute::<*mut c_void, $t>(f) })
         };
     }
     let functions = Functions {
-        dlssg_set_options: f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions),
-        dlssg_get_state: f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState),
-        reflex_set_options: f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions),
-        reflex_sleep: f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep),
-        pcl_set_marker: f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker),
+        dlss_set_options: f!(HAS_SUPER_RESOLUTION, abi::FEATURE_DLSS, c"slDLSSSetOptions", abi::SlDlssSetOptions),
+        dlss_get_optimal_settings: f!(
+            HAS_SUPER_RESOLUTION,
+            abi::FEATURE_DLSS,
+            c"slDLSSGetOptimalSettings",
+            abi::SlDlssGetOptimalSettings
+        ),
+        dlss_get_state: f!(HAS_SUPER_RESOLUTION, abi::FEATURE_DLSS, c"slDLSSGetState", abi::SlDlssGetState),
+        dlssd_set_options: f!(HAS_RAY_RECONSTRUCTION, abi::FEATURE_DLSS_RR, c"slDLSSDSetOptions", abi::SlDlssdSetOptions),
+        dlssd_get_optimal_settings: f!(
+            HAS_RAY_RECONSTRUCTION,
+            abi::FEATURE_DLSS_RR,
+            c"slDLSSDGetOptimalSettings",
+            abi::SlDlssdGetOptimalSettings
+        ),
+        dlssd_get_state: f!(HAS_RAY_RECONSTRUCTION, abi::FEATURE_DLSS_RR, c"slDLSSDGetState", abi::SlDlssdGetState),
+        dlssg_set_options: f!(HAS_FRAME_GENERATION, abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions),
+        dlssg_get_state: f!(HAS_FRAME_GENERATION, abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState),
+        reflex_set_options: f!(HAS_REFLEX, abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions),
+        reflex_sleep: f!(HAS_REFLEX, abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep),
+        pcl_set_marker: f!(HAS_REFLEX, abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker),
+        present_begins: f!(u32::MAX, abi::FEATURE_COMMON, c"slHookPresent", abi::SlHookPresent),
+        present_ended: f!(u32::MAX, abi::FEATURE_COMMON, c"slHookAfterPresent", abi::SlHookAfterPresent),
     };
-    log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
-    log_version(sl, abi::FEATURE_REFLEX, "Reflex");
+    for (bit, feature, name) in [
+        (HAS_SUPER_RESOLUTION, abi::FEATURE_DLSS, "DLSS Super Resolution"),
+        (HAS_RAY_RECONSTRUCTION, abi::FEATURE_DLSS_RR, "DLSS Ray Reconstruction"),
+        (HAS_FRAME_GENERATION, abi::FEATURE_DLSS_G, "DLSS Frame Generation"),
+        (HAS_REFLEX, abi::FEATURE_REFLEX, "Reflex"),
+    ] {
+        if supported & bit != 0 {
+            log_version(sl, feature, name);
+        }
+    }
     let reflex = functions.reflex_set_options.is_some() && functions.reflex_sleep.is_some() && functions.pcl_set_marker.is_some();
     let have = reflex && functions.dlssg_set_options.is_some() && functions.dlssg_get_state.is_some();
+    let super_resolution = functions.dlss_set_options.is_some();
+    let ray_reconstruction = super_resolution && functions.dlssd_set_options.is_some();
     let _ = FUNCTIONS.set(functions);
-    REFLEX_READY.store(reflex, Release);
-    FG_READY.store(have, Release);
+    let proxied = backend_streamline();
+    REFLEX_READY.store(reflex && proxied && !crate::xefg::on(), Release);
+    FG_READY.store(have && proxied, Release);
+    SUPER_RESOLUTION_READY.store(super_resolution, Release);
+    RAY_RECONSTRUCTION_READY.store(ray_reconstruction, Release);
+    tracing::info!(super_resolution, ray_reconstruction, "Streamline: native device registered for DLSS upscaling");
+    if !proxied {
+        return;
+    }
     if have {
         tracing::info!("Streamline: native device registered (factory-only proxy; native direct queue)");
     } else {
@@ -1235,7 +1571,7 @@ pub(crate) fn reflex_options(set: abi::SlReflexSetOptions, mode: u32, interval_u
         id_thread: 0,
     };
     // SAFETY: filled options.
-    unsafe { set(&options) }
+    serialized(|| unsafe { set(&options) })
 }
 
 /// `slReflexSleep` for frame `frame`.
@@ -1259,6 +1595,9 @@ fn sleep_and_token(frame: u64) -> (Option<abi::SlReflexSleep>, Option<*mut abi::
 
 /// `slPCLSetMarker` of `kind` (NVAPI's numbering) for frame `frame`.
 pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
+    if kind == abi::SIMULATION_END {
+        BUILT_FRAME.store(frame, Release);
+    }
     let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker)) else { return -1 };
     let Some(token) = frame_token(sl, index(frame)) else { return -1 };
     // SAFETY: a live frame token.
@@ -1523,6 +1862,8 @@ struct State {
     /// 1 s retry backoff for refused option requests (armed on ON/re-arm refusals or >= 3 OFF refusals).
     failed_options: Option<(SlOptionsRequest, std::time::Instant)>,
     off_refusals: u32,
+    tags_live: bool,
+    resources_kept: bool,
 }
 
 impl State {
@@ -1535,6 +1876,10 @@ impl State {
         self.failed_options.is_none_or(|(failed, retry_at)| {
             failed != request || std::time::Instant::now() >= retry_at
         })
+    }
+
+    fn recomposes(&self) -> bool {
+        self.on && self.applied_ui_recomp && !self.minimal_options
     }
 
     fn reject_options(&mut self, request: SlOptionsRequest) {
@@ -1567,18 +1912,118 @@ fn optional_tag_extent(present: bool, extent: abi::Extent) -> abi::Extent {
     if present { extent } else { abi::Extent::sized([0, 0]) }
 }
 
+const UNFENCED_LEASES: usize = 4;
+
+struct Lease<F> {
+    read_at: Option<(F, u64)>,
+    inputs: Box<dyn std::any::Any + Send>,
+}
+
+struct Leases<F>(VecDeque<Lease<F>>);
+
+impl<F> Leases<F> {
+    fn hold(&mut self, inputs: Box<dyn std::any::Any + Send>) {
+        self.0.push_back(Lease { read_at: None, inputs });
+    }
+
+    fn presented(&mut self, read_at: Option<(F, u64)>) {
+        if let Some(last) = self.0.back_mut().filter(|lease| lease.read_at.is_none()) {
+            last.read_at = read_at;
+        }
+    }
+
+    fn unread(&mut self) -> Vec<Box<dyn std::any::Any + Send>> {
+        let (unread, read): (VecDeque<_>, VecDeque<_>) =
+            std::mem::take(&mut self.0).into_iter().partition(|lease| lease.read_at.is_none());
+        self.0 = read;
+        unread.into_iter().map(|lease| lease.inputs).collect()
+    }
+
+    fn finished(&mut self, completed: impl Fn(&F) -> u64) -> Vec<Box<dyn std::any::Any + Send>> {
+        let mut finished = Vec::new();
+        while let Some(first) = self.0.front() {
+            let done = match &first.read_at {
+                Some((fence, value)) => completed(fence) >= *value,
+                None => self.0.len() > UNFENCED_LEASES,
+            };
+            if !done {
+                break;
+            }
+            finished.extend(self.0.pop_front().map(|lease| lease.inputs));
+        }
+        finished
+    }
+}
+
+static LEASES: Mutex<Leases<ID3D12Fence>> = Mutex::new(Leases(VecDeque::new()));
+
+fn with_leases<R>(run: impl FnOnce(&mut Leases<ID3D12Fence>) -> R) -> R {
+    run(&mut LEASES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn release_finished_inputs() {
+    drop(with_leases(|leases| leases.finished(|fence| unsafe { fence.GetCompletedValue() })));
+}
+
+fn inputs_read_at(state: &abi::DlssgState) -> Option<(ID3D12Fence, u64)> {
+    let fence = unsafe { ID3D12Fence::from_raw_borrowed(&state.inputs_processing_completion_fence) }?;
+    Some((fence.clone(), state.last_present_inputs_processing_completion_fence_value))
+}
+
+fn free_when_unasked(state: &mut State, asked: u32, free: impl FnOnce() -> i32) {
+    state.resources_kept |= state.on;
+    if asked != 0 || state.on || !std::mem::take(&mut state.resources_kept) {
+        return;
+    }
+    let code = free();
+    if code == abi::RESULT_OK {
+        tracing::info!("Streamline: DLSS Frame Generation is off; its memory is given back");
+    } else {
+        tracing::warn!("Streamline: slFreeResources: {} ({code})", abi::result_name(code));
+    }
+}
+
+fn free_frame_generation() -> i32 {
+    let Some(sl) = SL.get() else { return abi::RESULT_OK };
+    let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    serialized(|| unsafe { (sl.free_resources)(abi::FEATURE_DLSS_G, &viewport) })
+}
+
 #[inline]
-fn clear_null_tags(letterboxed: bool) -> ([abi::ResourceTag; 5], u32) {
+fn clear_null_tags(letterboxed: bool, interface_alpha: bool) -> ([abi::ResourceTag; 6], u32) {
     let zero = abi::Extent::sized([0, 0]);
     let tags = [
         abi::BUFFER_DEPTH,
         abi::BUFFER_MOTION_VECTORS,
         abi::BUFFER_HUDLESS_COLOR,
         abi::BUFFER_UI_COLOR_AND_ALPHA,
+        abi::BUFFER_UI_ALPHA,
         abi::BUFFER_BACKBUFFER,
     ]
-    .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::ONLY_VALID_NOW, zero));
-    (tags, if letterboxed { 5 } else { 4 })
+    .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, zero));
+    asked_tags(tags, letterboxed, interface_alpha)
+}
+
+fn asked_tags(mut tags: [abi::ResourceTag; 6], letterboxed: bool, interface_alpha: bool) -> ([abi::ResourceTag; 6], u32) {
+    if !interface_alpha {
+        tags.swap(4, 5);
+    }
+    (tags, 4 + u32::from(interface_alpha) + u32::from(letterboxed))
+}
+
+fn interface_inputs<U>(
+    has_hudless: bool,
+    ui: Option<U>,
+    coverage: Option<Arc<ID3D12Resource>>,
+) -> (Option<U>, Option<Arc<ID3D12Resource>>, bool) {
+    let ui = ui.filter(|_| has_hudless);
+    let coverage = coverage.filter(|_| has_hudless);
+    let recomposed = ui.is_some() || coverage.is_some();
+    (ui, coverage, recomposed)
+}
+
+const fn takes_inputs(generated_asked: u32, frame: u64) -> bool {
+    generated_asked != 0 && frame != 0
 }
 
 const fn decide_before_present(
@@ -1632,6 +2077,9 @@ static SWITCHES_OFF: AtomicU64 = AtomicU64::new(0);
 static TAG_DROPS: AtomicU64 = AtomicU64::new(0);
 static GRACE_HELD: AtomicU64 = AtomicU64::new(0);
 static SET_OPTIONS_MAX_US: AtomicU64 = AtomicU64::new(0);
+static UI_RECOMPOSED: AtomicBool = AtomicBool::new(false);
+static UI_TAGGED: AtomicU64 = AtomicU64::new(0);
+static UI_MISSING: AtomicU64 = AtomicU64::new(0);
 
 /// Packed FG state for the flight recorder (`0` when Streamline is not active).
 pub(crate) fn flight_fg_state() -> u32 {
@@ -1672,11 +2120,25 @@ fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
     }
 }
 
+const NOT_GENERATING_GRACE: u32 = 60;
+static FG_SINGLE_PRESENTS: AtomicU32 = AtomicU32::new(0);
+
+fn fg_on_status(requested: u32, effective: u32, single_presents: u32) -> &'static str {
+    if requested > 1 && effective == 1 && single_presents > NOT_GENERATING_GRACE {
+        "not_generating"
+    } else {
+        "ok"
+    }
+}
+
 static FG_WIN_REAL: AtomicU64 = AtomicU64::new(0);
 static FG_WIN_PRESENTED: AtomicU64 = AtomicU64::new(0);
 static FG_STATE_TICK: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 fn maybe_emit_fg_state(asked: u32, is_on: bool, untagged_streak: u32, no_reflex_frame: bool) {
+    if !is_on || asked == 0 {
+        FG_SINGLE_PRESENTS.store(0, Relaxed);
+    }
     if asked == 0 && !is_on {
         return;
     }
@@ -1703,13 +2165,22 @@ fn maybe_emit_fg_state(asked: u32, is_on: bool, untagged_streak: u32, no_reflex_
     if real == 0 {
         return;
     }
+    let req_mult = asked + 1;
+    let eff_mult = if is_on { FG_PER.load(Relaxed).max(1) } else { 1 };
+    if is_on && req_mult > 1 && eff_mult != req_mult
+        && (eff_mult > 1 || FG_SINGLE_PRESENTS.load(Relaxed) > NOT_GENERATING_GRACE)
+        && crate::mfg::external_loaded()
+        && crate::mfg::arch() == crate::mfg::Arch::Blackwell
+    {
+        once!(warn, req_mult, eff_mult, provider = crate::mfg::external_name(), "DLSS Frame Generation: an external provider is overriding LMB's requested multiplier");
+    }
     let raw_status = FG_STATUS.load(Relaxed);
     let status_owned;
     let status_str = if raw_status != 0 {
         status_owned = abi::dlssg_status_text(raw_status);
         status_owned.as_str()
     } else if is_on {
-        "ok"
+        fg_on_status(req_mult, eff_mult, FG_SINGLE_PRESENTS.load(Relaxed))
     } else if no_reflex_frame {
         "no_reflex_frame"
     } else if menu_fg_pause_active() && asked > 0 {
@@ -1725,13 +2196,16 @@ fn maybe_emit_fg_state(asked: u32, is_on: bool, untagged_streak: u32, no_reflex_
         .saturating_add(crate::hudless::estimated_vram_bytes());
     let snap = abi::FgStateSnapshot {
         backend: "streamline",
-        req_mult: if asked > 0 { asked + 1 } else { 1 },
-        eff_mult: if is_on { FG_PER.load(Relaxed).max(1) } else { 1 },
+        req_mult,
+        eff_mult,
         presented_per_real: (presented.max(real) as f64) / (real as f64),
         status: status_str,
         vram_est_mib: vram_bytes / (1024 * 1024),
         tag_drops: TAG_DROPS.load(Relaxed),
         watchdog_rearms: WATCHDOG_REARMS.load(Relaxed),
+        ui_recomp: is_on && UI_RECOMPOSED.load(Relaxed),
+        ui_tagged: UI_TAGGED.load(Relaxed),
+        ui_missing: UI_MISSING.load(Relaxed),
     };
     tracing::info!("{}", abi::format_fg_state_line(&snap));
 }
@@ -1753,11 +2227,7 @@ pub(crate) struct PreparedPresent {
 
 /// Phase 1 of Streamline pre-present: sets per-frame constants and tags depth,
 /// motion vectors, optional HUD-less color, and optional UI color+alpha on the
-/// open, recording pre-present command list `copy` using `ONLY_VALID_NOW`.
-///
-/// Every tagged texture is in its exact declared `D3D12_RESOURCE_STATES` on
-/// `copy.list` before `slSetTagForFrame` records its immediate copy commands,
-/// and is pinned via `copy.hold(...)` until `copy`'s GPU fence completes.
+/// open, recording pre-present command list `copy`.
 #[inline(never)]
 pub(crate) fn tag_on_list(
     frame: u64,
@@ -1765,6 +2235,7 @@ pub(crate) fn tag_on_list(
     shown: &ID3D12Resource,
     swap_chain: &IDXGISwapChain3,
     copy: &crate::host::HostList,
+    coverage: Option<Arc<ID3D12Resource>>,
 ) -> Option<PreparedPresent> {
     if !live() {
         return None;
@@ -1772,6 +2243,7 @@ pub(crate) fn tag_on_list(
     let sl = SL.get()?;
     let _functions = FUNCTIONS.get()?;
     PRESENTS.fetch_add(1, Relaxed);
+    release_finished_inputs();
     let asked = crate::dlssfg::asked_of_dlss();
     let mut state_guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if asked == 0 && state_guard.is_none() {
@@ -1794,9 +2266,10 @@ pub(crate) fn tag_on_list(
     });
     let hudless_fmt = hudless_with_fmt.as_ref().map(|(_, fmt)| *fmt);
     let hudless = hudless_with_fmt.map(|(color, _)| color);
-    let ui_capture = crate::hudless::presented_ui(shown, size);
+    let (ui_capture, coverage, recomposed) =
+        interface_inputs(hudless.is_some(), crate::hudless::presented_ui(shown, size), coverage);
     let ui_fmt = ui_capture.as_ref().map(|(_, _, fmt)| *fmt);
-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
+    let mut inputs = crate::dlssfg::for_streamline(takes_inputs(asked_now, frame));
     let formats = normalize_dlssg_formats(
         shown_format,
         inputs.as_ref().map(|f| f.vectors_format),
@@ -1806,7 +2279,7 @@ pub(crate) fn tag_on_list(
     );
     state.pending_formats = Some(formats);
     state.pending_mvec_depth = inputs.as_ref().map_or(size, |f| f.render);
-    state.pending_ui_recomp = ui_capture.is_some();
+    state.pending_ui_recomp = recomposed;
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
         if asked_now != 0 {
@@ -1854,8 +2327,8 @@ pub(crate) fn tag_on_list(
         formats,
     });
     let reset_needed = state.force_reset || NEEDS_REARM.load(Acquire) || previous_sizes != sizes;
-    let list = &copy.list;
-    let tagged = inputs.as_ref().zip(sizes).is_some_and(|(f, sizes)| {
+    let list = copy.list();
+    let tagged = inputs.as_mut().zip(sizes).is_some_and(|(f, sizes)| {
         let constants = f.constants(reset_needed);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
@@ -1866,34 +2339,22 @@ pub(crate) fn tag_on_list(
         let picture = sizes.picture;
         let mut depth = abi::Resource::from_d3d12_texture(&f.depth, INPUT_STATE);
         let mut vectors = abi::Resource::from_d3d12_texture(&f.vectors, INPUT_STATE);
-        // `hudless` textures rest in `D3D12_RESOURCE_STATE_COPY_DEST` (and may
-        // have just been written by `hudless::copy_presented` earlier on this
-        // same list). Transition explicitly `COPY_DEST -> NON_PIXEL_SHADER_RESOURCE`
-        // before `slSetTagForFrame` (`ONLY_VALID_NOW`) and restore `COPY_DEST`
-        // immediately after so both D3D12 sync and `hudless.rs` invariants hold.
-        let mut hudless_resource = hudless.as_ref().map(|color| {
-            // SAFETY: `list` is open; `color` is in `COPY_DEST`.
-            unsafe {
-                list.ResourceBarrier(&[crate::host::transition(
-                    color,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                )]);
-            }
-            abi::Resource::from_d3d12_texture(color, INPUT_STATE)
-        });
+        let mut hudless_resource = hudless.as_ref().map(|color| abi::Resource::from_d3d12_texture(color, HUDLESS_STATE));
         let mut ui_resource = ui_capture
             .as_ref()
             .map(|(ui_tex, ui_state, _)| abi::Resource::from_d3d12_texture(ui_tex, *ui_state));
         let hudless_extent = optional_tag_extent(hudless_resource.is_some(), picture);
         let ui_extent = optional_tag_extent(ui_resource.is_some(), picture);
-        let mut tags = [
-            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::ONLY_VALID_NOW, abi::Extent::sized(f.render)),
-            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::ONLY_VALID_NOW, abi::Extent::sized(f.vectors_size)),
+        let mut coverage_resource =
+            coverage.as_ref().map(|alpha| abi::Resource::from_d3d12_texture(alpha, COVERAGE_STATE));
+        let coverage_extent = optional_tag_extent(coverage_resource.is_some(), picture);
+        let tags = [
+            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
+            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             abi::ResourceTag::new(
                 hudless_resource.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut),
                 abi::BUFFER_HUDLESS_COLOR,
-                abi::ONLY_VALID_NOW,
+                abi::VALID_UNTIL_PRESENT,
                 hudless_extent,
             ),
             abi::ResourceTag::new(
@@ -1902,23 +2363,18 @@ pub(crate) fn tag_on_list(
                 abi::ONLY_VALID_NOW,
                 ui_extent,
             ),
-            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::ONLY_VALID_NOW, picture),
+            abi::ResourceTag::new(
+                coverage_resource.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut),
+                abi::BUFFER_UI_ALPHA,
+                abi::VALID_UNTIL_PRESENT,
+                coverage_extent,
+            ),
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
         ];
-        let tag_count = if letterboxed { 5u32 } else { 4u32 };
+        let (tags, tag_count) = asked_tags(tags, letterboxed, crate::hudless::ui_alpha_enabled());
         // SAFETY: `tags` reference stack resources alive for the call; `list` is
         // an open, recording `DIRECT` command list executed before `Present`.
-        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_mut_ptr(), tag_count, list.as_raw()) };
-        if let Some(color) = hudless.as_ref() {
-            // SAFETY: Streamline restores tagged resources to their declared
-            // `NON_PIXEL_SHADER_RESOURCE` state; return `hudless` to `COPY_DEST`.
-            unsafe {
-                list.ResourceBarrier(&[crate::host::transition(
-                    color,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                )]);
-            }
-        }
+        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tag_count, list.as_raw()) };
         if code != 0 {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
@@ -1928,7 +2384,7 @@ pub(crate) fn tag_on_list(
             render = ?f.render,
             motion_vectors = ?f.vectors_size,
             back_buffer = ?size,
-            camera = f.camera,
+            camera = ?f.camera,
             near = constants.camera_near,
             far = constants.camera_far,
             fov = constants.camera_fov,
@@ -1936,7 +2392,7 @@ pub(crate) fn tag_on_list(
             jitter = ?constants.jitter_offset,
             mvec_scale = ?constants.mvec_scale,
             picture = ?picture,
-            "Streamline: the first frame with depth and motion vectors tagged (ONLY_VALID_NOW)"
+            "Streamline: the first frame with depth and motion vectors tagged (valid until present)"
         );
         true
     });
@@ -1944,12 +2400,13 @@ pub(crate) fn tag_on_list(
     if decision.clear_null_tags {
         TAG_DROPS.fetch_add(1, Relaxed);
     }
-    if !tagged && state.on {
+    if !tagged && (state.on || state.tags_live) {
         // A menu, load or rejected input invalidates the previous tags (`0` stale tag leak).
-        let (tags, tag_count) = clear_null_tags(letterboxed);
+        let (tags, tag_count) = clear_null_tags(letterboxed, crate::hudless::ui_alpha_enabled());
         // SAFETY: null tags on open pre-present command list.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tag_count, list.as_raw()) };
     }
+    state.tags_live = tagged;
     if decision.held_by_grace {
         GRACE_HELD.fetch_add(1, Relaxed);
     }
@@ -1961,10 +2418,11 @@ pub(crate) fn tag_on_list(
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     let ui_tex = ui_capture.map(|(tex, _, _)| tex);
     if tagged {
-        // Pin all tagged textures onto `copy` until its GPU fence completes so
-        // Streamline's `ONLY_VALID_NOW` copy commands finish before any pool slot
-        // reuse or COM release.
-        copy.hold(Box::new((inputs.map(|f| f.keep), hudless, ui_tex)));
+        if crate::hudless::ui_alpha_enabled() {
+            if recomposed { &UI_TAGGED } else { &UI_MISSING }.fetch_add(1, Relaxed);
+        }
+        copy.hold(Box::new(ui_tex));
+        with_leases(|leases| leases.hold(Box::new((inputs.map(|f| f.keep), hudless, coverage))));
     }
     Some(PreparedPresent {
         asked,
@@ -1980,7 +2438,7 @@ pub(crate) fn tag_on_list(
 }
 
 /// Phase 2 of Streamline pre-present: runs after the pre-present command list
-/// carrying `ONLY_VALID_NOW` tags has been executed on the native `DIRECT` queue,
+/// carrying tags has been executed on the native `DIRECT` queue,
 /// immediately before `IDXGISwapChain::Present`.
 #[inline(never)]
 pub(crate) fn before_present(prep: PreparedPresent, size: [u32; 2]) -> Option<crate::dlssfg::StreamlineHistory> {
@@ -1994,6 +2452,8 @@ pub(crate) fn before_present(prep: PreparedPresent, size: [u32; 2]) -> Option<cr
     if !prep.has_frame_and_token {
         pend(state, prep.asked_now, false);
         switch(functions, state, false, prep.wanted, size);
+        free_when_unasked(state, prep.asked, free_frame_generation);
+        UI_RECOMPOSED.store(state.recomposes(), Relaxed);
         let is_on = state.on;
         if !is_on {
             FG_WIN_PRESENTED.fetch_add(1, Relaxed);
@@ -2013,6 +2473,8 @@ pub(crate) fn before_present(prep: PreparedPresent, size: [u32; 2]) -> Option<cr
     }
     pend(state, prep.asked_now, prep.tagged || prep.decision.held_by_grace);
     switch(functions, state, prep.decision.target_on, prep.wanted, size);
+    free_when_unasked(state, prep.asked, free_frame_generation);
+    UI_RECOMPOSED.store(state.recomposes(), Relaxed);
     let history = prep.history.filter(|_| state.on && prep.decision.target_on && state.failed_options.is_none());
     if history.is_some() {
         state.previous_sizes = prep.sizes;
@@ -2195,7 +2657,7 @@ fn set_switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, s
         }
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
-        let mut code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
+        let mut code = functions.dlssg_get_state.map_or(-1, |get| serialized(|| unsafe { get(&viewport, &mut s, &options) }));
         if !dlssg_result_ok(code) && !state.minimal_options {
             let mut minimal = abi::DlssgOptions::new(abi::DLSSG_ON);
             minimal.num_back_buffers = buffers();
@@ -2203,7 +2665,7 @@ fn set_switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, s
             minimal.color_height = size[1];
             let mut s_min = abi::DlssgState::default();
             // SAFETY: minimal DlssgOptions retry for external unlockers / older Streamline plugins.
-            let retry = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s_min, &minimal) });
+            let retry = functions.dlssg_get_state.map_or(-1, |get| serialized(|| unsafe { get(&viewport, &mut s_min, &minimal) }));
             if dlssg_result_ok(retry) {
                 code = retry;
                 s = s_min;
@@ -2274,7 +2736,7 @@ fn set_switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, s
         }
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
-        unsafe { set_options(&viewport, &options) }
+        serialized(|| unsafe { set_options(&viewport, &options) })
     };
     let mut minimal = state.minimal_options;
     let try_set = |enable: bool, gen_count: u32, target: Option<u32>, minimal: &mut bool| -> i32 {
@@ -2352,6 +2814,7 @@ fn set_switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, s
         }
         if !on {
             FG_PER.store(1, Relaxed);
+            FG_SINGLE_PRESENTS.store(0, Relaxed);
             state.stall_frames = 0;
         }
         return Some(attempt);
@@ -2439,6 +2902,7 @@ fn rearm_off_step(state: &mut State, off_code: i32, began: std::time::Instant) -
     state.generated = 0;
     state.stall_frames = 0;
     FG_PER.store(1, Relaxed);
+    FG_SINGLE_PRESENTS.store(0, Relaxed);
     SWITCHES_OFF.fetch_add(1, Relaxed);
     attempt
 }
@@ -2454,18 +2918,22 @@ pub(crate) fn after_present() {
     if !live() {
         return;
     }
+    release_finished_inputs();
     let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
     let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
     if !on {
+        drop(with_leases(Leases::unread));
         return;
     }
     let mut state = abi::DlssgState::default();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
-    let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+    let code = serialized(|| unsafe { get_state(&viewport, &mut state, std::ptr::null()) });
     if !dlssg_result_ok(code) {
         return;
     }
+    let read_at = inputs_read_at(&state);
+    with_leases(|leases| leases.presented(read_at));
     if code == abi::RESULT_WARN_OUT_OF_VRAM {
         once!(
             info,
@@ -2487,6 +2955,13 @@ pub(crate) fn after_present() {
     }
     let presented_now = state.num_frames_actually_presented.max(1);
     FG_PER.store(presented_now, Relaxed);
+    if presented_now == 1 {
+        let _ = FG_SINGLE_PRESENTS.fetch_update(Relaxed, Relaxed, |count| {
+            (count <= NOT_GENERATING_GRACE).then_some(count + 1)
+        });
+    } else {
+        FG_SINGLE_PRESENTS.store(0, Relaxed);
+    }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     FG_WIN_PRESENTED.fetch_add(u64::from(presented_now), Relaxed);
     LAST_VRAM_BYTES.store(state.estimated_vram_usage_in_bytes, Relaxed);
@@ -2560,7 +3035,7 @@ pub(crate) fn resizing() {
             let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
             let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
             // SAFETY: filled options.
-            unsafe { set_options(&viewport, &options) }
+            serialized(|| unsafe { set_options(&viewport, &options) })
         });
     }
     drop(state);
@@ -2591,6 +3066,7 @@ fn resize_off(s: &mut State, set_off: impl FnOnce() -> i32) -> bool {
     NEEDS_REARM.store(false, Release);
     SWITCHES_OFF.fetch_add(1, Relaxed);
     FG_PER.store(1, Relaxed);
+    FG_SINGLE_PRESENTS.store(0, Relaxed);
     LAST_FLIGHT_FG_STATE.store(larp_core::flight::encode_fg_state(1, false, 0, false, 0), Relaxed);
     crate::pacing::note_off();
     crate::reflex::provider_reset();
@@ -2656,6 +3132,14 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn fg_status_flags_sustained_single_presents_only_while_frames_are_requested() {
+        assert_eq!(super::fg_on_status(4, 1, super::NOT_GENERATING_GRACE), "ok");
+        assert_eq!(super::fg_on_status(4, 1, super::NOT_GENERATING_GRACE + 1), "not_generating");
+        assert_eq!(super::fg_on_status(4, 4, 0), "ok");
+        assert_eq!(super::fg_on_status(1, 1, super::NOT_GENERATING_GRACE + 1), "ok");
+    }
 
     #[test]
     fn picture_change_at_the_same_backbuffer_size_requires_a_reset() {
@@ -3165,6 +3649,7 @@ pub(crate) mod tests {
             reflex_set_options: None,
             reflex_sleep: None,
             pcl_set_marker: None,
+            ..Functions::default()
         };
         crate::pacing::arm(crate::pacing::ARMED_ANY);
         let present = |state: &mut State, wanted: u32, target: Option<u32>| {
@@ -3219,6 +3704,7 @@ pub(crate) mod tests {
             reflex_set_options: None,
             reflex_sleep: None,
             pcl_set_marker: None,
+            ..Functions::default()
         }
     }
 
@@ -3330,6 +3816,54 @@ pub(crate) mod tests {
         assert!(seen[6..].iter().all(|&(accepted, _)| accepted == 1), "{seen:?}");
         assert_eq!(seen.last(), Some(&(1, Some(69_000))));
         assert_eq!(landed, (true, 1, 1, true));
+    }
+
+    #[test]
+    fn inputs_are_taken_for_every_requested_multiplier_with_a_frame_number() {
+        for generated in 1..=5 {
+            assert!(takes_inputs(generated, 1), "{}x", generated + 1);
+            assert!(!takes_inputs(generated, 0), "{}x without a frame number", generated + 1);
+        }
+        assert!(!takes_inputs(0, 1));
+        assert!(!takes_inputs(0, 0));
+    }
+
+    #[test]
+    fn an_automatic_cap_lets_every_multiplier_start_from_off() {
+        use crate::pacing::{CapRequest, Refresh};
+        let _one = crate::pacing::testing::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _clock = crate::frame::tests::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let functions = scripted();
+        let mut runs = Vec::new();
+        for generated in [1, 2] {
+            crate::pacing::testing::reset();
+            crate::reflex::testing::SLEEP_ENABLED.set(Some(true));
+            crate::pacing::testing::force(Some(CapRequest::Auto));
+            crate::pacing::observe_refresh(Some(Refresh::hz(144)), true);
+            crate::frame::tests::calm_schedule();
+            let mut state = State::default();
+            let mut presents = Vec::new();
+            for frame in 1..=6 {
+                crate::reflex::testing::tick(&plan_now());
+                let wanted = gate(&state, generated);
+                let tagged = takes_inputs(generated, frame);
+                let decision = decide_before_present(state.on, wanted, true, tagged, state.untagged_streak, 0);
+                pend(&state, generated, tagged);
+                switch_to(&functions, &mut state, decision.target_on, wanted, [1920, 1080], None);
+                presents.push((wanted, tagged, state.on));
+            }
+            runs.push((generated, presents, state.generated));
+        }
+        crate::frame::tests::calm_schedule();
+        crate::reflex::testing::SLEEP_ENABLED.set(None);
+        crate::pacing::testing::drain_records();
+        crate::pacing::testing::force(None);
+        crate::pacing::testing::reset();
+        for (generated, presents, running) in runs {
+            assert_eq!(presents[0], (0, true, false), "{}x: {presents:?}", generated + 1);
+            assert_eq!(presents[5], (generated, true, true), "{}x: {presents:?}", generated + 1);
+            assert_eq!(running, generated);
+        }
     }
 
     #[test]
@@ -3542,6 +4076,7 @@ pub(crate) mod tests {
             reflex_set_options: None,
             reflex_sleep: None,
             pcl_set_marker: None,
+            ..Functions::default()
         };
         CAPTURED_OPTS.with_borrow_mut(Vec::clear);
         let mut st = State {
@@ -3604,6 +4139,7 @@ pub(crate) mod tests {
             reflex_set_options: None,
             reflex_sleep: None,
             pcl_set_marker: None,
+            ..Functions::default()
         };
         let _rearm = SL_REARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _one = crate::pacing::testing::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3680,23 +4216,112 @@ mod menu_pause_tests {
     }
 
     #[test]
+    fn tagged_inputs_stay_held_until_the_present_that_read_them_is_done() {
+        use std::sync::Arc;
+        let slots: [Arc<u32>; 4] = std::array::from_fn(|i| Arc::new(i as u32));
+        let held = || slots.each_ref().map(|slot| Arc::strong_count(slot) > 1);
+        let mut leases = Leases::<()>(VecDeque::new());
+        leases.hold(Box::new(slots[0].clone()));
+        assert!(leases.finished(|()| u64::MAX).is_empty(), "the present has not been made");
+        leases.presented(Some(((), 10)));
+        leases.hold(Box::new(slots[1].clone()));
+        leases.presented(Some(((), 11)));
+        drop(leases.finished(|()| 9));
+        assert_eq!(held(), [true, true, false, false]);
+        drop(leases.finished(|()| 10));
+        assert_eq!(held(), [false, true, false, false]);
+        leases.hold(Box::new(slots[2].clone()));
+        drop(leases.unread());
+        assert_eq!(held(), [false, true, false, false], "a frame whose present generated nothing is not read");
+        leases.presented(Some(((), 99)));
+        drop(leases.finished(|()| 11));
+        assert_eq!(held(), [false; 4], "a later present must not move an earlier frame's value");
+    }
+
+    #[test]
+    fn inputs_of_presents_without_a_fence_value_are_given_back_after_later_presents() {
+        use std::sync::Arc;
+        let first = Arc::new(0u32);
+        let mut leases = Leases::<()>(VecDeque::new());
+        leases.hold(Box::new(first.clone()));
+        for _ in 1..UNFENCED_LEASES {
+            leases.presented(None);
+            leases.hold(Box::new(()));
+            drop(leases.finished(|()| 0));
+        }
+        assert_eq!(Arc::strong_count(&first), 2);
+        leases.hold(Box::new(()));
+        drop(leases.finished(|()| 0));
+        assert_eq!(Arc::strong_count(&first), 1);
+    }
+
+    #[test]
+    fn frame_generation_memory_is_freed_once_when_the_player_turns_it_off_and_kept_through_a_pause() {
+        let freed = std::cell::Cell::new(0);
+        let free = || {
+            freed.set(freed.get() + 1);
+            abi::RESULT_OK
+        };
+        let mut state = State::default();
+        free_when_unasked(&mut state, 0, free);
+        assert_eq!(freed.get(), 0, "nothing was made");
+        state.on = true;
+        free_when_unasked(&mut state, 1, free);
+        free_when_unasked(&mut state, 0, free);
+        assert_eq!(freed.get(), 0, "a refused switch off keeps the memory in use");
+        state.on = false;
+        free_when_unasked(&mut state, 1, free);
+        assert_eq!(freed.get(), 0, "a menu pause keeps it");
+        free_when_unasked(&mut state, 0, free);
+        free_when_unasked(&mut state, 0, free);
+        assert_eq!(freed.get(), 1);
+    }
+
+    #[test]
     fn null_tags_use_zero_extent_and_omit_backbuffer_unless_letterboxed() {
         let pic = abi::Extent::sized([2560, 1440]);
         assert_eq!(optional_tag_extent(true, pic), pic);
         assert_eq!(optional_tag_extent(false, pic), abi::Extent::sized([0, 0]));
 
-        let (tags_full, count_full) = clear_null_tags(false);
-        assert_eq!(count_full, 4, "non-letterboxed clear omits BUFFER_BACKBUFFER");
-        for tag in &tags_full[..count_full as usize] {
-            assert!(tag.resource.is_null());
-            assert_ne!(tag.kind, abi::BUFFER_BACKBUFFER);
-            assert_eq!(tag.extent, abi::Extent::sized([0, 0]));
+        let always = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA];
+        for (letterboxed, interface_alpha, last) in [
+            (false, false, vec![]),
+            (true, false, vec![abi::BUFFER_BACKBUFFER]),
+            (false, true, vec![abi::BUFFER_UI_ALPHA]),
+            (true, true, vec![abi::BUFFER_UI_ALPHA, abi::BUFFER_BACKBUFFER]),
+        ] {
+            let (tags, count) = clear_null_tags(letterboxed, interface_alpha);
+            let tags = &tags[..count as usize];
+            let expected: Vec<u32> = always.into_iter().chain(last).collect();
+            assert_eq!(tags.iter().map(|tag| tag.kind).collect::<Vec<_>>(), expected, "{letterboxed} {interface_alpha}");
+            assert!(tags.iter().all(|tag| tag.resource.is_null() && tag.extent == abi::Extent::sized([0, 0])));
         }
+    }
 
-        let (tags_lb, count_lb) = clear_null_tags(true);
-        assert_eq!(count_lb, 5, "letterboxed clear includes BUFFER_BACKBUFFER");
-        assert_eq!(tags_lb[4].kind, abi::BUFFER_BACKBUFFER);
-        assert_eq!(tags_lb[4].extent, abi::Extent::sized([0, 0]));
+    #[test]
+    fn no_interface_is_recomposed_without_the_colour_behind_it() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
+        let alpha = || {
+            let state = crate::ui_coverage::TAG_STATE;
+            Arc::new(crate::test_images::texture(DXGI_FORMAT_R8_UNORM, [4, 4], D3D12_RESOURCE_FLAG_NONE, state))
+        };
+        let given = |hudless, ui: Option<u8>, coverage| {
+            let (ui, coverage, recomposed) = interface_inputs(hudless, ui, coverage);
+            (ui.is_some(), coverage.is_some(), recomposed)
+        };
+        assert_eq!(given(true, None, Some(alpha())), (false, true, true));
+        assert_eq!(given(true, Some(1), None), (true, false, true));
+        assert_eq!(given(true, None, None), (false, false, false));
+        assert_eq!(given(false, Some(1), Some(alpha())), (false, false, false));
+    }
+
+    #[test]
+    fn recomposition_is_reported_only_while_full_options_with_it_are_in_force() {
+        let state = |on, applied_ui_recomp, minimal_options| State { on, applied_ui_recomp, minimal_options, ..State::default() };
+        assert!(state(true, true, false).recomposes());
+        assert!(!state(false, true, false).recomposes());
+        assert!(!state(true, false, false).recomposes());
+        assert!(!state(true, true, true).recomposes());
     }
 
     #[test]
@@ -3794,6 +4419,116 @@ mod menu_pause_tests {
         paths.sort_by(|a, b| cmp_path_natural_desc(a, b));
         let names: Vec<&str> = paths.iter().filter_map(|p| p.file_name()?.to_str()).collect();
         assert_eq!(names, vec!["20316672", "9999999", "310_10", "310_9"]);
+    }
+
+    #[test]
+    fn streamline_stays_for_upscaling_alone_but_frame_generation_needs_reflex() {
+        assert!(keeps_streamline(HAS_SUPER_RESOLUTION));
+        assert!(keeps_streamline(HAS_FRAME_GENERATION | HAS_REFLEX));
+        assert!(!keeps_streamline(HAS_FRAME_GENERATION));
+        assert!(!keeps_streamline(HAS_REFLEX));
+        assert!(!keeps_streamline(0));
+    }
+
+    thread_local! {
+        static FRAME_ENDS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "C" fn present_begins(chain: *mut c_void, sync: u32, flags: u32, skip: *mut bool) -> i32 {
+        assert!(chain.is_null() && !skip.is_null() && API.try_lock().is_err());
+        assert_eq!((sync, flags), (0, 0));
+        FRAME_ENDS.with_borrow_mut(|calls| calls.push("begins"));
+        0
+    }
+
+    unsafe extern "C" fn present_fails(_: *mut c_void, _: u32, _: u32, _: *mut bool) -> i32 {
+        -5
+    }
+
+    unsafe extern "C" fn present_ended(flags: u32) -> i32 {
+        assert_eq!(flags, 0);
+        FRAME_ENDS.with_borrow_mut(|calls| calls.push("ended"));
+        0
+    }
+
+    #[test]
+    fn a_frame_without_the_proxy_runs_streamline_s_present_bookkeeping_in_order() {
+        assert_eq!(finish_frame(present_begins, present_ended), 0);
+        assert_eq!(FRAME_ENDS.take(), ["begins", "ended"]);
+        assert_eq!(finish_frame(present_fails, present_ended), -5);
+        assert!(FRAME_ENDS.take().is_empty());
+    }
+
+    #[test]
+    fn frame_generation_s_features_load_only_when_it_is_armed_at_startup() {
+        assert_eq!(features_to_load(false), [abi::FEATURE_DLSS, abi::FEATURE_DLSS_RR]);
+        assert_eq!(
+            features_to_load(true),
+            [abi::FEATURE_DLSS, abi::FEATURE_REFLEX, abi::FEATURE_PCL, abi::FEATURE_DLSS_G, abi::FEATURE_DLSS_RR]
+        );
+    }
+
+    #[test]
+    fn a_missing_plugin_is_named_for_the_features_asked_for() {
+        let root = std::env::temp_dir().join(format!("larp_sl_plugins_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (streamline, models) = (root.join("streamline"), root.join("dlss"));
+        let check = |here: &[&str], there: &[&str], frame_generation| {
+            for (dir, files) in [(&streamline, here), (&models, there)] {
+                let _ = std::fs::remove_dir_all(dir);
+                std::fs::create_dir_all(dir).unwrap();
+                for file in files {
+                    std::fs::write(dir.join(file), b"").unwrap();
+                }
+            }
+            check_startup_plugins(&[streamline.clone(), models.clone()], frame_generation)
+        };
+        let upscaling = ["sl.common.dll", "sl.dlss.dll", "sl.dlss_d.dll"];
+        let generation = ["sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"];
+        let all = [upscaling.as_slice(), generation.as_slice()].concat();
+
+        assert_eq!(check(&all, &[], true), Ok(vec![]));
+        assert_eq!(check(&upscaling, &[], false), Ok(vec![]));
+        assert_eq!(check(&["sl.common.dll"], &["sl.dlss.dll", "sl.dlss_d.dll"], false), Ok(vec![]));
+
+        assert!(check(&["sl.dlss.dll"], &[], false).unwrap_err().contains("no sl.common.dll"));
+        assert!(check(&["sl.common.dll", "sl.dlss_d.dll"], &[], false).unwrap_err().contains("no sl.dlss.dll"));
+        assert!(check(&["sl.common.dll", "sl.dlss_g.dll"], &[], true).unwrap_err().contains("no sl.reflex.dll"));
+
+        let named = |found: Result<Vec<String>, String>, file: &str| {
+            let absent = found.unwrap();
+            assert_eq!(absent.len(), 1, "{absent:?}");
+            assert!(absent[0].contains(file), "{absent:?}");
+        };
+        named(check(&["sl.common.dll", "sl.dlss.dll"], &[], false), "no sl.dlss_d.dll");
+        let refused = |here: &[&str]| -> Vec<String> {
+            check(here, &["nvngx_dlssd.dll"], false).unwrap().into_iter().filter(|why| names_ray_reconstruction(why)).collect()
+        };
+        assert_eq!(refused(&["sl.common.dll", "sl.dlss.dll"]).len(), 1, "the model without its plugin gives no Ray Reconstruction");
+        assert!(refused(&upscaling).is_empty());
+        for frame_generation in [false, true] {
+            assert!(features_to_load(frame_generation).contains(&abi::FEATURE_DLSS_RR));
+        }
+        named(check(&generation, &[], true), "no sl.dlss.dll");
+        named(check(&all.iter().copied().filter(|f| *f != "sl.pcl.dll").collect::<Vec<_>>(), &[], true), "no sl.pcl.dll");
+
+        let _ = check(&["sl.common.dll", "nvngx_dlss.dll"], &["nvngx_dlssd.dll"], false);
+        let dirs = [streamline.clone(), models.clone()];
+        assert_eq!(model_file(&dirs, SUPER_RESOLUTION_MODEL), Some(streamline.join("nvngx_dlss.dll")));
+        assert_eq!(model_file(&dirs, RAY_RECONSTRUCTION_MODEL), Some(models.join("nvngx_dlssd.dll")));
+        assert_eq!(model_file(&dirs[..1], RAY_RECONSTRUCTION_MODEL), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_upscale_takes_its_simulation_s_frame_once_and_a_number_of_its_own_after() {
+        let (last, unpaced) = (AtomicU64::new(0), AtomicU32::new(0));
+        assert_eq!(upscale_index(41, &last, &unpaced), index(41));
+        assert_eq!(upscale_index(41, &last, &unpaced), 0x8000_0001);
+        assert_eq!(upscale_index(42, &last, &unpaced), index(42));
+        assert_eq!(upscale_index(0, &last, &unpaced), 0x8000_0002);
+        unpaced.store(0x7fff_ffff, Release);
+        assert_eq!(upscale_index(0, &last, &unpaced), 0x8000_0000);
     }
 
     #[test]

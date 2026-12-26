@@ -860,10 +860,10 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             SrcBlend: D3D12_BLEND_SRC_ALPHA,
             DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
             BlendOp: D3D12_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D12_BLEND_ZERO,
-            DestBlendAlpha: D3D12_BLEND_ONE,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
             BlendOpAlpha: D3D12_BLEND_OP_ADD,
-            RenderTargetWriteMask: 0x7,
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
             ..Default::default()
         };
         let mut formats = [DXGI_FORMAT(0); 8];
@@ -1232,6 +1232,47 @@ mod tests {
         assert_eq!(recorded(|place| place == Place::Corner, false).collect::<Vec<_>>(), [Place::Corner]);
         assert!(recorded(|place| place == Place::Corner, true).next().is_none());
         assert!(recorded(|_| false, false).next().is_none(), "a hidden panel is never recorded");
+    }
+
+    #[test]
+    fn a_blended_panel_leaves_how_solid_it_is_in_a_cleared_alpha() {
+        use crate::test_images::{filled, read};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM as RGBA;
+        const SIZE: [u32; 2] = [32, 24];
+        const PANEL: (u32, u32) = (16, 8);
+        const AT: (u32, u32) = (6, 5);
+        const COLOUR: [u8; 4] = [200, 40, 90, 153];
+        let host = crate::host::host().unwrap();
+        let list = host.new_list().unwrap();
+        let scene = |x: u32, y: u32| [(x * 7) as u8, (y * 9) as u8, 130, 0];
+        let state = D3D12_RESOURCE_STATE_COPY_DEST;
+        let back = filled(host, &list, RGBA, SIZE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, state, scene);
+        let (picture, data) = host.upload_buffer(crate::hostmem::Pool::Upload, u64::from(PANEL.0 * PANEL.1 * 4)).unwrap();
+        for i in 0..(PANEL.0 * PANEL.1) as usize {
+            unsafe { data.cast::<[u8; 4]>().add(i).write_unaligned(COLOUR) };
+        }
+        let size = (SIZE[0], SIZE[1]);
+        assert!(super::blend::draw(host, list.list(), &back, RGBA, size, &picture, PANEL.0 * 4, AT, PANEL));
+        let shown = read(host, &list, &back, state);
+        list.close();
+        host.execute(&[&list]);
+        let solid = f32::from(COLOUR[3]) / 255.0;
+        for (y, row) in shown.texels::<4>().into_iter().enumerate() {
+            for (x, texel) in row.into_iter().enumerate() {
+                let (x, y) = (x as u32, y as u32);
+                let under = scene(x, y);
+                if !(AT.0..AT.0 + PANEL.0).contains(&x) || !(AT.1..AT.1 + PANEL.1).contains(&y) {
+                    assert_eq!(texel, under, "({x}, {y})");
+                    continue;
+                }
+                assert_eq!(texel[3], COLOUR[3], "({x}, {y})");
+                for i in 0..3 {
+                    let blended = f32::from(COLOUR[i]) * solid + f32::from(under[i]) * (1.0 - solid);
+                    assert!((f32::from(texel[i]) - blended).abs() <= 1.0, "({x}, {y}): {texel:?}");
+                }
+            }
+        }
     }
 
     fn row(spans: &[(u16, &str)]) -> Row {

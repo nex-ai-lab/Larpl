@@ -648,6 +648,17 @@ fn use_markers_flag() -> u8 {
     })
 }
 
+static MIN_QUEUE_TAKEN: AtomicBool = AtomicBool::new(true);
+
+fn min_queue_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_MIN_QUEUE").ok().as_deref());
+        tracing::info!(on, "Reflex: bUseMinQueueTime (LARP_REFLEX_MIN_QUEUE)");
+        on
+    })
+}
+
 fn sleep_mode(on: bool, boost: bool, interval_us: u32) -> SleepMode {
     SleepMode {
         version: version::<SleepMode>(),
@@ -655,7 +666,7 @@ fn sleep_mode(on: bool, boost: bool, interval_us: u32) -> SleepMode {
         boost: u8::from(boost),
         minimum_interval_us: interval_us,
         use_markers: use_markers_flag(),
-        use_min_queue_time: 0,
+        use_min_queue_time: u8::from(on && min_queue_wanted() && MIN_QUEUE_TAKEN.load(Relaxed)),
         reserved: [0; 30],
     }
 }
@@ -668,11 +679,41 @@ type SetSleepMode = unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32;
 
 fn nvapi_set(set: SetSleepMode, device: usize, s: Setting) -> i32 {
     let mut mode = sleep_mode(s.on(), s.mode == Mode::Boost as u8, s.interval_us);
-    // SAFETY: the host device and a structure of the version it names. The
-    // mode is the device's: a swap chain made later takes it.
-    let status = unsafe { set(device as *mut c_void, &mut mode) };
+    let status = give_sleep_mode(set, device, &mut mode);
     note_refused("NvAPI_D3D_SetSleepMode", status, &SLEEP_MODE_STATUS_SAID);
     status
+}
+
+fn give_sleep_mode(set: SetSleepMode, device: usize, mode: &mut SleepMode) -> i32 {
+    // SAFETY: the host device and a structure of the version it names. The
+    // mode is the device's: a swap chain made later takes it.
+    let status = unsafe { set(device as *mut c_void, mode) };
+    if status == 0 || mode.use_min_queue_time == 0 {
+        return status;
+    }
+    mode.use_min_queue_time = 0;
+    let without = unsafe { set(device as *mut c_void, mode) };
+    if without == 0 {
+        MIN_QUEUE_TAKEN.store(false, Relaxed);
+        tracing::info!(status, "Reflex: the driver does not take bUseMinQueueTime; the mode is given without it");
+    }
+    without
+}
+
+fn min_queue_behind_streamline(s: Setting) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !min_queue_wanted() || !MIN_QUEUE_TAKEN.load(Relaxed) {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let Some(set) = crate::nvapi::query_interface(SET_SLEEP_MODE) else { return };
+    let set = unsafe { std::mem::transmute::<*const c_void, SetSleepMode>(set) };
+    let mut mode = sleep_mode(true, s.mode == Mode::Boost as u8, s.interval_us);
+    mode.use_markers = 0;
+    let status = give_sleep_mode(set, host.device.as_raw() as usize, &mut mode);
+    SAID.call_once(|| {
+        tracing::info!(status, min_queue = mode.use_min_queue_time, "Reflex: Streamline's sleep mode given again with bUseMinQueueTime");
+    });
 }
 
 static SLEEP_MODE_STATUS_SAID: AtomicI32 = AtomicI32::new(0);
@@ -762,7 +803,11 @@ fn send_to(api: Option<&Result<Api, String>>, s: Setting) -> i32 {
 }
 
 fn send(api: &Api, s: Setting) -> i32 {
-    route(s, api.streamline, crate::slfg::reflex_set, |s| nvapi_set(api.set_sleep_mode, api.device, s))
+    let status = route(s, api.streamline, crate::slfg::reflex_set, |s| nvapi_set(api.set_sleep_mode, api.device, s));
+    if status == 0 && s.on() && api.streamline {
+        min_queue_behind_streamline(s);
+    }
+    status
 }
 
 fn route(
@@ -2590,6 +2635,36 @@ mod tests {
         assert_eq!(sleep_mode(false, false, 0).minimum_interval_us, 0);
         assert_eq!(mode.version, size_of::<SleepMode>() as u32 | 1 << 16);
         assert_eq!([streamline_mode(false, false), streamline_mode(true, false), streamline_mode(true, true)], [0, 1, 2]);
+        assert_eq!((std::mem::offset_of!(SleepMode, use_markers), std::mem::offset_of!(SleepMode, use_min_queue_time)), (12, 13));
+        assert_eq!(size_of::<SleepMode>(), 44);
+        assert_eq!(sleep_mode(false, false, 0).use_min_queue_time, 0);
+    }
+
+    thread_local! {
+        static ASKED_MIN_QUEUE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "C" fn refuses_all(_: *mut c_void, mode: *mut SleepMode) -> i32 {
+        ASKED_MIN_QUEUE.with_borrow_mut(|asked| asked.push(unsafe { &*mode }.use_min_queue_time));
+        -5
+    }
+
+    unsafe extern "C" fn takes_all(_: *mut c_void, mode: *mut SleepMode) -> i32 {
+        ASKED_MIN_QUEUE.with_borrow_mut(|asked| asked.push(unsafe { &*mode }.use_min_queue_time));
+        0
+    }
+
+    #[test]
+    fn a_mode_refused_with_the_minimum_queue_time_is_given_again_without_it() {
+        let asked = |set: SetSleepMode, min_queue: u8| {
+            let mut mode = SleepMode { use_min_queue_time: min_queue, ..sleep_mode(true, false, 0) };
+            let status = give_sleep_mode(set, 0, &mut mode);
+            (status, ASKED_MIN_QUEUE.take())
+        };
+        assert_eq!(asked(takes_all, 1), (0, vec![1]));
+        assert_eq!(asked(refuses_all, 1), (-5, vec![1, 0]));
+        assert_eq!(asked(refuses_all, 0), (-5, vec![0]));
+        assert!(MIN_QUEUE_TAKEN.load(Relaxed));
     }
 
     #[test]
@@ -3513,7 +3588,7 @@ mod gb202_silicon {
     }
 
     #[test]
-    #[ignore = "requires real NVIDIA D3D12 + NVAPI silicon (NVIDIA hardware)"]
+    #[ignore = "requires real NVIDIA D3D12 + NVAPI silicon (GPU hardware)"]
     fn gb202_reflex_sleep_mode_markers_and_async_queues_on_a_swap_chain() {
         let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.expect("CreateDXGIFactory1");
         let mut device: Option<ID3D12Device> = None;

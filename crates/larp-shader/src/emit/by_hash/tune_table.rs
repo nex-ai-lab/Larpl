@@ -10,7 +10,11 @@
 //! leaving every other shader's cache key bit-identical (`Cache: PARTIAL`).
 
 use crate::det::HashMap;
+use larp_shader_abi::file_rules::{self, FileRead, Tune, TuneJson, tune_json_disabled, turned_off};
+#[cfg(test)]
+use larp_shader_abi::file_rules::{TUNE_JSON_NEXT_TO_EXE, tune_json};
 use std::ffi::OsStr;
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -423,38 +427,6 @@ impl LoadedTable {
 
 static LOADED: OnceLock<LoadedTable> = OnceLock::new();
 
-const TUNE_JSON_NEXT_TO_EXE: &str = "shader_tune_table.json";
-
-#[derive(Debug, PartialEq, Eq)]
-struct TuneJson {
-    path: PathBuf,
-    next_to_exe: bool,
-}
-
-fn tune_json_disabled(raw: Option<&OsStr>) -> bool {
-    turned_off(raw.and_then(OsStr::to_str))
-}
-
-fn tune_json(raw: Option<&OsStr>, exe: Option<&Path>) -> Option<TuneJson> {
-    if tune_json_disabled(raw) {
-        return None;
-    }
-    let named = |path: PathBuf| Some(TuneJson { path, next_to_exe: false });
-    match raw.map(|v| v.to_str().map(str::trim).ok_or(v)) {
-        Some(Err(not_unicode)) => named(PathBuf::from(not_unicode)),
-        Some(Ok(v)) if !v.is_empty() => named(PathBuf::from(v)),
-        _ => exe
-            .and_then(Path::parent)
-            .map(|dir| dir.join(TUNE_JSON_NEXT_TO_EXE))
-            .filter(|p| p.is_file())
-            .map(|path| TuneJson { path, next_to_exe: true }),
-    }
-}
-
-fn turned_off(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
 fn env_explicitly_off(var: &str) -> bool {
     match var {
         "LARP_SHADER_SINK_LCA" => !crate::emit::sink_lca(),
@@ -468,16 +440,21 @@ fn table_from(json: &TuneJson, text: &str, explicitly_off: impl Fn(&str) -> bool
     Ok(table.with_static_fallback(explicitly_off))
 }
 
+#[cfg(test)]
 fn load_table(raw: Option<&OsStr>, exe: Option<&Path>, explicitly_off: impl Fn(&str) -> bool) -> LoadedTable {
+    table_of(raw, file_rules::tune(raw, exe).as_ref(), explicitly_off)
+}
+
+fn table_of(raw: Option<&OsStr>, tune: Option<&Tune>, explicitly_off: impl Fn(&str) -> bool) -> LoadedTable {
     if tune_json_disabled(raw) {
         return LoadedTable::default();
     }
-    let Some(json) = tune_json(raw, exe) else {
+    let Some(Tune { json, read }) = tune else {
         return LoadedTable::default().with_static_fallback(explicitly_off);
     };
     let shown = json.path.display();
-    match std::fs::read_to_string(&json.path) {
-        Ok(txt) => match table_from(&json, &txt, &explicitly_off) {
+    match &read.text {
+        Ok(txt) => match table_from(json, txt, &explicitly_off) {
             Ok(tbl) => tbl,
             Err(err) => {
                 eprintln!(
@@ -497,10 +474,9 @@ fn load_table(raw: Option<&OsStr>, exe: Option<&Path>, explicitly_off: impl Fn(&
 
 fn loaded_table() -> &'static LoadedTable {
     LOADED.get_or_init(|| {
-        let exe = std::env::current_exe().ok();
-        load_table(
+        table_of(
             std::env::var_os("LARP_SHADER_TUNE_JSON").as_deref(),
-            exe.as_deref(),
+            file_rules::file_rules().tune.as_ref(),
             env_explicitly_off,
         )
     })
@@ -514,22 +490,17 @@ pub(crate) fn tune_for(hash: u64) -> Option<ShaderTuneVec> {
     override_for(hash).or_else(|| loaded_table().lookup(hash).filter(|tv| !tv.is_empty()))
 }
 
-const OVERRIDES_NEXT_TO_EXE: &str = "shader_overrides";
-
 static OVERRIDES: OnceLock<Vec<(u64, ShaderTuneVec)>> = OnceLock::new();
 
+#[cfg(test)]
 fn overrides_in(dir: &Path, explicitly_off: impl Fn(&str) -> bool) -> Vec<(u64, ShaderTuneVec)> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")))
-        .collect();
-    files.sort();
+    overrides_of(&file_rules::json_files(dir), explicitly_off)
+}
+
+fn overrides_of(files: &[FileRead], explicitly_off: impl Fn(&str) -> bool) -> Vec<(u64, ShaderTuneVec)> {
     let mut merged = std::collections::BTreeMap::new();
-    for path in files {
-        match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| parse_tune_json(&t)) {
+    for FileRead { path, text } in files {
+        match text.clone().and_then(|t| parse_tune_json(&t)) {
             Ok(table) => merged.extend(table.exact.into_iter().map(|(h, tv)| (h, tv.yielding_to(&explicitly_off)))),
             Err(err) => eprintln!("larp-shader: ignoring shader override pack {}: {err}", path.display()),
         }
@@ -538,13 +509,7 @@ fn overrides_in(dir: &Path, explicitly_off: impl Fn(&str) -> bool) -> Vec<(u64, 
 }
 
 fn overrides() -> &'static [(u64, ShaderTuneVec)] {
-    OVERRIDES.get_or_init(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join(OVERRIDES_NEXT_TO_EXE)))
-            .map(|dir| overrides_in(&dir, env_explicitly_off))
-            .unwrap_or_default()
-    })
+    OVERRIDES.get_or_init(|| overrides_of(&file_rules::file_rules().overrides, env_explicitly_off))
 }
 
 pub(crate) fn override_for(hash: u64) -> Option<ShaderTuneVec> {

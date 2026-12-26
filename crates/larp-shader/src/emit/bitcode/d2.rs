@@ -128,7 +128,7 @@ impl Module {
             && field(1).is_some_and(|hi| mem <= hi)
     }
 
-    pub(super) fn is_uav_handle(&self, h: V) -> bool {
+    pub(in crate::emit) fn is_uav_handle(&self, h: V) -> bool {
         // Conservative: if annotation is missing, assume it could be a UAV.
         self.handle_annotation(h)
             .is_none_or(|(kind, _)| kind & 0x1000 != 0)
@@ -153,14 +153,14 @@ impl Module {
         None
     }
 
-    pub(super) fn is_lds_ptr(&self, ptr: V) -> bool {
+    pub(in crate::emit) fn is_lds_ptr(&self, ptr: V) -> bool {
         self.base_global(ptr).is_some_and(|g| {
             let gl = &self.globals[g as usize];
             gl.space == 3 && gl.init.is_none()
         })
     }
 
-    pub(super) fn is_const_global_ptr(&self, ptr: V) -> bool {
+    pub(in crate::emit) fn is_const_global_ptr(&self, ptr: V) -> bool {
         self.base_global(ptr)
             .is_some_and(|g| self.globals[g as usize].init.is_some())
     }
@@ -4275,6 +4275,7 @@ mod tests {
         OptContext {
             is_compute: true,
             is_mesh: false,
+            pc_mode: false,
             threads: Some(threads),
             wave_size,
             host_wave,

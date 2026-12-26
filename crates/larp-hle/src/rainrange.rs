@@ -104,3 +104,7 @@ mod count {
         );
     }
 }
+
+pub fn is_hooked() -> bool {
+    TABLE.get().is_some()
+}

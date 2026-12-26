@@ -1,5 +1,5 @@
 use super::*;
-use std::{ffi::OsStr, sync::atomic::AtomicBool, thread::JoinHandle, time::Duration};
+use std::{ffi::OsStr, sync::atomic::AtomicBool, thread::JoinHandle};
 
 const OLD: &str = "cache-w5-experimental";
 const CURRENT: &str = "cache-v06";
@@ -216,7 +216,6 @@ pub(super) struct Cleanup {
     worker: Option<JoinHandle<Result<u64>>>,
     cancel: Arc<AtomicBool>,
     bytes: Option<u64>,
-    armed: Option<Instant>,
 }
 impl Drop for Cleanup {
     fn drop(&mut self) {
@@ -252,74 +251,41 @@ impl Cleanup {
                 .and_then(Result::ok)
                 .filter(|v| *v > 0);
         }
-        if self
-            .armed
-            .is_some_and(|t| t.elapsed() > Duration::from_secs(8))
-        {
-            self.disarm();
-        }
-    }
-    pub(super) fn disarm(&mut self) {
-        self.armed = None
-    }
-    pub(super) fn armed(&self) -> bool {
-        self.armed.is_some()
     }
     pub(super) fn label(&self, home: bool) -> Option<String> {
         let amount = readable(self.bytes?);
-        Some(if self.armed() {
-            format!("Click again to delete {amount} old v0.5 cache")
-        } else if home {
+        Some(if home {
             format!("Old v0.5 cache · {amount}")
         } else {
             format!("Clean up old v0.5 shader cache · {amount}")
         })
     }
 }
-fn confirm_dwell() -> Duration {
-    #[cfg(windows)]
-    let millis =
-        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }.max(600);
-    #[cfg(not(windows))]
-    let millis = 600u32;
-    Duration::from_millis(millis.into())
-}
 
 impl AppState {
-    pub(super) fn clean_old(&mut self, confirmed: bool) -> Result<()> {
+    pub(super) fn ensure_legacy_cleanup_allowed(&self) -> Result<()> {
         ensure!(
             self.writable() && !self.busy() && self.release.as_ref().is_some_and(eligible),
             "Cleanup unavailable"
         );
-        let bytes = self.cleanup.bytes.context("No old cache found")?;
-        if !confirmed {
-            self.cleanup.armed = Some(Instant::now());
-            self.focus = CONFIRM_CLEAN;
-            return Ok(());
-        }
-        let elapsed = self
-            .cleanup
-            .armed
-            .context("Confirmation expired")?
-            .elapsed();
-        if elapsed < confirm_dwell() {
-            self.toast("Wait a moment, then click again to confirm".into(), None);
-            return Ok(());
-        }
-        self.cleanup.disarm();
-        ensure!(elapsed <= Duration::from_secs(8), "Confirmation expired");
+        ensure!(self.cleanup.bytes.is_some(), "No old cache found");
+        Ok(())
+    }
+
+    pub(super) fn clean_old(&mut self) -> Result<()> {
+        self.ensure_legacy_cleanup_allowed()?;
+        let bytes = self.cleanup.bytes.take().context("No old cache found")?;
         let root = self.root.clone();
         self.start("Cleaning old v0.5 shader cache", move |_| {
             remove(&root, bytes, || discover::verify(&root)).map(Job::Cleaned)
-        })?;
-        self.cleanup.bytes = None;
-        Ok(())
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use feedback::confirm_dwell;
     fn install(root: &Path) -> Result<AppState> {
         let mut a = smoke::fixture(root, None, root.join("art"))?;
         let r = a.release.as_mut().unwrap();
@@ -516,12 +482,14 @@ mod tests {
             smoke::click(&mut a, CLEAN)?;
             a.paint(OutputSpec::new(1280, 800, 1))?;
             a.soft_publish();
-            smoke::click(&mut a, CONFIRM_CLEAN)?;
-            assert!(a.cleanup.armed() && !a.busy());
+            smoke::click(&mut a, CLEAN)?;
+            assert!(a.armed(&Destructive::DeleteLegacyCache) && !a.busy());
             assert!(a.message.contains("click again"));
-            a.cleanup.armed = Some(Instant::now() - Duration::from_secs(9));
-            assert!(smoke::click(&mut a, CONFIRM_CLEAN).is_err());
-            assert!(!a.cleanup.armed() && !a.busy());
+            a.confirm.as_mut().unwrap().armed = Instant::now() - Duration::from_secs(9);
+            a.poll()?;
+            assert!(a.confirm.is_none());
+            smoke::click(&mut a, CLEAN)?;
+            assert!(a.armed(&Destructive::DeleteLegacyCache) && !a.busy());
         }
         Ok(())
     }
@@ -540,23 +508,21 @@ mod tests {
         }
         for page in [Page::Home, Page::Shader] {
             a.goto(page);
-            assert!(!a.cleanup.armed());
+            assert!(a.confirm.is_none());
             a.paint(OutputSpec::new(1280, 800, 1))?;
             a.soft_publish();
             smoke::click(&mut a, CLEAN)?;
             smoke::click(&mut a, CLEAN)?;
-            assert!(a.cleanup.armed() && !a.busy());
-            assert!(
-                a.cleanup
-                    .label(true)
-                    .unwrap()
-                    .contains("Click again to delete 110 B")
-            );
+            assert!(a.armed(&Destructive::DeleteLegacyCache) && !a.busy());
+            assert!(a.cleanup.label(true).unwrap().contains("110 B"));
+            a.input(Input::Key(27))?;
+            assert!(a.confirm.is_none() && a.page == page && !a.busy());
+            smoke::click(&mut a, CLEAN)?;
         }
         a.paint(OutputSpec::new(1280, 800, 1))?;
         a.soft_publish();
-        a.cleanup.armed = Some(Instant::now() - confirm_dwell());
-        smoke::click(&mut a, CONFIRM_CLEAN)?;
+        a.confirm.as_mut().unwrap().armed = Instant::now() - confirm_dwell();
+        smoke::click(&mut a, CLEAN)?;
         assert!(a.busy());
         while !a.task.as_ref().unwrap().worker.is_finished() {
             std::thread::yield_now();

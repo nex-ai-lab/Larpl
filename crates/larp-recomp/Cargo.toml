@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+larp-core.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -19,6 +20,9 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Memory",
     "Win32_System_Threading",
 ] }
+
+[features]
+experimental-xbox-rip = []
 
 [lints]
 workspace = true

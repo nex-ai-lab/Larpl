@@ -431,6 +431,8 @@ pub extern "system" fn MFCreateSourceResolver(out: *mut *mut Resolver) -> HRESUL
     if out.is_null() {
         return E_POINTER;
     }
+    // SAFETY: checked non-null; null out-pointer on any failure path.
+    unsafe { out.write(std::ptr::null_mut()) };
     static CREATE: OnceLock<Option<usize>> = OnceLock::new();
     let Some(create) =
         *CREATE.get_or_init(|| crate::host::function("mfplat.dll", "MFCreateSourceResolver"))
@@ -460,5 +462,144 @@ pub(crate) fn module() -> HleModule {
         name: "media",
         dlls: &["mfplat.dll"],
         exports: vec![hle_export!(MFCreateSourceResolver)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    static HOST_CREATE_CALLED: AtomicBool = AtomicBool::new(false);
+    static HOST_RELEASE_COUNT: AtomicU32 = AtomicU32::new(0);
+    static LAST_URL: Mutex<Option<String>> = Mutex::new(None);
+    static FAKE_SENTINEL: u8 = 0;
+
+    extern "system" fn fake_qi(
+        _: *mut Host,
+        _: *const [u8; 16],
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        if !out.is_null() {
+            unsafe { out.write(std::ptr::null_mut()) };
+        }
+        E_NOINTERFACE
+    }
+    extern "system" fn fake_add_ref(_: *mut Host) -> u32 {
+        1
+    }
+    extern "system" fn fake_release(_: *mut Host) -> u32 {
+        HOST_RELEASE_COUNT.fetch_add(1, Ordering::AcqRel);
+        0
+    }
+    extern "system" fn fake_create_from_url(
+        _: *mut Host,
+        url: *const u16,
+        _flags: u32,
+        _props: Unknown,
+        kind: *mut u32,
+        object: *mut Unknown,
+    ) -> HRESULT {
+        HOST_CREATE_CALLED.store(true, Ordering::Release);
+        let len = (0..).take_while(|&i| unsafe { url.add(i).read() } != 0).count();
+        let wide = unsafe { std::slice::from_raw_parts(url, len) };
+        *LAST_URL.lock().unwrap_or_else(|e| e.into_inner()) = Some(String::from_utf16_lossy(wide));
+        if !kind.is_null() {
+            unsafe { kind.write(1) };
+        }
+        if !object.is_null() {
+            unsafe { object.write((&raw const FAKE_SENTINEL).cast_mut().cast()) };
+        }
+        S_OK
+    }
+
+    #[test]
+    fn guarded_resolver_forwards_local_urls_blocks_network_and_releases_host() {
+        assert_eq!(MFCreateSourceResolver(std::ptr::null_mut()), E_POINTER);
+
+        let fake_vtable: [usize; 10] = [
+            fake_qi as *const () as usize,
+            fake_add_ref as *const () as usize,
+            fake_release as *const () as usize,
+            fake_create_from_url as *const () as usize,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let mut fake_host = Host {
+            vtable: fake_vtable.as_ptr(),
+        };
+        HOST_CREATE_CALLED.store(false, Ordering::Release);
+        HOST_RELEASE_COUNT.store(0, Ordering::Release);
+        *LAST_URL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        let proxy = Box::into_raw(Box::new(Resolver {
+            vtable: &METHODS,
+            host: &mut fake_host,
+            refs: AtomicU32::new(1),
+        }));
+
+        // Slot 0x18 (create_from_url) blocks remote URLs and nulls out-pointer.
+        let remote: Vec<u16> = "https://example.com/clip.mp4\0".encode_utf16().collect();
+        let mut kind = 0u32;
+        let mut object: Unknown = (&raw const FAKE_SENTINEL).cast_mut().cast();
+        let hr = unsafe {
+            ((*proxy).vtable.create_from_url)(
+                proxy,
+                remote.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                &mut kind,
+                &mut object,
+            )
+        };
+        assert_eq!(hr, UNSUPPORTED_SCHEME);
+        assert!(object.is_null());
+        assert!(!HOST_CREATE_CALLED.load(Ordering::Acquire));
+
+        // Slot 0x18 accepts local file URL and forwards to host resolver.
+        let local_url: Vec<u16> = "file:///C:/video/intro.mp4\0".encode_utf16().collect();
+        let hr = unsafe {
+            ((*proxy).vtable.create_from_url)(
+                proxy,
+                local_url.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                &mut kind,
+                &mut object,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert!(HOST_CREATE_CALLED.load(Ordering::Acquire));
+        assert_eq!(kind, 1);
+        assert_eq!(object, (&raw const FAKE_SENTINEL).cast_mut().cast());
+        let seen = LAST_URL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(seen.as_deref(), Some(r"C:\video\intro.mp4"));
+
+        // Slot 0x10 (release) drops proxy and forwards Release to host resolver.
+        let remaining = unsafe { ((*proxy).vtable.release)(proxy) };
+        assert_eq!(remaining, 0);
+        assert_eq!(HOST_RELEASE_COUNT.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn mf_create_source_resolver_returns_proxy_when_host_provides_mfplat() {
+        let mut resolver: *mut Resolver = std::ptr::null_mut();
+        let hr = MFCreateSourceResolver(&mut resolver);
+        if crate::host::function("mfplat.dll", "MFCreateSourceResolver").is_some() {
+            if hr == S_OK {
+                assert!(!resolver.is_null());
+                let remaining = unsafe { ((*resolver).vtable.release)(resolver) };
+                assert_eq!(remaining, 0);
+            } else {
+                assert!(resolver.is_null());
+            }
+        } else {
+            assert_eq!(hr, UNSUPPORTED_SCHEME);
+            assert!(resolver.is_null());
+        }
     }
 }

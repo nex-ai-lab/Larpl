@@ -308,22 +308,17 @@ pub(super) fn parse(text: &str) -> Result<Entry, String> {
 /// in the order of their hashes: at most [`MAX`], none for a program `listed` already.
 pub(super) fn load(listed: &dyn Fn(u64) -> bool) -> Vec<Entry> {
     let Some(dir) = std::env::var_os("LARP_SITES_LOCAL").filter(|d| !d.is_empty()) else { return Vec::new() };
-    let Ok(read) = std::fs::read_dir(&dir) else {
+    let Some(files) = &larp_shader_abi::file_rules::file_rules().sites else {
         eprintln!("RT-LOCAL: LARP_SITES_LOCAL: the folder {} cannot be read", std::path::Path::new(&dir).display());
         return Vec::new();
     };
-    let mut files: Vec<(u64, std::path::PathBuf)> = read
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "sites"))
-        .filter_map(|p| {
-            let stem = p.file_stem()?.to_str()?.to_string();
-            (stem.len() == 16).then(|| u64::from_str_radix(&stem, 16).ok()).flatten().map(|h| (h, p))
-        })
-        .collect();
-    files.sort();
+    entries(files, listed)
+}
+
+fn entries(files: &[larp_shader_abi::file_rules::FileRead], listed: &dyn Fn(u64) -> bool) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
-    for (h, path) in files {
+    for larp_shader_abi::file_rules::FileRead { path, text } in files {
+        let Some(h) = larp_shader_abi::file_rules::site_hash(path) else { continue };
         if listed(h) {
             eprintln!("RT-LOCAL {h:016x}: not read: the program is in the table");
             continue;
@@ -332,7 +327,7 @@ pub(super) fn load(listed: &dyn Fn(u64) -> bool) -> Vec<Entry> {
             eprintln!("RT-LOCAL {h:016x}: not read: {MAX} entries from files already");
             continue;
         }
-        match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| parse(&t)) {
+        match text.clone().and_then(|t| parse(&t)) {
             Ok(e) if e.hash == h => {
                 eprintln!("RT-LOCAL {h:016x}: {} sites read from {}", e.sites.len(), path.display());
                 out.push(e);
@@ -411,6 +406,23 @@ mod tests {
             read += 1;
         }
         assert_eq!(read, super::super::LISTED.len());
+    }
+
+    #[test]
+    fn entries_come_from_the_files_the_alias_profile_hashed() {
+        let listed = &super::super::LISTED[0];
+        let dir = std::env::temp_dir().join(format!("larp-sites-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{:016x}.sites", listed.hash)), super::super::derive::rust(listed)).unwrap();
+        std::fs::write(dir.join("ffffffffffffffff.sites"), "not an entry").unwrap();
+        std::fs::write(dir.join("notes.txt"), "not an entry").unwrap();
+        let files = larp_shader_abi::file_rules::site_files(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(files.len(), 2);
+        let read = entries(&files, &|_| false);
+        assert_eq!(read.iter().map(|e| e.hash).collect::<Vec<_>>(), [listed.hash]);
+        assert!(entries(&files, &|h| h == listed.hash).is_empty());
     }
 
     /// A text that is not an entry is refused with a reason, not read in part.

@@ -503,6 +503,8 @@ pub fn log_at_exit(summary: fn()) {
 }
 
 pub(crate) fn report_exit() {
+    larp_gpu::pc_dstorage::report_exit();
+    larp_gpu::pc_bindless::report_exit();
     let summaries = EXIT_SUMMARIES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for summary in summaries {
         summary();
@@ -530,6 +532,7 @@ fn end() {
     larp_gpu::pipeline::save_pipeline_cache();
     super::xgamesave::drain_on_exit();
     write_profile();
+    #[cfg(feature = "runtime-shader-compiler")]
     larp_gpu::nvtex_store::shutdown();
     report_exit();
     larp_core::logging::flush(larp_core::logging::FLUSH_LIMIT);
@@ -542,18 +545,27 @@ std::arch::global_asm!(
     ".ascii \" /ALTERNATENAME:__llvm_profile_write_file=larp_pgo_write_noop \"",
     ".ascii \" /ALTERNATENAME:__llvm_profile_reset_counters=larp_pgo_reset_noop \"",
     ".popsection",
+    // COFF alternates require global link symbols. Keep the Rust fallbacks
+    // local to the DLL, with no extra entries in its PE export table.
+    ".text",
+    ".globl larp_pgo_write_noop",
+    "larp_pgo_write_noop:",
+    "jmp {write_noop}",
+    ".globl larp_pgo_reset_noop",
+    "larp_pgo_reset_noop:",
+    "jmp {reset_noop}",
+    write_noop = sym larp_pgo_write_noop,
+    reset_noop = sym larp_pgo_reset_noop,
 );
 
 const NOT_INSTRUMENTED: std::ffi::c_int = std::ffi::c_int::MIN;
 
-#[unsafe(no_mangle)]
 extern "C" fn larp_pgo_write_noop() -> std::ffi::c_int {
     NOT_INSTRUMENTED
 }
 
 static PGO_RESET_NOOP_HIT: AtomicBool = AtomicBool::new(false);
 
-#[unsafe(no_mangle)]
 extern "C" fn larp_pgo_reset_noop() {
     PGO_RESET_NOOP_HIT.store(true, Ordering::Relaxed);
 }

@@ -1119,7 +1119,7 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
             .ok()
     }) else { return false };
     let words = [level.to_bits(), desc.Width as u32, desc.Height];
-    let l = &list.list;
+    let l = list.list();
     // SAFETY: the title just wrote this UAV; its heap remains set and its
     // lifetime is held by the title's dispatch. No depth descriptor is bound.
     unsafe {
@@ -1371,7 +1371,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     for (to, v) in words.iter_mut().zip([share, sky]) {
         *to = v.to_bits();
     }
-    let l = &list.list;
+    let l = list.list();
     // SAFETY: an open list with the heap of the view set; the title's program
     // has just used the image through this view, so its texture is in the
     // state the view needs; the pass reads no depth (the table is given the
@@ -1428,7 +1428,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
-    unsafe { record(&list.list, pass, role, views, &words, constant, || uav_barrier(list)) };
+    unsafe { record(list.list(), pass, role, views, &words, constant, || uav_barrier(list)) };
     true
 }
 

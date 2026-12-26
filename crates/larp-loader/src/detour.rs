@@ -37,7 +37,7 @@ const JUMP: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
 const JUMP_LEN: usize = JUMP.len() + 8;
 /// The most bytes a detour displaces: a five-byte jump can end inside an
 /// instruction of up to fifteen.
-const MAX_DISPLACED: usize = 19;
+pub const MAX_DISPLACED: usize = 19;
 /// One detour's room in a page: the relay, the copy and the jump back.
 const SLOT: usize = (JUMP_LEN + MAX_DISPLACED + JUMP_LEN).next_multiple_of(16);
 const PAGE: usize = 0x1000;
@@ -66,6 +66,29 @@ pub enum DetourError {
     Protect(usize),
 }
 
+// A direct image supplies the continuation in its validated HAL table.
+// Capture the installer's callback on this thread without touching title code.
+thread_local! {
+    static BAKED: std::cell::Cell<Option<(usize, usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run a single entry installer against an already baked entry.
+///
+/// # Safety
+/// The continuation belongs to this target and has the original ABI.
+pub unsafe fn baked_entry<T>(target: usize, continuation: usize, install: impl FnOnce() -> T) -> (T, usize) {
+    assert_ne!(continuation, 0);
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { BAKED.set(None); }
+    }
+    assert!(BAKED.get().is_none());
+    let _reset = Reset;
+    BAKED.set(Some((target, continuation, 0)));
+    let result = install();
+    (result, BAKED.get().unwrap().2)
+}
+
 /// Puts `hook` in place of the function at `target`, whose first bytes are
 /// `displaced`, and stores in `original` what to call for the function as
 /// it was (same signature), before the first call can reach the hook.
@@ -86,6 +109,14 @@ pub unsafe fn detour(
     hook: usize,
     original: &AtomicUsize,
 ) -> Result<(), DetourError> {
+    if let Some((entry, continuation, installed)) = BAKED.get() {
+        if target != entry || installed != 0 {
+            return Err(DetourError::OtherCode(target));
+        }
+        original.store(continuation, Ordering::Release);
+        BAKED.set(Some((entry, continuation, hook)));
+        return Ok(());
+    }
     // SAFETY: forwarded from `detour`'s safety contract.
     unsafe { detour_in(&PAGES, target, displaced, rip_relative, hook, original) }
 }

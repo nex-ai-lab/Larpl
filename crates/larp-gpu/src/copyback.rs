@@ -100,6 +100,12 @@ const N: usize = 10;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
+pub(crate) static UMA_BACK: crate::shadow::census::Meter<4> = crate::shadow::census::Meter::new();
+pub(crate) const UMA_CPU_VIS: usize = 0;
+const UMA_TEX_RB: usize = 1;
+const UMA_BUF_RB: usize = 2;
+const UMA_BEHIND_LIST: usize = 3;
+
 fn add(i: usize, n: u64) {
     EVER[i].fetch_add(n, Relaxed);
 }
@@ -219,72 +225,187 @@ pub(crate) fn mapped(
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
 /// between the host queues.
+pub(crate) struct DirectBracket {
+    pub(crate) list: ID3D12CommandList,
+    pub(crate) small: (crate::allocators::Lease, windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList),
+    pub(crate) callbacks: Vec<crate::host::AfterSignal>,
+}
+
+pub(crate) struct BehindLists {
+    pub(crate) list: Option<ID3D12CommandList>,
+    pub(crate) direct_bracket: Option<DirectBracket>,
+}
+
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
     number: u64,
+    is_compute: bool,
     moved: &mut Vec<usize>,
-) -> Option<ID3D12CommandList> {
-    let last = runs.last()?;
+    signalled: &mut Vec<crate::host::AfterSignal>,
+    m6_copy: &mut bool,
+) -> BehindLists {
+    let started = crate::shadow::census::uma_timer();
+    let lists = behind_recorded(host, runs, number, is_compute, moved, signalled, m6_copy, started.is_some());
+    UMA_BACK.timed(UMA_BEHIND_LIST, 0, started);
+    lists
+}
+
+fn behind_recorded(
+    host: &Host,
+    runs: &[&HostList],
+    number: u64,
+    is_compute: bool,
+    moved: &mut Vec<usize>,
+    signalled: &mut Vec<crate::host::AfterSignal>,
+    m6_copy: &mut bool,
+    census: bool,
+) -> BehindLists {
+    let empty = BehindLists { list: None, direct_bracket: None };
+    let Some(last) = runs.last() else {
+        return empty;
+    };
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
-    if kept.is_empty() && buffer_copies.is_empty() {
-        return None;
+    let sizes: Vec<_> = if crate::perf_flags::m6_de_uma() {
+        runs.iter().flat_map(|run| run.m6_sizes()).collect()
+    } else {
+        Vec::new()
+    };
+    if census {
+        UMA_BACK.add(UMA_TEX_RB, kept.len() as u64, 0, 0);
+        UMA_BACK.add(UMA_BUF_RB, buffer_copies.len() as u64, 0, 0);
+    }
+    if kept.is_empty() && buffer_copies.is_empty() && sizes.is_empty() {
+        return empty;
     }
     let frame = crate::frame::current();
-    // Every host texture copied, once.
-    let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for (_, copy) in &kept {
-        if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
-            sources.push(copy);
-        }
-    }
-    // Behind the runs' lists each is in the layouts they leave it in
-    // (`crate::host` applied them as it took the lists): taken to where a
-    // copy reads it, where those do not hold that, and back.
-    let mut to = Vec::new();
-    let mut from = Vec::new();
-    for copy in &sources {
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if !there.is_empty() {
-            moved.push(Arc::as_ptr(copy) as usize);
-        }
-        to.extend(there);
-        from.extend(back);
-    }
-    let list = last.record_behind(|list| {
-        // Fuse pre-copy texture + buffer barriers into one Barrier call (and
-        // post-copy barriers into one) on `ID3D12GraphicsCommandList7`.
-        if let Ok(list7) = windows::core::Interface::cast::<
-            windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7,
-        >(list)
-        {
-            let buf_before = readbacks::before_barriers(&buffer_copies);
-            let buf_after = readbacks::after_barriers(&buffer_copies);
-            crate::barriers::record_buffers_and_textures(&list7, &buf_before, &to);
-            buffers::record(list, &kept);
-            readbacks::record_copies_only(list, &buffer_copies);
-            crate::barriers::record_buffers_and_textures(&list7, &buf_after, &from);
-        } else {
-            crate::barriers::record_textures(list, &to);
-            buffers::record(list, &kept);
-            crate::barriers::record_textures(list, &from);
-            readbacks::record(list, &buffer_copies);
-        }
-    });
-    let Some(list) = list else {
-        buffers::not_recorded(&kept);
-        readbacks::not_recorded(&buffer_copies);
-        return None;
+    // On a real COMPUTE list, textures whose saved layout is graphics-only
+    // (RENDER_TARGET, DEPTH_STENCIL_*, DIRECT_QUEUE_*, etc.) cannot legally be
+    // bracketed on COMPUTE; route those copy-backs to a DIRECT list behind the
+    // compute queue's fence.
+    let (main_kept, direct_kept): (Vec<_>, Vec<_>) = if is_compute {
+        kept.into_iter().partition(|(_, copy)| !crate::barriers::bracket_needs_direct(copy, crate::barriers::ACCESS_COPY_SOURCE))
+    } else {
+        (kept, Vec::new())
     };
-    readbacks::recorded(last, buffer_copies, frame);
-    buffers::sent(&kept, frame);
-    if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+    let mut main_list = None;
+    let mut recorded_main_kept = Vec::new();
+    let mut direct_bracket = None;
+    if !main_kept.is_empty() || !buffer_copies.is_empty() || !sizes.is_empty() {
+        let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
+        for (_, copy) in &main_kept {
+            if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
+                sources.push(copy);
+            }
+        }
+        let mut to = Vec::new();
+        let mut from = Vec::new();
+        for copy in &sources {
+            let (there, back) = crate::barriers::bracket_on_queue(copy, crate::barriers::ACCESS_COPY_SOURCE, is_compute);
+            if !there.is_empty() {
+                moved.push(Arc::as_ptr(copy) as usize);
+            }
+            to.extend(there);
+            from.extend(back);
+        }
+        let mut retail = Vec::new();
+        let mut size_work = Vec::new();
+        let mut size_copied = false;
+        let list = last.record_behind(|list| {
+            if let Ok(list7) = windows::core::Interface::cast::<
+                windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7,
+            >(list)
+            {
+                let buf_before = readbacks::before_barriers(&buffer_copies);
+                let buf_after = readbacks::after_barriers(&buffer_copies);
+                crate::barriers::record_buffers_and_textures_q(&list7, &buf_before, &to, is_compute);
+                buffers::record(list, &main_kept, &mut retail);
+                readbacks::record_copies_only(list, &buffer_copies);
+                crate::barriers::record_buffers_and_textures_q(&list7, &buf_after, &from, is_compute);
+            } else {
+                crate::barriers::record_textures_q(list, &to, is_compute);
+                buffers::record(list, &main_kept, &mut retail);
+                crate::barriers::record_textures_q(list, &from, is_compute);
+                readbacks::record(list, &buffer_copies, is_compute);
+            }
+            for size in sizes {
+                size_copied |= size.record(list, &mut size_work);
+            }
+        });
+        if let Some(list) = list {
+            if crate::perf_flags::m6_de_uma() {
+                *m6_copy |= size_copied || !retail.is_empty() || readbacks::has_converted(&buffer_copies);
+                signalled.extend(size_work);
+                for copy in retail {
+                    signalled.push(Box::new(move |fence| copy.submitted(fence)));
+                }
+            }
+            readbacks::recorded(last, buffer_copies, frame, signalled);
+            buffers::sent(&main_kept, frame);
+            recorded_main_kept = main_kept;
+            main_list = Some(list);
+        } else {
+            buffers::not_recorded(&main_kept);
+            readbacks::not_recorded(&buffer_copies);
+        }
     }
-    Some(list)
+    if !direct_kept.is_empty() {
+        crate::queues::record_compute_fallback_direct(crate::queues::FALLBACK_BRACKET_DIRECT);
+        let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
+        for (_, copy) in &direct_kept {
+            if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
+                sources.push(copy);
+            }
+        }
+        let mut to = Vec::new();
+        let mut from = Vec::new();
+        for copy in &sources {
+            let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+            if !there.is_empty() {
+                moved.push(Arc::as_ptr(copy) as usize);
+            }
+            to.extend(there);
+            from.extend(back);
+        }
+        if let Some(small) = host.direct_small_list_for_copyback() {
+            let mut retail = Vec::new();
+            let list = &small.1;
+            let recorded = unsafe {
+                crate::cardzones::layer(list, false, "layer: graphics-layout texture copy-back behind compute");
+                crate::barriers::record_textures(list, &to);
+                buffers::record(list, &direct_kept, &mut retail);
+                crate::barriers::record_textures(list, &from);
+                crate::cardzones::layer_close(list);
+                list.Close()
+            };
+            if recorded.is_ok()
+                && let Ok(cmd) = windows::core::Interface::cast::<ID3D12CommandList>(list)
+            {
+                small.0.closed();
+                let mut callbacks: Vec<crate::host::AfterSignal> = Vec::new();
+                if crate::perf_flags::m6_de_uma() {
+                    *m6_copy |= !retail.is_empty();
+                    for copy in retail {
+                        callbacks.push(Box::new(move |fence| copy.submitted(fence)));
+                    }
+                }
+                buffers::sent(&direct_kept, frame);
+                recorded_main_kept.extend(direct_kept);
+                direct_bracket = Some(DirectBracket { list: cmd, small, callbacks });
+            } else {
+                buffers::not_recorded(&direct_kept);
+            }
+        } else {
+            buffers::not_recorded(&direct_kept);
+        }
+    }
+    if !recorded_main_kept.is_empty() {
+        last.defer_texture_backs(recorded_main_kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+    }
+    BehindLists { list: main_list, direct_bracket }
 }
 
 /// The copies into textures' readback buffers of a submission that has

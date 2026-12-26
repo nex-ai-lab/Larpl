@@ -1,0 +1,1886 @@
+[
+  {
+    "rva": "0x63e71",
+    "kind": "indirect",
+    "hal_export_name": "cut10c_indirect_63e71",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      },
+      {
+        "register": "RDX",
+        "name": "caller_rsp",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "target",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "4883e1f0ff5350",
+    "end_rva_exclusive": "0x63e78",
+    "jump_bytes": 7,
+    "displaced_instruction_end_rva": "0x63e78",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x1dc3de",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_1dc3de",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e85d57ff04",
+    "end_rva_exclusive": "0x1dc3e3",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x1dc3e3",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x48d881",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_48d881",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e8fa2cab05",
+    "end_rva_exclusive": "0x48d886",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x48d886",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x511a91",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_511a91",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e87a000000",
+    "end_rva_exclusive": "0x511a96",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x511a96",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x592e7e",
+    "kind": "before",
+    "hal_export_name": "cut10c_before_592e7e",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      }
+    ],
+    "expected_prologue_hex": "e82db04900",
+    "end_rva_exclusive": "0x592e83",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x592e83",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x5df640",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_5df640",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e88b8eb9ff",
+    "end_rva_exclusive": "0x5df645",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x5df645",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x654996",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_654996",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e8a5d1b704",
+    "end_rva_exclusive": "0x65499b",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x65499b",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x77a75d",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_77a75d",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8de818504",
+    "end_rva_exclusive": "0x77a762",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x77a762",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x77a876",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_77a876",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e845f31f00",
+    "end_rva_exclusive": "0x77a87b",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x77a87b",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x7c5ee1",
+    "kind": "before",
+    "hal_export_name": "cut10c_before_7c5ee1",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      }
+    ],
+    "expected_prologue_hex": "e81a3a3a00",
+    "end_rva_exclusive": "0x7c5ee6",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x7c5ee6",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0xcdfe4d",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_cdfe4d",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e80e072605",
+    "end_rva_exclusive": "0xcdfe52",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0xcdfe52",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0xd1ab6a",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_d1ab6a",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8a1090000",
+    "end_rva_exclusive": "0xd1ab6f",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0xd1ab6f",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0xdab0ee",
+    "kind": "indirect",
+    "hal_export_name": "cut10c_indirect_dab0ee",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      },
+      {
+        "register": "RDX",
+        "name": "caller_rsp",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "target",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "498b07ff5028",
+    "end_rva_exclusive": "0xdab0f4",
+    "jump_bytes": 6,
+    "displaced_instruction_end_rva": "0xdab0f4",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0xdab157",
+    "kind": "indirect",
+    "hal_export_name": "cut10c_indirect_dab157",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      },
+      {
+        "register": "RDX",
+        "name": "caller_rsp",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "target",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "ba9082451d488b074889f9ff9090000000",
+    "end_rva_exclusive": "0xdab168",
+    "jump_bytes": 17,
+    "displaced_instruction_end_rva": "0xdab168",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x1064b45",
+    "kind": "shadow",
+    "hal_export_name": "cut10c_shadow_1064b45",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "row",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "scaled",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "index",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "488b04104c8b24c8",
+    "end_rva_exclusive": "0x1064b4d",
+    "jump_bytes": 8,
+    "displaced_instruction_end_rva": "0x1064b4d",
+    "needs_continuation": false,
+    "return": "usize"
+  },
+  {
+    "rva": "0x1065347",
+    "kind": "shadow",
+    "hal_export_name": "cut10c_shadow_1065347",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "row",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "scaled",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "index",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "488b04104c8b3cc8",
+    "end_rva_exclusive": "0x106534f",
+    "jump_bytes": 8,
+    "displaced_instruction_end_rva": "0x106534f",
+    "needs_continuation": false,
+    "return": "usize"
+  },
+  {
+    "rva": "0x1065707",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_1065707",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e854aeed04",
+    "end_rva_exclusive": "0x106570c",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x106570c",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x1065e98",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_1065e98",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e803b91604",
+    "end_rva_exclusive": "0x1065e9d",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x1065e9d",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x1258b62",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_1258b62",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8e90e11ff",
+    "end_rva_exclusive": "0x1258b67",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x1258b67",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x12590ba",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_12590ba",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8910911ff",
+    "end_rva_exclusive": "0x12590bf",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x12590bf",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x1491356",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_1491356",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8e515b403",
+    "end_rva_exclusive": "0x149135b",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x149135b",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x15b4b71",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_15b4b71",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8da4edbfe",
+    "end_rva_exclusive": "0x15b4b76",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x15b4b76",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x15b5120",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_15b5120",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e84b7ab103",
+    "end_rva_exclusive": "0x15b5125",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x15b5125",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x15b58ae",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_15b58ae",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e89d41dbfe",
+    "end_rva_exclusive": "0x15b58b3",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x15b58b3",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x15b5c14",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_15b5c14",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8373edbfe",
+    "end_rva_exclusive": "0x15b5c19",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x15b5c19",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x15b5c66",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_15b5c66",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8e53ddbfe",
+    "end_rva_exclusive": "0x15b5c6b",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x15b5c6b",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x15b6207",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_15b6207",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e80423ce01",
+    "end_rva_exclusive": "0x15b620c",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x15b620c",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x15b63b4",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_15b63b4",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e827bfd103",
+    "end_rva_exclusive": "0x15b63b9",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x15b63b9",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x15b644a",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_15b644a",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e80136dbfe",
+    "end_rva_exclusive": "0x15b644f",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x15b644f",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x16efb58",
+    "kind": "before",
+    "hal_export_name": "cut10c_before_16efb58",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      }
+    ],
+    "expected_prologue_hex": "e8031d7f03",
+    "end_rva_exclusive": "0x16efb5d",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x16efb5d",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x1d18650",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_1d18650",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e80b7f2204",
+    "end_rva_exclusive": "0x1d18655",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x1d18655",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x1f6587d",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_1f6587d",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8ae000afe",
+    "end_rva_exclusive": "0x1f65882",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x1f65882",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x200ec63",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_200ec63",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e8e86b3403",
+    "end_rva_exclusive": "0x200ec68",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x200ec68",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x2064e5a",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_2064e5a",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8713611fe",
+    "end_rva_exclusive": "0x2064e5f",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x2064e5f",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x21c3b7d",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_21c3b7d",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8ae1de4fd",
+    "end_rva_exclusive": "0x21c3b82",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x21c3b82",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x221c297",
+    "kind": "indirect",
+    "hal_export_name": "cut10c_indirect_221c297",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      },
+      {
+        "register": "RDX",
+        "name": "caller_rsp",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "target",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "4889d9ff13",
+    "end_rva_exclusive": "0x221c29c",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x221c29c",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x221c315",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_221c315",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8867eb802",
+    "end_rva_exclusive": "0x221c31a",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x221c31a",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x221c34a",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_221c34a",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8517eb802",
+    "end_rva_exclusive": "0x221c34f",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x221c34f",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x221c3b9",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_221c3b9",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "488b4e18e80ec1f5fd",
+    "end_rva_exclusive": "0x221c3c2",
+    "jump_bytes": 9,
+    "displaced_instruction_end_rva": "0x221c3c2",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x2322ec3",
+    "kind": "before",
+    "hal_export_name": "cut10c_before_2322ec3",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      }
+    ],
+    "expected_prologue_hex": "e858110000",
+    "end_rva_exclusive": "0x2322ec8",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x2322ec8",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x2323392",
+    "kind": "before",
+    "hal_export_name": "cut10c_before_2323392",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      }
+    ],
+    "expected_prologue_hex": "e839130000",
+    "end_rva_exclusive": "0x2323397",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x2323397",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x232470f",
+    "kind": "before",
+    "hal_export_name": "cut10c_before_232470f",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      }
+    ],
+    "expected_prologue_hex": "e89c000000",
+    "end_rva_exclusive": "0x2324714",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x2324714",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x24789c8",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_24789c8",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8a31c0000",
+    "end_rva_exclusive": "0x24789cd",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x24789cd",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x24792e5",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_24792e5",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e8764bbffd",
+    "end_rva_exclusive": "0x24792ea",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x24792ea",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x256fb79",
+    "kind": "indirect",
+    "hal_export_name": "cut10c_indirect_256fb79",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      },
+      {
+        "register": "RDX",
+        "name": "caller_rsp",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "target",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "4883e1f0ff96b0000000",
+    "end_rva_exclusive": "0x256fb83",
+    "jump_bytes": 10,
+    "displaced_instruction_end_rva": "0x256fb83",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x256fbd5",
+    "kind": "indirect",
+    "hal_export_name": "cut10c_indirect_256fbd5",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      },
+      {
+        "register": "RDX",
+        "name": "caller_rsp",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "target",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "4883e1f0ff96b0000000",
+    "end_rva_exclusive": "0x256fbdf",
+    "jump_bytes": 10,
+    "displaced_instruction_end_rva": "0x256fbdf",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x2570357",
+    "kind": "indirect",
+    "hal_export_name": "cut10c_indirect_2570357",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      },
+      {
+        "register": "RDX",
+        "name": "caller_rsp",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "target",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "4883e1f0ff5630",
+    "end_rva_exclusive": "0x257035e",
+    "jump_bytes": 7,
+    "displaced_instruction_end_rva": "0x257035e",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x2570651",
+    "kind": "indirect",
+    "hal_export_name": "cut10c_indirect_2570651",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      },
+      {
+        "register": "RDX",
+        "name": "caller_rsp",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "target",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "48898700140000ff5250",
+    "end_rva_exclusive": "0x257065b",
+    "jump_bytes": 10,
+    "displaced_instruction_end_rva": "0x257065b",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x258dba1",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_258dba1",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e82aa9befd",
+    "end_rva_exclusive": "0x258dba6",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x258dba6",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x258dc16",
+    "kind": "indirect",
+    "hal_export_name": "cut10c_indirect_258dc16",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      },
+      {
+        "register": "RDX",
+        "name": "caller_rsp",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "target",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "4883e1f0ff5350",
+    "end_rva_exclusive": "0x258dc1d",
+    "jump_bytes": 7,
+    "displaced_instruction_end_rva": "0x258dc1d",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x325219d",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_325219d",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e8fef5f701",
+    "end_rva_exclusive": "0x32521a2",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x32521a2",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x32b2e09",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_32b2e09",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e892e9f101",
+    "end_rva_exclusive": "0x32b2e0e",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x32b2e0e",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x32b439b",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_32b439b",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e800d4f101",
+    "end_rva_exclusive": "0x32b43a0",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x32b43a0",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x32b5cb1",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_32b5cb1",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e8eabaf101",
+    "end_rva_exclusive": "0x32b5cb6",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x32b5cb6",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x354c846",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_354c846",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e8554fc801",
+    "end_rva_exclusive": "0x354c84b",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x354c84b",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x359defd",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_359defd",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e82eb5c0fd",
+    "end_rva_exclusive": "0x359df02",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x359df02",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x359df10",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_359df10",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e81bb5c0fd",
+    "end_rva_exclusive": "0x359df15",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x359df15",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x3921c1c",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_3921c1c",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e80f3d6efc",
+    "end_rva_exclusive": "0x3921c21",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x3921c21",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x3d97304",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_3d97304",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8b7138efe",
+    "end_rva_exclusive": "0x3d97309",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x3d97309",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x3d97310",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_3d97310",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8ab0730fe",
+    "end_rva_exclusive": "0x3d97315",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x3d97315",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x3d9731c",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_3d9731c",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e82f000000",
+    "end_rva_exclusive": "0x3d97321",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x3d97321",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x3d9739a",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_3d9739a",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e831113efc",
+    "end_rva_exclusive": "0x3d9739f",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x3d9739f",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x43c3b41",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_43c3b41",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8fa7aad00",
+    "end_rva_exclusive": "0x43c3b46",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x43c3b46",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x43c3b96",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_43c3b96",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8957aad00",
+    "end_rva_exclusive": "0x43c3b9b",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x43c3b9b",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x43c3c08",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_43c3c08",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8237aad00",
+    "end_rva_exclusive": "0x43c3c0d",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x43c3c0d",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x43c407a",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_43c407a",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8b118c4fb",
+    "end_rva_exclusive": "0x43c407f",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x43c407f",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x43c42ac",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_43c42ac",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e88f73ad00",
+    "end_rva_exclusive": "0x43c42b1",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x43c42b1",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x43c430f",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_43c430f",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e85c000000",
+    "end_rva_exclusive": "0x43c4314",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x43c4314",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x48b46b9",
+    "kind": "indirect",
+    "hal_export_name": "cut10c_indirect_48b46b9",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      },
+      {
+        "register": "RDX",
+        "name": "caller_rsp",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "target",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "4889d9ffd0",
+    "end_rva_exclusive": "0x48b46be",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x48b46be",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x48b471d",
+    "kind": "indirect",
+    "hal_export_name": "cut10c_indirect_48b471d",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      },
+      {
+        "register": "RDX",
+        "name": "caller_rsp",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "target",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "4889d9ffd0",
+    "end_rva_exclusive": "0x48b4722",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x48b4722",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x4d9da60",
+    "kind": "short_entry",
+    "hal_export_name": "cut10c_short_entry_4d9da60",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "queue",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "8b4104",
+    "end_rva_exclusive": "0x4d9da63",
+    "jump_bytes": 3,
+    "displaced_instruction_end_rva": "0x4d9da63",
+    "needs_continuation": false,
+    "return": "u64"
+  },
+  {
+    "rva": "0x4da415c",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_4da415c",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e83f000000",
+    "end_rva_exclusive": "0x4da4161",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x4da4161",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x4dbd74d",
+    "kind": "track",
+    "hal_export_name": "cut10c_track_4dbd74d",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "entry",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "slot",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "kind",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "4d8b64fd00",
+    "end_rva_exclusive": "0x4dbd752",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x4dbd752",
+    "needs_continuation": false,
+    "return": "usize"
+  },
+  {
+    "rva": "0x4dbd7e0",
+    "kind": "track",
+    "hal_export_name": "cut10c_track_4dbd7e0",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "entry",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "slot",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "kind",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "4d8964fd00",
+    "end_rva_exclusive": "0x4dbd7e5",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x4dbd7e5",
+    "needs_continuation": false,
+    "return": "usize"
+  },
+  {
+    "rva": "0x4dbd7e9",
+    "kind": "track",
+    "hal_export_name": "cut10c_track_4dbd7e9",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "entry",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "slot",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "kind",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "49c744fd2800000000",
+    "end_rva_exclusive": "0x4dbd7f2",
+    "jump_bytes": 9,
+    "displaced_instruction_end_rva": "0x4dbd7f2",
+    "needs_continuation": false,
+    "return": "usize"
+  },
+  {
+    "rva": "0x4dbe4ef",
+    "kind": "track",
+    "hal_export_name": "cut10c_track_4dbe4ef",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "entry",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "slot",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "kind",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "4b8b5ce628",
+    "end_rva_exclusive": "0x4dbe4f4",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x4dbe4f4",
+    "needs_continuation": false,
+    "return": "usize"
+  },
+  {
+    "rva": "0x4dbe572",
+    "kind": "track",
+    "hal_export_name": "cut10c_track_4dbe572",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "entry",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "slot",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "kind",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "4b895ce628",
+    "end_rva_exclusive": "0x4dbe577",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x4dbe577",
+    "needs_continuation": false,
+    "return": "usize"
+  },
+  {
+    "rva": "0x4dbe57c",
+    "kind": "track",
+    "hal_export_name": "cut10c_track_4dbe57c",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "entry",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "slot",
+        "type": "usize"
+      },
+      {
+        "register": "R8",
+        "name": "kind",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "4bc704e600000000",
+    "end_rva_exclusive": "0x4dbe584",
+    "jump_bytes": 8,
+    "displaced_instruction_end_rva": "0x4dbe584",
+    "needs_continuation": false,
+    "return": "usize"
+  },
+  {
+    "rva": "0x4de6bc0",
+    "kind": "speaker",
+    "hal_export_name": "cut10c_speaker_4de6bc0",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      },
+      {
+        "register": "XMM1",
+        "name": "gain",
+        "type": "f32"
+      },
+      {
+        "register": "R8",
+        "name": "output",
+        "type": "usize"
+      },
+      {
+        "register": "R9",
+        "name": "zero",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "0f84f6030000",
+    "end_rva_exclusive": "0x4de6bc6",
+    "jump_bytes": 6,
+    "displaced_instruction_end_rva": "0x4de6bc6",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x4e53aac",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_4e53aac",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e87f1e1bfb",
+    "end_rva_exclusive": "0x4e53ab1",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x4e53ab1",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x4fa8650",
+    "kind": "short_entry",
+    "hal_export_name": "cut10c_short_entry_4fa8650",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "4883ec28",
+    "end_rva_exclusive": "0x4fa8654",
+    "jump_bytes": 4,
+    "displaced_instruction_end_rva": "0x4fa8654",
+    "needs_continuation": true,
+    "return": "machine"
+  },
+  {
+    "rva": "0x5098988",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_5098988",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e843fb0dfb",
+    "end_rva_exclusive": "0x509898d",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x509898d",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x5098990",
+    "kind": "ended",
+    "hal_export_name": "cut10c_ended_5098990",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "regs",
+        "type": "*mut Regs"
+      }
+    ],
+    "expected_prologue_hex": "c7414800000000",
+    "end_rva_exclusive": "0x5098997",
+    "jump_bytes": 7,
+    "displaced_instruction_end_rva": "0x5098997",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x50f6be1",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_50f6be1",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8bad5caff",
+    "end_rva_exclusive": "0x50f6be6",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x50f6be6",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x5180d5e",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_5180d5e",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e86d77fffa",
+    "end_rva_exclusive": "0x5180d63",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x5180d63",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x5271933",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_5271933",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e86828b3ff",
+    "end_rva_exclusive": "0x5271938",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x5271938",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x55774cc",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_55774cc",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e87fe3ddff",
+    "end_rva_exclusive": "0x55774d1",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x55774d1",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x5ada160",
+    "kind": "redirect",
+    "hal_export_name": "cut10c_redirect_5ada160",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e8db4d5fff",
+    "end_rva_exclusive": "0x5ada165",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x5ada165",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x5c0c668",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_5c0c668",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e833515cff",
+    "end_rva_exclusive": "0x5c0c66d",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x5c0c66d",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x5c0c6a4",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_5c0c6a4",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e8f7505cff",
+    "end_rva_exclusive": "0x5c0c6a9",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x5c0c6a9",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x5c0c6e0",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_5c0c6e0",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e8bb505cff",
+    "end_rva_exclusive": "0x5c0c6e5",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x5c0c6e5",
+    "needs_continuation": false,
+    "return": "void"
+  },
+  {
+    "rva": "0x5cb302b",
+    "kind": "tail",
+    "hal_export_name": "cut10c_tail_5cb302b",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [],
+    "expected_prologue_hex": "e9708ac4ff",
+    "end_rva_exclusive": "0x5cb3030",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x5cb3030",
+    "needs_continuation": false,
+    "return": "machine"
+  },
+  {
+    "rva": "0x5d448d7",
+    "kind": "after",
+    "hal_export_name": "cut10c_after_5d448d7",
+    "abi": "win64",
+    "input_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+    "arguments": [
+      {
+        "register": "RCX",
+        "name": "first",
+        "type": "usize"
+      },
+      {
+        "register": "RDX",
+        "name": "cookie",
+        "type": "usize"
+      }
+    ],
+    "expected_prologue_hex": "e8c4ce48ff",
+    "end_rva_exclusive": "0x5d448dc",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x5d448dc",
+    "needs_continuation": false,
+    "return": "void"
+  }
+]

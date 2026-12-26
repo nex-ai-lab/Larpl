@@ -593,12 +593,12 @@ struct Codes {
 }
 
 fn codes() -> &'static Codes {
-    static CODES: OnceLock<Codes> = OnceLock::new();
+    static CODES: OnceLock<Box<Codes>> = OnceLock::new();
     CODES.get_or_init(|| {
         let pairs = |t: &'static [(u16, u8)], offset: i32| {
             Vlc::new(t.iter().map(move |&(s, l)| (s as i32 + offset, l)))
         };
-        Codes {
+        Box::new(Codes {
             scale: pairs(&SCALE, -60),
             scale_rl: pairs(&SCALE_RL, 0),
             coef: [
@@ -608,7 +608,7 @@ fn codes() -> &'static Codes {
             vec4: Vlc::new(VEC4_SYMS.iter().zip(VEC4_LENS).map(|(&s, l)| (s as i32 - 1, l))),
             vec2: pairs(&VEC2, -1),
             vec1: pairs(&VEC1, 0),
-        }
+        })
     })
 }
 
@@ -1156,9 +1156,11 @@ const QUANT_MIN: i32 = -64;
 const QUANT_LEN: usize = 320;
 
 fn quant_table() -> &'static [f32; QUANT_LEN] {
-    static QUANT: OnceLock<[f32; QUANT_LEN]> = OnceLock::new();
+    static QUANT: OnceLock<Box<[f32; QUANT_LEN]>> = OnceLock::new();
     QUANT.get_or_init(|| {
-        std::array::from_fn(|i| 10f32.powf((i as i32 + QUANT_MIN) as f32 / 20.0))
+        Box::new(std::array::from_fn(|i| {
+            10f32.powf((i as i32 + QUANT_MIN) as f32 / 20.0)
+        }))
     })
 }
 

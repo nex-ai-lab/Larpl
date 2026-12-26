@@ -58,7 +58,39 @@ fn split_redirect(record: Option<&FullRecord>, group_base: Option<(u32, u32)>) -
     record.filter(|r| r.needs_split).and(group_base)
 }
 
+struct ComputeTable<'a> {
+    heap: &'static crate::descriptor::Heap,
+    table: u64,
+    used: &'a [larp_shader::UsedResource],
+}
+
+impl ComputeTable<'_> {
+    fn extent(&self, offset: u32, kind: ResourceType) -> Option<Extent> {
+        if !self.used.iter().any(|u| {
+            u.root == RootType::Table && u.slot == 1 && u.kind == kind && u.table_offset_dwords == offset
+        }) {
+            return None;
+        }
+        let handle = view_handle(self.heap, self.table, offset)?;
+        let (width, height) = self.heap.table_texture_extent(self.table, handle, kind == ResourceType::Uav)?;
+        Some((u64::from(width), height))
+    }
+}
+
 impl State {
+    fn compute_table<'a>(&self, stage: &'a crate::pipeline::host::Stage) -> Option<ComputeTable<'a>> {
+        let &Root::Table(table) = self.roots_ref(true).get(1)? else {
+            return None;
+        };
+        let heap = self.heap_of(table)?;
+        (!heap.samplers()).then(|| ComputeTable { heap, table, used: &stage.translated().used })
+    }
+
+    pub(super) fn traced_extent(&self, stage: &crate::pipeline::host::Stage, view: u32) -> Option<(u32, u32)> {
+        let (width, height) = self.compute_table(stage)?.extent(view, ResourceType::Srv)?;
+        Some((u32::try_from(width).ok()?, height))
+    }
+
     pub(super) fn water_arguments(
         &self,
         pipeline: &HostPipeline,
@@ -69,42 +101,8 @@ impl State {
         if !stage.shader.hash.eq_ignore_ascii_case(RESOLVE) {
             return None;
         }
-        let &Root::Table(table) = self.roots_ref(true).get(1)? else {
-            return None;
-        };
-        let heap = self.heap_of(table)?;
-        if heap.samplers() {
-            return None;
-        }
-        let own_memory = heap.owns_memory();
-        let extent = |offset: u32, kind| -> Option<Extent> {
-            if !stage.translated().used.iter().any(|u| {
-                u.root == RootType::Table && u.slot == 1 && u.kind == kind && u.table_offset_dwords == offset
-            }) {
-                return None;
-            }
-            let handle = view_handle(heap, table, offset)?;
-            let view = crate::descriptor::view_safe(handle, own_memory)?;
-            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-            let (resource, mip) = match (kind, view) {
-                (ResourceType::Srv, View::Shader(r, None)) | (ResourceType::Uav, View::Unordered(r, _, None)) => (r, 0),
-                (ResourceType::Srv, View::Shader(r, Some(d))) if d[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 => {
-                    (r, d[4])
-                }
-                (ResourceType::Uav, View::Unordered(r, _, Some(d)))
-                    if d[1] == D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32 =>
-                {
-                    (r, d[2])
-                }
-                _ => return None,
-            };
-            let copy = crate::resource::host_copy(resource as This)?;
-            let desc = unsafe { copy.texture.GetDesc() };
-            if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || mip >= u32::from(desc.MipLevels) {
-                return None;
-            }
-            Some((desc.Width.checked_shr(mip)?.max(1), desc.Height.checked_shr(mip)?.max(1)))
-        };
+        let table = self.compute_table(stage)?;
+        let extent = |offset, kind| table.extent(offset, kind);
         let traced = extent(104, ResourceType::Srv)?;
         let written = extent(128, ResourceType::Uav)?;
         let record = full_record(records, span, traced, written);

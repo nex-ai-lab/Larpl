@@ -52,6 +52,7 @@ fn default_on_switches_match_unset_for_1_on_true_yes_and_differ_for_0_off() {
         "LARP_E3_NATIVE_F16_EXT",
         "LARP_W32_PRESSURE_V2",
         "LARP_GFX_ULDC_S3",
+        "LARP_BLACKWELL_REG_OPT",
     ];
 
     for sw in default_on_switches {
@@ -103,7 +104,6 @@ fn default_off_and_special_switches_normalize_without_under_keying() {
         "LARP_MESH_GUARD_MERGE",
         "LARP_W4_TABLE_SPAN",
         "LARP_W4_CLIFF",
-        "LARP_BLACKWELL_REG_OPT",
         "LARP_QUAD_BRANCHES",
     ] {
         for off in ["0", "off", "false", "no"] {
@@ -169,18 +169,16 @@ fn source_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn all_sources() -> BTreeMap<String, String> {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    source_files(&src, &mut files);
-    files
-        .iter()
-        .map(|path| {
-            let name = path
-                .strip_prefix(&src)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            (name, std::fs::read_to_string(path).unwrap())
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    [("", manifest.join("src")), ("abi/", manifest.join("../larp-shader-abi/src"))]
+        .into_iter()
+        .flat_map(|(prefix, src)| {
+            let mut files = Vec::new();
+            source_files(&src, &mut files);
+            files.into_iter().map(move |path| {
+                let name = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                (format!("{prefix}{name}"), std::fs::read_to_string(&path).unwrap())
+            })
         })
         .collect()
 }
@@ -193,7 +191,7 @@ fn translator_digest(files: &BTreeMap<String, String>) -> [u8; 32] {
 #[test]
 fn comment_and_tune_data_edits_leave_translator_digest_and_unaffected_keys_stable() {
     let files = all_sources();
-    let base = larp_shader::TRANSLATOR_DIGEST;
+    let base = larp_shader_abi::TRANSLATOR_SOURCE_DIGEST;
     assert_eq!(translator_digest(&files), base);
 
     // Both per-hash tune tables MUST sit in DATA_SOURCES, not core SOURCES.
@@ -238,9 +236,16 @@ fn comment_and_tune_data_edits_leave_translator_digest_and_unaffected_keys_stabl
         "editing comments or per-hash tune tables must not bump TRANSLATOR_DIGEST"
     );
 
+    // LARP_BLACKWELL_REG_OPT=auto == unset and =stock == =0.
+    assert_eq!(switch_digest(&[("LARP_BLACKWELL_REG_OPT", "auto")]), switch_digest(&[]));
+    assert_eq!(
+        switch_digest(&[("LARP_BLACKWELL_REG_OPT", "stock")]),
+        switch_digest(&[("LARP_BLACKWELL_REG_OPT", "0")])
+    );
+
     // Unaffected shader container's rules_for stays bit-identical across unrelated blackwell cliff overrides.
     let fixture = include_bytes!("mesh-fp16-io/ps-fp16-pack2.bin");
-    let k_stock = larp_shader::emit::rules_for(fixture);
+    let k_stock = larp_shader::emit::with_blackwell_reg_opt("off", || larp_shader::emit::rules_for(fixture));
     let k_auto_other = larp_shader::emit::with_blackwell_reg_opt("auto", || {
         larp_shader::emit::with_blackwell_reg_table(Some("0x1111222233334444 i32-ur\n"), || {
             larp_shader::emit::rules_for(fixture)
@@ -261,4 +266,18 @@ fn comment_and_tune_data_edits_leave_translator_digest_and_unaffected_keys_stabl
         k_auto_target, k_stock,
         "tuning the target shader's Blackwell cliff profile MUST change that shader's rules_for"
     );
+}
+
+#[test]
+fn reflection_hash_abi_changes_only_its_scoped_source_key() {
+    let path = "abi/emit/rr.rs";
+    let source = include_str!("../../larp-shader-abi/src/emit/rr.rs");
+    let edited = source.replace("0x7168_dd78_1ca7_efb9", "0x7168_dd78_1ca7_efba");
+    assert_ne!(source, edited);
+    let translator = |text| normalize::digest_input(normalize::TRANSLATOR_DOMAIN, [(path, text)]);
+    assert_eq!(translator(source), translator(&edited));
+    let scoped = |text| normalize::scoped_input("emit/by_hash/rr_raw.rs", "", [(path, text)]);
+    assert_ne!(scoped(source), scoped(&edited));
+    let unrelated = |text| normalize::scoped_input("emit/sun_rr.rs", "", [(path, text)]);
+    assert_eq!(unrelated(source), unrelated(&edited));
 }

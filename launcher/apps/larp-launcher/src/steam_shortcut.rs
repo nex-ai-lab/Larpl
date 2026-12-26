@@ -512,7 +512,7 @@ mod tests {
     fn supports_renamed_launcher_exe() {
         let mut d = VdfDoc::parse(EMPTY).unwrap();
         let r = std::env::current_dir().unwrap();
-        let exe = r.join("Play GTA VI.exe");
+        let exe = r.join("Play the Game.exe");
         let id = d.upsert(&exe, &r, false).unwrap();
         assert!(id & 0x80000000 != 0);
     }

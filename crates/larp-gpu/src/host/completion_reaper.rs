@@ -144,9 +144,12 @@ impl Reaper {
     #[inline(never)]
     pub(super) fn defer(&self, at: u64, bytes: usize, item: Payload) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let worker_waits = !pending.ready();
         if pending.defer(at, bytes, item) {
             self.pressure.store(pending.under_pressure(), Ordering::Relaxed);
-            self.changed.notify_all();
+            if worker_waits {
+                self.changed.notify_all();
+            }
         }
     }
 
@@ -366,6 +369,25 @@ mod tests {
         reaper.complete(1);
         assert!(reaper.flush_ready(Duration::from_secs(5)));
         assert_eq!(drops.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn ready_items_from_many_threads_are_all_dropped_without_another_completion() {
+        const EACH: usize = 5_000;
+        let reaper = Reaper::start().unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..EACH {
+                        reaper.defer(0, 1, Box::new(CountDrop(drops.clone())));
+                    }
+                });
+            }
+        });
+        assert!(reaper.flush_ready(Duration::from_secs(5)));
+        assert_eq!(drops.load(Relaxed), 4 * EACH);
+        assert_eq!(reaper.waiting(), 0);
     }
 
     #[test]

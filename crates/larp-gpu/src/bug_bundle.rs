@@ -1445,8 +1445,12 @@ struct Places {
 impl Places {
     fn find(env: &dyn Fn(&str) -> Option<String>, look: &Look) -> Self {
         let exe = std::env::current_exe().unwrap_or_default();
-        let exe_dir = exe.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let root = exe_dir.parent().map_or_else(|| exe_dir.clone(), Path::to_path_buf);
+        Self::for_executable(&exe, env, look)
+    }
+
+    fn for_executable(exe: &Path, env: &dyn Fn(&str) -> Option<String>, look: &Look) -> Self {
+        let exe_dir = exe.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let root = install_root(exe_dir).to_path_buf();
         let settings = lock(&SETTINGS_FILE).clone().or_else(|| {
             let configured = larp_core::Config::load().ok().map(|c| c.data_dir);
             let explicit = env("LARP_DATA_DIR").filter(|v| !v.trim().is_empty()).map(PathBuf::from);
@@ -1456,7 +1460,7 @@ impl Places {
         let out = out_dir(env("LARP_BUG_REPORTS"), &root);
         Self {
             default_out: out == root.join(FOLDER),
-            exe_dir,
+            exe_dir: exe_dir.to_path_buf(),
             settings,
             out,
             std_err: redirected(STD_ERROR),
@@ -1491,6 +1495,14 @@ impl Places {
     fn beside_root(&self, file: &str, look: &Look) -> Option<PathBuf> {
         [self.root.join(file), self.exe_dir.join(file)].into_iter().find(|p| is_file(p, look))
     }
+}
+
+/// Hosted executables live under bin. Standalone executables are already in the install root.
+fn install_root(exe_dir: &Path) -> &Path {
+    if exe_dir.file_name().is_some_and(|name| name.eq_ignore_ascii_case("bin")) {
+        return exe_dir.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(exe_dir);
+    }
+    exe_dir
 }
 
 /// `LARP_LOG_FILE` as the log copies it: an absolute path, no `..`, outside the source tree.
@@ -2548,6 +2560,24 @@ mod tests {
         fn drop(&mut self) {
             self.in_use.store(false, Release);
         }
+    }
+
+    #[test]
+    fn repro_directory_follows_the_executable_layout_from_another_working_directory() {
+        let root = std::env::temp_dir().join("Runtime Install With Spaces");
+        assert!(!std::env::current_dir().unwrap().starts_with(&root));
+        let look = on_disk;
+        for exe in [root.join("standalone.exe"), root.join("BIN/larp.exe")] {
+            let places = Places::for_executable(&exe, &|_| None, &look);
+            assert_eq!(places.root, root);
+            assert_eq!(places.out, root.join("bug-reports"));
+            assert!(places.default_out);
+        }
+        let custom = root.join("Custom Reports");
+        let env = |key: &str| (key == "LARP_BUG_REPORTS").then(|| custom.display().to_string());
+        let places = Places::for_executable(&root.join("standalone.exe"), &env, &look);
+        assert_eq!(places.out, custom);
+        assert!(!places.default_out);
     }
 
     #[test]

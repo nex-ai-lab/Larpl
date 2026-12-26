@@ -90,76 +90,27 @@ pub fn counted() -> bool {
     cfg!(feature = "diagnostics") && host_ray_queries()
 }
 
-/// Committed triangle source for a device-qualified translation profile.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TrianglePositions { Pool, Sm610, NvapiOp98 }
+pub use larp_shader_abi::emit::sites::{
+    NVAPI_REGISTER, NVAPI_SPACE, RTAS_VIEWS, RT_COUNTS, SAMPLES, SAMPLES_AT, SAMPLES_KEPT, SAMPLE_DWORDS,
+    SAMPLE_SITES, SITE_SAMPLES, SLOT_INSTANCES, SLOT_POOL, SLOT_RTAS, SLOT_RT_COUNTS, TrianglePositions, USER_RTAS,
+    host_ray_queries, host_rt_initialized, is_rtas_slot, nvapi_op98, set_host_rt, set_host_rt_mode,
+    triangle_positions_6_10,
+};
+pub(crate) use larp_shader_abi::emit::sites::committed_guard;
 
-pub const NVAPI_REGISTER: u32 = 127;
-pub const NVAPI_SPACE: u32 = 99;
-const HOST_NVAPI_OP98: u8 = 16;
-const HOST_INITIALIZED: u8 = 1;
-const HOST_RAY_QUERIES: u8 = 2;
-const HOST_TRIANGLE_POSITIONS: u8 = 4;
-const HOST_COMMITTED_GUARD: u8 = 8;
-
-// Device capabilities are published together before the runtime makes cache keys.
-static HOST_RT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Records the selected device's capabilities for RT translation.
-pub fn set_host_rt(queries: bool, triangle_positions: bool, committed_guard: bool) {
-    set_host_rt_mode(queries, if triangle_positions { TrianglePositions::Sm610 } else { TrianglePositions::Pool }, committed_guard);
-}
-
-/// Selects an explicit source. The runtime must qualify the extension before publishing it.
-pub fn set_host_rt_mode(queries: bool, positions: TrianglePositions, committed_guard: bool) {
-    let bits = HOST_INITIALIZED
-        | (u8::from(queries) * HOST_RAY_QUERIES)
-        | (u8::from(queries && positions == TrianglePositions::Sm610) * HOST_TRIANGLE_POSITIONS)
-        | (u8::from(queries && positions == TrianglePositions::NvapiOp98) * HOST_NVAPI_OP98)
-        | (u8::from(queries && committed_guard) * HOST_COMMITTED_GUARD);
-    HOST_RT.store(bits, std::sync::atomic::Ordering::Release);
-}
-
-/// Whether device selection has finished.
-pub fn host_rt_initialized() -> bool {
-    HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_INITIALIZED != 0
-}
-
-/// Whether listed walks become host ray queries. Offline translation assumes tier 1.1
-/// and emits SM 6.6 unless an explicit device profile has been installed.
-pub fn host_ray_queries() -> bool {
-    static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let software = *SOFTWARE.get_or_init(|| std::env::var("LARP_SOFTWARE_RT").is_ok_and(|v| matches!(v.trim(), "1" | "on")));
-    let host = HOST_RT.load(std::sync::atomic::Ordering::Acquire);
-    !software && (host & HOST_INITIALIZED == 0 || host & HOST_RAY_QUERIES != 0)
-}
-
-/// Whether every ray of the title's misses: the host has no ray queries (a card below
-/// ray-tracing tier 1.1, such as the GTX 16 series, or `LARP_SOFTWARE_RT=1`), so nothing builds
-/// the title's structures and a walk of their memory finds noise or nothing at all. Listed
-/// programs then translate with their sites substituted, as on a card with ray queries, and each
-/// site gives what its query gives on a miss (`lower::rayquery`, `synthetic_miss`): several of
-/// them do not translate with their walks, so what they write (the lamps' shadow masks) was
-/// never written. A program outside the table keeps its walk, whose node tests answer a miss
-/// (`lower::intersect`). Nothing of DXR is in either. `LARP_RT_MISS=0`: the walks, as before.
+/// Whether every ray of the title's misses (`larp_shader_abi`).
 pub fn rays_miss() -> bool {
     #[cfg(test)]
     if let Some(miss) = MISS_IN_TEST.get() {
         return miss;
     }
-    static WALKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let walks = *WALKS.get_or_init(|| walks_asked(std::env::var("LARP_RT_MISS").ok().as_deref()));
-    !walks && !host_ray_queries()
+    larp_shader_abi::emit::sites::rays_miss()
 }
 
 #[cfg(test)]
 thread_local! {
     /// [`rays_miss`] for the translations of one test's thread.
-    static MISS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-fn walks_asked(set: Option<&str>) -> bool {
-    set.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    pub(crate) static MISS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Programs whose rays only ask whether the sun reaches a point, and which answer yes on a miss:
@@ -187,29 +138,8 @@ pub(crate) fn occluded_site(n: u32) -> bool {
         .is_some_and(|e| occluded(e.hash))
 }
 
-/// Whether extended RT translations fetch triangle positions from the acceleration structure.
-pub fn triangle_positions_6_10() -> bool {
-    HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_TRIANGLE_POSITIONS != 0
-}
-
-/// Offline translation can explicitly request the NVIDIA ABI. A device
-/// profile, including a failed or unavailable probe, always takes precedence.
-pub fn nvapi_op98() -> bool {
-    let host = HOST_RT.load(std::sync::atomic::Ordering::Acquire);
-    if host & HOST_INITIALIZED != 0 {
-        return host & HOST_NVAPI_OP98 != 0;
-    }
-    static OFFLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFFLINE.get_or_init(|| std::env::var("LARP_RT_NVAPI_NATIVE").is_ok_and(|v| v == "1"))
-}
-
 pub(crate) fn has_vertex_consumers(hash: u64) -> bool {
     table().iter().any(|e| e.hash == hash && e.sites.iter().any(Site::needs_triangle_vertices))
-}
-
-/// Guard all committed queries on affected Intel devices.
-pub(crate) fn committed_guard() -> bool {
-    HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_COMMITTED_GUARD != 0
 }
 
 /// Whether any registered site of this program consumes extended triangle fields.
@@ -734,53 +664,7 @@ pub mod sun_shadows;
 /// Programs in the table.
 pub const PROGRAMS: usize = ENTRIES.len() + local::MAX;
 
-/// Host structure views a program may query: the root SRVs [`SLOT_RTAS`]`..+RTAS_VIEWS`.
-pub const RTAS_VIEWS: u8 = 4;
-/// The root SRV `t<SLOT_RTAS + k>` in `ROOT_CBV_SPACE`: the host top-level structure for the
-/// structure view `k` of the program (`k` the place of a site's view load among the
-/// distinct view loads of the program's sites, [`view_slot`]: sites that trace one view
-/// share its slot), the one whose table slot and dword the user-data dword of kind
-/// [`USER_RTAS`]` + k` names (the shader does not read the dword).
-pub const SLOT_RTAS: u8 = 248;
-/// The root UAV `u<SLOT_INSTANCES + k>` in `ROOT_CBV_SPACE`, read only: the instance array of
-/// the host top level bound at `t<SLOT_RTAS + k>` (`larp-gpu` `rt`: per instance index, the
-/// byte offset in [`SLOT_POOL`] of the copy of its bottom level's positions, or all ones),
-/// which a site that gives the committed triangle's corners reads ([`Field::TriangleVertex`]).
-pub const SLOT_INSTANCES: u8 = SLOT_RTAS;
-/// The root UAV `u<SLOT_POOL>` in `ROOT_CBV_SPACE`, read only: the pool of the host bottom
-/// levels' copies of their triangles' positions (`larp-gpu` `rt`, `Range`).
-pub const SLOT_POOL: u8 = 254;
-/// The root UAV `u<SLOT_RT_COUNTS>`: four dwords per site at the site's ordinal in the table
-/// times 4 ([`counter_site`]), where a site with a candidate body (diagnostics builds)
-/// counts the lanes that traced, the candidates, the commits and the lanes that left with a
-/// hit ([`has_body`]). A site without one counts nothing.
-pub const SLOT_RT_COUNTS: u8 = 252;
-/// Dwords of the [`SLOT_RT_COUNTS`] buffer: four for each of up to 512 site ordinals (the
-/// table's sites, all programs; a test holds the table to it).
-pub const RT_COUNTS: u32 = 4 * 512;
-/// Spare VGPRs a program with a candidate body takes once, shared by its sites (each uses them
-/// only from its loop head to its X'): the proceed flag and the candidate's field registers.
-/// Each group of sites (or lone site) with committed field loads takes [`FIELD_REGS`] more
-/// for its committed fields ([`check_all`]).
 pub(crate) const SHARED_SPARES: u8 = CANDIDATE_FIELDS + FIELD_REGS;
-/// The samples of the committed hits, in the [`SLOT_RT_COUNTS`] buffer from this dword
-/// (after the counters and the instance pass's misses): for each of the first
-/// [`SAMPLE_SITES`] sites by ordinal, [`SITE_SAMPLES`] dwords: the count of lanes that left
-/// a site with a candidate body with a hit, then up to [`SAMPLES_KEPT`] records of
-/// [`SAMPLE_DWORDS`], the first such lanes since the host last read and cleared the count. A
-/// record: origin x y z, direction x y z, t min, t max, then of the committed hit t,
-/// instance index, instance ID, geometry index, primitive index, front face (1 or 0), then
-/// two dwords 0 (a record is stored in fours).
-pub const SAMPLES_AT: u32 = RT_COUNTS + 4;
-pub const SAMPLE_SITES: u32 = 16;
-pub const SAMPLE_DWORDS: u32 = 16;
-pub const SAMPLES_KEPT: u32 = 16;
-pub const SITE_SAMPLES: u32 = 1 + SAMPLES_KEPT * SAMPLE_DWORDS;
-/// Dwords of the samples.
-pub const SAMPLES: u32 = SAMPLE_SITES * SITE_SAMPLES;
-/// `RootType::Other` code: see [`SLOT_RTAS`].
-pub const USER_RTAS: u32 = 0x105;
-
 /// Of the site with ordinal `n` (its counters' place), for the host's report: the program's
 /// hash, the site's place among the program's sites, the program's number of sites, and the
 /// site's entry offset.
@@ -806,12 +690,6 @@ pub fn sites_listed() -> usize {
 /// Whether the program with this hash (as logs name it) has sites in the table.
 pub fn listed(hash: u64) -> bool {
     table().iter().any(|e| e.hash == hash)
-}
-
-/// Whether the program with this hash is listed and may run with its walks: not where every ray
-/// misses, which leaves none of a listed program's.
-pub fn walks_kept(hash: u64) -> bool {
-    listed(hash) && !rays_miss()
 }
 
 /// Whether the program with this hash has a site with a candidate body: its translation
@@ -917,11 +795,6 @@ pub(crate) fn program_of(n: u32) -> Option<(u32, &'static [Site])> {
         first += len;
     }
     None
-}
-
-/// Whether root SRV `slot` is one of the host structures ([`SLOT_RTAS`]).
-pub fn is_rtas_slot(slot: u8) -> bool {
-    (SLOT_RTAS..SLOT_RTAS + RTAS_VIEWS).contains(&slot)
 }
 
 /// The ordinal of the first site of the program with this hash.
@@ -1343,7 +1216,30 @@ struct End<'a> {
     vcc_kept: bool,
 }
 
+fn verify_listed_sites() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(test) || *ON.get_or_init(|| std::env::var("LARP_RT_VERIFY_SITES").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn built_in(entry: &Entry) -> bool {
+    LISTED.iter().any(|e| {
+        e.hash == entry.hash
+            && std::ptr::eq(e.sites, entry.sites)
+            && std::ptr::eq(e.own_lanes, entry.own_lanes)
+            && std::ptr::eq(e.unrolled, entry.unrolled)
+    })
+}
+
+struct Proof {
+    st: Structured,
+    res: Option<crate::resource::Resources>,
+}
+
 fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Result<Plan, String> {
+    check_entry(entry, native, p, verify_listed_sites() || !built_in(entry))
+}
+
+fn check_entry(entry: &Entry, native: &crate::NativeProgram, p: &Program, prove: bool) -> Result<Plan, String> {
     if p.wave64
         && let crate::native::StageIo::Cs(cs) = &native.io
     {
@@ -1354,10 +1250,15 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
     // Spare VGPRs: above every register the program names.
     let spare = p.vgprs.max(highest_vgpr(p).map_or(0, |v| u16::from(v) + 1));
     let (field_blocks, reserved) = spares_of(entry.sites, spare)?;
-    let st = crate::structure::structure_rt_sites(p).map_err(|e| format!("structurisation: {e}"))?;
-    // The resources as the program translates with its walks (its per-lane loops proven
-    // there are lowered as one pass). Untracked, none is taken as proven.
-    let res = crate::resource::track(p, &native.layout, native.stage, Some(&st)).ok();
+    let proof = if prove {
+        let st = crate::structure::structure_rt_sites(p).map_err(|e| format!("structurisation: {e}"))?;
+        // The resources as the program translates with its walks (its per-lane loops proven
+        // there are lowered as one pass). Untracked, none is taken as proven.
+        let res = crate::resource::track(p, &native.layout, native.stage, Some(&st)).ok();
+        Some(Proof { st, res })
+    } else {
+        None
+    };
     let mut sites: Vec<Planned> = Vec::new();
     let mut walks: Vec<Vec<bool>> = Vec::new();
     let mut ranges: Vec<Option<Range>> = Vec::new();
@@ -1372,8 +1273,13 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
         if p.wave64
             && let Some(r) = range.as_ref().filter(|_| !site.opaque_query())
         {
-            let own = res.as_ref().map_or(&[][..], |r| &r.waterfall.reads[..]);
-            wave64_body_check(p, r, own, entry.own_lanes).map_err(at)?;
+            match &proof {
+                Some(Proof { res, .. }) => {
+                    let own = res.as_ref().map_or(&[][..], |r| &r.waterfall.reads[..]);
+                    wave64_body_check(p, r, own, entry.own_lanes).map_err(at)?;
+                }
+                None => wave64_one_run(r).map_err(at)?,
+            }
         }
         let vcc = match &range {
             Some(r) if !site.opaque_query() => vcc_keeper(p, &w, r).map_err(at)?,
@@ -1442,6 +1348,25 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
             ));
         }
     }
+    if entry.sites.iter().any(Site::heap_view) && entry.sites.iter().all(Site::heap_view) {
+        return Err("every view from the view heap: no structure slot tells the host the walks are substituted".into());
+    }
+    if let Some(proof) = &proof {
+        prove_sites(entry, native, p, proof, &walks, &ends, &ranges)?;
+    }
+    Ok(Plan { sites, spares: reserved })
+}
+
+fn prove_sites(
+    entry: &Entry,
+    native: &crate::NativeProgram,
+    p: &Program,
+    proof: &Proof,
+    walks: &[Vec<bool>],
+    ends: &[End],
+    ranges: &[Option<Range>],
+) -> Result<(), String> {
+    let Proof { st, res } = proof;
     if view_descriptors(entry.sites, p, res.as_ref()).len() > usize::from(RTAS_VIEWS) {
         return Err(format!("more structure views than the {RTAS_VIEWS} structure slots"));
     }
@@ -1463,11 +1388,8 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
             ));
         }
     }
-    if entry.sites.iter().any(Site::heap_view) && entry.sites.iter().all(Site::heap_view) {
-        return Err("every view from the view heap: no structure slot tells the host the walks are substituted".into());
-    }
-    let mut lanes = Lanes::new(p, &st, res.as_ref())?;
-    lanes.set_walks(&walks);
+    let mut lanes = Lanes::new(p, st, res.as_ref())?;
+    lanes.set_walks(walks);
     // A body run once per instance reads, by each `v_readfirstlane_b32`, a value alike in
     // every lane it runs in ([`first_lane_check`]): each lane's own.
     for range in ranges.iter().flatten().filter(|r| r.waterfall) {
@@ -1485,14 +1407,13 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
             lanes.own.extend(p.blocks[b].insts[i].writes.iter().map(|w| w.1));
         }
     }
-    let checked = lane_checks(entry, p, &mut lanes, &walks, &ends, &ranges);
+    let checked = lane_checks(entry, p, &mut lanes, walks, ends, ranges);
     // (a condition built after the table of nodes filled up is wrong, and may have let a
     // check pass or fail)
     if lanes.b.overflowed() {
         return Err(TOO_LARGE.into());
     }
-    checked?;
-    Ok(Plan { sites, spares: reserved })
+    checked
 }
 
 /// Whether the site writes committed field registers: one with a candidate body (at X', or its
@@ -1613,9 +1534,7 @@ fn whole_waves(threads: u32) -> Result<(), String> {
 /// runs; and the lowering refuses any meeting that would still fall inside such a loop,
 /// [`candidate_loops`].)
 fn wave64_body_check(p: &Program, range: &Range, own: &[Value], listed: &[usize]) -> Result<(), String> {
-    if range.waterfall {
-        return Err("wave64: a body run once per instance (its first lane is the console wave's, which the two host waves would exchange inside the candidate loop)".into());
-    }
+    wave64_one_run(range)?;
     let opens = |read: &Inst| {
         p.blocks.iter().enumerate().any(|(b, block)| block.insts.iter().any(|i| std::ptr::eq(i, read)) && lane_loop(p, b, read))
     };
@@ -1629,6 +1548,13 @@ fn wave64_body_check(p: &Program, range: &Range, own: &[Value], listed: &[usize]
             "wave64: the first lane's read at {:#x} in the body is not a proven per-lane resource loop's nor listed as the lane's own (the two host waves would exchange inside the candidate loop)",
             read.machine.offset
         ));
+    }
+    Ok(())
+}
+
+fn wave64_one_run(range: &Range) -> Result<(), String> {
+    if range.waterfall {
+        return Err("wave64: a body run once per instance (its first lane is the console wave's, which the two host waves would exchange inside the candidate loop)".into());
     }
     Ok(())
 }
@@ -5475,16 +5401,6 @@ pub(crate) fn note(hash: u64, what: &str) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_walks_come_back_only_when_asked() {
-        for set in [None, Some(""), Some("1"), Some("on"), Some("maybe")] {
-            assert!(!walks_asked(set), "{set:?}");
-        }
-        for set in ["0", " off ", "FALSE", "no"] {
-            assert!(walks_asked(Some(set)), "{set}");
-        }
-    }
-
     /// A program whose rays hit where every ray misses gives nothing of the hit but that it hit:
     /// no distance, no instance, no triangle, which the miss path would have to make up.
     #[test]
@@ -5500,9 +5416,8 @@ mod tests {
 
     /// A compute program that sets every register site `n` reads or keeps, runs the site's
     /// synthetic instructions one after another, and stores the registers they wrote to a
-    /// buffer: translated, with whether it asks for ray tracing (its container's feature flag),
-    /// and whether it binds a structure.
-    fn translated_alone(n: u32, site: &Site) -> Result<(bool, bool), String> {
+    /// buffer: the program as given and with the site in it.
+    fn program_alone(n: u32, site: &Site) -> Result<(crate::NativeProgram, Program), String> {
         use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
         let kinds: &[Kind] = if site.opaque_query() {
             &[Kind::Query]
@@ -5581,12 +5496,49 @@ mod tests {
             Ok(())
         })
         .map_err(|e| format!("rebuilt: {e}"))?;
-        let c = crate::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
-        let shader = crate::emit::translate_built(&c, &native, &p).map_err(|e| e.to_string())?;
-        let made = crate::Container::parse(&shader.dxil).map_err(|e| e.to_string())?;
+        Ok((native, p))
+    }
+
+    const NO_CONTAINER: crate::Container<'static> =
+        crate::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+
+    /// Whether a translated program asks for ray tracing (its container's feature flag).
+    fn traces(dxil: &[u8]) -> Result<bool, String> {
+        let made = crate::Container::parse(dxil).map_err(|e| e.to_string())?;
         let flags = made.part(crate::FourCC::SFI0).ok_or("no feature flags")?.data;
-        let traces = u64::from_le_bytes(flags[..8].try_into().expect("8 bytes")) & 0x10_0000 != 0;
-        Ok((traces, shader.root_srvs.iter().copied().any(is_rtas_slot)))
+        Ok(u64::from_le_bytes(flags[..8].try_into().expect("8 bytes")) & 0x10_0000 != 0)
+    }
+
+    /// [`program_alone`] translated: whether it asks for ray tracing, and whether it binds a
+    /// structure.
+    fn translated_alone(n: u32, site: &Site) -> Result<(bool, bool), String> {
+        let (native, p) = program_alone(n, site)?;
+        let shader = crate::emit::translate_built(&NO_CONTAINER, &native, &p).map_err(|e| e.to_string())?;
+        Ok((traces(&shader.dxil)?, shader.root_srvs.iter().copied().any(is_rtas_slot)))
+    }
+
+    /// The same as the runtime of a converted title has it (`pc_layout`, `pc_lower`).
+    fn translated_alone_for_pc(n: u32, site: &Site) -> Result<(bool, bool), String> {
+        use crate::emit::{pc_layout, pc_lower};
+        use larp_shader_abi::pc::{PcAccessFlags, PcPipelineFamily, PcResourceShape};
+        let (native, p) = program_alone(n, site)?;
+        let c = NO_CONTAINER;
+        let st = crate::structure::structure(&p).map_err(|e| e.to_string())?;
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).map_err(|e| e.to_string())?;
+        let io = crate::io::raise(&p, &native).map_err(|e| e.to_string())?;
+        let made = pc_layout::extract_pc_program_from_parts(&c, &native, &p, &res, &io, 0, None).map_err(|e| e.to_string())?;
+        let linked = pc_layout::link_pc_pass_with_cbv_plan(made.family, 0, &[&made]).map_err(|e| format!("linked: {e:?}"))?;
+        let banks = linked.stage_plans.get(&made.stage).ok_or("no plan of its constant buffers")?;
+        let state = pc_lower::PcLowerState::new(&made, linked.pass_layout.clone(), banks);
+        let (shader, _) = pc_lower::with_pc_state(state, || crate::emit::translate_built(&c, &native, &p));
+        let shader = shader.map_err(|e| e.to_string())?;
+        pc_lower::verify_pc_dxil_bindings(&shader.dxil)?;
+        let flags = linked.pass_layout.access_flags;
+        let structures = made.family == PcPipelineFamily::RayQuery
+            || flags.contains(PcAccessFlags::USES_RTAS)
+            || flags.contains(PcAccessFlags::READS_RAYQUERY)
+            || linked.pass_layout.bindings.iter().any(|b| b.key.shape == PcResourceShape::AccelerationStructure);
+        Ok((traces(&shader.dxil)?, structures))
     }
 
     /// On a card without ray tracing (the GTX 16 series) every site of every listed program
@@ -5594,10 +5546,20 @@ mod tests {
     /// each of the same programs wants the structure of its view, which none of them loads.
     #[test]
     fn every_site_translates_without_ray_tracing() {
+        without_ray_tracing(translated_alone);
+    }
+
+    /// The same for a converted title, whose programs' bindings are laid out apart.
+    #[test]
+    fn every_site_of_a_converted_title_translates_without_ray_tracing() {
+        without_ray_tracing(translated_alone_for_pc);
+    }
+
+    fn without_ray_tracing(translated: fn(u32, &Site) -> Result<(bool, bool), String>) {
         let sites: Vec<&'static Site> = table().iter().flat_map(|e| e.sites.iter()).collect();
         let run = |miss: bool, n: usize| {
             MISS_IN_TEST.set(Some(miss));
-            let r = translated_alone(n as u32, sites[n]);
+            let r = translated(n as u32, sites[n]);
             MISS_IN_TEST.set(None);
             r
         };

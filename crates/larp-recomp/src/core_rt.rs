@@ -60,6 +60,11 @@ const POOL_UNPIN_PAGES_RVA: usize = 0x018_9080;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
+#[inline]
+pub(crate) fn set_image_base(base: usize) {
+    IMAGE_BASE.store(base, std::sync::atomic::Ordering::Release);
+}
+
 pub(crate) const SET_TLS_BITSET_PLANE_FLAGS_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28,
     0x44, 0x89, 0xc3, 0x89,

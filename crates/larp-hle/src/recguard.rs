@@ -89,13 +89,13 @@ const SLOTS: usize = 256;
 const TOLD_MOST: u64 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
+pub enum Mode {
     Report,
     Act,
 }
 
 /// Default `Act` when unset; `0`/`off`/`false`/`no` disables; `report` observes only.
-pub(crate) fn parse(v: Option<&str>) -> Option<Mode> {
+pub fn parse(v: Option<&str>) -> Option<Mode> {
     match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         None | Some("" | "1" | "on" | "true") => Some(Mode::Act),
         Some("report") => Some(Mode::Report),
@@ -117,12 +117,12 @@ fn guard_run<T: Default>(where_at: &'static str, f: impl FnOnce() -> T) -> T {
     }
 }
 
-static PLACED: AtomicBool = AtomicBool::new(false);
-static ACT: AtomicBool = AtomicBool::new(false);
-static BASE: AtomicU64 = AtomicU64::new(0);
-static SIZE: AtomicU64 = AtomicU64::new(0);
-static TSC_PER_US: AtomicU64 = AtomicU64::new(3000);
-static T0: Mutex<Option<Instant>> = Mutex::new(None);
+pub static PLACED: AtomicBool = AtomicBool::new(false);
+pub static ACT: AtomicBool = AtomicBool::new(false);
+pub static BASE: AtomicU64 = AtomicU64::new(0);
+pub static SIZE: AtomicU64 = AtomicU64::new(0);
+pub static TSC_PER_US: AtomicU64 = AtomicU64::new(3000);
+pub static T0: Mutex<Option<Instant>> = Mutex::new(None);
 
 static PUSHES: AtomicU64 = AtomicU64::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
@@ -317,7 +317,7 @@ struct Plan {
     site: u64,
 }
 
-unsafe extern "C" fn e_pusher(regs: *mut Regs) {
+pub unsafe extern "C" fn e_pusher(regs: *mut Regs) {
     if BUSY.try_with(Cell::get).unwrap_or(true) {
         return;
     }

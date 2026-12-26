@@ -37,7 +37,7 @@ fn describe_known_mod(name: &str, kind: ModKind, identity: pe::ProxyIdentity) ->
         return "VISE KB&M plugin · Keep off while LMB native KB&M is enabled".into();
     }
     if lower == "vise-vfs.asi" {
-        return "Non-destructive RAGE9 stream asset loader".into();
+        return "Non-destructive game stream asset loader".into();
     }
     if lower.contains("kerosene") {
         return "Kerosene trainer plugin".into();
@@ -280,7 +280,7 @@ pub fn scan(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> ModI
                 description: if is_dir {
                     format!("Stream override pack ({file_count} files)")
                 } else {
-                    "RAGE9 stream override".into()
+                    "game stream override".into()
                 },
                 sha256_prefix: None,
                 protected: false,
@@ -317,7 +317,7 @@ pub fn scan(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> ModI
                 description: if is_dir {
                     format!("Stream override pack ({file_count} files)")
                 } else {
-                    "RAGE9 stream override".into()
+                    "game stream override".into()
                 },
                 sha256_prefix: None,
                 protected: false,
@@ -877,21 +877,57 @@ pub fn remove_mod(root: &Path, entry: &ModEntry) -> Result<()> {
     remove_path_safe(&entry.path)
 }
 
+impl ConflictFix {
+    /// The file or folder this fix would permanently delete right now.
+    pub fn deletes(&self, root: &Path) -> Option<PathBuf> {
+        let unless_free = |path: PathBuf, disabled: PathBuf| {
+            disabled.try_exists().unwrap_or(true).then_some(path)
+        };
+        match self {
+            Self::DisableViseMnk => unless_free(
+                bin_plugins(root).join("vise-mnk.asi"),
+                bin_plugins(root).join(".disabled/vise-mnk.asi"),
+            ),
+            Self::DisableExternalViceHook(path) => {
+                unless_free(path.clone(), path.with_file_name("ViceHook.dll.disabled"))
+            }
+            Self::RemoveDuplicatePlugin(path) => unless_free(path.clone(), disabled_copy(path)),
+            Self::RemoveDisabledTwin(path) => Some(path.clone()),
+            Self::DisableMod { .. }
+            | Self::MoveReShadeToD3d12
+            | Self::DisableWinmmProxy
+            | Self::EnableVise => None,
+        }
+    }
+}
+
+fn disabled_copy(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".disabled");
+    path.with_file_name(name)
+}
+
 /// Execute a 1-click conflict resolution fix and return a short human-readable status note.
+/// A fix that deletes a file only runs when `approved_deletion` names that exact file.
 pub fn resolve_conflict(
     root: &Path,
     conflict: &ModConflict,
-    _cfg: &mut LmbConfig,
+    approved_deletion: Option<&Path>,
 ) -> Result<String> {
     let fix = conflict
         .fix
         .as_ref()
         .context("This notice does not have an automatic fix")?;
+    let deletes = fix.deletes(root);
+    ensure!(
+        deletes.is_none() || deletes.as_deref() == approved_deletion,
+        "This fix deletes a file, so it has to be confirmed first"
+    );
     match fix {
         ConflictFix::DisableViseMnk => {
             let live = inside(root, Path::new("bin/plugins/vise-mnk.asi"))?;
             let off = inside(root, Path::new("bin/plugins/.disabled/vise-mnk.asi"))?;
-            if off.try_exists()? {
+            if deletes.is_some() {
                 remove_path_safe(&live)?;
             } else {
                 move_no_replace(&live, &off)?;
@@ -909,14 +945,10 @@ pub fn resolve_conflict(
         }
         ConflictFix::DisableExternalViceHook(path) => {
             clean(path)?;
-            let dst = path
-                .parent()
-                .context("Missing parent")?
-                .join("ViceHook.dll.disabled");
-            if dst.try_exists()? {
+            if deletes.is_some() {
                 remove_path_safe(path)?;
             } else {
-                move_no_replace(path, &dst)?;
+                move_no_replace(path, &path.with_file_name("ViceHook.dll.disabled"))?;
             }
             Ok("Disabled duplicate ViceHook.dll".into())
         }
@@ -926,14 +958,10 @@ pub fn resolve_conflict(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "duplicate".into());
-            let dst = path
-                .parent()
-                .context("Missing parent")?
-                .join(format!("{name}.disabled"));
-            if dst.try_exists()? {
+            if deletes.is_some() {
                 remove_path_safe(path)?;
             } else {
-                move_no_replace(path, &dst)?;
+                move_no_replace(path, &disabled_copy(path))?;
             }
             Ok(format!("Disabled duplicate copy of {name}"))
         }
@@ -1109,7 +1137,13 @@ mod tests {
         // Resolve every fixable conflict
         for c in &inv.conflicts {
             if c.fix.is_some() {
-                resolve_conflict(root, c, &mut cfg)?;
+                let deletes = c.fix.as_ref().and_then(|fix| fix.deletes(root));
+                if deletes.is_some() {
+                    assert!(resolve_conflict(root, c, None).is_err());
+                    assert!(resolve_conflict(root, c, Some(root)).is_err());
+                    assert!(deletes.as_ref().unwrap().exists());
+                }
+                resolve_conflict(root, c, deletes.as_deref())?;
             }
         }
         let after = scan(root, &cfg, None);

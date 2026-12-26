@@ -13,7 +13,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
@@ -65,14 +65,13 @@ impl Mode {
 }
 
 /// A queued callback (either a task-queue callback or an async completion routine; larp #5490).
-#[derive(Clone, Copy)]
 enum TaskCallback {
     Queue(Callback),
-    Completion(CompletionRoutine),
+    Completion(CompletionRoutine, Option<Arc<Call>>),
+    Deferred(DeferredTask),
 }
 
 /// A title callback and its context (addresses, so tasks can cross threads).
-#[derive(Clone, Copy)]
 struct Task {
     context: usize,
     callback: TaskCallback,
@@ -86,17 +85,18 @@ impl Task {
         }
     }
 
-    fn completion(block: *mut AsyncBlock, routine: CompletionRoutine) -> Task {
+    fn completion(block: *mut AsyncBlock, routine: CompletionRoutine, keep_alive: Option<Arc<Call>>) -> Task {
         Task {
             context: block as usize,
-            callback: TaskCallback::Completion(routine),
+            callback: TaskCallback::Completion(routine, keep_alive),
         }
     }
 
     fn run(self, canceled: bool) {
         match self.callback {
             TaskCallback::Queue(callback) => callback(self.context as *mut c_void, canceled),
-            TaskCallback::Completion(routine) => routine(self.context as *mut AsyncBlock),
+            TaskCallback::Completion(routine, _keep_alive) => routine(self.context as *mut AsyncBlock),
+            TaskCallback::Deferred(mut work) => work.finish(canceled),
         }
     }
 }
@@ -469,29 +469,35 @@ impl Queue {
         if port > COMPLETION {
             return E_INVALIDARG;
         }
+        if delay_ms == 0 {
+            return self.submit_now(port, task).map_or(E_ABORT, |_| S_OK);
+        }
         let Some(work) = self.accounting.try_acquire_work() else {
             return E_ABORT;
         };
-        let scheduled = ScheduledTask { task, work };
-        if delay_ms == 0 {
-            if let Err(scheduled) = self.deliver(port, scheduled) {
-                drop(scheduled);
-                return E_ABORT;
-            }
-        } else {
-            let queue = self.clone();
-            let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
-            std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
-                if queue.accounting.wait_delay(deadline) {
-                    scheduled.run(true);
-                } else if let Err(scheduled) = queue.deliver(port, scheduled) {
-                    scheduled.run(true);
-                }
-            });
-        }
+        self.deliver_later(port, delay_ms, ScheduledTask { task, work });
         S_OK
+    }
+
+    fn submit_now(self: &Arc<Self>, port: u32, task: Task) -> Result<(), Task> {
+        let Some(work) = self.accounting.try_acquire_work() else {
+            return Err(task);
+        };
+        self.deliver(port, ScheduledTask { task, work }).map_err(|failed| failed.task)
+    }
+
+    fn deliver_later(self: &Arc<Self>, port: u32, delay_ms: u32, scheduled: ScheduledTask) {
+        let queue = self.clone();
+        let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
+        std::thread::spawn(move || {
+            // This thread can run the title's monitors and Immediate callbacks.
+            super::placement::title_thread();
+            if queue.accounting.wait_delay(deadline) {
+                scheduled.run(true);
+            } else if let Err(scheduled) = queue.deliver(port, scheduled) {
+                scheduled.run(true);
+            }
+        });
     }
 
     /// Delivers `task` unless the queue was terminated; returns `Err(task)` if terminated.
@@ -802,9 +808,10 @@ struct CallState {
 
 /// One call in flight, until its result is taken or it fails.
 struct Call {
-    provider: Provider,
+    provider: Option<Provider>,
     context: usize,
     identity: usize,
+    deferred: Option<DeferredWork>,
     state: Mutex<CallState>,
     finished: Condvar,
 }
@@ -823,7 +830,47 @@ impl Call {
             buffer,
             context: self.context as *mut c_void,
         };
-        (self.provider)(op, &data)
+        self.provider.map_or(S_OK, |provider| provider(op, &data))
+    }
+}
+
+struct DeferredWork {
+    queue: Weak<Queue>,
+    finish: Box<dyn Fn(bool) -> HRESULT + Send + Sync>,
+}
+
+/// Cancels an exact scheduled operation even if the title later reuses its block.
+pub(super) struct DeferredCall {
+    block: usize,
+    call: Weak<Call>,
+}
+
+impl DeferredCall {
+    pub(super) fn cancel(self) {
+        if let Some(call) = self.call.upgrade() {
+            complete_call(call, self.block as *mut AsyncBlock, E_ABORT, 0);
+        }
+    }
+}
+
+struct DeferredTask {
+    block: usize,
+    call: Weak<Call>,
+}
+
+impl DeferredTask {
+    fn finish(&mut self, canceled: bool) {
+        if let Some(call) = std::mem::take(&mut self.call).upgrade() {
+            let result = if canceled { E_ABORT } else { S_OK };
+            complete_call(call, self.block as *mut AsyncBlock, result, 0);
+        }
+    }
+}
+
+impl Drop for DeferredTask {
+    fn drop(&mut self) {
+        // Closing the last handle can discard a task on a manual work port.
+        self.finish(true);
     }
 }
 
@@ -854,10 +901,23 @@ pub fn XAsyncBegin(
     _identity_name: *const u8,
     provider: Option<Provider>,
 ) -> HRESULT {
-    let call = match register_call(block, context, identity, provider) {
-        Ok(call) => call,
-        Err(hr) => return hr,
+    let Some(provider) = provider else {
+        return E_INVALIDARG;
     };
+    if block.is_null() {
+        return E_INVALIDARG;
+    }
+    let call = Arc::new(Call {
+        provider: Some(provider),
+        context: context as usize,
+        identity: identity as usize,
+        deferred: None,
+        state: Mutex::default(),
+        finished: Condvar::new(),
+    });
+    if let Err(error) = install_call(block, &call) {
+        return error;
+    }
     // A failed begin fails the call, so the completion routine still runs.
     let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
     if hr < 0 {
@@ -866,23 +926,7 @@ pub fn XAsyncBegin(
     S_OK
 }
 
-fn register_call(
-    block: *mut AsyncBlock,
-    context: *mut c_void,
-    identity: *const c_void,
-    provider: Option<Provider>,
-) -> Result<Arc<Call>, HRESULT> {
-    let provider = provider.ok_or(E_INVALIDARG)?;
-    if block.is_null() {
-        return Err(E_INVALIDARG);
-    }
-    let call = Arc::new(Call {
-        provider,
-        context: context as usize,
-        identity: identity as usize,
-        state: Mutex::default(),
-        finished: Condvar::new(),
-    });
+fn install_call(block: *mut AsyncBlock, call: &Arc<Call>) -> Result<(), HRESULT> {
     let mut calls = lock(&CALLS);
     if calls.contains_key(&(block as usize)) {
         return Err(E_INVALIDARG);
@@ -890,8 +934,43 @@ fn register_call(
     let (status, size) = words(block);
     status.store(E_PENDING as u32 as usize, Ordering::Release);
     size.store(0, Ordering::Release);
-    calls.insert(block as usize, call.clone());
-    Ok(call)
+    calls.insert(block as usize, Arc::clone(call));
+    Ok(())
+}
+
+/// Accept a resultless operation and schedule its work without invoking title
+/// code on the initiating stack, even with an Immediate work port. Captures
+/// held by `finish` live through the title's completion callback.
+pub(super) fn begin_http(
+    block: *mut AsyncBlock,
+    finish: impl Fn(bool) -> HRESULT + Send + Sync + 'static,
+) -> Result<DeferredCall, HRESULT> {
+    if block.is_null() {
+        return Err(E_INVALIDARG);
+    }
+    // SAFETY: the caller supplies an XAsyncBlock valid through completion.
+    let queue = queue(unsafe { (*block).queue }).ok_or(E_INVALIDARG)?;
+    let work = queue.accounting.try_acquire_work().ok_or(E_ABORT)?;
+    let call = Arc::new(Call {
+        provider: None,
+        context: 0,
+        identity: 0,
+        deferred: Some(DeferredWork {
+            queue: Arc::downgrade(&queue),
+            finish: Box::new(finish),
+        }),
+        state: Mutex::default(),
+        finished: Condvar::new(),
+    });
+    install_call(block, &call)?;
+    let block = block as usize;
+    let token = DeferredCall { block, call: Arc::downgrade(&call) };
+    let task = Task {
+        context: block,
+        callback: TaskCallback::Deferred(DeferredTask { block, call: Arc::downgrade(&call) }),
+    };
+    queue.deliver_later(WORK, 1, ScheduledTask { task, work });
+    Ok(token)
 }
 
 pub(super) fn begin_deferred(
@@ -909,7 +988,15 @@ pub(super) fn begin_deferred(
     } else {
         None
     };
-    let call = register_call(block, std::ptr::null_mut(), identity, Some(provider))?;
+    let call = Arc::new(Call {
+        provider: Some(provider),
+        context: 0,
+        identity: identity as usize,
+        deferred: None,
+        state: Mutex::default(),
+        finished: Condvar::new(),
+    });
+    install_call(block, &call)?;
     let original = call.clone();
     let is_cancelled = move || lock(&original.state).completing;
     let mut pending = Deferred {
@@ -1047,13 +1134,21 @@ fn publish_call(
         }
         state.completing = true;
     }
+    let result = if let Some(work) = &call.deferred {
+        (work.finish)(result == E_ABORT)
+    } else {
+        result
+    };
     // Read and retain before publishing: once the status is set (or `OP_CLEANUP`
     // runs), the title may free or reuse the block and close its queue handle (larp #5490).
     // SAFETY: a block in flight is valid; status stays `E_PENDING` until
     // published below.
     let (completion_queue, routine) = unsafe {
         let routine = (*block).callback;
-        let q = routine.and_then(|_| queue((*block).queue));
+        let q = routine.and_then(|_| match &call.deferred {
+            Some(work) => work.queue.upgrade(),
+            None => queue((*block).queue),
+        });
         (q, routine)
     };
     let (status, size) = words(block);
@@ -1085,10 +1180,17 @@ fn publish_call(
         state.done = true;
         call.finished.notify_all();
     }
-    let task = Task::completion(block, routine?);
-    Some(move || match completion_queue {
-        Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
-        _ => task.run(true),
+    let routine = routine?;
+    let keep_alive = call.deferred.is_some().then_some(call);
+    let task = Task::completion(block, routine, keep_alive);
+    Some(move || {
+        let queued = match completion_queue {
+            Some(queue) => queue.submit_now(COMPLETION, task),
+            None => Err(task),
+        };
+        if let Err(task) = queued {
+            task.run(true);
+        }
     })
 }
 

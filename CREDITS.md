@@ -23,13 +23,13 @@ The BUILD.txt file is a text file that is included in Windows archived files tha
 
 ## Light estimate for cards below DXR tier 1.1 (GTX 16 series)
 
-Unofficial, on top of `v0.8.1` (`eb5ba05`). Not part of an upstream release.
+Unofficial, on top of `v0.9.0` (`8f4174a`; first made for `v0.8.1`, `eb5ba05`). Not part of an upstream release.
 
 | Part | Paths | From |
 |---|---|---|
 | Indirect light estimated from the picture | `crates/larp-gpu/src/ambient.rs`, `crates/larp-gpu/src/draw/lighting.rs`, `crates/larp-gpu/src/program_text.rs` | AURA v1.1.2 (`nogueiraaaabb/aura`), itself from Darner (`TrustNo1`, `git.gtahub.st/TrustNo1/Darner`). Both GPL-3.0-or-later. |
 | Ray-hit shading programs left out where rays find nothing | `crates/larp-gpu/src/draw/lighting.rs` | AURA v1.1.6 |
-| Ray queries answered as misses at each site | `crates/larp-shader/src/emit/` (`sites.rs`, `rayquery.rs`, `intersect.rs`, `sun_alpha.rs`, `by_hash.rs`) | Written for this branch, after the behaviour of Darner's and AURA's no-ray-query shaders |
+| Ray queries answered as misses at each site | `crates/larp-shader/src/emit/` (`sites.rs`, `rayquery.rs`, `intersect.rs`, `sun_alpha.rs`, `by_hash.rs`, `pc_layout.rs`), `crates/larp-shader-abi/src/emit/sites.rs` | Written for this branch, after the behaviour of Darner's and AURA's no-ray-query shaders |
 
 ## Reproducing a release from source
 

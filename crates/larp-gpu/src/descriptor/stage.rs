@@ -131,6 +131,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::{KIND_SHIFT, MIP, PLACED, Record, View, view_at};
+use crate::pc_bindless::placed::PlacedCell;
 use crate::object::This;
 
 /// Slots a thread takes from the region at a time.
@@ -851,7 +852,7 @@ pub(crate) fn mips_changed(handles: &[u64]) {
     }
 }
 
-fn clear_answer(entry: Option<&Entry>, generation: u32) {
+fn clear_answer(entry: Option<Entry<'_>>, generation: u32) {
     if let Some(e) = entry {
         let key = e.key.load(Acquire);
         if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
@@ -876,10 +877,6 @@ fn mark_met(kept: &Kept) {
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
     invalidate(start, end, true);
-}
-
-pub(crate) fn buffers_moved() {
-    BUFFER_SEQ.fetch_add(1, SeqCst);
 }
 
 /// A texture registry or object change cannot change the buffer backing,
@@ -1155,6 +1152,7 @@ pub(crate) struct Kept {
     /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
     /// answers no more.
     met: AtomicBool,
+    plain_waits: AtomicBool,
     /// Mutually exclusive buffer resolution ([`Resolved`]) or texture host
     /// side ([`super::host::TextureUse`]), captured at making after `stamp`.
     target: KeptTarget,
@@ -1192,7 +1190,7 @@ impl KeptTarget {
 }
 
 #[cfg(not(feature = "diagnostics"))]
-const _: () = assert!(std::mem::size_of::<Kept>() <= 160);
+const _: () = assert!(std::mem::size_of::<Kept>() <= 256);
 
 impl Drop for Kept {
     /// Overwrites the staged descriptor with a matching null view before
@@ -1212,51 +1210,103 @@ impl Drop for Kept {
 /// The kept views of table entries, by the entry's index, in pages made at
 /// their first use.
 #[derive(Default)]
-struct Entry {
+struct EntryBlock {
     /// The record words it answers and its slot: the generation (with
     /// [`TEXTURE`] for what it views) above, the heap slot below; 0 none.
-    key: AtomicU64,
+    key: [AtomicU64; ENTRY_BLOCK],
+    hits: [EntryHit; ENTRY_BLOCK],
+    owners: [EntryOwner; ENTRY_BLOCK],
+}
+
+#[derive(Default)]
+struct EntryHit {
     /// The frame of its last use plus one (written at most once a frame,
     /// [`touch`]); 0: it holds no view.
     used: AtomicU64,
-    /// Its kept view, made and let go under this lock.
-    kept: Mutex<Option<Arc<Kept>>>,
     /// Where `kept` is, for a bind to read with no lock ([`kept_answering`]):
     /// stored before the key that names its slot, and cleared or replaced
     /// before the view is let go ([`retire`]); null none.
     view: AtomicPtr<Kept>,
+    /// 2D extent and view kind published with the object's record generation.
+    extent: AtomicU64,
+}
+
+#[derive(Default)]
+struct EntryOwner {
+    kept: Mutex<Option<Arc<Kept>>>,
     /// Of an entry of [`PLACED_TABLE`]: the generation it is given out at
     /// (0: never given), moved when it ends ([`left`]).
     generation: AtomicU32,
 }
+const ENTRY_BLOCK: usize = 16;
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
 /// Entries by index, in pages made at their first use.
-struct Table([OnceLock<Box<[Entry]>>; PAGES]);
+struct Table([OnceLock<Box<[EntryBlock]>>; PAGES]);
+
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+    key: &'a AtomicU64,
+    used: &'a AtomicU64,
+    kept: &'a Mutex<Option<Arc<Kept>>>,
+    view: &'a AtomicPtr<Kept>,
+    extent: &'a AtomicU64,
+    generation: &'a AtomicU32,
+}
+
+impl EntryBlock {
+    #[inline]
+    fn at(&self, i: usize) -> Entry<'_> {
+        let hit = &self.hits[i];
+        let owner = &self.owners[i];
+        Entry {
+            key: &self.key[i],
+            used: &hit.used,
+            kept: &owner.kept,
+            view: &hit.view,
+            extent: &hit.extent,
+            generation: &owner.generation,
+        }
+    }
+
+    fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
+        (0..ENTRY_BLOCK).map(|i| self.at(i))
+    }
+}
 
 impl Table {
     /// Entry `i`, its page made now if it is not yet; none past the table.
     #[inline]
-    fn entry(&self, i: u32) -> Option<&Entry> {
+    fn entry(&self, i: u32) -> Option<Entry<'_>> {
         let slot = self.0.get(i as usize / PAGE)?;
         let page = match slot.get() {
             Some(page) => page,
             None => Self::init_page(slot),
         };
-        page.get(i as usize % PAGE)
+        Some(page[i as usize % PAGE / ENTRY_BLOCK].at(i as usize % ENTRY_BLOCK))
     }
 
     #[cold]
     #[inline(never)]
-    fn init_page(slot: &OnceLock<Box<[Entry]>>) -> &[Entry] {
-        slot.get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect())
+    fn init_page(slot: &OnceLock<Box<[EntryBlock]>>) -> &[EntryBlock] {
+        slot.get_or_init(|| (0..PAGE / ENTRY_BLOCK).map(|_| EntryBlock::default()).collect())
     }
 
     /// Entry `i`, if its page is made.
     #[inline]
-    fn made(&self, i: u32) -> Option<&Entry> {
-        self.0.get(i as usize / PAGE)?.get()?.get(i as usize % PAGE)
+    fn made(&self, i: u32) -> Option<Entry<'_>> {
+        Some(self.block(i)?.at(i as usize % ENTRY_BLOCK))
+    }
+
+    #[inline]
+    fn block(&self, i: u32) -> Option<&EntryBlock> {
+        self.0.get(i as usize / PAGE)?.get()?.get(i as usize % PAGE / ENTRY_BLOCK)
+    }
+
+    #[inline]
+    fn key(&self, i: u32) -> Option<u64> {
+        Some(self.block(i)?.key[i as usize % ENTRY_BLOCK].load(Acquire))
     }
 }
 
@@ -1268,21 +1318,76 @@ static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
 /// The flag of [`Entry::key`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
+const PLAIN: u32 = 1 << 30;
+const _: () = assert!(PLAIN > super::GENERATIONS);
 
 /// The table's entry `i`, its page made now if it is not yet; none past the
 /// table.
-fn entry(i: u32) -> Option<&'static Entry> {
+fn entry(i: u32) -> Option<Entry<'static>> {
     TABLE.entry(i)
 }
 
 /// The table's entry `i`, if its page is made.
-fn entry_made(i: u32) -> Option<&'static Entry> {
+fn entry_made(i: u32) -> Option<Entry<'static>> {
     TABLE.made(i)
+}
+
+// D3D12's maximum 2D dimension (16,384) fits in 15 bits.
+const EXTENT_BITS: u32 = 15;
+const EXTENT_MASK: u64 = (1 << EXTENT_BITS) - 1;
+
+fn pack_extent(generation: u32, unordered: bool, width: u32, height: u32) -> Option<u64> {
+    let (width, height) = (u64::from(width), u64::from(height));
+    (width > 0 && width <= EXTENT_MASK && height > 0 && height <= EXTENT_MASK).then_some(
+        (u64::from(generation) << 32) | (u64::from(unordered) << 30) | (height << EXTENT_BITS) | width,
+    )
+}
+
+fn unpack_extent(packed: u64, generation: u32, unordered: bool) -> Option<(u32, u32)> {
+    (packed != 0 && packed >> 32 == u64::from(generation) && (packed >> 30) & 1 == u64::from(unordered))
+        .then_some(((packed & EXTENT_MASK) as u32, ((packed >> EXTENT_BITS) & EXTENT_MASK) as u32))
+}
+
+pub(super) fn publish_texture_extent(i: u32, generation: u32, unordered: bool, width: u32, height: u32) {
+    if let Some(packed) = pack_extent(generation, unordered, width, height)
+        && let Some(e) = entry(i)
+    {
+        e.extent.store(packed, Release);
+    }
+}
+
+pub(super) fn texture_extent(i: u32, generation: u32, unordered: bool) -> Option<(u32, u32)> {
+    unpack_extent(entry_made(i)?.extent.load(Acquire), generation, unordered)
+}
+
+/// Reuses the placed staging entry's published size. Read no resource or
+/// retired staging pointer, even if the list has yet to bind its tables.
+pub(super) fn placed_texture_extent(r: &Record, unordered: bool) -> Option<(u32, u32)> {
+    let (i, generation) = carried_entry(r)?;
+    let e = PLACED_TABLE.made(i)?;
+    let key = e.key.load(Acquire);
+    if !answers(key, generation) {
+        return None;
+    }
+    let extent = unpack_extent(e.extent.load(Acquire), key as u32, unordered)?;
+    (e.key.load(Acquire) == key && e.generation.load(Acquire) == generation).then_some(extent)
+}
+
+fn kept_texture_extent(kept: &Kept, slot: u32) -> Option<u64> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    let View::Placed(unordered, _, view) = &kept.view else { return None };
+    let mip = super::texture_2d_mip(*unordered, &view[..])?;
+    let desc = kept.target.texture()?.side.copy.as_deref()?.desc();
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return None;
+    }
+    let (w, h) = crate::resource::extent_at_mip(desc.Width.try_into().ok()?, desc.Height, desc.MipLevels.into(), mip)?;
+    pack_extent(slot, *unordered, w, h)
 }
 
 /// Whether the entry key `key` answers for records of `generation`.
 fn answers(key: u64, generation: u32) -> bool {
-    key != 0 && (key >> 32) as u32 & !TEXTURE == generation
+    key != 0 && (key >> 32) as u32 & !(TEXTURE | PLAIN) == generation
 }
 
 /// The ranges of the kept views that have one, for [`changed`]: by the
@@ -1564,7 +1669,7 @@ pub(crate) struct Quick {
 pub(crate) fn quick(r: &Record) -> Option<Quick> {
     match r.generation >> KIND_SHIFT {
         0 => {
-            let key = entry_made(r.i)?.key.load(Acquire);
+            let key = TABLE.key(r.i)?;
             let flags = (key >> 32) as u32;
             answers(key, r.generation).then_some(Quick {
                 index: key as u32,
@@ -1579,7 +1684,7 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
                 return Some(Quick { index: c.index, texture: false, carried: true });
             }
             let (i, generation) = carried_entry(r)?;
-            let key = PLACED_TABLE.made(i)?.key.load(Acquire);
+            let key = PLACED_TABLE.key(i)?;
             let flags = (key >> 32) as u32;
             answers(key, generation).then_some(Quick {
                 index: key as u32,
@@ -1589,6 +1694,190 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
         }
         _ => None,
     }
+}
+
+#[inline]
+pub(crate) fn quick_plain(r: &Record) -> Option<u32> {
+    if r.generation >> KIND_SHIFT != MIP {
+        return None;
+    }
+    let (i, generation) = carried_entry(r)?;
+    if generation & (TEXTURE | PLAIN) != 0 {
+        return None;
+    }
+    let e = PLACED_TABLE.made(i)?;
+    let key = e.key.load(Acquire);
+    if (key >> 32) as u32 != generation | TEXTURE | PLAIN {
+        plain::probed(false);
+        return None;
+    }
+    touch_plain(e.used, now());
+    plain::probed(true);
+    Some(key as u32)
+}
+
+#[inline]
+fn touch_plain(used: &AtomicU64, now: u64) {
+    if used.load(Relaxed) != now {
+        used.store(now, Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum NotPlain {
+    Target,
+    Uav,
+    Mips,
+    Mutable,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PlainFacts {
+    unordered: bool,
+    nothing: bool,
+    buffer: bool,
+    handle: bool,
+    kept_texture: bool,
+    placed: bool,
+    pinned: bool,
+    cast: bool,
+    twin: bool,
+    alias: bool,
+    host_copy: bool,
+    host_flags: u32,
+    alias_pool: bool,
+}
+
+fn plain_shape(f: &PlainFacts) -> Result<(), NotPlain> {
+    const TARGET_OR_DEPTH: u32 = 0x1 | 0x2;
+    const UNORDERED_ACCESS: u32 = 0x4;
+    if f.host_flags & TARGET_OR_DEPTH != 0 || f.alias_pool {
+        return Err(NotPlain::Target);
+    }
+    if f.unordered || f.host_flags & UNORDERED_ACCESS != 0 {
+        return Err(NotPlain::Uav);
+    }
+    let per_list_work = f.nothing || f.buffer || f.placed || f.pinned || f.cast || f.twin || f.alias || f.host_copy;
+    if f.handle && f.kept_texture && !per_list_work { Ok(()) } else { Err(NotPlain::Mutable) }
+}
+
+fn plain_facts(view: &View, target: &KeptTarget) -> PlainFacts {
+    let texture = match target {
+        KeptTarget::Texture(t) => Some(&**t),
+        _ => None,
+    };
+    let side = texture.map(|t| &t.texture.side);
+    let copy = side.and_then(|s| s.copy.as_deref());
+    PlainFacts {
+        unordered: matches!(view, View::Unordered(..) | View::Placed(true, ..)),
+        nothing: of_nothing(view),
+        buffer: matches!(target, KeptTarget::Buffer(_)) || matches!(view, View::Placed(_, resource, _) if resource[0] == BUFFER),
+        handle: matches!(view, View::Placed(false, resource, desc)
+            if resource[0] != BUFFER && crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32)),
+        kept_texture: texture.is_some(),
+        placed: texture.is_some_and(|t| t.texture.placed.is_some()),
+        pinned: texture.is_some_and(|t| t._pin.is_some()),
+        cast: side.is_some_and(|s| s.cast),
+        twin: side.is_some_and(|s| s.twin.is_some()),
+        alias: side.is_some_and(|s| s.alias.is_some()),
+        host_copy: copy.is_some(),
+        host_flags: copy.map_or(0, |c| c.flags()),
+        alias_pool: copy.is_some_and(|c| c.in_alias_pool()),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shown {
+    Settled,
+    Pending,
+    Other,
+}
+
+fn shown_of(entry: Option<(bool, bool)>) -> Shown {
+    match entry {
+        Some((true, true)) => Shown::Settled,
+        Some((true, false)) => Shown::Pending,
+        _ => Shown::Other,
+    }
+}
+
+fn shown_now(kept: &Kept) -> Shown {
+    let staged = kept.staged.resource.as_ref().map(windows::core::Interface::as_raw);
+    shown_of(crate::texevents::lookup(&kept.view).ok().map(|(hosted, _)| {
+        let made = hosted.made().map(windows::core::Interface::as_raw);
+        (staged.is_some() && made == staged, hosted.settled())
+    }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Plain {
+    Yes,
+    Waits,
+    No(NotPlain),
+}
+
+fn plain_of(shape: Result<(), NotPlain>, shown: impl FnOnce() -> Shown) -> Plain {
+    match shape {
+        Err(why) => Plain::No(why),
+        Ok(()) => match shown() {
+            Shown::Settled => Plain::Yes,
+            Shown::Pending => Plain::Waits,
+            Shown::Other => Plain::No(NotPlain::Mips),
+        },
+    }
+}
+
+fn plain_now(kept: &Kept) -> Plain {
+    plain_of(plain_shape(&plain_facts(&kept.view, &kept.target)), || shown_now(kept))
+}
+
+fn plain_flag(kept: &Kept) -> u32 {
+    if !crate::perf_flags::plain_views() {
+        return 0;
+    }
+    match plain_now(kept) {
+        Plain::Yes => {
+            plain::marked(false);
+            PLAIN
+        }
+        Plain::Waits => {
+            kept.plain_waits.store(true, Relaxed);
+            plain::excluded(NotPlain::Mips);
+            0
+        }
+        Plain::No(why) => {
+            plain::excluded(why);
+            0
+        }
+    }
+}
+
+fn count_unplain(kept: &Kept) {
+    if crate::perf_flags::plain_views()
+        && let Err(why) = plain_shape(&plain_facts(&kept.view, &kept.target))
+    {
+        plain::excluded(why);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn promote_plain(e: Entry<'_>, key: u64, kept: &Kept) {
+    match plain_now(kept) {
+        Plain::Yes => {
+            if mark_plain(e, key) {
+                kept.plain_waits.store(false, Relaxed);
+                plain::marked(true);
+            }
+        }
+        Plain::Waits => {}
+        Plain::No(_) => kept.plain_waits.store(false, Relaxed),
+    }
+}
+
+fn mark_plain(e: Entry<'_>, key: u64) -> bool {
+    let _ranged = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+    e.key.compare_exchange(key, key | u64::from(PLAIN) << 32, AcqRel, Relaxed).is_ok()
 }
 
 /// A slot carried in a record ([`carry`]).
@@ -1621,19 +1910,34 @@ const ENTRY: u32 = 0xFFFF_FE00;
 /// The words a record carries for entry `i` of [`PLACED_TABLE`] at
 /// `generation`, in the form of [`carried_words`].
 #[inline]
-fn entry_words(r: &Record, i: u32, generation: u32) -> [u32; 5] {
-    carried_words(r, &Carried { index: 0, slot: i, serial: u64::from(generation), position: ENTRY })
+fn entry_words(r: &Record, i: u32, generation: u32, cell: u32) -> [u32; 5] {
+    carried_words(r, &Carried { index: 0, slot: i, serial: u64::from(cell) << 32 | u64::from(generation), position: ENTRY })
 }
 
 /// The entry of [`PLACED_TABLE`] record `r` carries and its generation, if
 /// it carries one.
 #[inline]
 fn carried_entry(r: &Record) -> Option<(u32, u32)> {
-    let [i, generation, hi, position, check] = r.carried;
-    if check == 0 || position != ENTRY || hi != 0 {
+    let [i, generation, cell, position, check] = r.carried;
+    if check == 0 || position != ENTRY {
         return None;
     }
-    (entry_words(r, i, generation)[4] == check).then_some((i, generation))
+    (entry_words(r, i, generation, cell)[4] == check).then_some((i, generation))
+}
+
+const CELL: u32 = 0xFFFF_FB00;
+
+fn cell_words(r: &Record, cell: u32) -> [u32; 5] {
+    carried_words(r, &Carried { index: 0, slot: 0, serial: u64::from(cell) << 32, position: CELL })
+}
+
+pub(super) fn carried_cell(r: &Record, address: u64) -> Option<&'static PlacedCell> {
+    let [slot, low, cell, position, check] = r.carried;
+    if check == 0 || !matches!(position, ENTRY | CELL) {
+        return None;
+    }
+    let carried = Carried { index: 0, slot, serial: u64::from(cell) << 32 | u64::from(low), position };
+    (carried_words(r, &carried)[4] == check).then(|| PlacedCell::carried(cell, address)).flatten()
 }
 
 /// The place a record carries for bytes of the fed heap in place of a
@@ -1669,7 +1973,7 @@ pub(crate) fn test_bytes_record(i: u32, generation: u32, at: u64, len: u32) -> [
 /// The slot record `r` carries, if it carries one whose set has it still.
 fn carried(r: &Record) -> Option<Carried> {
     let [slot, lo, hi, position, check] = r.carried;
-    if check == 0 || position == ENTRY || position == BYTES {
+    if check == 0 || matches!(position, ENTRY | BYTES | CELL) {
         return None;
     }
     let heap = heap()?;
@@ -1813,7 +2117,7 @@ pub(crate) enum Got {
     Other(View),
 }
 
-const _: () = assert!(std::mem::size_of::<Got>() <= 40);
+const _: () = assert!(std::mem::size_of::<Got>() <= 136);
 
 /// The entry of a table's list for record `r` (no constant buffer view:
 /// those are the draw's): its staged view, found or made now, for the list
@@ -1922,7 +2226,8 @@ fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool
 /// [`kept_answers`]: read from the entry's place for it ([`Entry::view`])
 /// with no lock. For a live list's look ([`take`], [`find`]): a view whose
 /// place it read is let go only after it ends.
-fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> Option<*const Kept> {
+#[inline]
+fn kept_answering(e: Entry<'_>, key: u64, generation: u32, words: Option<u64>) -> Option<*const Kept> {
     if !answers(key, generation) {
         return None;
     }
@@ -1934,7 +2239,7 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
 /// key `new`: its place first, then the key, so a bind that reads the key
 /// finds the place. The view it replaces, if any: it answers no more once
 /// this returns, and the caller retires it ([`retire`]).
-fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
+fn put_kept(e: Entry<'_>, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
     e.used.store(now, Relaxed);
@@ -1955,7 +2260,7 @@ enum EntryTurn<'a> {
 
 /// Only a live list can use an answer read without the entry lock.
 /// Default-ON (`LARP_ENTRY_BUSY_DIRECT=0` disables and blocks on the mutex).
-fn entry_turn(e: &Entry, generation: u32, words: Option<u64>) -> EntryTurn<'_> {
+fn entry_turn<'a>(e: Entry<'a>, generation: u32, words: Option<u64>) -> EntryTurn<'a> {
     static DIRECT: OnceLock<bool> = OnceLock::new();
     if !*DIRECT.get_or_init(|| crate::draw::opt_flag("LARP_ENTRY_BUSY_DIRECT")) {
         return EntryTurn::Held(e.kept.lock().unwrap_or_else(|p| p.into_inner()));
@@ -1978,8 +2283,9 @@ fn entry_turn(e: &Entry, generation: u32, words: Option<u64>) -> EntryTurn<'_> {
     EntryTurn::Busy
 }
 
-fn table_answer(e: &Entry, kept: *const Kept) -> Got {
-    touch(&e.used, now());
+#[inline]
+fn table_answer(e: Entry<'_>, kept: *const Kept) -> Got {
+    touch(e.used, now());
     Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
 }
 
@@ -2025,7 +2331,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
     };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
-        touch(&e.used, now);
+        touch(e.used, now);
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
     let Some(view) = view else {
@@ -2043,6 +2349,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
     if super::host::is_texture_view(&kept.view) {
         flags |= TEXTURE;
     }
+    count_unplain(&kept);
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
     let old = {
         let mut ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2081,6 +2388,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
 /// ([`PLACED_TABLE`]), found, or with `make` made now, as [`take_kept`]
 /// does a table entry's; by the record's words ([`take_placed`]) if it
 /// carries no entry or one that ended.
+#[inline]
 fn take_entry(r: &Record, make: bool) -> Got {
     let Some((i, generation)) = carried_entry(r) else {
         return take_placed(r.i, r.generation, make);
@@ -2089,10 +2397,19 @@ fn take_entry(r: &Record, make: bool) -> Got {
         return take_placed(r.i, r.generation, make);
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
-    let now = now();
-    if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
+    let key = e.key.load(Acquire);
+    if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
+        if crate::perf_flags::plain_views() && live_ref(kept).plain_waits.load(Relaxed) {
+            promote_plain(e, key, live_ref(kept));
+        }
         return table_answer(e, kept);
     }
+    take_entry_miss(r, make, i, generation, e, words)
+}
+
+#[inline(never)]
+fn take_entry_miss(r: &Record, make: bool, i: u32, generation: u32, e: Entry<'_>, words: u64) -> Got {
+    let now = now();
     // PLACED/MIP decode via immutable shapes or the atomic name ring.
     // Unlike take_kept, this never needs the VIEWS lock under e.kept.
     let mut held = match entry_turn(e, generation, Some(words)) {
@@ -2108,7 +2425,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
     };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
-        touch(&e.used, now);
+        touch(e.used, now);
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
     // The entry ended since the record was written ([`left`]): the record
@@ -2133,6 +2450,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
     if super::host::is_texture_view(&kept.view) {
         flags |= TEXTURE;
     }
+    flags |= plain_flag(&kept);
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
     let old = {
         let mut ranged = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
@@ -2152,6 +2470,8 @@ fn take_entry(r: &Record, make: bool) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
+        let extent = kept_texture_extent(&kept, new as u32).unwrap_or(0);
+        e.extent.store(extent, Release);
         put_kept(e, &mut held, &kept, new, now)
     };
     drop(held);
@@ -2413,6 +2733,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         buf_stamp,
         is_buffer: buffer,
         met: AtomicBool::new(false),
+        plain_waits: AtomicBool::new(false),
         target,
         used: AtomicU64::new(0),
     });
@@ -2451,19 +2772,17 @@ pub(super) fn per_frame_placed(unordered: bool, resource: &[u32; 14], desc: &[u3
 /// made (no staging region yet, no slot free, refused).
 pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     let View::Placed(unordered, resource, desc) = view else { return [0; 5] };
-    let entry = |place: u64| {
-        let r = Record { i, generation, carried: [0; 5] };
-        match named(u64::from(generation) << 32 | u64::from(i), place) {
-            Some((entry, at)) => entry_words(&r, entry, at),
-            None => [0; 5],
-        }
+    let r = Record { i, generation, carried: [0; 5] };
+    let entry = |place: u64, cell: u32| {
+        named(u64::from(generation) << 32 | u64::from(i), place).map(|(entry, at)| entry_words(&r, entry, at, cell))
     };
     if resource[0] != BUFFER {
+        let cell = PlacedCell::at(u64::from(desc[10]) | u64::from(desc[11]) << 32).id();
         let kind = generation >> KIND_SHIFT;
-        return match range(view).filter(|_| !*unordered && (kind == PLACED || kind == MIP)) {
-            Some((place, _)) => entry(place),
-            None => [0; 5],
-        };
+        return range(view)
+            .filter(|_| !*unordered && (kind == PLACED || kind == MIP))
+            .and_then(|(place, _)| entry(place, cell))
+            .unwrap_or_else(|| cell_words(&r, cell));
     }
     if generation >> KIND_SHIFT != PLACED {
         return [0; 5];
@@ -2472,7 +2791,7 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     // A view of a piece: the piece's release ends it (`crate::pieces`).
     if crate::pieces::holds(range.0, 1) {
         count(N::NamedPieces);
-        return entry(range.0);
+        return entry(range.0, 0).unwrap_or_default();
     }
     // A view of bytes of the fed heap: the record carries where they lie,
     // and no view of them is made here.
@@ -2535,7 +2854,7 @@ pub(crate) fn carry_placed_buffer(
         count(N::NamedPieces);
         let r = Record { i, generation, carried: [0; 5] };
         let words = match named(u64::from(generation) << 32 | u64::from(i), range.0) {
-            Some((entry, at)) => entry_words(&r, entry, at),
+            Some((entry, at)) => entry_words(&r, entry, at, 0),
             None => [0; 5],
         };
         return (words, false);
@@ -2795,7 +3114,7 @@ impl Mine {
             inner.framed.get(at.position as usize)?.as_ref()
         };
         if framed.slot != at.slot
-            || !matches!(&framed.view, View::Placed(u, r, d) if *u == unordered && r.as_ref() == resource && d.as_ref() == desc)
+            || !matches!(&framed.view, View::Placed(u, r, d) if *u == unordered && r == resource && d == desc)
         {
             return None;
         }
@@ -2853,6 +3172,7 @@ impl Mine {
 pub(crate) fn forgot(i: u32, generation: u32) {
     count(N::Releases);
     if let Some(e) = entry_made(i) {
+        e.extent.store(0, Release);
         e.generation.store(((generation + 1) & super::GENERATIONS).max(1), Release);
         let key = e.key.load(Acquire);
         if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
@@ -2938,7 +3258,7 @@ fn sweep_table_incremental(
         let p = (start + offset) % PAGES;
         next_cursor = (p + 1) % PAGES;
         let Some(page) = table.0[p].get() else { continue };
-        for (n, e) in page.iter().enumerate() {
+        for (n, e) in page.iter().flat_map(EntryBlock::entries).enumerate() {
             let used = e.used.load(Relaxed);
             if used == 0 {
                 continue;
@@ -2990,6 +3310,9 @@ pub(crate) fn sweep() {
     let last = SWEPT.load(Relaxed);
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
+    }
+    if crate::perf_flags::plain_views() {
+        plain::report(frame);
     }
     let now = frame + 1;
     let mut retired: Vec<Ended> = Vec::new();
@@ -3049,7 +3372,7 @@ pub(crate) fn purge_placed_in(heaps: &[usize]) -> usize {
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         for (p, page_cell) in table.0.iter().enumerate() {
             let Some(page) = page_cell.get() else { continue };
-            for (n, e) in page.iter().enumerate() {
+            for (n, e) in page.iter().flat_map(EntryBlock::entries).enumerate() {
                 if e.used.load(Relaxed) == 0 && e.key.load(Acquire) == 0 {
                     continue;
                 }
@@ -3288,6 +3611,7 @@ mod released_retire_tests {
             buf_stamp: 0,
             is_buffer: false,
             met: AtomicBool::new(false),
+            plain_waits: AtomicBool::new(false),
             target: KeptTarget::None,
             used: AtomicU64::new(0),
         })
@@ -3605,11 +3929,11 @@ pub(crate) fn line(frames: f64) {
     let changes = changes - SEEN.swap(changes, Relaxed) + c[N::MipChanges as usize];
     let mut kept = 0;
     for page in TABLE.0.iter().filter_map(OnceLock::get) {
-        kept += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+        kept += page.iter().flat_map(|b| &b.key).filter(|k| k.load(Relaxed) != 0).count();
     }
     let mut kept_named = 0;
     for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
-        kept_named += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+        kept_named += page.iter().flat_map(|b| &b.key).filter(|k| k.load(Relaxed) != 0).count();
     }
     let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
     tracing::debug!(
@@ -3755,7 +4079,7 @@ pub(crate) fn line(frames: f64) {
 pub(crate) fn test_placed_record(address: u64) -> Record {
     let mut record = Record { i: 1, generation: PLACED << KIND_SHIFT, carried: [0; 5] };
     let (i, generation) = named(u64::from(record.generation) << 32 | 1, address).unwrap();
-    record.carried = entry_words(&record, i, generation);
+    record.carried = entry_words(&record, i, generation, 0);
     let key = u64::from(generation | TEXTURE) << 32 | 7;
     let mut ranged = RANGED_ENTRIES.lock().unwrap();
     ranged.get_or_insert_with(Ranged::default).insert(i, generation, address, address + 1);
@@ -3925,13 +4249,34 @@ mod entry_busy_direct_tests {
     use super::*;
 
     #[test]
+    fn dense_keys_and_owners_stay_paired_across_blocks_and_pages() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        for i in [0, ENTRY_BLOCK - 1, ENTRY_BLOCK, PAGE - 1, PAGE, PAGE * PAGES - 1] {
+            let e = table.entry(i as u32).unwrap();
+            e.key.store(i as u64 + 1, Release);
+            e.used.store(i as u64 + 2, Relaxed);
+            e.generation.store(i as u32 + 3, Release);
+        }
+        for i in [0, ENTRY_BLOCK - 1, ENTRY_BLOCK, PAGE - 1, PAGE, PAGE * PAGES - 1] {
+            let e = table.made(i as u32).unwrap();
+            assert_eq!(table.key(i as u32), Some(i as u64 + 1));
+            assert_eq!(e.key.load(Acquire), i as u64 + 1);
+            assert_eq!(e.used.load(Relaxed), i as u64 + 2);
+            assert_eq!(e.generation.load(Acquire), i as u32 + 3);
+        }
+        assert!(table.made((PAGE * 2) as u32).is_none());
+        assert!(table.entry((PAGE * PAGES) as u32).is_none());
+    }
+
+    #[test]
     fn a_poisoned_entry_lock_is_taken() {
-        let e = Entry::default();
+        let block = EntryBlock::default();
+        let e = block.at(0);
         assert!(std::panic::catch_unwind(|| {
             let _held = e.kept.lock().unwrap();
             panic!("maker unwound");
         }).is_err());
-        assert!(matches!(entry_turn(&e, 1, None), EntryTurn::Held(_)));
+        assert!(matches!(entry_turn(e, 1, None), EntryTurn::Held(_)));
     }
 
     #[test]
@@ -3943,9 +4288,10 @@ mod entry_busy_direct_tests {
 
     #[test]
     fn busy_entry_spin_falls_back_when_maker_holds_lock() {
-        let e = Entry::default();
+        let block = EntryBlock::default();
+        let e = block.at(0);
         let _held = e.kept.lock().unwrap();
-        let turn = entry_turn(&e, 1, None);
+        let turn = entry_turn(e, 1, None);
         assert!(matches!(turn, EntryTurn::Busy));
     }
 
@@ -3958,5 +4304,347 @@ mod entry_busy_direct_tests {
         let expected = ((generation + 1) & super::super::GENERATIONS).max(1);
         assert_eq!(e.generation.load(Acquire), expected);
         assert!(matches!(take_kept(i, generation), Got::Gone));
+    }
+}
+
+pub(crate) mod plain {
+    use std::cell::Cell;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use super::NotPlain;
+
+    const HITS: usize = 0;
+    const MISSES: usize = 1;
+    const MARKED: usize = 2;
+    const PROMOTED: usize = 3;
+    const EXCLUDED: usize = 4;
+    const N: usize = EXCLUDED + 4;
+    const TOGETHER: u64 = 256;
+    const REPORT_FRAMES: u64 = 1024;
+
+    static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+    thread_local! {
+        static PROBES: [Cell<u64>; 2] = const { [Cell::new(0), Cell::new(0)] };
+    }
+
+    #[inline]
+    pub(super) fn probed(hit: bool) {
+        let at = usize::from(!hit);
+        PROBES.with(|probes| {
+            let n = probes[at].get() + 1;
+            if n < TOGETHER {
+                probes[at].set(n);
+            } else {
+                probes[at].set(0);
+                TOTAL[at].fetch_add(n, Relaxed);
+            }
+        });
+    }
+
+    pub(super) fn marked(promoted: bool) {
+        TOTAL[MARKED].fetch_add(1, Relaxed);
+        if promoted {
+            TOTAL[PROMOTED].fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(super) fn excluded(why: NotPlain) {
+        TOTAL[EXCLUDED + why as usize].fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn report(frame: u64) {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        static SEEN: Mutex<[u64; N]> = Mutex::new([0; N]);
+        let last = LAST.load(Relaxed);
+        if frame < last + REPORT_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let since: [u64; N] = {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            std::array::from_fn(|i| {
+                let now = TOTAL[i].load(Relaxed);
+                let n = now.wrapping_sub(seen[i]);
+                seen[i] = now;
+                n
+            })
+        };
+        tracing::info!(
+            frames = frame - last,
+            plain_hits = since[HITS],
+            plain_misses = since[MISSES],
+            plain_marked = since[MARKED],
+            plain_promoted = since[PROMOTED],
+            plain_excluded_target = since[EXCLUDED + NotPlain::Target as usize],
+            plain_excluded_uav = since[EXCLUDED + NotPlain::Uav as usize],
+            plain_excluded_mips = since[EXCLUDED + NotPlain::Mips as usize],
+            plain_excluded_mutable = since[EXCLUDED + NotPlain::Mutable as usize],
+            "plain views (LARP_PLAIN_VIEWS): binds named from the entry key alone, and staged views marked or left out, \
+             since the last line (a thread adds its hits and misses 256 at a time)"
+        );
+    }
+}
+
+#[cfg(test)]
+fn test_plain_kept(words: u64, index: u32, handle: u64) -> Arc<Kept> {
+    let mut resource = [0u32; 14];
+    resource[0] = 3;
+    let mut desc = [0u32; 16];
+    (desc[10], desc[11]) = (handle as u32, (handle >> 32) as u32);
+    Arc::new(Kept {
+        staged: Staged {
+            slot: 0,
+            index,
+            resource: None,
+            _direct_lease: None,
+            #[cfg(feature = "diagnostics")]
+            why: 0,
+        },
+        view: View::placed(false, resource, desc),
+        key: words,
+        range: Some((handle, handle + 1)),
+        stamp: 0,
+        buf_stamp: 0,
+        is_buffer: false,
+        met: AtomicBool::new(false),
+        plain_waits: AtomicBool::new(false),
+        target: KeptTarget::None,
+        used: AtomicU64::new(0),
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn test_plain_record(handle: u64, index: u32, plain: bool) -> Record {
+    let mut record = Record { i: handle as u32, generation: MIP << KIND_SHIFT, carried: [0; 5] };
+    let words = u64::from(record.generation) << 32 | u64::from(record.i);
+    let (i, generation) = named(words, handle).unwrap();
+    record.carried = entry_words(&record, i, generation, 0);
+    let kept = test_plain_kept(words, index, handle);
+    let e = PLACED_TABLE.entry(i).unwrap();
+    RANGED_ENTRIES.lock().unwrap().get_or_insert_with(Ranged::default).insert(i, generation, handle, handle + 1);
+    let flags = TEXTURE | if plain { PLAIN } else { 0 };
+    e.view.store(Arc::as_ptr(&kept).cast_mut(), Release);
+    *e.kept.lock().unwrap() = Some(kept);
+    e.used.store(now(), Relaxed);
+    e.key.store(u64::from(generation | flags) << 32 | u64::from(index), Release);
+    record
+}
+
+#[cfg(test)]
+mod plain_tests {
+    use super::super::host::{TextureSide, TextureUse};
+    use super::*;
+
+    const FIRST: u64 = crate::mips::HANDLE | (1 << 24);
+
+    fn handle_texture() -> PlainFacts {
+        PlainFacts { handle: true, kept_texture: true, ..PlainFacts::default() }
+    }
+
+    #[test]
+    fn only_a_read_only_handle_texture_with_no_work_of_a_list_is_plain() {
+        assert_eq!(plain_shape(&handle_texture()), Ok(()));
+        let title = PlainFacts { host_copy: true, ..handle_texture() };
+        for (name, facts, why) in [
+            ("a render target", PlainFacts { host_flags: 0x1, ..title }, NotPlain::Target),
+            ("a depth target", PlainFacts { host_flags: 0x2, ..title }, NotPlain::Target),
+            ("a target with unordered access", PlainFacts { host_flags: 0x5, ..title }, NotPlain::Target),
+            ("a texture of the alias pool", PlainFacts { alias_pool: true, ..title }, NotPlain::Target),
+            ("a texture with unordered access", PlainFacts { host_flags: 0x4, ..title }, NotPlain::Uav),
+            ("an unordered view", PlainFacts { unordered: true, ..handle_texture() }, NotPlain::Uav),
+            ("a title texture object", title, NotPlain::Mutable),
+            ("a view placed over an object", PlainFacts { placed: true, ..handle_texture() }, NotPlain::Mutable),
+            ("a pinned placed texture", PlainFacts { pinned: true, ..handle_texture() }, NotPlain::Mutable),
+            ("a cast view", PlainFacts { cast: true, ..handle_texture() }, NotPlain::Mutable),
+            ("a depth twin", PlainFacts { twin: true, ..handle_texture() }, NotPlain::Mutable),
+            ("an alias's copy", PlainFacts { alias: true, ..handle_texture() }, NotPlain::Mutable),
+            ("a buffer", PlainFacts { buffer: true, ..handle_texture() }, NotPlain::Mutable),
+            ("a view of nothing", PlainFacts { nothing: true, ..handle_texture() }, NotPlain::Mutable),
+            ("a view with no kept texture", PlainFacts { kept_texture: false, ..handle_texture() }, NotPlain::Mutable),
+            ("a texture refilled in place", PlainFacts { handle: false, ..handle_texture() }, NotPlain::Mutable),
+        ] {
+            assert_eq!(plain_shape(&facts), Err(why), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_handle_texture_is_marked_only_once_its_copies_are_ahead_of_every_reader() {
+        assert_eq!(shown_of(Some((true, true))), Shown::Settled);
+        assert_eq!(shown_of(Some((true, false))), Shown::Pending);
+        assert_eq!(shown_of(Some((false, true))), Shown::Other);
+        assert_eq!(shown_of(Some((false, false))), Shown::Other);
+        assert_eq!(shown_of(None), Shown::Other);
+        assert_eq!(plain_of(Ok(()), || Shown::Settled), Plain::Yes);
+        assert_eq!(plain_of(Ok(()), || Shown::Pending), Plain::Waits);
+        assert_eq!(plain_of(Ok(()), || Shown::Other), Plain::No(NotPlain::Mips));
+        for why in [NotPlain::Target, NotPlain::Uav, NotPlain::Mutable] {
+            assert_eq!(plain_of(Err(why), || panic!("the registry is asked only of a plain shape")), Plain::No(why));
+        }
+    }
+
+    fn placed(unordered: bool, kind: u32, address: u64) -> View {
+        let mut resource = [0u32; 14];
+        resource[0] = kind;
+        let mut desc = [0u32; 16];
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        View::placed(unordered, resource, desc)
+    }
+
+    fn kept_texture(placed: Option<View>, side: TextureSide) -> KeptTarget {
+        KeptTarget::Texture(Box::new(KeptTexture { texture: TextureUse { placed: placed.map(Box::new), side }, _pin: None }))
+    }
+
+    #[test]
+    fn the_facts_are_read_from_the_kept_view_and_its_kept_texture() {
+        let shape = |view: &View, target: &KeptTarget| plain_shape(&plain_facts(view, target));
+        let handle = placed(false, 3, FIRST | 0x41);
+        let registry = || kept_texture(None, TextureSide::default());
+        assert_eq!(shape(&handle, &registry()), Ok(()));
+        assert_eq!(shape(&handle, &KeptTarget::None), Err(NotPlain::Mutable));
+        assert_eq!(shape(&placed(false, 3, 0x7171_0040_0000), &registry()), Err(NotPlain::Mutable));
+        assert_eq!(shape(&placed(false, BUFFER, FIRST | 0x41), &registry()), Err(NotPlain::Mutable));
+        assert_eq!(shape(&placed(true, 3, FIRST | 0x41), &registry()), Err(NotPlain::Uav));
+        assert_eq!(shape(&View::unordered(5, 0, None), &KeptTarget::None), Err(NotPlain::Uav));
+        assert_eq!(shape(&View::shader(0, None), &KeptTarget::None), Err(NotPlain::Mutable));
+        assert_eq!(shape(&View::shader(5, None), &registry()), Err(NotPlain::Mutable));
+        let over_object = kept_texture(Some(View::shader(5, None)), TextureSide::default());
+        assert_eq!(shape(&handle, &over_object), Err(NotPlain::Mutable));
+        let cast = kept_texture(None, TextureSide { cast: true, ..TextureSide::default() });
+        assert_eq!(shape(&handle, &cast), Err(NotPlain::Mutable));
+        let alias = kept_texture(None, TextureSide { alias: Some(5), ..TextureSide::default() });
+        assert_eq!(shape(&handle, &alias), Err(NotPlain::Mutable));
+    }
+
+    fn entry_of(record: &Record) -> (Entry<'static>, u32) {
+        let (i, generation) = carried_entry(record).expect("the record carries an entry");
+        (PLACED_TABLE.made(i).expect("the entry's page"), generation)
+    }
+
+    #[test]
+    fn a_plain_hit_names_the_slot_the_kept_view_names() {
+        crate::cardmem::isolated_gpu_test(
+            concat!(module_path!(), "::a_plain_hit_names_the_slot_the_kept_view_names"),
+            None,
+            check_plain_hit,
+        );
+    }
+
+    fn check_plain_hit() {
+        let mut list = Live::default();
+        list.begin();
+        let record = test_plain_record(FIRST | 0x51, 41, true);
+        let taken = find(&record, &list).expect("the kept view answers under a plain key");
+        assert_eq!(taken.index(), 41);
+        assert_eq!(quick_plain(&record), Some(taken.index()));
+        assert_eq!(quick(&record).map(|q| (q.index, q.texture)), Some((41, true)));
+
+        let unmarked = test_plain_record(FIRST | 0x52, 42, false);
+        assert_eq!(quick_plain(&unmarked), None);
+        assert_eq!(find(&unmarked, &list).map(|t| t.index()), Some(42));
+
+        let other_kind = test_placed_record(0x0000_7171_0040_0000);
+        let (e, _) = entry_of(&other_kind);
+        e.key.fetch_or(u64::from(PLAIN) << 32, SeqCst);
+        assert!(quick(&other_kind).is_some());
+        assert_eq!(quick_plain(&other_kind), None);
+
+        let mut another_generation = record;
+        let (_, generation) = entry_of(&record);
+        another_generation.carried = entry_words(&another_generation, record.carried[0], generation + 1, record.carried[2]);
+        assert_eq!(quick_plain(&another_generation), None);
+        list.end();
+    }
+
+    #[test]
+    fn what_ends_a_view_ends_its_plain_key_at_once() {
+        crate::cardmem::isolated_gpu_test(
+            concat!(module_path!(), "::what_ends_a_view_ends_its_plain_key_at_once"),
+            None,
+            check_plain_ends,
+        );
+    }
+
+    fn check_plain_ends() {
+        let ends: [(&str, fn(u64)); 5] = [
+            ("mips_changed", |handle| mips_changed(&[handle])),
+            ("left", |handle| left(handle, handle + 1)),
+            ("texture_trimmed", |handle| texture_trimmed(handle, handle + 1)),
+            ("placed_texture_changed", placed_texture_changed),
+            ("placed_mip_changed", placed_mip_changed),
+        ];
+        for (n, (name, end)) in ends.into_iter().enumerate() {
+            let handle = FIRST | (0x60 + n as u64);
+            let index = 50 + n as u32;
+            let record = test_plain_record(handle, index, true);
+            assert_eq!(quick_plain(&record), Some(index), "{name}");
+            let before = moved();
+            end(handle);
+            assert_eq!(quick_plain(&record), None, "{name}");
+            assert!(quick(&record).is_none(), "{name}");
+            assert!(moved() > before, "{name}");
+        }
+
+        let handle = FIRST | 0x70;
+        let record = test_plain_record(handle, 70, true);
+        let (e, generation) = entry_of(&record);
+        let words = u64::from(record.generation) << 32 | u64::from(record.i);
+        let again = test_plain_kept(words, 71, handle);
+        let unmarked = u64::from(generation | TEXTURE) << 32 | 71;
+        let old = {
+            let mut held = e.kept.lock().unwrap();
+            put_kept(e, &mut held, &again, unmarked, now())
+        };
+        retire(Ended::Kept(old.expect("the view it replaces")));
+        assert_eq!(quick_plain(&record), None);
+        assert_eq!(quick(&record).map(|q| q.index), Some(71));
+
+        assert!(mark_plain(e, unmarked));
+        assert_eq!(quick_plain(&record), Some(71));
+        mips_changed(&[handle]);
+        assert_eq!(quick_plain(&record), None);
+
+        let late = test_plain_record(FIRST | 0x71, 72, false);
+        let (e, _) = entry_of(&late);
+        let key = e.key.load(SeqCst);
+        mips_changed(&[FIRST | 0x71]);
+        assert!(!mark_plain(e, key));
+        assert_eq!(e.key.load(SeqCst), 0);
+        assert_eq!(quick_plain(&late), None);
+    }
+
+    #[test]
+    fn a_plain_hit_keeps_its_view_from_the_idle_sweep_and_a_swept_view_waits_for_live_lists() {
+        crate::cardmem::isolated_gpu_test(
+            concat!(
+                module_path!(),
+                "::a_plain_hit_keeps_its_view_from_the_idle_sweep_and_a_swept_view_waits_for_live_lists"
+            ),
+            None,
+            check_plain_sweep,
+        );
+    }
+
+    fn check_plain_sweep() {
+        let hot = test_plain_record(FIRST | 0x80, 80, true);
+        let idle = test_plain_record(FIRST | 0x81, 81, true);
+        let (idle_entry, _) = entry_of(&idle);
+        let idle_view = Arc::downgrade(idle_entry.kept.lock().unwrap().as_ref().expect("its kept view"));
+        let mut list = Live::default();
+        list.begin();
+        assert_eq!(quick_plain(&idle), Some(81));
+        let cursor = AtomicUsize::new(0);
+        for _ in 0..4 * IDLE_FRAMES + 8 {
+            crate::frame::begin_next();
+            assert_eq!(quick_plain(&hot), Some(80));
+            let mut retired = Vec::new();
+            sweep_table_incremental(&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &cursor, now(), &mut retired);
+            retire_all(retired);
+        }
+        assert_eq!(quick_plain(&hot), Some(80));
+        assert_eq!(quick_plain(&idle), None);
+        assert!(idle_view.upgrade().is_some());
+        list.end();
+        assert!(idle_view.upgrade().is_none());
     }
 }

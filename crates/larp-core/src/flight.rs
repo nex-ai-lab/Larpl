@@ -26,8 +26,8 @@ const RING_MASK: usize = RING_LEN - 1;
 pub const FRAME_GAP_TRIGGER_US: u64 = 33_500;
 /// Trigger threshold for pre-submit blind spot (`first_submit_begin - prev_present_end` > 20.0 ms).
 pub const PRE_SUBMIT_TRIGGER_US: u64 = 20_000;
-/// Minimum interval between asynchronous ring dumps (2 seconds).
-const DUMP_COOLDOWN_US: u64 = 2_000_000;
+/// Minimum interval between asynchronous ring dumps (250 ms).
+const DUMP_COOLDOWN_US: u64 = 250_000;
 
 /// QPC hardware timestamp in raw ticks.
 #[inline]
@@ -172,6 +172,11 @@ pub struct FlightFrame {
     pub fg_state: u32,
     pub submits: u32,
     pub max_submit_us: u32,
+    pub mips_pre_us: u64,
+    pub mips_us: u64,
+    pub m6_drop_us: u64,
+    pub ds_wait_us: u64,
+    pub mips_deferred: u32,
 }
 
 impl FlightFrame {
@@ -229,6 +234,11 @@ struct AtomicFlightSlot {
     fg_state: AtomicU32,
     submits: AtomicU32,
     max_submit_us: AtomicU32,
+    mips_pre_us: AtomicU64,
+    mips_us: AtomicU64,
+    m6_drop_us: AtomicU64,
+    ds_wait_us: AtomicU64,
+    mips_deferred: AtomicU32,
 }
 
 impl AtomicFlightSlot {
@@ -251,6 +261,11 @@ impl AtomicFlightSlot {
             fg_state: AtomicU32::new(0),
             submits: AtomicU32::new(0),
             max_submit_us: AtomicU32::new(0),
+            mips_pre_us: AtomicU64::new(0),
+            mips_us: AtomicU64::new(0),
+            m6_drop_us: AtomicU64::new(0),
+            ds_wait_us: AtomicU64::new(0),
+            mips_deferred: AtomicU32::new(0),
         }
     }
 
@@ -275,6 +290,11 @@ impl AtomicFlightSlot {
         self.fg_state.store(f.fg_state, Ordering::Relaxed);
         self.submits.store(f.submits, Ordering::Relaxed);
         self.max_submit_us.store(f.max_submit_us, Ordering::Relaxed);
+        self.mips_pre_us.store(f.mips_pre_us, Ordering::Relaxed);
+        self.mips_us.store(f.mips_us, Ordering::Relaxed);
+        self.m6_drop_us.store(f.m6_drop_us, Ordering::Relaxed);
+        self.ds_wait_us.store(f.ds_wait_us, Ordering::Relaxed);
+        self.mips_deferred.store(f.mips_deferred, Ordering::Relaxed);
         self.seq.store(writing.wrapping_add(1), Ordering::Release);
     }
 
@@ -301,6 +321,11 @@ impl AtomicFlightSlot {
                 fg_state: self.fg_state.load(Ordering::Relaxed),
                 submits: self.submits.load(Ordering::Relaxed),
                 max_submit_us: self.max_submit_us.load(Ordering::Relaxed),
+                mips_pre_us: self.mips_pre_us.load(Ordering::Relaxed),
+                mips_us: self.mips_us.load(Ordering::Relaxed),
+                m6_drop_us: self.m6_drop_us.load(Ordering::Relaxed),
+                ds_wait_us: self.ds_wait_us.load(Ordering::Relaxed),
+                mips_deferred: self.mips_deferred.load(Ordering::Relaxed),
             };
             fence(Ordering::Acquire);
             let s2 = self.seq.load(Ordering::Acquire);
@@ -419,6 +444,11 @@ impl DumpSlot {
                     fg_state: 0,
                     submits: 0,
                     max_submit_us: 0,
+                    mips_pre_us: 0,
+                    mips_us: 0,
+                    m6_drop_us: 0,
+                    ds_wait_us: 0,
+                    mips_deferred: 0,
                 }; RING_LEN],
             }),
         }
@@ -521,7 +551,7 @@ pub fn format_dump(batch: &DumpBatch) -> String {
         &mut out,
         format_args!(
             "flight recorder dump: present_id={} reason={} frames={} suppressed={}\n\
-             present_id,gap_ms,pre_submit_ms,phases_ms,first_task_ms,submits,max_submit_ms,present_ms,pso_ms,bink_ms,tex_drain_ms,rt_compact,draws,fg\n",
+             present_id,gap_ms,pre_submit_ms,phases_ms,first_task_ms,submits,max_submit_ms,present_ms,pso_ms,bink_ms,tex_drain_ms,rt_compact,draws,fg,mips_pre_ms,mips_ms,m6_drop_ms,ds_wait_ms,mips_defer\n",
             batch.trigger_present_id,
             batch.reason.label(),
             batch.len,
@@ -550,7 +580,7 @@ pub fn format_dump(batch: &DumpBatch) -> String {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                "{},{:.2},{:.2},{:.2},{:.2},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{}\n",
+                "{},{:.2},{:.2},{:.2},{:.2},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{},{:.2},{:.2},{:.2},{:.2},{}\n",
                 f.present_id,
                 gap_ms,
                 pre_ms,
@@ -565,6 +595,11 @@ pub fn format_dump(batch: &DumpBatch) -> String {
                 f.rt_compact_count,
                 f.draws,
                 format_fg_state(f.fg_state),
+                f.mips_pre_us as f64 / 1000.0,
+                f.mips_us as f64 / 1000.0,
+                f.m6_drop_us as f64 / 1000.0,
+                f.ds_wait_us as f64 / 1000.0,
+                f.mips_deferred,
             ),
         );
     }
@@ -665,6 +700,11 @@ struct ActiveFrame {
     tex_drain_us: AtomicU64,
     submits: AtomicU32,
     max_submit_us: AtomicU32,
+    mips_pre_ticks: AtomicU64,
+    mips_ticks: AtomicU64,
+    m6_drop_ticks: AtomicU64,
+    ds_wait_ticks: AtomicU64,
+    mips_deferred: AtomicU32,
 }
 
 impl ActiveFrame {
@@ -681,6 +721,11 @@ impl ActiveFrame {
             tex_drain_us: AtomicU64::new(0),
             submits: AtomicU32::new(0),
             max_submit_us: AtomicU32::new(0),
+            mips_pre_ticks: AtomicU64::new(0),
+            mips_ticks: AtomicU64::new(0),
+            m6_drop_ticks: AtomicU64::new(0),
+            ds_wait_ticks: AtomicU64::new(0),
+            mips_deferred: AtomicU32::new(0),
         }
     }
 }
@@ -796,6 +841,47 @@ pub fn add_bink_us(us: u64) {
     }
 }
 
+fn ticks_since(began_qpc: u64) -> u64 {
+    qpc_now().saturating_sub(began_qpc)
+}
+
+/// Completed presents so far (`0` during initial boot before the first present).
+#[inline]
+pub fn present_count() -> u64 {
+    ACTIVE.present_id.load(Ordering::Relaxed)
+}
+
+/// Accumulates one mip residency pass begun at `began_qpc`: into the frame's
+/// total, and into its pre-submit part while the frame has submitted nothing.
+/// Returns the pass duration in microseconds.
+#[inline]
+pub fn add_mips_since(began_qpc: u64) -> u64 {
+    let ticks = ticks_since(began_qpc);
+    ACTIVE.mips_ticks.fetch_add(ticks, Ordering::Relaxed);
+    if ACTIVE.first_submit_begin.load(Ordering::Relaxed) == 0 {
+        ACTIVE.mips_pre_ticks.fetch_add(ticks, Ordering::Relaxed);
+    }
+    qpc_to_us(ticks, qpc_freq())
+}
+
+/// Records one pending mip job deferred to the next frame by the render-thread budget.
+#[inline]
+pub fn note_mips_deferred() {
+    ACTIVE.mips_deferred.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Accumulates a release of readback backings begun at `began_qpc`.
+#[inline]
+pub fn add_m6_drop_since(began_qpc: u64) {
+    ACTIVE.m6_drop_ticks.fetch_add(ticks_since(began_qpc), Ordering::Relaxed);
+}
+
+/// Accumulates a sleep on a storage status begun at `began_qpc`.
+#[inline]
+pub fn add_ds_wait_since(began_qpc: u64) {
+    ACTIVE.ds_wait_ticks.fetch_add(ticks_since(began_qpc), Ordering::Relaxed);
+}
+
 /// Finalizes the frame at `present_end`, updates lightweight hitch counters,
 /// pushes into the lock-free 64-frame ring buffer, and triggers an async dump
 /// when `LARP_FLIGHT_RECORDER` is enabled and either threshold trips.
@@ -823,6 +909,11 @@ pub fn on_present_end(now: u64, draws: u64, pso_wait_us: u64, rt_compact_count: 
     let tex_drain_us = ACTIVE.tex_drain_us.swap(0, Ordering::Relaxed);
     let submits = ACTIVE.submits.swap(0, Ordering::Relaxed);
     let max_submit_us = ACTIVE.max_submit_us.swap(0, Ordering::Relaxed);
+    let mips_pre_us = qpc_to_us(ACTIVE.mips_pre_ticks.swap(0, Ordering::Relaxed), freq);
+    let mips_us = qpc_to_us(ACTIVE.mips_ticks.swap(0, Ordering::Relaxed), freq);
+    let m6_drop_us = qpc_to_us(ACTIVE.m6_drop_ticks.swap(0, Ordering::Relaxed), freq);
+    let ds_wait_us = qpc_to_us(ACTIVE.ds_wait_ticks.swap(0, Ordering::Relaxed), freq);
+    let mips_deferred = ACTIVE.mips_deferred.swap(0, Ordering::Relaxed);
 
     let frame = FlightFrame {
         present_id,
@@ -841,6 +932,11 @@ pub fn on_present_end(now: u64, draws: u64, pso_wait_us: u64, rt_compact_count: 
         fg_state,
         submits,
         max_submit_us,
+        mips_pre_us,
+        mips_us,
+        m6_drop_us,
+        ds_wait_us,
+        mips_deferred,
     };
 
     if prev_present_end != 0 {
@@ -1003,6 +1099,50 @@ mod tests {
         let text = format_dump(&batch);
         assert!(text.contains("reason=pre_submit_gap>20.0ms"));
         assert!(text.contains("42,29.20,24.50"));
+    }
+
+    #[test]
+    fn a_dump_row_names_the_mip_readback_and_storage_time_of_its_frame() {
+        let mut batch = DumpBatch { len: 1, freq: FREQ_10MHZ, ..DumpBatch::default() };
+        batch.frames[0] = FlightFrame {
+            mips_pre_us: 19_830,
+            mips_us: 21_040,
+            m6_drop_us: 8_800,
+            ds_wait_us: 1_250,
+            mips_deferred: 3,
+            ..FlightFrame::default()
+        };
+        let text = format_dump(&batch);
+        let rows: Vec<Vec<&str>> = text.lines().skip(1).map(|l| l.split(',').collect()).collect();
+        assert_eq!(rows[0].len(), rows[1].len());
+        let last = rows[0].len() - 5;
+        assert_eq!(rows[0][last..], ["mips_pre_ms", "mips_ms", "m6_drop_ms", "ds_wait_ms", "mips_defer"]);
+        assert_eq!(rows[1][last..], ["19.83", "21.04", "8.80", "1.25", "3"]);
+    }
+
+    #[test]
+    fn spans_go_to_the_frame_they_ran_in_and_only_mips_before_its_first_submit_are_pre_submit() {
+        let ago = |ms: u64| qpc_now() - qpc_freq() * ms / 1000;
+        let newest = || RING.slots[(RING.write_cursor.load(Ordering::Acquire) - 1) as usize & RING_MASK].read().unwrap();
+        DUMP_ENABLED.store(true, Ordering::Release);
+        on_present_end(qpc_now(), 0, 0, 0, 0);
+        add_mips_since(ago(40));
+        note_submit_begin();
+        add_mips_since(ago(200));
+        add_m6_drop_since(ago(30));
+        add_ds_wait_since(ago(60));
+        note_mips_deferred();
+        on_present_end(qpc_now(), 0, 0, 0, 0);
+        let busy = newest();
+        on_present_end(qpc_now(), 0, 0, 0, 0);
+        let idle = newest();
+        DUMP_ENABLED.store(false, Ordering::Release);
+        assert!((40_000..200_000).contains(&busy.mips_pre_us), "{busy:?}");
+        assert!(busy.mips_us >= busy.mips_pre_us + 200_000, "{busy:?}");
+        assert!(busy.m6_drop_us >= 30_000 && busy.ds_wait_us >= 60_000, "{busy:?}");
+        assert_eq!(busy.mips_deferred, 1);
+        assert_eq!([idle.mips_pre_us, idle.mips_us, idle.m6_drop_us, idle.ds_wait_us], [0; 4]);
+        assert_eq!(idle.mips_deferred, 0);
     }
 
     #[test]

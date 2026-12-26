@@ -191,16 +191,21 @@ fn block_for_with(dedicated: u64, mid: bool) -> u64 {
     }
 }
 
-pub(crate) fn compacting_card(dedicated: u64) -> bool {
-    compacting_card_with(dedicated, false)
+pub(crate) fn small_card(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated < SMALL_CARD
+}
+
+fn compaction_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_on(&ON, "LARP_TEXHEAP_COMPACT", "sparse placed-texture heaps emptied into fuller ones")
 }
 
 fn compacting_tier(dedicated: u64) -> bool {
-    compacting_card_with(dedicated, crate::cardmem::mid_tier())
+    compacting_card_with(dedicated, crate::cardmem::mid_tier(), compaction_asked())
 }
 
-fn compacting_card_with(dedicated: u64, mid: bool) -> bool {
-    dedicated != 0 && dedicated < if mid { MID_CARD } else { SMALL_CARD }
+fn compacting_card_with(dedicated: u64, mid: bool, asked: bool) -> bool {
+    asked && (small_card(dedicated) || dedicated >= MID_CARD || mid && dedicated != 0)
 }
 
 fn ramping_card(dedicated: u64) -> bool {
@@ -1161,11 +1166,6 @@ fn compaction_step(active: bool, heaps: u64, taken: u64, block: u64, over_target
     compaction_step_with(active, heaps, taken, block, over_target, || false)
 }
 
-/// Hysteresis gate for texture-heap compaction. Normally waits for 3 blocks of
-/// slack (`COMPACT_SLACK_BLOCKS`) to enter and stops below 2 blocks
-/// (`COMPACT_STOP_BLOCKS`). Past the VRAM budget (`over_target && over_budget`),
-/// allow 2 blocks of slack to enter compaction so a stranded block can be
-/// reclaimed while keeping one spare block (`7132b81`).
 fn compaction_step_with(
     active: bool,
     heaps: u64,
@@ -1177,22 +1177,34 @@ fn compaction_step_with(
     if block == 0 || heaps == 0 {
         return false;
     }
+    let slack = if roomy(block, over_target) { ROOMY_SLACK } else { PRESSED_SLACK };
     let free = heaps.saturating_sub(taken);
     if active {
-        return free >= block * COMPACT_STOP_BLOCKS && (over_target || free * 8 >= heaps);
+        return free >= block * slack.stop_blocks && (over_target || free * slack.stop_share >= heaps);
     }
-    if free < block * COMPACT_STOP_BLOCKS {
+    if free < block * slack.stop_blocks {
         return false;
     }
-    if free >= block * COMPACT_SLACK_BLOCKS {
-        return over_target || free * 5 >= heaps;
+    if free >= block * slack.enter_blocks {
+        return over_target || free * slack.enter_share >= heaps;
     }
     // Narrow [2*block, 3*block) band: query budget only when over_target.
     over_target && over_budget()
 }
 
-const COMPACT_SLACK_BLOCKS: u64 = 3;
-const COMPACT_STOP_BLOCKS: u64 = 2;
+struct Slack {
+    enter_blocks: u64,
+    enter_share: u64,
+    stop_blocks: u64,
+    stop_share: u64,
+}
+
+const PRESSED_SLACK: Slack = Slack { enter_blocks: 3, enter_share: 5, stop_blocks: 2, stop_share: 8 };
+const ROOMY_SLACK: Slack = Slack { enter_blocks: 8, enter_share: 8, stop_blocks: 4, stop_share: 16 };
+
+pub(crate) fn roomy(block: u64, over_target: bool) -> bool {
+    block >= BLOCK && !over_target
+}
 
 #[cfg(test)]
 mod compaction_tests {
@@ -1256,36 +1268,55 @@ mod compaction_tests {
     }
 
     #[test]
-    fn only_a_card_under_ten_gib_tracks_pieces_and_compacts_with_the_mid_tier_off() {
-        let block_for = |d| block_for_with(d, false);
-        assert!(!compacting_card(0));
-        assert!(!compacting_card(32 << 30));
-        assert!(!compacting_card(16 << 30));
-        assert!(!compacting_card(10 << 30));
-        assert!(compacting_card((10 << 30) - 1));
-        assert!(compacting_card(8 << 30));
-        assert!(compacting_card(6 << 30));
-        for dedicated in [0, 6 << 30, 8 << 30, (10 << 30) - 1, 10 << 30, 16 << 30, 32 << 30] {
-            assert_eq!(compacting_card(dedicated), block_for(dedicated) < BLOCK, "{dedicated}");
+    fn a_roomy_card_waits_for_half_a_gib_and_an_eighth_and_stops_at_a_quarter_gib() {
+        const MIB: u64 = 1 << 20;
+        let step = |active, pooled: u64, free: u64, over| compaction_step(active, pooled * MIB, (pooled - free) * MIB, BLOCK, over);
+        for (pooled, free, want) in [(2048, 511, false), (2048, 512, true), (4096, 512, true), (4160, 512, false), (8192, 1023, false), (8192, 1024, true)] {
+            assert_eq!(step(false, pooled, free, false), want, "enter {pooled} {free}");
+        }
+        for (pooled, free, want) in [(2048, 255, false), (2048, 256, true), (4096, 256, true), (4160, 256, false), (8192, 512, true)] {
+            assert_eq!(step(true, pooled, free, false), want, "stay {pooled} {free}");
+        }
+        assert!(step(false, 8192, 192, true), "past the target it enters as a small card does");
+        assert!(step(true, 8192, 128, true));
+        assert!(!step(true, 8192, 127, true));
+        assert!(roomy(BLOCK, false) && !roomy(BLOCK, true) && !roomy(SMALL_CARD_BLOCK, false));
+    }
+
+    #[test]
+    fn every_known_card_compacts_but_ten_to_sixteen_gib_with_the_mid_tier_off() {
+        for dedicated in [6 << 30, 8 << 30, (10 << 30) - 1, 16 << 30, 20 << 30, 24 << 30, 32 << 30, 96 << 30] {
+            for mid in [false, true] {
+                assert!(compacting_card_with(dedicated, mid, true), "{dedicated} {mid}");
+            }
+        }
+        for dedicated in [10 << 30, 12 << 30, (16 << 30) - 1] {
+            assert!(compacting_card_with(dedicated, true, true), "{dedicated}");
+            assert!(!compacting_card_with(dedicated, false, true), "{dedicated}");
+        }
+        for mid in [false, true] {
+            assert!(!compacting_card_with(0, mid, true), "a card of unknown memory");
+            for dedicated in [0, 6 << 30, 12 << 30, 16 << 30, 32 << 30] {
+                assert!(!compacting_card_with(dedicated, mid, false), "{dedicated}: switched off");
+            }
+        }
+        for (dedicated, small) in [(0, false), (6 << 30, true), ((10 << 30) - 1, true), (10 << 30, false), (32 << 30, false)] {
+            assert_eq!(small_card(dedicated), small, "{dedicated}");
         }
     }
 
     #[test]
-    fn the_mid_tier_compacts_with_32_mib_heaps_below_16_gib_only() {
+    fn the_mid_tier_has_32_mib_heaps_below_16_gib_only() {
         const MIB: u64 = 1 << 20;
         for dedicated in [10 << 30, 12 << 30, 16_048 * MIB, 16_376 * MIB, (16 << 30) - 1] {
-            assert!(compacting_card_with(dedicated, true), "{dedicated}");
             assert_eq!(block_for_with(dedicated, true), SMALL_CARD_BLOCK, "{dedicated}");
-            assert!(!compacting_card_with(dedicated, false), "{dedicated}");
             assert_eq!(block_for_with(dedicated, false), BLOCK, "{dedicated}");
         }
         for dedicated in [0, 16 << 30, 19_968 * MIB, 24 << 30, 32 << 30, 96 << 30] {
-            assert!(!compacting_card_with(dedicated, true), "{dedicated}");
             assert_eq!(block_for_with(dedicated, true), BLOCK, "{dedicated}");
         }
         for dedicated in [6 << 30, 8 << 30, (10 << 30) - 1] {
             for mid in [false, true] {
-                assert!(compacting_card_with(dedicated, mid));
                 assert_eq!(block_for_with(dedicated, mid), block_for_with(dedicated, !mid));
             }
         }

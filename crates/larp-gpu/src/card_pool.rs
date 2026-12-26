@@ -183,16 +183,20 @@ impl Pool {
     }
 }
 
-fn create_pool_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
-    let desc = D3D12_HEAP_DESC {
+fn pool_heap_desc() -> D3D12_HEAP_DESC {
+    D3D12_HEAP_DESC {
         SizeInBytes: BLOCK,
         Properties: D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
         },
         Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    };
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+    }
+}
+
+fn create_pool_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let desc = pool_heap_desc();
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation of a device-local heap outside `POOL`.
     if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
@@ -305,6 +309,17 @@ mod tests {
         assert_eq!(mask(3, 2), 0b11000);
         assert_eq!(mask(0, 64), u64::MAX);
         assert_eq!(mask(60, 4), 0xf << 60);
+    }
+
+    #[test]
+    fn a_pool_heap_is_made_without_the_zero_fill_its_buffers_never_read() {
+        let flags = pool_heap_desc().Flags;
+        assert!(flags.contains(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED), "{flags:?}");
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let heap = create_pool_heap(&host.device).expect("a heap for small buffers");
+        assert_eq!(unsafe { heap.GetDesc() }.SizeInBytes, BLOCK);
     }
 
     #[test]

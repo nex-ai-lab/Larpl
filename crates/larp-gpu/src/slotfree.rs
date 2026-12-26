@@ -76,6 +76,12 @@ const DEFER_DRAIN_CAP: usize = 2;
 /// instead of hitching a single frame (overflow above [`LIMIT`] bypasses
 /// this cap).
 const SEND_DRAIN_CAP: usize = 128;
+const BACKLOG_SHARE: usize = 64;
+const RECLAIM_CAP: usize = 4096;
+
+fn send_cap(waiting: usize) -> usize {
+    SEND_DRAIN_CAP.max(waiting / BACKLOG_SHARE)
+}
 
 struct Waiting {
     slot: u64,
@@ -84,6 +90,7 @@ struct Waiting {
     /// The last submission started when [`FRAMES`] frames had begun since
     /// the free; 0 until then.
     stamp: u64,
+    ticket: u64,
 }
 
 struct Queue {
@@ -93,6 +100,7 @@ struct Queue {
     /// Advancing this cursor avoids rescanning thousands of already-stamped
     /// entries on every `defer` / `send`.
     stamped: usize,
+    horizon: u64,
 }
 
 impl Queue {
@@ -100,11 +108,31 @@ impl Queue {
         Self {
             entries: VecDeque::new(),
             stamped: 0,
+            horizon: u64::MAX,
         }
     }
 
+    #[cfg(test)]
     fn push(&mut self, slot: u64, frame: u64) {
-        self.entries.push_back(Waiting { slot, frame, stamp: 0 });
+        self.push_ticketed(slot, frame, 0);
+    }
+
+    fn push_ticketed(&mut self, slot: u64, frame: u64, ticket: u64) {
+        self.entries.push_back(Waiting { slot, frame, stamp: 0, ticket });
+    }
+
+    fn stamp_unlisted(&mut self, started: u64) {
+        while let Some(w) = self.entries.get_mut(self.stamped) {
+            if w.ticket == 0 || w.ticket >= self.horizon {
+                break;
+            }
+            w.stamp = started.max(1);
+            self.stamped += 1;
+        }
+    }
+
+    fn held_past_limit(&self) -> bool {
+        self.entries.len() > LIMIT && self.entries.front().is_some_and(|w| w.ticket != 0 && w.ticket >= self.horizon)
     }
 
     /// Stamps newly eligible entries starting at `self.stamped` and drains all
@@ -141,8 +169,9 @@ impl Queue {
         let mut early = 0u64;
         let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
-            let over = self.entries.len() > LIMIT;
-            if !over && (ready.len() >= max_normal || w.stamp == 0 || finished < w.stamp) {
+            let held = w.ticket != 0 && w.ticket >= self.horizon;
+            let over = self.entries.len() > LIMIT && !held;
+            if !over && (held || ready.len() >= max_normal || w.stamp == 0 || finished < w.stamp) {
                 break;
             }
             let was_stamped = w.stamp != 0;
@@ -192,7 +221,10 @@ const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
+static RECLAIMED: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
+static HELD_SAID: AtomicBool = AtomicBool::new(false);
+static MISSING_PUSH_SAID: AtomicBool = AtomicBool::new(false);
 /// Diagnostics: the slots in [`QUEUE`], by their record's address, for
 /// [`nulled`].
 #[cfg(feature = "diagnostics")]
@@ -207,23 +239,43 @@ pub(crate) fn waits(slot: u64) -> bool {
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
 pub fn placed(push: usize) {
-    PUSH.store(push, Relaxed);
+    PUSH.store(push, Release);
+}
+
+/// The registered `desc_view_pool_free` trampoline, or `0` if [`placed`] was never called.
+pub fn push_target() -> usize {
+    PUSH.load(Acquire)
 }
 
 /// The title freed the view slot at `slot` (its record's address), and the
 /// layer has been told: the record reads as no view from here on, and the
 /// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
+fn native_marks(freeing: bool) -> (u64, u64) {
+    if !crate::pc_bindless::native_emit() {
+        return (0, u64::MAX);
+    }
+    let ticket = if freeing { crate::draw::native_free_ticket() } else { 0 };
+    (ticket, crate::draw::native_free_horizon())
+}
+
 pub fn defer(slot: u64) {
     crate::descriptor::invalidate_record(slot);
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
-    let push = PUSH.load(Relaxed);
+    let push = PUSH.load(Acquire);
+    if push == 0 && !MISSING_PUSH_SAID.swap(true, Relaxed) {
+        tracing::error!(
+            "freed view slots: desc_view_pool_free original was not registered via slotfree::placed; freed slots cannot return to the title pool"
+        );
+    }
+    let (ticket, horizon) = native_marks(true);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let frame = crate::frame::current();
-        q.push(slot, frame);
+        q.horizon = horizon;
+        q.push_ticketed(slot, frame, ticket);
         MOST.fetch_max(q.entries.len() as u64, Relaxed);
         let out = if push != 0 {
             let (started, finished) = (crate::host::started(), crate::host::finished());
@@ -244,25 +296,65 @@ pub fn defer(slot: u64) {
 /// submission (`Host::submit`). The holds are ended outside the queue's
 /// lock: ending one takes the registry's lock and makes the host slot.
 pub(crate) fn send() {
-    let push = PUSH.load(Relaxed);
+    drain(send_cap, false);
+}
+
+/// Gives the title's empty pool every waiting slot no list can name, up to a bounded batch; how many went back.
+pub fn reclaim() -> usize {
+    let returned = drain(|_| RECLAIM_CAP, true);
+    RECLAIMED.fetch_add(returned as u64, Relaxed);
+    returned
+}
+
+fn drain(cap: impl FnOnce(usize) -> usize, starved: bool) -> usize {
+    let push = PUSH.load(Acquire);
     if push == 0 || !HAS_WAITING.load(Acquire) {
-        return;
+        return 0;
     }
+    let (_, horizon) = native_marks(false);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
-            return;
+            return 0;
         }
+        q.horizon = horizon;
         let frame = crate::frame::current();
         let (started, finished) = (crate::host::started(), crate::host::finished());
-        let out = q.take_ready_bounded(frame, started, finished, SEND_DRAIN_CAP);
+        if starved {
+            q.stamp_unlisted(started);
+        }
+        if q.held_past_limit() && !HELD_SAID.swap(true, Relaxed) {
+            let lists = crate::draw::native_view_tracker();
+            tracing::warn!(
+                waiting = q.entries.len(),
+                horizon,
+                recording = lists.recording_count(),
+                submitted = lists.submitted_count(),
+                "freed view slots: more than {LIMIT} wait for a command list that is still held (said once)"
+            );
+        }
+        let cap = cap(q.entries.len());
+        let out = q.take_ready_bounded(frame, started, finished, cap);
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
         }
         out
     };
+    let returned = ready.len();
     finish_send(push, ready, early, waited_frames);
+    returned
+}
+
+/// Logs the largest backlog of freed view slots and how many an empty pool took back.
+pub fn log_exit_summary() {
+    let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.len();
+    tracing::info!(
+        most_waiting = MOST.load(Relaxed),
+        waiting,
+        reclaimed = RECLAIMED.load(Relaxed),
+        "freed view slots: held back from the title's pool"
+    );
 }
 
 fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
@@ -299,6 +391,7 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         crate::descriptor::view_slot_returning(slot);
         // The original push stores the link over the tag. Bracket it too,
         // without holding the stripe while notifying host slot users above.
+        let _changing = crate::pc_bindless::watch::changing_at(slot);
         let _writing = crate::descriptor::writing(slot);
         push(slot);
     }
@@ -471,7 +564,7 @@ mod tests {
             for _ in 0..5 {
                 slot += 0x20;
                 fast.push(slot, frame);
-                reference.push_back(Waiting { slot, frame, stamp: 0 });
+                reference.push_back(Waiting { slot, frame, stamp: 0, ticket: 0 });
                 let got = fast.take_ready(frame, started, finished);
                 let exp = ref_take_ready(&mut reference, frame, started, finished);
                 assert_eq!(got, exp);
@@ -493,7 +586,7 @@ mod tests {
         for _ in 0..=LIMIT + 10 {
             slot += 0x20;
             fast.push(slot, frame);
-            reference.push_back(Waiting { slot, frame, stamp: 0 });
+            reference.push_back(Waiting { slot, frame, stamp: 0, ticket: 0 });
         }
         let got = fast.take_ready(frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
@@ -512,7 +605,7 @@ mod tests {
         for _ in 0..5 {
             slot += 0x20;
             fast.push(slot, frame);
-            reference.push_back(Waiting { slot, frame, stamp: 0 });
+            reference.push_back(Waiting { slot, frame, stamp: 0, ticket: 0 });
         }
         let got = fast.take_ready(frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
@@ -570,6 +663,111 @@ mod tests {
     }
 
     #[test]
+    fn a_world_of_freed_slots_returns_within_a_load() {
+        const WORLD: usize = 190_000;
+        const LEFT: usize = 10_000;
+        let submissions = |cap: fn(usize) -> usize| {
+            let mut q = Queue::new();
+            q.horizon = 2;
+            for i in 0..WORLD {
+                q.push_ticketed(0x1000 + (i as u64) * 0x20, 1, 1);
+            }
+            let held = std::mem::replace(&mut q.horizon, 1);
+            let (ready, early, _) = q.take_ready_bounded(1 + FRAMES, 10, 10, cap(WORLD));
+            assert_eq!((ready.len(), early, q.entries.len()), (0, 0, WORLD));
+            q.horizon = held;
+            let mut sent = 0;
+            while q.entries.len() > LEFT {
+                let waiting = q.entries.len();
+                sent += 1;
+                let (ready, early, _) = q.take_ready_bounded(1 + FRAMES, 10, 10, cap(waiting));
+                assert_eq!(early, 0);
+                assert!(ready.len() >= cap(waiting), "submission {sent}");
+            }
+            sent
+        };
+        assert!(submissions(send_cap) < 200);
+        assert_eq!(send_cap(2_800), SEND_DRAIN_CAP);
+    }
+
+    #[test]
+    fn a_ticketed_slot_is_never_released_early_under_pressure() {
+        let mut q = Queue::new();
+        q.horizon = 7;
+        q.push_ticketed(0x40, 10, 7);
+        for i in 0..(LIMIT + 17) {
+            q.push(0x10_0000 + (i as u64) * 0x20, 10);
+        }
+        let (ready, early, _) = q.take_ready_bounded(10, 20, 20, DEFER_DRAIN_CAP);
+        assert_eq!((ready.len(), early), (0, 0));
+        assert_eq!(q.entries.len(), LIMIT + 18);
+        let (ready, early, _) = q.take_ready_bounded(10 + FRAMES, 20, 20, usize::MAX);
+        assert_eq!((ready.len(), early), (0, 0));
+
+        q.horizon = 8;
+        let (ready, early, _) = q.take_ready_bounded(10 + FRAMES, 20, 20, SEND_DRAIN_CAP);
+        assert_eq!(ready[0], 0x40);
+        assert_eq!(early, 0);
+        assert_eq!(ready.len(), 18.max(SEND_DRAIN_CAP));
+    }
+
+    #[test]
+    fn a_ticketed_slot_past_its_lists_waits_out_its_frames_like_any_other() {
+        let mut q = Queue::new();
+        q.horizon = 9;
+        q.push_ticketed(0x40, 10, 3);
+        q.push(0x60, 10);
+        let (ready, ..) = q.take_ready_bounded(10, 20, 20, usize::MAX);
+        assert!(ready.is_empty());
+        let (ready, early, _) = q.take_ready_bounded(10 + FRAMES, 20, 19, usize::MAX);
+        assert_eq!((ready.len(), early), (0, 0));
+        let (ready, early, _) = q.take_ready_bounded(10 + FRAMES, 20, 20, usize::MAX);
+        assert_eq!((ready, early), (vec![0x40, 0x60], 0));
+    }
+
+    #[test]
+    fn a_starved_pool_gets_unlisted_slots_back_while_no_frame_begins() {
+        let mut q = Queue::new();
+        q.horizon = 8;
+        for (slot, ticket) in [(0x40, 5), (0x60, 7), (0x80, 8), (0xa0, 5)] {
+            q.push_ticketed(slot, 10, ticket);
+        }
+        assert!(q.take_ready_bounded(10, 20, 20, usize::MAX).0.is_empty());
+
+        q.stamp_unlisted(20);
+        assert_eq!(q.stamped, 2);
+        assert!(q.take_ready_bounded(10, 20, 19, usize::MAX).0.is_empty());
+        assert_eq!(q.take_ready_bounded(10, 20, 20, usize::MAX), (vec![0x40, 0x60], 0, 0));
+        assert_eq!((q.stamped, q.entries.len()), (0, 2));
+
+        q.horizon = 9;
+        q.stamp_unlisted(20);
+        assert_eq!(q.take_ready_bounded(10, 20, 20, usize::MAX), (vec![0x80, 0xa0], 0, 0));
+    }
+
+    #[test]
+    fn a_starved_pool_leaves_slots_without_a_ticket_to_their_frames() {
+        let mut q = Queue::new();
+        q.push(0x40, 10);
+        q.stamp_unlisted(20);
+        assert!(q.take_ready_bounded(12, 20, 20, usize::MAX).0.is_empty());
+        assert_eq!(q.take_ready_bounded(13, 20, 20, usize::MAX).0, [0x40]);
+    }
+
+    #[test]
+    fn a_backlog_past_the_limit_is_reported_only_behind_a_held_list() {
+        let mut q = Queue::new();
+        q.horizon = 5;
+        (0..=LIMIT as u64).for_each(|i| q.push_ticketed(0x40 + i * 0x20, 10, 5));
+        assert!(q.held_past_limit());
+        q.horizon = 6;
+        assert!(!q.held_past_limit());
+        q.horizon = 5;
+        q.entries.pop_back();
+        assert!(!q.held_past_limit());
+    }
+
+    #[test]
     #[ignore = "benchmark"]
     fn benchmark_slotfree_cursor_vs_full_scan() {
         use std::time::Instant;
@@ -581,7 +779,7 @@ mod tests {
             for i in 0..2_800u64 {
                 let s = (f << 20) + i * 32;
                 fast.push(s, f);
-                old.push_back(Waiting { slot: s, frame: f, stamp: 0 });
+                old.push_back(Waiting { slot: s, frame: f, stamp: 0, ticket: 0 });
             }
         }
         // Frame 4: frame-1 entries get stamped with stamp=10 (still in flight, finished=9).
@@ -592,7 +790,7 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..defers {
             let s = (5u64 << 20) + i * 32;
-            old.push_back(Waiting { slot: s, frame: 4, stamp: 0 });
+            old.push_back(Waiting { slot: s, frame: 4, stamp: 0, ticket: 0 });
             let (ready, _, _) = ref_take_ready(&mut old, 4, 10, 9);
             std::hint::black_box(ready);
         }
@@ -613,5 +811,102 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn defer_and_send_drain_only_after_placed_registers_original() {
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(&exe)
+            .args(["--exact", "slotfree::tests::defer_and_send_drain_child", "--nocapture"])
+            .env("LARP_TEST_SLOTFREE_DRAIN", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "stdout={stdout}\nstderr={stderr}");
+        assert!(stdout.contains("1 passed"), "child test did not run: {stdout}");
+        assert!(stdout.contains("SLOTFREE_DRAIN_OK"), "missing marker: {stdout}");
+    }
+
+    #[test]
+    fn defer_and_send_drain_child() {
+        use std::sync::atomic::AtomicU64;
+
+        if std::env::var_os("LARP_TEST_SLOTFREE_DRAIN").is_none() {
+            return;
+        }
+
+        static PUSHED_SLOTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        static PUSH_CALLS: AtomicU64 = AtomicU64::new(0);
+
+        extern "system" fn mock_push(slot: u64) -> u64 {
+            PUSH_CALLS.fetch_add(1, Relaxed);
+            PUSHED_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).push(slot);
+            0
+        }
+
+        assert_eq!(push_target(), 0);
+        let sub = crate::host::test_begin_in_flight();
+
+        let mut slot_mem = [0x55u64; 4];
+        let slot = slot_mem.as_mut_ptr() as u64;
+
+        // Without placed(), defer() queues the slot and send() never drains it.
+        defer(slot);
+        for _ in 0..FRAMES {
+            crate::frame::begin_next();
+        }
+        send();
+        assert_eq!(PUSH_CALLS.load(Relaxed), 0);
+        assert!(HAS_WAITING.load(Acquire));
+        assert_eq!(QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.len(), 1);
+
+        // After placed(), send() stamps the entry but waits for submission completion.
+        let target = mock_push as *const () as usize;
+        placed(target);
+        assert_eq!(push_target(), target);
+        send();
+        assert_eq!(PUSH_CALLS.load(Relaxed), 0);
+        assert!(HAS_WAITING.load(Acquire));
+        {
+            let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(q.entries.len(), 1);
+            assert_eq!(q.stamped, 1);
+        }
+
+        // Completing the stamped submission lets send() drain the queue once.
+        crate::host::test_finish_in_flight(sub);
+        send();
+        assert_eq!(PUSH_CALLS.load(Relaxed), 1);
+        assert_eq!(*PUSHED_SLOTS.lock().unwrap_or_else(|e| e.into_inner()), vec![slot]);
+        assert!(!HAS_WAITING.load(Acquire));
+        {
+            let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(q.entries.is_empty());
+            assert_eq!(q.stamped, 0);
+        }
+
+        // A second send() must not push a duplicate.
+        send();
+        assert_eq!(PUSH_CALLS.load(Relaxed), 1);
+        assert!(!HAS_WAITING.load(Acquire));
+        assert!(QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.is_empty());
+
+        let sub = crate::host::test_begin_in_flight();
+        let mut starved_mem = vec![[0x55u64; 4]; SEND_DRAIN_CAP * 2];
+        let starved: Vec<u64> = starved_mem.iter_mut().map(|record| record.as_mut_ptr() as u64).collect();
+        starved.iter().for_each(|&slot| defer(slot));
+        for _ in 0..FRAMES {
+            crate::frame::begin_next();
+        }
+        assert_eq!(reclaim(), 0);
+        crate::host::test_finish_in_flight(sub);
+        assert_eq!(reclaim(), starved.len());
+        assert_eq!(RECLAIMED.load(Relaxed), starved.len() as u64);
+        assert_eq!(PUSHED_SLOTS.lock().unwrap_or_else(|e| e.into_inner())[1..], starved);
+        assert!(!HAS_WAITING.load(Acquire));
+        assert_eq!(reclaim(), 0);
+
+        println!("SLOTFREE_DRAIN_OK");
     }
 }

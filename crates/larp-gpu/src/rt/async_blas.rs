@@ -564,7 +564,7 @@ mod tests {
         peer.mark_work();
         unsafe {
             ptr.cast::<u64>().write_volatile(0xA51C_B1A5);
-            peer.list.CopyBufferRegion(&dst, 0, &src, 0, 8);
+            peer.list().CopyBufferRegion(&dst, 0, &src, 0, 8);
         }
         peer.close();
 
@@ -757,7 +757,7 @@ mod tests {
             peer.mark_work();
             unsafe {
                 ptr.cast::<u64>().write_volatile(sentinel);
-                peer.list.CopyBufferRegion(&dst, 0, &src, 0, 8);
+                peer.list().CopyBufferRegion(&dst, 0, &src, 0, 8);
             }
             peer.close();
 
@@ -772,7 +772,7 @@ mod tests {
 
             // Rebuild TLAS on DIRECT after the async BLAS completes and probe op98 vertex positions.
             let tlas_list = host.new_list().expect("tlas list");
-            let l4: ID3D12GraphicsCommandList4 = tlas_list.list.cast().expect("cl4");
+            let l4: ID3D12GraphicsCommandList4 = tlas_list.list().cast().expect("cl4");
             tlas_list.mark_work();
             unsafe {
                 let tdesc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -782,7 +782,7 @@ mod tests {
                     ScratchAccelerationStructureData: tlas_scratch.GetGPUVirtualAddress(),
                 };
                 l4.BuildRaytracingAccelerationStructure(&tdesc, None);
-                crate::barriers::t4_order_builds(&tlas_list.list);
+                crate::barriers::t4_order_builds(tlas_list.list());
             }
             tlas_list.close();
             host.wait_for_t4_test(&[&tlas_list]);
@@ -1034,7 +1034,7 @@ mod tests {
         non_rt_peer.note_open_picks();
         unsafe {
             src_ptr.cast::<u64>().write_volatile(0x51a7_cafe);
-            non_rt_peer.list.CopyBufferRegion(&copy_dst, 0, &copy_src, 0, 8);
+            non_rt_peer.list().CopyBufferRegion(&copy_dst, 0, &copy_src, 0, 8);
         }
         non_rt_peer.close();
 
@@ -1077,7 +1077,7 @@ mod tests {
         tlas_consumer.mark_work();
         tlas_consumer.note_rt_write();
         unsafe {
-            let l4: ID3D12GraphicsCommandList4 = tlas_consumer.list.cast().expect("ID3D12GraphicsCommandList4");
+            let l4: ID3D12GraphicsCommandList4 = tlas_consumer.list().cast().expect("ID3D12GraphicsCommandList4");
             l4.BuildRaytracingAccelerationStructure(&tlas_desc, None);
         }
         tlas_consumer.close();
@@ -1086,7 +1086,7 @@ mod tests {
         let spares_before = crate::t4::spares_len();
 
         // 1. Submit solo BLAS batch -> MUST launch cross-submission compute flight (NOT EmptyWindow!).
-        let (_f1, t4_f1) = host.submit_t4_cross_test(&[&solo_blas], crate::queues::GRAPHICS, false);
+        let (_, _f1, t4_f1) = host.submit_t4_cross_test(&[&solo_blas], crate::queues::GRAPHICS, false);
         assert!(t4_f1 > 0, "solo async_blas submission must launch cross-submit compute flight");
         assert!(host.t4_pending_active_test(), "solo launch must not prematurely stall GRAPHICS");
         let snap1 = crate::t4::cross_snapshot();
@@ -1098,7 +1098,7 @@ mod tests {
         );
 
         // 2. Submit independent non-RT GRAPHICS list -> must overlap (or see early completion), never Barrier/UnknownPick join.
-        let (_f2, t4_f2) = host.submit_t4_cross_test(&[&non_rt_peer], crate::queues::GRAPHICS, false);
+        let (_, _f2, t4_f2) = host.submit_t4_cross_test(&[&non_rt_peer], crate::queues::GRAPHICS, false);
         assert_eq!(t4_f2, 0);
         let snap2 = crate::t4::cross_snapshot();
         assert_eq!(
@@ -1117,7 +1117,7 @@ mod tests {
         assert!(overlapped_or_early, "non-RT submission must overlap or observe completed compute flight: {snap2:?}");
 
         // 3. Submit DXR TLAS consumer -> MUST strictly join before executing TLAS build.
-        let (f3, t4_f3) = host.submit_t4_cross_test(&[&tlas_consumer], crate::queues::GRAPHICS, false);
+        let (q3, f3, t4_f3) = host.submit_t4_cross_test(&[&tlas_consumer], crate::queues::GRAPHICS, false);
         assert_eq!(t4_f3, 0);
         assert!(!host.t4_pending_active_test(), "TLAS consumer must clear pending compute flight before executing");
         let snap3 = crate::t4::cross_snapshot();
@@ -1132,11 +1132,11 @@ mod tests {
         assert!(joined_consumer_or_early, "expected Consumer or CompletedEarly join: {snap3:?}");
 
         // Wait ONLY on Submission 3's GRAPHICS fence (which ordered behind t4_queue via GPU Wait).
-        host.wait_for_fence_test(crate::queues::GRAPHICS, f3, 0);
+        host.wait_for_fence_test(q3, f3, 0);
         assert_eq!(unsafe { dst_ptr.cast::<u64>().read_volatile() }, 0x51a7_cafe);
 
         // Once GPU fence completed, sweeping retired packets returns the packet cleanly.
-        host.wait_for_fence_test(crate::queues::GRAPHICS, f3, t4_f1);
+        host.wait_for_fence_test(q3, f3, t4_f1);
         host.sweep_t4_retired();
         assert_eq!(host.t4_retired_len_test(), 0, "retired cross-submit packet must drain after fence completion");
         eprintln!(
@@ -1235,43 +1235,43 @@ mod tests {
 
         // Case A: Present (`own = true`) strictly joins pending cross-submit flight.
         let s0_a = make_solo(true);
-        let (_, t4_a) = host.submit_t4_cross_test(&[&s0_a], crate::queues::GRAPHICS, false);
+        let (_, _, t4_a) = host.submit_t4_cross_test(&[&s0_a], crate::queues::GRAPHICS, false);
         assert!(t4_a > 0);
         let present_list = host.new_list().expect("present-like own list");
         present_list.mark_work();
         present_list.close();
-        let (f_pres, _) = host.submit_t4_cross_test(&[&present_list], crate::queues::GRAPHICS, true);
+        let (q_pres, f_pres, _) = host.submit_t4_cross_test(&[&present_list], crate::queues::GRAPHICS, true);
         assert!(!host.t4_pending_active_test(), "own/present submission must join pending cross-submit flight");
-        host.wait_for_fence_test(crate::queues::GRAPHICS, f_pres, t4_a);
+        host.wait_for_fence_test(q_pres, f_pres, t4_a);
 
         // Case B: Title COMPUTE submission waits on t4_queue.fence; drain_t4_pending_test settles cleanly.
         let s0_b = make_solo(true);
-        let (_, t4_b) = host.submit_t4_cross_test(&[&s0_b], crate::queues::GRAPHICS, false);
+        let (_, _, t4_b) = host.submit_t4_cross_test(&[&s0_b], crate::queues::GRAPHICS, false);
         assert!(t4_b > 0);
         let compute_list = host.new_list().expect("title compute list");
         compute_list.close();
-        let (f_comp, _) = host.submit_t4_cross_test(&[&compute_list], crate::queues::COMPUTE, false);
+        let (q_comp, f_comp, _) = host.submit_t4_cross_test(&[&compute_list], crate::queues::COMPUTE, false);
         host.drain_t4_pending_test();
         assert!(!host.t4_pending_active_test(), "settle/drain must clear pending cross-submit flight");
-        host.wait_for_fence_test(crate::queues::COMPUTE, f_comp, t4_b);
+        host.wait_for_fence_test(q_comp, f_comp, t4_b);
         assert_eq!(host.t4_retired_len_test(), 0);
 
         // Case C: Non-texture buffer/global barrier (`t4_join_before_barrier`) strictly joins.
         let s0_c = make_solo(true);
-        let (_, t4_c) = host.submit_t4_cross_test(&[&s0_c], crate::queues::GRAPHICS, false);
+        let (_, _, t4_c) = host.submit_t4_cross_test(&[&s0_c], crate::queues::GRAPHICS, false);
         assert!(t4_c > 0);
         let bar_list = host.new_list().expect("buffer barrier list");
         bar_list.mark_work();
         bar_list.t4_join_before_barrier();
         bar_list.close();
-        let (f_bar, _) = host.submit_t4_cross_test(&[&bar_list], crate::queues::GRAPHICS, false);
+        let (q_bar, f_bar, _) = host.submit_t4_cross_test(&[&bar_list], crate::queues::GRAPHICS, false);
         assert!(!host.t4_pending_active_test(), "non-texture barrier must join pending cross-submit flight");
-        host.wait_for_fence_test(crate::queues::GRAPHICS, f_bar, t4_c);
+        host.wait_for_fence_test(q_bar, f_bar, t4_c);
 
         // Case D: Negative control — P78 packet (`is_async_blas = false`) submitted solo stays EmptyWindow.
         let before_d = crate::t4::cross_snapshot();
         let s0_p78 = make_solo(false);
-        let (f_p78, t4_p78) = host.submit_t4_cross_test(&[&s0_p78], crate::queues::GRAPHICS, false);
+        let (q_p78, f_p78, t4_p78) = host.submit_t4_cross_test(&[&s0_p78], crate::queues::GRAPHICS, false);
         assert_eq!(t4_p78, 0, "P78 packet (is_async_blas=false) must NOT take cross-submit path");
         assert!(!host.t4_pending_active_test());
         let after_d = crate::t4::cross_snapshot();
@@ -1280,7 +1280,7 @@ mod tests {
             before_d.empty_window_reasons[crate::t4::Join::SubmissionEnd as usize] + 1,
             "P78 solo packet must record EmptyWindow(SubmissionEnd)"
         );
-        host.wait_for_fence_test(crate::queues::GRAPHICS, f_p78, 0);
+        host.wait_for_fence_test(q_p78, f_p78, 0);
         host.sweep_t4_retired();
         assert_eq!(host.t4_retired_len_test(), 0);
         eprintln!("async_blas cross-submit Present/COMPUTE/barrier/P78-negative-control all passed");
@@ -1403,12 +1403,12 @@ mod tests {
         crate::t4::clear_order_trace();
 
         // 1. Cross-launch solo dynamic BLAS (held behind gate_fence on t4_queue).
-        let (_f1, t4_f1) = host.submit_t4_cross_test(&[&solo_blas], crate::queues::GRAPHICS, false);
+        let (_, _f1, t4_f1) = host.submit_t4_cross_test(&[&solo_blas], crate::queues::GRAPHICS, false);
         assert!(t4_f1 > 0, "solo async_blas must cross-launch");
         assert!(host.t4_pending_active_test(), "t4 flight must remain pending behind gate_fence");
 
         // 2. Submit Submission 2 (`card_before` executes the CardCopy into `input_shadow`).
-        let (f2, t4_f2) = host.submit_t4_cross_test(&[&sub2], crate::queues::GRAPHICS, false);
+        let (q2, f2, t4_f2) = host.submit_t4_cross_test(&[&sub2], crate::queues::GRAPHICS, false);
         assert_eq!(t4_f2, 0);
         assert!(!host.t4_pending_active_test(), "card_before must join pending async BLAS flight");
 
@@ -1444,7 +1444,7 @@ mod tests {
 
         // Unblock t4_queue -> BLAS builds from orig_tri -> signals t4_f1 -> GRAPHICS unblocks -> card_before copies new_tri.
         unsafe { gate_fence.Signal(1).expect("signal gate fence") };
-        host.wait_for_fence_test(crate::queues::GRAPHICS, f2, t4_f1);
+        host.wait_for_fence_test(q2, f2, t4_f1);
 
         let mut observed_after = [[0.0f32; 3]; 3];
         unsafe {

@@ -2609,6 +2609,44 @@ mod zero_hlsl_nonrt_tests {
     }
 
     #[test]
+    fn spaced_slices_take_their_pitch_from_the_record_and_keep_the_count_as_a_bound() {
+        const fn s_buffer_load_dwordx2(sdst: u32, soffset: u32) -> [u32; 2] {
+            [0x3d << 26 | 0x09 << 18 | sdst << 6 | 20 >> 1, soffset << 25]
+        }
+        let program = |own_pitch: bool| {
+            let mut w = Vec::new();
+            let stride = if own_pitch {
+                w.push(sop2(0x03, 10, 0, int(32)));
+                w.extend(s_buffer_load_dwordx2(12, 10));
+                w.push(sop2(0x20, 14, 13, int(2)));
+                14
+            } else {
+                9
+            };
+            w.extend(s_buffer_load_dwordx2(8, 0));
+            w.extend([
+                sop2(0x26, 15, 1, stride),
+                sop2(0x1e, 16, stride, int(1)),
+                vop1(0x01, 2, stride),
+                vop2(0x25, 2, 0, stride),
+                vop2(0x25, 2, 2, 15),
+                vop2(0x25, 2, 2, 16),
+                vop2(0x13, 2, 2, 9),
+                vop1(0x01, 3, int(0)),
+            ]);
+            w.extend(mubuf_store_raw(2, 3, 0));
+            w
+        };
+        const LOAD: usize = 12;
+        let spaced = |load| Lowering { spaced_slices: Some((load, 1)), ..Lowering::default() };
+        let dxil = |own_pitch, lowering| lower_cs_wave64(&program(own_pitch), 0, lowering).0.dxil;
+        let title = dxil(false, Lowering::default());
+        assert_eq!(dxil(false, spaced(LOAD)), dxil(true, Lowering::default()));
+        assert_ne!(dxil(false, spaced(LOAD)), title);
+        assert_eq!(dxil(false, spaced(LOAD + 8)), title);
+    }
+
+    #[test]
     fn shadow_atlas_ir_rewrites_store_and_read_layout_only_when_enabled() {
         // Anchored visibility pack: v_fma_f32(63.0, vis, 0.5) -> v_cvt_u32_f32 -> v_lshl_or_b32(cls, 6, val)
         let mut w = vec![

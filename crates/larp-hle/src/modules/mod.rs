@@ -10,11 +10,16 @@
 
 pub mod apu;
 pub mod audio;
+pub mod bvh;
 pub mod bink;
+pub mod bink_native;
+pub mod hc;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
 pub mod dstorage;
+#[cfg(all(feature = "bcpack", feature = "runtime-shader-compiler"))]
+pub mod hosted_dstorage;
 pub mod files;
 pub mod gameinput;
 pub mod kernel;
@@ -51,8 +56,14 @@ pub(crate) fn all() -> Vec<HleModule> {
         dsp::module(),
         xg::module(),
         apu::module(),
+        bvh::module(),
         media::module(),
-        dstorage::module(),
+        {
+            #[cfg(all(feature = "bcpack", feature = "runtime-shader-compiler"))]
+            if hosted_dstorage::selected() { hosted_dstorage::module() } else { dstorage::module() }
+            #[cfg(not(all(feature = "bcpack", feature = "runtime-shader-compiler")))]
+            dstorage::module()
+        },
         files::module(),
         lifecycle::module(),
         net::module(),

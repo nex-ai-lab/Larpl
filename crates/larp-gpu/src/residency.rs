@@ -374,9 +374,8 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     let value = f.value + 1;
     // SAFETY: a live pageable of `device` and a fence of ours, used by this
     // enqueue alone; the paging queue signals `value` once resident.
-    let make_resident = |flags| unsafe {
-        paging_device.EnqueueMakeResident(flags, &[Some(pageable.clone())], &f.fence, value)
-    };
+    let batch = [Some(pageable)];
+    let make_resident = |flags| unsafe { paging_device.EnqueueMakeResident(flags, &batch, &f.fence, value) };
     let (asked, owed) = resident_or_owed(retries, make_resident, crate::cardmem::relieve);
     if owed {
         owe_residency(device, resource);
@@ -673,7 +672,6 @@ fn wait_until(
     let mut done = completed();
     if done < value && Instant::now() < deadline {
         let mut event = PAGING_EVENT.with(|event| event.0).filter(|&event| register(event).is_ok());
-        let mut spins = 32;
         while done < value {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -685,9 +683,6 @@ fn wait_until(
                 if unsafe { WaitForSingleObject(handle, rem_ms) } == WAIT_FAILED {
                     event = None;
                 }
-            } else if spins > 0 {
-                spins -= 1;
-                std::hint::spin_loop();
             } else {
                 std::thread::sleep(left.min(PAGING_FALLBACK_POLL));
             }

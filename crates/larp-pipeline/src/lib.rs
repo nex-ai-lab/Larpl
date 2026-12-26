@@ -14,7 +14,7 @@ pub mod catalog;
 pub mod cert;
 pub mod packfile;
 
-pub use cache::{Cache, CacheKey};
+pub use cache::{Cache, CacheKey, cache_open_count, with_no_convert};
 pub use packfile::{
     CompactStats, OpenStats, PackfileOptions, PackfileShardWriter, PackfileStore, ReadOutcome,
     WriterHook, packfile_cache_enabled, packfile_cache_switch,

@@ -21,7 +21,7 @@ use larp_loader::callhook::{self, Regs};
 const KNOWN_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub enum Mode {
     Off,
     Report,
     Queued,
@@ -43,7 +43,7 @@ impl Mode {
 }
 
 /// `LARP_JOIN_WAKE` (default `1` = `Queued`; `0`/`off` disables; `report` measures only; `all` wakes all).
-fn requested() -> Mode {
+pub fn requested() -> Mode {
     match std::env::var("LARP_JOIN_WAKE").ok().as_deref().map(str::trim) {
         None | Some("") | Some("1") | Some("on") | Some("true") => Mode::Queued,
         Some("0") | Some("off") | Some("false") => Mode::Off,
@@ -120,16 +120,16 @@ const WAIT_THUNK_BYTES: [u8; 12] = [0xba, 0xff, 0xff, 0xff, 0xff, 0x48, 0xff, 0x
 
 // ---- state ----
 
-static MODE: AtomicU32 = AtomicU32::new(0);
-static LEAN: AtomicBool = AtomicBool::new(false);
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-static POOLS_OK: AtomicBool = AtomicBool::new(false);
-static BASE: AtomicUsize = AtomicUsize::new(0);
+pub static MODE: AtomicU32 = AtomicU32::new(0);
+pub static LEAN: AtomicBool = AtomicBool::new(false);
+pub static ACTIVE: AtomicBool = AtomicBool::new(false);
+pub static POOLS_OK: AtomicBool = AtomicBool::new(false);
+pub static BASE: AtomicUsize = AtomicUsize::new(0);
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
-static MARK_MS: AtomicU64 = AtomicU64::new(12);
-static TICKS_PER_MS: AtomicU64 = AtomicU64::new(1);
+pub static MARK_MS: AtomicU64 = AtomicU64::new(12);
+pub static TICKS_PER_MS: AtomicU64 = AtomicU64::new(1);
 static SEEN_MADE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-static DESC_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub static DESC_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 struct Counters {
     joins: AtomicU64,
@@ -307,7 +307,7 @@ fn title_wake(pool: usize, ask: u32) {
     }
 }
 
-fn lean_requested(mode: Mode, raw: Option<&str>) -> bool {
+pub fn lean_requested(mode: Mode, raw: Option<&str>) -> bool {
     mode.wakes() && raw.map(str::trim) == Some("1")
 }
 
@@ -347,7 +347,7 @@ fn lean_wake() {
     }
 }
 
-unsafe extern "C" fn lean_entered(regs: *mut Regs) {
+pub unsafe extern "C" fn lean_entered(regs: *mut Regs) {
     let graph = unsafe { (*regs).rcx };
     if graph == 0 || !ACTIVE.load(Relaxed) {
         return;
@@ -364,7 +364,7 @@ unsafe extern "C" fn lean_entered(regs: *mut Regs) {
     }
 }
 
-unsafe extern "C" fn wait_entered(regs: *mut Regs) {
+pub unsafe extern "C" fn wait_entered(regs: *mut Regs) {
     if !ACTIVE.load(Relaxed) {
         return;
     }
@@ -643,7 +643,7 @@ unsafe fn install_desc_wait(base: usize, size: usize, hook: WaitThunk) {
     tracing::info!("join wake (LARP_JOINWAKE_5DF640=1): active on descriptor wait 0x1405df640 (main thread only)");
 }
 
-unsafe extern "C" fn ended(regs: *mut Regs) {
+pub unsafe extern "C" fn ended(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let graph = unsafe { (*regs).rcx };
     let Ok(Some(open)) = OPEN.try_with(|o| {

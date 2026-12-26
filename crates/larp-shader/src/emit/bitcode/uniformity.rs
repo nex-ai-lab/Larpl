@@ -222,6 +222,9 @@ impl Control {
 
 impl Module {
     pub(super) fn is_uniform_slot_table_handle(&self, h: V) -> bool {
+        if crate::emit::pc_lower::pc_lowering_active() {
+            return false;
+        }
         use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
         let V::Inst(a) = h else { return false };
         let Op::Call(fa, a_args) = &self.insts[a as usize].op else {

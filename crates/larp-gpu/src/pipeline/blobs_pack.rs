@@ -15,9 +15,45 @@ use larp_pipeline::{
 
 const PACK_NAME: &str = "blobs";
 const SCOPE_DOMAIN: &[u8] = b"larp-gpu-blobs-pack-v1\0";
+#[allow(dead_code)]
+const PC_SCOPE_DOMAIN: &[u8] = b"larp-gpu-pc-blobs-pack-v3\0";
 const MARKER_DOMAIN: &[u8] = b"larp-precompile-record-v4\0";
+#[allow(dead_code)]
+const PC_MARKER_DOMAIN: &[u8] = b"larp-pc-precompile-record-v5\0";
 const MARKER_MADE: &[u8] = b"made";
 const MARKER_NONE: &[u8] = b"none";
+
+/// PC-ABI isolated precompile marker key incorporating `PC_ABI_VERSION`, `PC_ABI_DIGEST`,
+/// universal root blob SHA-256, `PcPassLayout::link_hash`, sampler policy, and device feature policy.
+#[allow(dead_code)]
+pub(crate) fn pc_marker_key(
+    identity: &[u8; 32],
+    link_hash: &[u8; 32],
+    sampler_policy_hash: &[u8; 32],
+    device_feature_policy: u64,
+    quad: bool,
+    record: &str,
+    inputs: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(PC_MARKER_DOMAIN);
+    h.update(&larp_shader_abi::pc::PC_ABI_VERSION.to_le_bytes());
+    h.update(&[
+        larp_shader_abi::pc::pc_raw_check() as u8,
+        u8::from(larp_shader_abi::pc::pc_static_views_enabled()),
+        u8::from(larp_shader_abi::pc::pc_exact_raw_dword_bounds()),
+    ]);
+    h.update(&larp_shader_abi::pc::PC_ABI_DIGEST);
+    h.update(&crate::pipeline::pc_root::UNIVERSAL_PC_ROOT_BLOB_SHA256);
+    h.update(identity);
+    h.update(link_hash);
+    h.update(sampler_policy_hash);
+    h.update(&device_feature_policy.to_le_bytes());
+    h.update(&[u8::from(quad)]);
+    h.update(inputs);
+    h.update(record.as_bytes());
+    *h.finalize().as_bytes()
+}
 
 pub(crate) fn marker_key(identity: &[u8; 32], quad: bool, record: &str, inputs: &[u8; 32]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
@@ -176,6 +212,25 @@ pub(crate) fn close_shard_sink() -> Option<anyhow::Result<SinkStats>> {
 /// Returns whether `LARP_PACKFILE_CACHE` is enabled (default ON).
 pub(super) fn enabled() -> bool {
     packfile_cache_enabled()
+}
+
+/// PC-ABI isolated packfile scope digest so PC packs never share a packfile namespace with legacy blobs.
+#[allow(dead_code)]
+pub(crate) fn pc_scope_digest(dir: &Path) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(PC_SCOPE_DOMAIN);
+    h.update(&larp_shader_abi::pc::PC_ABI_VERSION.to_le_bytes());
+    h.update(&[
+        larp_shader_abi::pc::pc_raw_check() as u8,
+        u8::from(larp_shader_abi::pc::pc_static_views_enabled()),
+        u8::from(larp_shader_abi::pc::pc_exact_raw_dword_bounds()),
+    ]);
+    h.update(&larp_shader_abi::pc::PC_ABI_DIGEST);
+    h.update(&crate::pipeline::pc_root::UNIVERSAL_PC_ROOT_BLOB_SHA256);
+    if let Some(leaf) = dir.file_name() {
+        h.update(leaf.as_encoded_bytes());
+    }
+    *h.finalize().as_bytes()
 }
 
 fn scope_digest(dir: &Path) -> [u8; 32] {

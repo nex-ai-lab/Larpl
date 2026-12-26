@@ -19,47 +19,38 @@
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{self, Program, Reg, Value};
-use crate::native::{HwStage, NativeProgram, StageIo};
+use crate::native::{NativeProgram, StageIo};
 
-/// The user-data index of the table's first dword.
-const FIRST: u32 = 16;
+pub use larp_shader_abi::spill::is_spilled;
+use larp_shader_abi::spill::{FIRST, spilled};
 
 /// [`ir::build`] of `native`'s code as the hardware runs it, with the loads
 /// of a spilled user-data table rewritten ([`user_data`]).
 pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
     let _zone = larp_tracy::zone!("shader: build IR");
-    let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    let mut p = ir::build(&patched_code(native), native.wave64, native.vgprs)?;
     user_data(&mut p, native);
     Ok(p)
 }
 
-/// Whether `native` is a compute program that keeps its root parameters in
-/// a spilled user-data table (see the module): the entries no register
-/// holds, as (first user-data index, dwords), if the table starts at index
-/// 16 and the program has the two registers of its address.
-fn spilled(native: &NativeProgram) -> Option<Vec<(u32, u32)>> {
-    let StageIo::Cs(cs) = &native.io else {
-        return None;
-    };
-    if native.stage != HwStage::Cs {
-        return None;
+/// The code with each render target's export patched for its full
+/// 32-bit format, so exports carry the shader's values unconverted (as
+/// the console does at pipeline creation for that format). A program
+/// with a rule of its own that replaces code gets that code here too,
+/// on the hosts the rule is for ([`crate::emit::by_hash`]).
+pub fn patched_code(native: &NativeProgram) -> Vec<u8> {
+    let mut code = native.code.clone();
+    crate::emit::by_hash::replace_code(&mut code);
+    crate::tile_alloc::patch_on(native.stage, native.wave64, &mut code);
+    if let StageIo::Ps { patches, .. } = &native.io {
+        for p in patches {
+            let at = p.offset as usize * 4;
+            for (i, word) in p.code.iter().enumerate() {
+                code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
     }
-    let registers = u32::from(cs.user_sgprs());
-    let spilled: Vec<(u32, u32)> = native
-        .layout
-        .iter()
-        .filter(|e| e.sgprs > 0 && u32::from(e.user_data) >= registers)
-        .map(|e| (u32::from(e.user_data), e.sgprs))
-        .collect();
-    // Only the one arrangement seen: the table starts at index 16.
-    (spilled.iter().map(|e| e.0).min() == Some(FIRST) && registers >= 2).then_some(spilled)
-}
-
-/// Whether `native` reads its root parameters from a spilled user-data
-/// table. (In the title exactly the compute programs of the
-/// console's ray-tracing structure builder do.)
-pub fn is_spilled(native: &NativeProgram) -> bool {
-    spilled(native).is_some()
+    code
 }
 
 /// Rewrites the loads of `native`'s spilled user-data table in `p`; returns

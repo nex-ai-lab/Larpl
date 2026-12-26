@@ -632,7 +632,26 @@ fn heap_mb_in(drs: &Drs, exe: &str) -> Option<Option<u32>> {
     Some(bytes.map(|b| b >> 20))
 }
 
+pub(crate) fn skip_drs_under_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: ntdll is loaded by the Windows runtime. Only check for the export.
+        let wine = unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        };
+        if wine {
+            tracing::info!("Windows NVIDIA driver profile check skipped under Wine/Proton");
+        }
+        wine
+    })
+}
+
 pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
+    if skip_drs_under_wine() {
+        return None;
+    }
     let drs = Drs::open().ok()?;
     heap_mb_in(&drs, exe)
 }
@@ -656,6 +675,9 @@ fn query_startup_heaps(exe: &str) -> (Option<Option<u32>>, Option<Option<u32>>) 
 }
 
 pub fn startup_shader_heap() -> Option<Option<u32>> {
+    if skip_drs_under_wine() {
+        return None;
+    }
     let running = std::env::current_exe().ok();
     let exe = running
         .as_deref()
@@ -841,10 +863,14 @@ pub fn remove(force: bool) -> Result<()> {
 }
 
 fn remove_refusal(var: impl Fn(&str) -> Option<OsString>, force: bool) -> Option<String> {
+    remove_refusal_for(var, force, PROFILE)
+}
+
+fn remove_refusal_for(var: impl Fn(&str) -> Option<OsString>, force: bool, profile: &str) -> Option<String> {
     let preset = var("LARP_CACHE_DIR").filter(|v| !v.is_empty())?;
     (!force).then(|| {
         format!(
-            "LARP_CACHE_DIR is set ({}), so this run belongs to a preset cache; removing the profile \"{PROFILE}\" \
+            "LARP_CACHE_DIR is set ({}), so this run belongs to a preset cache; removing the profile \"{profile}\" \
              would change the driver settings every run of this executable uses. Pass --force to remove it anyway",
             preset.to_string_lossy()
         )
@@ -1286,6 +1312,9 @@ pub fn install_cli(
     heap_only: bool,
     already_elevated: bool,
 ) -> Result<()> {
+    if skip_drs_under_wine() {
+        return Ok(());
+    }
     match install(mb, exes, settings, heap_only) {
         Ok(()) => Ok(()),
         Err(err) if is_admin_required_error(&err) => {
@@ -1335,6 +1364,18 @@ pub fn guard_startup_shader_heap(
     startup_heap: Option<Option<u32>>,
     title_args: &[String],
 ) -> StartupGuardOutcome {
+    guard_startup_shader_heap_on_platform(running, startup_heap, title_args, skip_drs_under_wine())
+}
+
+fn guard_startup_shader_heap_on_platform(
+    running: Option<&Path>,
+    startup_heap: Option<Option<u32>>,
+    title_args: &[String],
+    on_wine: bool,
+) -> StartupGuardOutcome {
+    if on_wine {
+        return StartupGuardOutcome::Continue;
+    }
     let Some(current_mb) = missing_required_heap(startup_heap) else {
         return StartupGuardOutcome::Continue;
     };
@@ -1458,6 +1499,16 @@ pub fn relaunch_and_wait(running: Option<&Path>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wine_bypasses_the_drs_prompt_even_with_an_unset_or_low_heap() {
+        for heap in [None, Some(None), Some(Some(512)), Some(Some(REQUIRED_HEAP_MB))] {
+            assert!(matches!(
+                guard_startup_shader_heap_on_platform(None, heap, &[], true),
+                StartupGuardOutcome::Continue
+            ));
+        }
+    }
 
     #[test]
     fn driver_settings_accept_launcher_values_and_reject_other_ids() {
@@ -1693,7 +1744,7 @@ mod tests {
         );
         // Bench / play / QA env vars bypass
         assert_eq!(
-            prompt_bypass_reason([("LARP_BENCH_PROFILE", "bench_mix")], no_args, true),
+            prompt_bypass_reason([("LARP_BENCH_PROFILE", "mixed")], no_args, true),
             Some(PromptBypassReason::BenchEnv)
         );
         assert_eq!(
@@ -1710,7 +1761,7 @@ mod tests {
             Some(PromptBypassReason::BenchArg)
         );
         assert_eq!(
-            prompt_bypass_reason(none, ["--bench=bench_mix"], true),
+            prompt_bypass_reason(none, ["--bench=mixed"], true),
             Some(PromptBypassReason::BenchArg)
         );
         // Explicit opt-outs bypass
@@ -1866,5 +1917,427 @@ mod tests {
         assert!(msg.contains("nv-profile --mb 2048"), "{msg}");
         let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND);
         assert!(!is_admin_required_error(&other));
+    }
+}
+
+const DIRECT_DEFAULT_MB: u32 = 3072;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DirectOptions {
+    set: Option<u32>,
+    remove: bool,
+    force: bool,
+    status: bool,
+}
+
+const DIRECT_HELP: &str = "Configure the NVIDIA shader heap for this executable
+
+Usage: larp.exe nv-profile [OPTIONS]
+
+Options:
+      --set <MB>  Set the shader heap in MiB (1024, 2048, or 3072). Defaults to 3072.
+      --remove    Remove the shader heap profile used by this executable.
+      --force     Remove the profile while LARP_CACHE_DIR names a preset cache.
+      --status    Show the effective shader heap for this executable.
+  -h, --help      Print help
+";
+
+#[derive(Debug, PartialEq, Eq)]
+enum DirectParseError {
+    Help,
+    Usage(String),
+}
+
+fn parse_direct_options(args: &[OsString]) -> std::result::Result<DirectOptions, DirectParseError> {
+    let mut options = DirectOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let Some(arg) = args[i].to_str() else {
+            return Err(DirectParseError::Usage(format!(
+                "invalid UTF-8 argument {:?}",
+                args[i]
+            )));
+        };
+        if arg == "-h" || arg == "--help" {
+            return Err(DirectParseError::Help);
+        } else if arg == "--set" {
+            i += 1;
+            let raw = args
+                .get(i)
+                .and_then(|v| v.to_str())
+                .ok_or_else(|| DirectParseError::Usage("a value is required for '--set <MB>'".into()))?;
+            let mb = raw.parse::<u32>().map_err(|_| {
+                DirectParseError::Usage(format!("invalid value '{raw}' for '--set <MB>'"))
+            })?;
+            options.set = Some(mb);
+        } else if let Some(raw) = arg.strip_prefix("--set=") {
+            let mb = raw.parse::<u32>().map_err(|_| {
+                DirectParseError::Usage(format!("invalid value '{raw}' for '--set <MB>'"))
+            })?;
+            options.set = Some(mb);
+        } else if arg == "--remove" {
+            options.remove = true;
+        } else if arg == "--force" {
+            options.force = true;
+        } else if arg == "--status" {
+            options.status = true;
+        } else {
+            return Err(DirectParseError::Usage(format!("unexpected argument '{arg}'")));
+        }
+        i += 1;
+    }
+    if options.set.is_some() && options.remove {
+        return Err(DirectParseError::Usage(
+            "the argument '--set <MB>' cannot be used with '--remove'".into(),
+        ));
+    }
+    if options.set.is_some() && options.status {
+        return Err(DirectParseError::Usage(
+            "the argument '--set <MB>' cannot be used with '--status'".into(),
+        ));
+    }
+    if options.remove && options.status {
+        return Err(DirectParseError::Usage(
+            "the argument '--remove' cannot be used with '--status'".into(),
+        ));
+    }
+    if options.force && !options.remove {
+        return Err(DirectParseError::Usage(
+            "the argument '--force' requires '--remove'".into(),
+        ));
+    }
+    Ok(options)
+}
+
+pub fn direct_command(exe: &Path, args: Vec<OsString>) -> u32 {
+    use std::io::Write;
+
+    let options = match parse_direct_options(&args) {
+        Ok(options) => options,
+        Err(DirectParseError::Help) => {
+            let _ = write!(std::io::stdout(), "{DIRECT_HELP}");
+            return 0;
+        }
+        Err(DirectParseError::Usage(msg)) => {
+            let _ = writeln!(std::io::stderr(), "error: {msg}
+
+{DIRECT_HELP}");
+            return 2;
+        }
+    };
+    match configure_direct(exe, options) {
+        Ok(()) => 0,
+        Err(error) => {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "nv-profile: {error:#}");
+            1
+        }
+    }
+}
+
+fn configure_direct(exe: &Path, options: DirectOptions) -> Result<()> {
+    let exe = exe.file_name().context("missing executable name")?.to_string_lossy();
+    if options.status {
+        status(&[exe.clone().into_owned()])?;
+        if let Some(bytes) = previous_install_heap(&Drs::open()?, &exe)? {
+            println!("{PREVIOUS_INSTALL}: shader heap {}", describe(Some(bytes)));
+        }
+        return Ok(());
+    }
+
+    let mb = options.set.unwrap_or(DIRECT_DEFAULT_MB);
+    if options.remove {
+        if let Some(refusal) = remove_refusal_for(|key| std::env::var_os(key), options.force, &direct_profile_name(&exe)) {
+            bail!(refusal);
+        }
+        println!("{}", remove_direct_heap(&Drs::open()?, &exe)?);
+    } else {
+        if ![1024, 2048, 3072].contains(&mb) { bail!("invalid shader heap size {mb} MiB"); }
+        println!("{}", set_direct_heap(&Drs::open()?, &exe, mb)?);
+    }
+    Ok(())
+}
+
+const PREVIOUS_INSTALL: &str = "previous install";
+const PREVIOUS_DIRECT_PROFILE: &str = "Native-VI.exe (shader heap)";
+
+trait HeapProfiles {
+    fn owner(&self, exe: &str) -> Result<Option<(Handle, String)>>;
+    fn find(&self, profile: &str) -> Result<Option<Handle>>;
+    fn create(&self, profile: &str) -> Result<Handle>;
+    fn add(&self, profile: Handle, exe: &str) -> Result<()>;
+    fn heap_bytes(&self, profile: Handle) -> Result<Option<u32>>;
+    fn set_heap_bytes(&self, profile: Handle, bytes: u32) -> Result<()>;
+    fn delete(&self, profile: Handle) -> Result<()>;
+    fn commit(&self) -> Result<()>;
+}
+
+impl HeapProfiles for Drs {
+    fn owner(&self, exe: &str) -> Result<Option<(Handle, String)>> {
+        self.profile_for_exe(exe)
+    }
+    fn find(&self, profile: &str) -> Result<Option<Handle>> {
+        self.find_profile(profile)
+    }
+    fn create(&self, profile: &str) -> Result<Handle> {
+        self.create_profile(profile)
+    }
+    fn add(&self, profile: Handle, exe: &str) -> Result<()> {
+        self.add_app(profile, exe)
+    }
+    fn heap_bytes(&self, profile: Handle) -> Result<Option<u32>> {
+        self.heap(profile)
+    }
+    fn set_heap_bytes(&self, profile: Handle, bytes: u32) -> Result<()> {
+        self.set_dword(profile, SHADER_HEAP_SETTING, bytes)
+    }
+    fn delete(&self, profile: Handle) -> Result<()> {
+        self.delete_profile(profile)
+    }
+    fn commit(&self) -> Result<()> {
+        self.save()
+    }
+}
+
+fn is_shared_exe(exe: &str) -> bool {
+    KNOWN_ENGINE_EXES.iter().any(|known| known.eq_ignore_ascii_case(exe))
+}
+
+fn direct_profile_name(exe: &str) -> String {
+    if is_shared_exe(exe) { PROFILE.to_owned() } else { format!("{exe} (shader heap)") }
+}
+
+fn is_own_profile(exe: &str, profile: &str) -> bool {
+    profile == direct_profile_name(exe) || profile == format!("{exe} (shader heap)")
+}
+
+fn previous_install_heap(profiles: &impl HeapProfiles, exe: &str) -> Result<Option<u32>> {
+    if !is_shared_exe(exe) {
+        return Ok(None);
+    }
+    match profiles.find(PREVIOUS_DIRECT_PROFILE)? {
+        Some(handle) => profiles.heap_bytes(handle),
+        None => Ok(None),
+    }
+}
+
+fn set_direct_heap(profiles: &impl HeapProfiles, exe: &str, mb: u32) -> Result<String> {
+    let handle = match profiles.owner(exe)? {
+        Some((handle, name)) if is_own_profile(exe, &name) => handle,
+        Some((_, name)) => {
+            bail!("{exe} already belongs to NVIDIA profile \"{name}\". Remove its application entry there before setting an independent shader heap");
+        }
+        None => {
+            let profile = direct_profile_name(exe);
+            let handle = match profiles.find(&profile)? {
+                Some(handle) => handle,
+                None => profiles.create(&profile)?,
+            };
+            profiles.add(handle, exe)?;
+            handle
+        }
+    };
+    profiles.set_heap_bytes(handle, bytes_of(mb))?;
+    profiles.commit()?;
+    Ok(format!("{exe}: shader heap set to {mb} MiB"))
+}
+
+fn remove_direct_heap(profiles: &impl HeapProfiles, exe: &str) -> Result<String> {
+    match profiles.owner(exe)? {
+        Some((handle, name)) if is_own_profile(exe, &name) => {
+            profiles.delete(handle)?;
+            profiles.commit()?;
+            Ok(format!("{exe}: removed \"{name}\""))
+        }
+        _ => Ok(format!("{exe}: no \"{}\" profile to remove", direct_profile_name(exe))),
+    }
+}
+
+#[cfg(test)]
+mod direct_options_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Clone)]
+    struct FakeProfile {
+        name: String,
+        apps: Vec<String>,
+        heap: Option<u32>,
+    }
+
+    #[derive(Default)]
+    struct FakeDriver {
+        profiles: RefCell<Vec<Option<FakeProfile>>>,
+        commits: Cell<usize>,
+    }
+
+    impl FakeDriver {
+        fn with(profiles: &[(&str, &[&str], Option<u32>)]) -> Self {
+            let profiles = profiles
+                .iter()
+                .map(|(name, apps, mb)| {
+                    Some(FakeProfile {
+                        name: (*name).to_owned(),
+                        apps: apps.iter().map(|app| (*app).to_owned()).collect(),
+                        heap: mb.map(bytes_of),
+                    })
+                })
+                .collect();
+            Self { profiles: RefCell::new(profiles), commits: Cell::new(0) }
+        }
+
+        fn state(&self) -> Vec<(String, Vec<String>, Option<u32>)> {
+            self.profiles
+                .borrow()
+                .iter()
+                .flatten()
+                .map(|p| (p.name.clone(), p.apps.clone(), p.heap.map(|bytes| bytes >> 20)))
+                .collect()
+        }
+
+        fn position(&self, matches: impl Fn(&FakeProfile) -> bool) -> Option<usize> {
+            self.profiles.borrow().iter().position(|p| p.as_ref().is_some_and(&matches))
+        }
+
+        fn update<T>(&self, handle: Handle, change: impl FnOnce(&mut FakeProfile) -> T) -> T {
+            change(self.profiles.borrow_mut()[handle as usize - 1].as_mut().expect("live profile"))
+        }
+    }
+
+    fn handle(position: usize) -> Handle {
+        std::ptr::without_provenance_mut(position + 1)
+    }
+
+    impl HeapProfiles for FakeDriver {
+        fn owner(&self, exe: &str) -> Result<Option<(Handle, String)>> {
+            let position = self.position(|p| p.apps.iter().any(|app| app.eq_ignore_ascii_case(exe)));
+            Ok(position.map(|i| (handle(i), self.update(handle(i), |p| p.name.clone()))))
+        }
+        fn find(&self, profile: &str) -> Result<Option<Handle>> {
+            Ok(self.position(|p| p.name == profile).map(handle))
+        }
+        fn create(&self, profile: &str) -> Result<Handle> {
+            assert!(self.find(profile)?.is_none());
+            let mut profiles = self.profiles.borrow_mut();
+            profiles.push(Some(FakeProfile { name: profile.to_owned(), apps: Vec::new(), heap: None }));
+            Ok(handle(profiles.len() - 1))
+        }
+        fn add(&self, profile: Handle, exe: &str) -> Result<()> {
+            assert!(self.owner(exe)?.is_none());
+            self.update(profile, |p| p.apps.push(exe.to_owned()));
+            Ok(())
+        }
+        fn heap_bytes(&self, profile: Handle) -> Result<Option<u32>> {
+            Ok(self.update(profile, |p| p.heap))
+        }
+        fn set_heap_bytes(&self, profile: Handle, bytes: u32) -> Result<()> {
+            self.update(profile, |p| p.heap = Some(bytes));
+            Ok(())
+        }
+        fn delete(&self, profile: Handle) -> Result<()> {
+            self.profiles.borrow_mut()[profile as usize - 1] = None;
+            Ok(())
+        }
+        fn commit(&self) -> Result<()> {
+            self.commits.set(self.commits.get() + 1);
+            Ok(())
+        }
+    }
+
+    fn row(name: &str, apps: &[&str], mb: Option<u32>) -> (String, Vec<String>, Option<u32>) {
+        (name.to_owned(), apps.iter().map(|app| (*app).to_owned()).collect(), mb)
+    }
+
+    #[test]
+    fn an_upgraders_shared_larp_profile_is_reused_and_reaches_3072() {
+        let driver = FakeDriver::with(&[(PROFILE, &["larp.exe", "larp-znver5.exe"], Some(2048))]);
+        set_direct_heap(&driver, "larp.exe", DIRECT_DEFAULT_MB).unwrap();
+        assert_eq!(driver.state(), [row(PROFILE, &["larp.exe", "larp-znver5.exe"], Some(3072))]);
+        assert_eq!(driver.commits.get(), 1);
+        set_direct_heap(&driver, "LARP.EXE", 1024).unwrap();
+        assert_eq!(driver.state(), [row(PROFILE, &["larp.exe", "larp-znver5.exe"], Some(1024))]);
+    }
+
+    #[test]
+    fn a_profile_named_after_larp_exe_is_reused_too() {
+        let driver = FakeDriver::with(&[("larp.exe (shader heap)", &["larp.exe"], Some(1024))]);
+        set_direct_heap(&driver, "larp.exe", 3072).unwrap();
+        assert_eq!(driver.state(), [row("larp.exe (shader heap)", &["larp.exe"], Some(3072))]);
+    }
+
+    #[test]
+    fn a_fresh_install_and_a_profile_without_the_app_both_end_up_in_the_larp_profile() {
+        for existing in [&[][..], &[(PROFILE, &["larp-znver5.exe"][..], Some(1024))][..]] {
+            let driver = FakeDriver::with(existing);
+            set_direct_heap(&driver, "larp.exe", 3072).unwrap();
+            let state = driver.state();
+            assert_eq!(state.len(), 1);
+            assert_eq!((state[0].0.as_str(), state[0].2), (PROFILE, Some(3072)));
+            assert!(state[0].1.iter().any(|app| app == "larp.exe"));
+        }
+    }
+
+    #[test]
+    fn an_unrelated_profile_is_refused_and_left_alone() {
+        let driver = FakeDriver::with(&[("Someone Else", &["larp.exe"], Some(512))]);
+        let error = set_direct_heap(&driver, "larp.exe", 3072).unwrap_err().to_string();
+        assert!(error.contains("already belongs to NVIDIA profile \"Someone Else\""), "{error}");
+        assert!(remove_direct_heap(&driver, "larp.exe").unwrap().contains("no \"Larp (shader heap)\" profile"));
+        assert_eq!(driver.state(), [row("Someone Else", &["larp.exe"], Some(512))]);
+        assert_eq!(driver.commits.get(), 0);
+    }
+
+    #[test]
+    fn an_old_install_keeps_its_own_profile_and_reports_its_heap_to_the_new_one() {
+        let driver = FakeDriver::with(&[
+            (PROFILE, &["larp.exe"], Some(2048)),
+            (PREVIOUS_DIRECT_PROFILE, &["Native-VI.exe"], Some(3072)),
+        ]);
+        assert_eq!(previous_install_heap(&driver, "larp.exe").unwrap(), Some(bytes_of(3072)));
+        assert_eq!(previous_install_heap(&driver, "Native-VI.exe").unwrap(), None);
+        set_direct_heap(&driver, "Native-VI.exe", 1024).unwrap();
+        assert_eq!(driver.state()[0], row(PROFILE, &["larp.exe"], Some(2048)));
+        assert_eq!(driver.state()[1], row(PREVIOUS_DIRECT_PROFILE, &["Native-VI.exe"], Some(1024)));
+        remove_direct_heap(&driver, "larp.exe").unwrap();
+        assert_eq!(driver.state(), [row(PREVIOUS_DIRECT_PROFILE, &["Native-VI.exe"], Some(1024))]);
+        assert_eq!(previous_install_heap(&FakeDriver::default(), "larp.exe").unwrap(), None);
+    }
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_all_direct_flags_and_defaults() {
+        assert_eq!(parse_direct_options(&os(&[])), Ok(DirectOptions::default()));
+        assert_eq!(
+            parse_direct_options(&os(&["--set", "2048"])),
+            Ok(DirectOptions { set: Some(2048), ..Default::default() })
+        );
+        assert_eq!(
+            parse_direct_options(&os(&["--set=3072"])),
+            Ok(DirectOptions { set: Some(3072), ..Default::default() })
+        );
+        assert_eq!(
+            parse_direct_options(&os(&["--remove", "--force"])),
+            Ok(DirectOptions { remove: true, force: true, ..Default::default() })
+        );
+        assert_eq!(
+            parse_direct_options(&os(&["--status"])),
+            Ok(DirectOptions { status: true, ..Default::default() })
+        );
+        assert_eq!(parse_direct_options(&os(&["-h"])), Err(DirectParseError::Help));
+        assert_eq!(parse_direct_options(&os(&["--help"])), Err(DirectParseError::Help));
+    }
+
+    #[test]
+    fn rejects_conflicts_missing_requires_and_bad_values() {
+        assert!(matches!(parse_direct_options(&os(&["--set", "2048", "--remove"])), Err(DirectParseError::Usage(_))));
+        assert!(matches!(parse_direct_options(&os(&["--set=2048", "--status"])), Err(DirectParseError::Usage(_))));
+        assert!(matches!(parse_direct_options(&os(&["--remove", "--status"])), Err(DirectParseError::Usage(_))));
+        assert!(matches!(parse_direct_options(&os(&["--force"])), Err(DirectParseError::Usage(_))));
+        assert!(matches!(parse_direct_options(&os(&["--set"])), Err(DirectParseError::Usage(_))));
+        assert!(matches!(parse_direct_options(&os(&["--set", "nope"])), Err(DirectParseError::Usage(_))));
+        assert!(matches!(parse_direct_options(&os(&["--unknown"])), Err(DirectParseError::Usage(_))));
     }
 }

@@ -80,15 +80,15 @@ fn idle_hydration_only_calls_the_driver_for_a_valid_in_budget_disk_blob() {
         let scratch = Scratch::new();
         let store = Store::new_with_packfile(&scratch.0, Scope::NativeWindows(Some(A)), use_packfile);
         let dir = store.entries.as_ref().unwrap();
-        let load = |limit: &mut usize, idle: fn() -> bool, accept| {
-            cached_only(limit, idle, || {
+        let load = |budget: &mut IdleBudget, idle: fn() -> bool, accept| {
+            cached_only(budget, idle, || {
                 pipeline_in(Some(&store), PSO, "graphics", |payload| {
                     assert_eq!(payload, Some(BLOB_A));
                     if accept { Ok(()) } else { Err(E_INVALIDARG.into()) }
                 }, |_| panic!("idle work must not compile a blob"))
             })
         };
-        let mut limit = BLOB_A.len() * 2;
+        let mut limit = IdleBudget::new(BLOB_A.len() * 2);
         assert_eq!(load(&mut limit, || true, true).unwrap_err().code(), E_ABORT);
         if let Some(pack) = &store.pack
             && !loose
@@ -98,16 +98,51 @@ fn idle_hydration_only_calls_the_driver_for_a_valid_in_budget_disk_blob() {
         } else {
             write_indexed(dir, None, PSO, BLOB_A, false);
         }
-        let mut too_small = BLOB_A.len() - 1;
+        let mut too_small = IdleBudget::new(BLOB_A.len() - 1);
         assert_eq!(load(&mut too_small, || true, true).unwrap_err().code(), E_ABORT);
-        assert_eq!(too_small, BLOB_A.len() - 1);
+        assert_eq!(too_small, IdleBudget::new(BLOB_A.len() - 1));
         assert_eq!(load(&mut limit, || false, true).unwrap_err().code(), E_ABORT);
-        assert_eq!(limit, BLOB_A.len() * 2);
+        assert_eq!(limit, IdleBudget::new(BLOB_A.len() * 2));
         assert_eq!(load(&mut limit, || true, false).unwrap_err().code(), E_ABORT);
-        assert_eq!(limit, BLOB_A.len());
+        assert_eq!(limit, IdleBudget::new(BLOB_A.len()));
         assert!(load(&mut limit, || true, true).is_ok());
-        assert_eq!(limit, 0);
+        assert_eq!(limit, IdleBudget::new(0));
         assert_eq!(load(&mut limit, || true, true).unwrap_err().code(), E_ABORT);
+    }
+}
+
+#[test]
+fn a_slow_idle_creation_keeps_its_result_and_stops_every_later_driver_call() {
+    let scratch = Scratch::new();
+    let store = Store::new_with_packfile(&scratch.0, Scope::NativeWindows(Some(A)), false);
+    write_indexed(store.entries.as_ref().unwrap(), None, PSO, BLOB_A, false);
+    let calls = std::cell::Cell::new(0);
+    let load = |wait: Duration, accept| {
+        pipeline_in(Some(&store), PSO, "graphics", |_| {
+            calls.set(calls.get() + 1);
+            std::thread::sleep(wait);
+            if accept { Ok(()) } else { Err(E_INVALIDARG.into()) }
+        }, |_| panic!("idle work must not compile a blob"))
+    };
+    let full = IdleBudget::new(BLOB_A.len() * 8);
+
+    let mut budget = full;
+    for _ in 0..2 {
+        assert!(cached_only(&mut budget, || true, || load(Duration::ZERO, true)).is_ok());
+    }
+    assert_eq!((calls.get(), budget), (2, IdleBudget::new(BLOB_A.len() * 6)));
+
+    for accept in [true, false] {
+        calls.set(0);
+        let mut budget = full;
+        let (slow, same_pipeline) = cached_only(&mut budget, || true, || {
+            (load(SLOW_FROM_BLOB, accept), load(Duration::ZERO, true))
+        });
+        assert_eq!(slow.is_ok(), accept);
+        assert_eq!(same_pipeline.unwrap_err().code(), E_ABORT);
+        assert_eq!(budget, IdleBudget { bytes: BLOB_A.len() * 7, stalled: true });
+        assert_eq!(cached_only(&mut budget, || true, || load(Duration::ZERO, true)).unwrap_err().code(), E_ABORT);
+        assert_eq!(calls.get(), 1, "a later idle creation reached the driver");
     }
 }
 
@@ -522,10 +557,11 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
 }
 
 #[test]
-fn only_a_from_blob_creation_over_100_ms_is_slow() {
+fn only_a_from_blob_creation_of_100_ms_or_more_is_slow() {
     assert!(!slow_from_blob(Duration::ZERO));
     assert!(!slow_from_blob(Duration::from_millis(5)));
-    assert!(!slow_from_blob(Duration::from_millis(100)));
+    assert!(!slow_from_blob(Duration::from_micros(99_999)));
+    assert!(slow_from_blob(Duration::from_millis(100)));
     assert!(slow_from_blob(Duration::from_micros(100_001)));
     assert!(slow_from_blob(Duration::from_millis(1756)));
 }

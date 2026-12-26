@@ -50,11 +50,16 @@ pub(super) fn is_immutable_host_cbv_handle(m: &Module, mut v: V) -> bool {
                         .get(3)
                         .and_then(|&fc| m.int_k(V::Const(fc)))
                         .is_some_and(|(_, cls)| cls == 2);
-                    let is_host_const_space = fields
-                        .get(2)
-                        .and_then(|&fc| m.int_k(V::Const(fc)))
-                        .is_some_and(|(_, sp)| sp == 0 || sp == 3);
-                    return is_cbv && is_host_const_space;
+                    let Some((_, space)) = fields.get(2).and_then(|&fc| m.int_k(V::Const(fc))) else {
+                        return false;
+                    };
+                    if space == 0 && m.protect_pc_metadata_rows
+                        && fields.first().and_then(|&fc| m.int_k(V::Const(fc)))
+                            .is_some_and(|(_, register)| matches!(register, 5 | 6))
+                    {
+                        return false;
+                    }
+                    return is_cbv && matches!(space, 0 | 3);
                 }
                 _ => return false,
             },

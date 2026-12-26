@@ -616,6 +616,7 @@ fn shift_only_stage_copy_reused_with_promotions() {
         stores: false,
         stores_by_address: false,
         replaced: false,
+        picks_textures: false,
         packed_shifts: false,
         has_half_views: false,
         store_provenance: Default::default(),
@@ -1130,6 +1131,7 @@ fn stage_reading(named: Vec<Option<ResourceType>>, bits: Vec<u64>) -> Stage {
         stores: false,
         stores_by_address: false,
         replaced: false,
+        picks_textures: false,
         packed_shifts: false,
         has_half_views: false,
         store_provenance: Default::default(),
@@ -1611,7 +1613,7 @@ fn split_execute_indirect_2688x1560_matches_across_all_w4_levers() {
         };
     for hash in hashes {
         assert_eq!(
-            crate::indirect::split_parts(hash),
+            crate::indirect::split_parts(hash, |_| None),
             Some(expected_parts as u32),
             "{hash} split parts mismatch at 2688x1560"
         );
@@ -2286,6 +2288,7 @@ fn store_provenance_7500_draw_selection_microbench() {
     measure!(false, true, "lookup");
 }
 
+#[cfg(feature = "runtime-shader-compiler")]
 #[test]
 #[ignore = "requires a D3D12 device for staged UAV copyback declarations"]
 fn store_provenance_reader_then_writer_reuses_table_and_declares_exact_range() {

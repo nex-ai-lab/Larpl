@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,19 @@ pub(super) fn sharing_a_page(pieces: &[Piece]) -> bool {
         .collect();
     pages.sort_unstable();
     pages.windows(2).any(|w| w[1].0 <= w[0].1)
+}
+
+/// Returns true if any two non-empty pieces touch the same 64-byte destination
+/// cache line (strictly stronger than [`overlapping`], preventing WC fill-buffer
+/// partial-line collisions and data races across parallel copy helpers).
+pub(super) fn shares_cache_line(pieces: &[Piece]) -> bool {
+    let mut lines: Vec<(usize, usize)> = pieces
+        .iter()
+        .filter(|p| p.len > 0)
+        .map(|p| (p.dst >> 6, (p.dst + p.len - 1) >> 6))
+        .collect();
+    lines.sort_unstable();
+    lines.windows(2).any(|w| w[1].0 <= w[0].1)
 }
 
 fn store_fence() {
@@ -288,9 +301,177 @@ pub(super) fn shared() -> &'static Pool {
     })
 }
 
+const DEFAULT_WRITEBACK_HELPERS: usize = 3;
+const DEFAULT_WRITEBACK_MIN_BYTES: usize = 128 << 10;
+const DEFAULT_WRITEBACK_CHUNK_BYTES: usize = 256 << 10;
+const MIN_WRITEBACK_CHUNK_BYTES: usize = 64 << 10;
+const MAX_WRITEBACK_CHUNK_BYTES: usize = 4 << 20;
+
+/// Dedicated persistent copy-helper pool for `0x2678250` (`LARP_WRITEBACK_FAST=1`).
+/// Spawned lazily when fast write-back executes a batch.
+pub(super) fn writeback_pool() -> &'static Pool {
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let helpers = writeback_helpers();
+        let spin = parse_count(
+            flag("LARP_WRITEBACK_SPIN_US").as_deref(),
+            DEFAULT_SPIN_US,
+            MOST_SPIN_US,
+        );
+        Pool::new(helpers, Duration::from_micros(spin as u64))
+    })
+}
+
+pub(super) fn writeback_inline() -> bool {
+    static INLINE: OnceLock<bool> = OnceLock::new();
+    *INLINE.get_or_init(|| inline_on(flag("LARP_WRITEBACK_INLINE").as_deref()))
+}
+
+fn inline_on(value: Option<&str>) -> bool {
+    crate::perf_flags::flag_on_default_on(value)
+}
+
+pub(super) fn writeback_inline_requested() -> bool {
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    *REQUESTED.get_or_init(|| parse_on(flag("LARP_WRITEBACK_INLINE").as_deref()))
+}
+
+fn writeback_helpers() -> usize {
+    helpers_for(writeback_inline(), flag("LARP_WRITEBACK_THREADS").as_deref())
+}
+
+fn helpers_for(inline: bool, threads: Option<&str>) -> usize {
+    if inline { 0 } else { parse_count(threads, DEFAULT_WRITEBACK_HELPERS, MOST_HELPERS) }
+}
+
+pub(super) fn writeback_banner(fast: bool) -> bool {
+    static BANNER: Once = Once::new();
+    let mut logged = false;
+    BANNER.call_once(|| {
+        tracing::info!(
+            writeback_inline = writeback_inline(),
+            writeback_helpers = writeback_helpers(),
+            writeback_fast = fast,
+            "heapfeed: writeback config"
+        );
+        logged = true;
+    });
+    logged
+}
+
+pub(super) fn writeback_min_bytes() -> usize {
+    static MIN: OnceLock<usize> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        parse_count(
+            flag("LARP_WRITEBACK_MIN_BYTES").as_deref(),
+            DEFAULT_WRITEBACK_MIN_BYTES,
+            usize::MAX,
+        )
+    })
+}
+
+pub(super) fn writeback_chunk_bytes() -> usize {
+    static CHUNK: OnceLock<usize> = OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        let raw = parse_count(
+            flag("LARP_WRITEBACK_CHUNK_BYTES").as_deref(),
+            DEFAULT_WRITEBACK_CHUNK_BYTES,
+            MAX_WRITEBACK_CHUNK_BYTES,
+        );
+        (raw.max(MIN_WRITEBACK_CHUNK_BYTES) + 4095) & !4095
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writeback_inline_stays_on_unless_switched_off_and_banner_logs_once() {
+        assert!(inline_on(None));
+        for on in ["1", "true", "on", "yes", ""] {
+            assert!(inline_on(Some(on)), "{on}");
+        }
+        for off in ["0", "false", "off", "no", "FALSE", "Off"] {
+            assert!(!inline_on(Some(off)), "{off}");
+        }
+        assert_eq!(helpers_for(true, Some("5")), 0);
+        assert_eq!(helpers_for(false, None), DEFAULT_WRITEBACK_HELPERS);
+        assert_eq!(helpers_for(false, Some("5")), 5);
+        assert_eq!(helpers_for(false, Some("99")), MOST_HELPERS);
+        assert!(writeback_banner(true));
+        assert!(!writeback_banner(true));
+        assert!(!writeback_banner(false));
+    }
+
+    struct Banner(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Banner {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = String::new();
+            event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                line += &format!("{}={value:?} ", field.name());
+            });
+            self.0.lock().unwrap().push(line);
+        }
+    }
+
+    #[test]
+    fn writeback_inline_default_and_opt_out_reach_the_pool_the_bridge_and_the_banner() {
+        const CHILD: &str = "LARP_TEST_WRITEBACK_INLINE_CHILD";
+        let Ok(expected) = std::env::var(CHILD) else {
+            let name = concat!(
+                module_path!(),
+                "::writeback_inline_default_and_opt_out_reach_the_pool_the_bridge_and_the_banner"
+            )
+            .split_once("::")
+            .unwrap()
+            .1;
+            for (value, expected) in [
+                (None, "true 0 false"),
+                (Some("1"), "true 0 true"),
+                (Some("0"), "false 3 false"),
+                (Some("off"), "false 3 false"),
+            ] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", name, "--nocapture"]).env(CHILD, expected);
+                for unset in ["LARP_WRITEBACK_INLINE", "LARP_WRITEBACK_THREADS", "LARP_P3_DIRTY_WRITEBACK"] {
+                    child.env_remove(unset);
+                }
+                if let Some(value) = value {
+                    child.env("LARP_WRITEBACK_INLINE", value);
+                }
+                let out = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "LARP_WRITEBACK_INLINE={value:?}: {stdout}{}",
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+            return;
+        };
+        let want: Vec<&str> = expected.split(' ').collect();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Banner(lines.clone()), || assert!(writeback_banner(true)));
+        let banner = format!("writeback_inline={} writeback_helpers={} writeback_fast=true ", want[0], want[1]);
+        assert!(lines.lock().unwrap().iter().any(|line| line.contains(&banner)), "{:?}", lines.lock().unwrap());
+        assert_eq!(writeback_pool().helpers.to_string(), want[1]);
+        assert_eq!(super::super::writeback_override().to_string(), want[2]);
+    }
 
     const UNIT: usize = 64 << 10;
 
@@ -571,5 +752,27 @@ mod tests {
         assert_eq!(parse_count(Some("5"), 2, 8), 5);
         assert_eq!(parse_count(Some("99"), 2, 8), 8);
         assert_eq!(parse_count(Some("x"), 2, 8), 2);
+    }
+
+    #[test]
+    fn shares_cache_line_detects_same_64b_line_and_allows_adjacent_lines() {
+        let ok = [
+            Piece { src: 0x1000, dst: 0x2000, len: 64 },
+            Piece { src: 0x1040, dst: 0x2040, len: 64 },
+            Piece { src: 0x1080, dst: 0x2080, len: 128 },
+        ];
+        assert!(!shares_cache_line(&ok));
+
+        let same_line = [
+            Piece { src: 0x1000, dst: 0x2000, len: 32 },
+            Piece { src: 0x1020, dst: 0x2020, len: 32 },
+        ];
+        assert!(shares_cache_line(&same_line));
+
+        let overlapping_dst = [
+            Piece { src: 0x1000, dst: 0x2000, len: 128 },
+            Piece { src: 0x2000, dst: 0x2040, len: 64 },
+        ];
+        assert!(shares_cache_line(&overlapping_dst));
     }
 }

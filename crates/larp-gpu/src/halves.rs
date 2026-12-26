@@ -56,9 +56,9 @@ pub(crate) fn twin(view: &View) -> Option<View> {
     let mut view = view.clone();
     match &mut view {
         View::Shader(_, Some(desc)) | View::Unordered(_, _, Some(desc)) => {
-            std::sync::Arc::make_mut(desc)[0] = unsigned;
+            desc[0] = unsigned;
         }
-        View::Placed(_, _, desc) => std::sync::Arc::make_mut(desc)[0] = unsigned,
+        View::Placed(_, _, desc) => desc[0] = unsigned,
         _ => return None,
     }
     Some(view)

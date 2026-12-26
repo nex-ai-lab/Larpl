@@ -29,6 +29,8 @@
 //!   (`+0x4da8bd0`), `vic_ClearBoundDescriptorSlots` (`+0x4da9ec0`, AVX2),
 //!   `vic_BindGraphicsDescriptorTables` (`+0x248c2a0`), and
 //!   `vic_BindComputeDescriptorTables` (`+0x248c6b0`).
+//! - [`dynslots`]: what the nine writers of a draw's buffer slots put there in
+//!   place of a console view (`LARP_PC_DYNSLOTS=1`).
 //! - [`lookup`] (2 functions): replaces `vic_LookupShaderParamSet`
 //!   (`+0x1d7580`) and `vic_OpenHashLookupU32` (`+0x47dc0`).
 //!
@@ -39,10 +41,14 @@
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod alloc;
+pub mod baked_sga;
 pub mod bridge;
 pub mod check;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod core_rt;
+pub mod dynslots;
+pub mod frame_lists;
+pub mod frame_tails;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod jobs;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -50,8 +56,14 @@ pub mod lod;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod lookup;
 pub mod mem;
+pub mod mesh_producer;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod occlusion;
+pub mod m6_bridge;
+pub mod m6_ring_rmw;
+pub mod m6_escaped_rmw;
+pub mod m6_readbacks;
+mod runtime_cell;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod render;
 pub mod ring;
@@ -65,6 +77,17 @@ pub mod sga_step3;
 pub mod sga_step4;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod sga_step4b;
+/// Step 5 Batch 1 native `sga` rip-out (`74 -> 93 / 213`).
+pub mod sga_step5;
+pub mod sga_step5_b2;
+/// Step 5 Batch 6 final `sga` rip-out (last 22 cutlist RVAs -> 213/213).
+pub mod sga_step5_b6;
+/// Step 5 Batch 3 native `sga` rip-out (27 small `callers==1` functions; `0x5c5ff00` host-owned).
+pub mod sga_step5_b3;
+/// Step 5 Batch 4 native `sga` rip-out (15 medium `callers<=1` entries).
+pub mod sga_step5_b4;
+/// Step 5 Batch 5 native `sga` rip-out (6 large `callers<=1` entries; 5 host-owned/patched skips).
+pub mod sga_step5_b5;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod spatial;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -72,8 +95,33 @@ pub mod stream_gc;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod sync;
 pub mod tables;
+mod tally;
 #[cfg(windows)]
 pub mod tupdate;
+pub mod view_pool;
+pub mod xbox_rip;
+#[cfg(target_arch = "x86_64")]
+mod xbox_rip_w2a;
+#[cfg(all(feature = "experimental-xbox-rip", target_arch = "x86_64"))]
+mod xbox_rip_w2b;
+#[cfg_attr(not(feature = "experimental-xbox-rip"), allow(dead_code))]
+pub mod xbox_rip_w1;
+#[cfg(feature = "experimental-xbox-rip")]
+pub mod xbox_rip_w2;
+#[cfg(feature = "experimental-xbox-rip")]
+pub mod xbox_rip_w3;
+#[cfg(feature = "experimental-xbox-rip")]
+pub mod xbox_rip_w4;
+#[cfg(feature = "experimental-xbox-rip")]
+pub mod xbox_rip_w5;
+#[cfg(all(feature = "experimental-xbox-rip", target_arch = "x86_64"))]
+mod xbox_rip_w7a;
+#[cfg(feature = "experimental-xbox-rip")]
+mod xbox_rip_w7b;
+#[cfg(feature = "experimental-xbox-rip")]
+pub mod xbox_rip_w8a;
+#[cfg(feature = "experimental-xbox-rip")]
+pub mod xbox_rip_w8b;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -601,6 +649,11 @@ fn target_tls_ready(offset: usize, title_index: Option<u32>) -> bool {
         || sga_step3::is_native_rva(offset)
         || sga_step4::is_native_rva(offset)
         || sga_step4b::is_native_rva(offset)
+        || sga_step5::is_tls_independent_rva(offset)
+        || sga_step5_b6::is_tls_independent_rva(offset)
+        || sga_step5_b3::is_tls_independent_rva(offset)
+        || sga_step5_b4::is_tls_independent_rva(offset)
+        || sga_step5_b5::is_tls_independent_rva(offset)
 }
 
 /// Verifies `target.prologue` at `base + target.offset` without modifying
@@ -679,6 +732,19 @@ pub(crate) unsafe fn install_wrapper(
     target: &FunctionTarget,
     original: &std::sync::atomic::AtomicUsize,
 ) -> RecompStatus {
+    unsafe { install_wrapper_with_len(base, size, target, original, None) }
+}
+
+/// Like [`install_wrapper`], but accepts a verified retail `fallback_len` for frameless leaf
+/// functions (such as `0x4e8aa10`) that have no `.pdata` `RUNTIME_FUNCTION` entry in a PE image.
+#[cfg(windows)]
+pub(crate) unsafe fn install_wrapper_with_len(
+    base: usize,
+    size: usize,
+    target: &FunctionTarget,
+    original: &std::sync::atomic::AtomicUsize,
+    fallback_len: Option<usize>,
+) -> RecompStatus {
     const PATCH_MAX: usize = 24;
     if bridge::publish(target.offset, target.replacement) {
         return RecompStatus::Done;
@@ -688,14 +754,25 @@ pub(crate) unsafe fn install_wrapper(
         return verified;
     }
     let ends = unsafe { larp_loader::function_ends(base, &[target.offset as u32]) };
-    let Some(end) = ends.first().copied().flatten() else {
-        return RecompStatus::Failed("function end not found");
+    let end = match ends.first().copied().flatten() {
+        Some(end) => end as usize,
+        None => {
+            let is_pe = size >= 2 && unsafe { *(base as *const [u8; 2]) == *b"MZ" };
+            match fallback_len
+                .filter(|_| is_pe)
+                .and_then(|n| target.offset.checked_add(n))
+                .filter(|&e| e <= size)
+            {
+                Some(end) => end,
+                None => return RecompStatus::Failed("function end not found"),
+            }
+        }
     };
     let at = base + target.offset;
-    let len = PATCH_MAX.min(end as usize - target.offset);
+    let len = PATCH_MAX.min(end - target.offset);
     let mut before = [0u8; PATCH_MAX];
     unsafe { std::ptr::copy_nonoverlapping(at as *const u8, before.as_mut_ptr(), len) };
-    if let Err(error) = unsafe { larp_loader::detour_found(at, base + end as usize, target.replacement, original) } {
+    if let Err(error) = unsafe { larp_loader::detour_found(at, base + end, target.replacement, original) } {
         tracing::warn!(func = target.name, offset = format_args!("{:#x}", target.offset), %error, "surgical recomp: wrapper refused");
         return RecompStatus::Failed("entry cannot be relocated");
     }
@@ -886,8 +963,7 @@ pub unsafe fn apply_with_config(
     mem_cbs: mem::Callbacks,
     cfg: Config,
 ) -> Applied {
-    let gut = mem_cbs.on_place != 0;
-    if !cfg.any() && !gut {
+    if !cfg.any() {
         return Applied::default();
     }
     let Some(mut pool) = DetourPool::new(base) else {
@@ -933,12 +1009,9 @@ pub unsafe fn apply_with_config(
             tracing::warn!("surgical recomp [ring]: prologue verification failed; leaving title ring untouched");
         }
     }
-    if cfg.readback > 0 || gut {
+    if cfg.readback > 0 {
         // SAFETY: delegated to caller.
         let mem_ok = unsafe { mem::install(base, size, mem_cbs, &mut pool) };
-        if gut && !mem_ok {
-            tracing::error!("surgical recomp [mem]: prologue verification failed; LARP_GUT_UMA has no Heap 0/2 seam and serves nothing");
-        }
         applied.mem_active = mem_ok;
         applied.readback_mode = if mem_ok { cfg.readback } else { 0 };
         if mem_ok {

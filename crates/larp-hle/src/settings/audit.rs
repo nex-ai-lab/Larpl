@@ -87,7 +87,6 @@ pub struct Runtime {
     pub sync_interval: Option<u32>,
     pub hdr_peak_nits: Option<f32>,
     pub hdr_paper_white: f32,
-    pub rr_raw: bool,
     pub raw_block: RawBlockCounts,
     pub frame_rate: FrameRateFacts,
     pub swapchain: PresentFacts,
@@ -244,7 +243,6 @@ fn collect() -> Audit {
         sync_interval: swapchain.explicit_sync_interval,
         hdr_peak_nits: larp_gpu::tonemap::explicit_peak_nits(),
         hdr_paper_white: larp_gpu::tonemap::value(larp_gpu::tonemap::Field::GameNits),
-        rr_raw: larp_gpu::rrraw::state::requested(),
         raw_block: raw_block_counts(&doc),
         frame_rate: settings_facts::frame_rate_facts(),
         swapchain,
@@ -432,7 +430,6 @@ fn runtime_json(runtime: &Runtime) -> String {
         ("sync_interval", or_null(runtime.sync_interval, |n| n.to_string())),
         ("hdr_peak_nits", or_null(runtime.hdr_peak_nits, number)),
         ("hdr_paper_white", number(runtime.hdr_paper_white)),
-        ("rr_raw", runtime.rr_raw.to_string()),
         (
             "raw_block",
             object(&[("total", runtime.raw_block.total.to_string()), ("refused", runtime.raw_block.refused.to_string())]),

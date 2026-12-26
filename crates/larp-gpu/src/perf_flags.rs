@@ -60,7 +60,7 @@ pub(crate) fn flag_on_with_default(value: Option<&str>, default_on: bool) -> boo
 }
 
 /// Whether a default-OFF opt-in flag is explicitly enabled (`1`/`on`/`true`/`yes`).
-fn flag_on_default_off(value: Option<&std::ffi::OsStr>) -> bool {
+pub(crate) fn flag_on_default_off(value: Option<&std::ffi::OsStr>) -> bool {
     value
         .and_then(|v| v.to_str())
         .map(str::trim)
@@ -70,6 +70,76 @@ fn flag_on_default_off(value: Option<&std::ffi::OsStr>) -> bool {
                 || v.eq_ignore_ascii_case("true")
                 || v.eq_ignore_ascii_case("yes")
         })
+}
+
+// Keep placement decisions out of the startup log and boot snapshot.
+#[inline]
+fn quiet_flag<const DEFAULT_ON: bool>(cell: &OnceLock<bool>, name: &'static str) -> bool {
+    #[cfg(test)]
+    if let Some(value) = forced_flag(name) {
+        return value;
+    }
+    *cell.get_or_init(|| {
+        if DEFAULT_ON {
+            flag_on_default_on(std::env::var(name).ok().as_deref())
+        } else {
+            flag_on_default_off(std::env::var_os(name).as_deref())
+        }
+    })
+}
+
+#[inline]
+pub(crate) fn pack_small_taken() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    quiet_flag::<true>(&ON, "LARP_PACK_SMALL_TAKEN")
+}
+
+#[inline]
+pub(crate) fn shadow_census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    quiet_flag::<false>(&ON, "LARP_SHADOW_CENSUS") || uma_census()
+}
+
+static UMA_CENSUS: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+pub(crate) fn uma_census() -> bool {
+    quiet_flag::<false>(&UMA_CENSUS, "LARP_UMA_CENSUS")
+}
+
+#[inline]
+pub(crate) fn uma_census_armed() -> bool {
+    #[cfg(test)]
+    if let Some(value) = forced_flag("LARP_UMA_CENSUS") {
+        return value;
+    }
+    UMA_CENSUS.get() == Some(&true)
+}
+
+// Publish only after validating the loaded direct image. Hosted launches and
+// earlier images never acquire the M6 producer/consumer contract.
+static M6_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) const M6_DE_UMA: &str = "LARP_M6_DE_UMA";
+
+pub fn configure_m6(baked: bool) {
+    let active = m6_enabled(baked, std::env::var(M6_DE_UMA).ok().as_deref());
+    M6_ACTIVE.store(active, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub fn m6_de_uma() -> bool {
+    #[cfg(test)]
+    if let Some(value) = forced_flag(M6_DE_UMA) {
+        return value;
+    }
+    M6_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) const PLAIN_VIEWS: &str = "LARP_PLAIN_VIEWS";
+#[inline]
+pub(crate) fn plain_views() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, PLAIN_VIEWS, "plain staged views bound from the entry key alone")
 }
 
 pub(crate) const PRECISE_COPY_WAIT: &str = "LARP_PRECISE_COPY_WAIT";
@@ -82,15 +152,26 @@ pub(crate) const CONST_RAW_SRV_CACHE: &str = "LARP_CONST_RAW_SRV_CACHE";
 pub(crate) const PLACED_WORDS_FAST: &str = "LARP_PLACED_WORDS_FAST";
 pub(crate) const RT_NVAPI_NATIVE: &str = "LARP_RT_NVAPI_NATIVE";
 pub(crate) const RT_NVAPI_ELIDE_COPIES: &str = "LARP_RT_NVAPI_ELIDE_COPIES";
+pub(crate) const SAFECOPY_AVX512: &str = "LARP_SAFECOPY_AVX512";
+pub(crate) const PIPELINE_READY_FAST: &str = "LARP_PIPELINE_READY_FAST";
 pub(crate) const PLACED_BUFFER_FAST: &str = "LARP_PLACED_BUFFER_FAST";
+pub(crate) const RECORDER_LEASE_FAST: &str = "LARP_RECORDER_LEASE_FAST";
 pub(crate) const BATCH_REMAKE: &str = "LARP_BATCH_REMAKE";
 pub(crate) const CARD_SUBHEAPS: &str = "LARP_CARD_SUBHEAPS";
 pub(crate) const DXCACHE_PROBE: &str = "LARP_DXCACHE_PROBE";
-pub(crate) const OWNED_SLAB: &str = "LARP_OWNED_SLAB";
-pub(crate) const OWNED_SLAB_BUDGET: &str = "LARP_OWNED_SLAB_BUDGET";
+pub(crate) const REUSABLE_SLAB: &str = "LARP_REUSABLE_SLAB";
+pub(crate) const REUSABLE_SLAB_BUDGET: &str = "LARP_REUSABLE_SLAB_BUDGET";
 pub(crate) const BARRIERS_SORTED_RT: &str = "LARP_BARRIERS_SORTED_RT";
 pub(crate) const ASYNC_RESIDENT: &str = "LARP_ASYNC_RESIDENT";
+pub(crate) const ASYNC_NARROW_UNTOLD: &str = "LARP_ASYNC_NARROW_UNTOLD";
 pub(crate) const REBAR_UPLOADED: &str = "LARP_REBAR_UPLOADED";
+pub const PC_BINDLESS_MODE: &str = "LARP_PC_BINDLESS";
+pub(crate) const PC_MATERIAL_CUT3: &str = "LARP_PC_MATERIAL_CUT3";
+pub(crate) const PC_MATERIAL_VERIFY: &str = "LARP_PC_MATERIAL_VERIFY";
+pub(crate) const PC_ZERO_ARC_VIEW: &str = "LARP_PC_ZERO_ARC_VIEW";
+pub(crate) const PC_DYNSLOTS: &str = "LARP_PC_DYNSLOTS";
+pub(crate) const PC_NATIVE_EMIT: &str = "LARP_PC_NATIVE_EMIT";
+pub(crate) const PC_NATIVE_TELEMETRY: &str = "LARP_PC_NATIVE_TELEMETRY";
 
 #[cfg(test)]
 thread_local! {
@@ -177,7 +258,7 @@ fn env_bool_default_off_init(cell: &OnceLock<bool>, var: &'static str, label: &s
 pub(crate) fn env_bool_default_if(
     cell: &OnceLock<bool>,
     var: &'static str,
-    default_on: bool,
+    default_on: fn() -> bool,
     label: &str,
 ) -> bool {
     #[cfg(test)]
@@ -187,7 +268,7 @@ pub(crate) fn env_bool_default_if(
     if let Some(&on) = cell.get() {
         return on;
     }
-    env_bool_default_if_init(cell, var, default_on, label)
+    env_bool_default_if_init(cell, var, default_on(), label)
 }
 
 #[cold]
@@ -200,7 +281,7 @@ fn env_bool_default_if_init(
 ) -> bool {
     *cell.get_or_init(|| {
         let on = flag_on_with_default(std::env::var(var).ok().as_deref(), default_on);
-        let default_note = if default_on { "default on" } else { "default off on wine" };
+        let default_note = if default_on { "default on" } else { "default off on wine or under PIX" };
         tracing::info!(on, "perf: {label} ({var}, {default_note})");
         on
     })
@@ -522,6 +603,13 @@ pub(crate) fn plane_main_heap() -> bool {
     )
 }
 
+static MESH_DIAG: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+pub(crate) fn mesh_diag() -> bool {
+    MESH_DIAG.get() == Some(&true)
+}
+
 /// Logs startup state of opt-in Crown CPU hot-path switches once per process.
 pub(crate) fn log_crown_cpu_flags() {
     static LOGGED: std::sync::Once = std::sync::Once::new();
@@ -530,11 +618,14 @@ pub(crate) fn log_crown_cpu_flags() {
         let _ = shadow_fast_lookup();
         let _ = desc_read_yield();
         let _ = async_meter();
+        let _ = async_narrow_untold();
         let _ = fix_bound_split_render_res();
         let _ = precise_copy_wait();
         let _ = fast_value_watch();
         let _ = inline_gfx_pieces();
         let _ = plane_main_heap();
+        let _ = pc_native_telemetry();
+        MESH_DIAG.get_or_init(|| std::env::var("LARP_MESH_DIAG").as_deref() == Ok("1"));
         let card_times = crate::cardzones::times();
         tracing::info!(
             card_times,
@@ -600,8 +691,8 @@ mod tests {
             ("LARP_DEEP_BARRIERS", super::deep_barriers),
             ("LARP_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
             ("LARP_SMART_SPLIT", super::smart_split),
-            (super::PLACED_BUFFER_FAST, super::placed_buffer_fast),
-            (super::OWNED_SLAB_BUDGET, super::owned_slab_budget),
+            (super::RECORDER_LEASE_FAST, super::recorder_lease_fast),
+            (super::REUSABLE_SLAB_BUDGET, super::reusable_slab_budget),
         ] {
             let raw = std::env::var_os(var);
             assert_eq!(enabled(), super::flag_on_default_off(raw.as_deref()), "{var}");
@@ -632,13 +723,33 @@ mod tests {
             (super::DESC_BATCH_32, super::desc_batch_32),
             (super::CONST_RAW_SRV_CACHE, super::const_raw_srv_cache),
             (super::PLACED_WORDS_FAST, super::placed_words_fast),
+            (super::PLACED_BUFFER_FAST, super::placed_buffer_fast),
+            (super::PIPELINE_READY_FAST, super::pipeline_ready_fast),
             (super::CARD_SUBHEAPS, super::card_subheaps),
             (super::DXCACHE_PROBE, super::dxcache_probe),
-            (super::OWNED_SLAB, super::owned_slab),
+            (super::REUSABLE_SLAB, super::reusable_slab),
         ] {
             let raw = std::env::var(var).ok();
             assert_eq!(enabled(), super::flag_on_default_on(raw.as_deref()), "{var}");
             super::with_forced(var, false, || assert!(!enabled(), "{var}"));
+        }
+    }
+
+    #[test]
+    fn pipeline_ready_fast_defaults_on_and_honors_opt_outs() {
+        use super::PIPELINE_READY_FAST;
+
+        for value in [None, Some("0"), Some("off"), Some("false"), Some("no")] {
+            crate::cardmem::isolated_gpu_test_env(
+                concat!(module_path!(), "::pipeline_ready_fast_defaults_on_and_honors_opt_outs"),
+                None,
+                &[(PIPELINE_READY_FAST, value)],
+                || {
+                    if std::env::var(PIPELINE_READY_FAST).ok().as_deref() == value {
+                        assert_eq!(super::pipeline_ready_fast(), value.is_none());
+                    }
+                },
+            );
         }
     }
 
@@ -680,6 +791,20 @@ mod tests {
         }
         for explicit_off in ["0", " 0 ", "off", "OFF", "false", "no"] {
             assert!(!super::flag_on_with_default(Some(explicit_off), true), "native override {explicit_off}");
+        }
+    }
+
+    #[test]
+    fn rt_nvapi_flags_default_off_with_the_pix_gpu_capturer_and_honor_overrides() {
+        use super::{flag_on_with_default, rt_nvapi_default_with};
+        for (gpu_capturer_loaded, on_wine, default_on) in
+            [(false, false, true), (false, true, false), (true, false, false), (true, true, false)]
+        {
+            let default = rt_nvapi_default_with(gpu_capturer_loaded, on_wine);
+            assert_eq!(default, default_on, "pix={gpu_capturer_loaded} wine={on_wine}");
+            assert_eq!(flag_on_with_default(None, default), default_on, "pix={gpu_capturer_loaded} wine={on_wine}");
+            assert!(flag_on_with_default(Some("1"), default), "pix={gpu_capturer_loaded} wine={on_wine}");
+            assert!(!flag_on_with_default(Some("0"), default), "pix={gpu_capturer_loaded} wine={on_wine}");
         }
     }
 
@@ -849,6 +974,14 @@ pub(crate) fn async_resident() -> bool {
     env_bool_default_off(&ON, ASYNC_RESIDENT, "asynchronous residency of new read-only textures")
 }
 
+/// Narrow cross-queue untold/bracketed/send waits using per-flight `open_textures`
+/// and `open_picks` tracking (`LARP_ASYNC_NARROW_UNTOLD`).
+#[inline]
+pub(crate) fn async_narrow_untold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, ASYNC_NARROW_UNTOLD, "narrow cross-queue untold waits on closed bindless flights")
+}
+
 #[inline]
 pub(crate) fn bind_plan() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -874,6 +1007,14 @@ pub(crate) fn placed_words_fast() -> bool {
     env_bool_default_on(&ON, PLACED_WORDS_FAST, "single-hash placed view record words")
 }
 
+fn rt_nvapi_default_on() -> bool {
+    rt_nvapi_default_with(crate::pix::gpu_capturer_loaded(), crate::host::on_wine())
+}
+
+fn rt_nvapi_default_with(gpu_capturer_loaded: bool, on_wine: bool) -> bool {
+    !gpu_capturer_loaded && !on_wine
+}
+
 /// Native NVAPI op98 RT triangle-vertex fetch (`LARP_RT_NVAPI_NATIVE`, default ON on
 /// native Windows, default OFF under Wine/Proton; auto-gated in `nvapi::qualify_rt_positions`
 /// on native NVIDIA D3D12 + RT + 0-ULP probe).
@@ -883,7 +1024,7 @@ pub(crate) fn rt_nvapi_native() -> bool {
     env_bool_default_if(
         &ON,
         RT_NVAPI_NATIVE,
-        !crate::host::on_wine(),
+        rt_nvapi_default_on,
         "native NVAPI op98 RT triangle-vertex fetch",
     )
 }
@@ -897,15 +1038,68 @@ pub(crate) fn rt_nvapi_elide_copies() -> bool {
     env_bool_default_if(
         &ON,
         RT_NVAPI_ELIDE_COPIES,
-        !crate::host::on_wine(),
+        rt_nvapi_default_on,
         "elide BLAS position copies under NVAPI op98",
     )
 }
 
 #[inline]
+fn fast_path(cell: &OnceLock<bool>, name: &'static str, default_on: bool, supported: fn() -> bool) -> bool {
+    #[cfg(test)]
+    if let Some(on) = forced_flag(name) {
+        return on && supported();
+    }
+    if let Some(&on) = cell.get() {
+        return on;
+    }
+    *cell.get_or_init(|| {
+        let requested = flag_on_with_default(std::env::var(name).ok().as_deref(), default_on);
+        let enabled = requested && supported();
+        let default = if default_on { "on" } else { "off" };
+        tracing::info!("perf: {name} enabled={enabled} requested={requested} (default {default})");
+        enabled
+    })
+}
+
+#[inline]
+pub(crate) fn safecopy_avx512() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    fast_path(&ON, SAFECOPY_AVX512, false, || {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("bmi2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        { false }
+    })
+}
+
+#[inline]
+pub(crate) fn pipeline_ready_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    fast_path(&ON, PIPELINE_READY_FAST, true, || true)
+}
+
+#[inline]
 pub(crate) fn placed_buffer_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off(&ON, PLACED_BUFFER_FAST, "zero-Arc placed buffer view writes")
+    fast_path(&ON, PLACED_BUFFER_FAST, true, || true)
+}
+
+#[inline]
+pub(crate) fn recorder_lease_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    fast_path(&ON, RECORDER_LEASE_FAST, false, crate::list::recorder_lease_fast_supported)
+}
+
+pub(crate) fn log_fast_path_stats() {
+    crate::safecopy::log_avx512_stats();
+    crate::pipeline::make::log_ready_stats();
+    crate::descriptor::log_placed_buffer_stats();
+    crate::list::log_recorder_lease_stats();
 }
 
 #[inline]
@@ -926,9 +1120,9 @@ pub(crate) fn dxcache_probe() -> bool {
 }
 
 #[inline]
-pub(crate) fn owned_slab() -> bool {
+pub(crate) fn reusable_slab() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_on(&ON, OWNED_SLAB, "place small host copies in reusable heaps")
+    env_bool_default_on(&ON, REUSABLE_SLAB, "place small host copies in reusable heaps")
 }
 
 #[inline]
@@ -938,9 +1132,76 @@ pub(crate) fn rebar_uploaded() -> bool {
 }
 
 #[inline]
-pub(crate) fn owned_slab_budget() -> bool {
+pub(crate) fn reusable_slab_budget() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off(&ON, OWNED_SLAB_BUDGET, "gate owned slab growth on the card budget")
+    env_bool_default_off(&ON, REUSABLE_SLAB_BUDGET, "gate owned slab growth on the card budget")
+}
+
+#[inline]
+pub(crate) fn pc_bindless_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, PC_BINDLESS_MODE, "Phase 2 native PC SM 6.6 bindless universal root & cache mode")
+        && crate::pc_bindless::cut_mode().is_some()
+}
+
+/// Whether material draws of the title-index heap bind their published record directly (`LARP_PC_MATERIAL_CUT3`, default ON).
+#[inline]
+pub(crate) fn pc_material_cut3() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, PC_MATERIAL_CUT3, "direct PC material record binds")
+}
+
+#[inline]
+pub(crate) fn pc_dynslots() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, PC_DYNSLOTS, "native PC dynamic buffer slots")
+}
+
+#[inline]
+pub(crate) fn pc_native_emit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, PC_NATIVE_EMIT, "native PC mesh packets emitted at the root flush")
+}
+
+/// Collect counterfactual native-emission refusals and constant-copy attribution.
+#[inline]
+pub(crate) fn pc_native_telemetry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, PC_NATIVE_TELEMETRY, "native PC refusal and constant copy telemetry")
+}
+
+/// Whether direct material binds are also resolved view by view and compared (`LARP_PC_MATERIAL_VERIFY`, default OFF).
+#[inline]
+pub(crate) fn pc_material_verify() -> bool {
+    pc_material_verify_stride() != 0
+}
+
+#[inline]
+pub(crate) fn pc_material_verify_stride() -> u64 {
+    #[cfg(test)]
+    if let Some(on) = forced_flag(PC_MATERIAL_VERIFY) {
+        return u64::from(on);
+    }
+    static STRIDE: OnceLock<u64> = OnceLock::new();
+    *STRIDE.get_or_init(|| {
+        let value = std::env::var_os(PC_MATERIAL_VERIFY);
+        let stride = parse_pc_material_verify_stride(value.as_deref());
+        tracing::info!(on = stride != 0, stride, "perf: compare direct PC material binds with resolved ones ({PC_MATERIAL_VERIFY}, default off)");
+        stride
+    })
+}
+
+fn parse_pc_material_verify_stride(value: Option<&std::ffi::OsStr>) -> u64 {
+    if flag_on_default_off(value) {
+        return 1;
+    }
+    value.and_then(|value| value.to_str()).and_then(|value| value.trim().parse().ok()).unwrap_or(0)
+}
+
+#[inline]
+pub(crate) fn pc_zero_arc_view() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, PC_ZERO_ARC_VIEW, "PC binds mirror title slots with the view they already decoded")
 }
 
 /// Snapshot entry for `state/runtime_truth.json` describing every `perf_flags` toggle.
@@ -955,6 +1216,11 @@ pub(crate) struct PerfFlagEntry {
 /// Evaluates all `perf_flags` switches without mutating any runtime state.
 pub(crate) fn snapshot() -> Vec<PerfFlagEntry> {
     vec![
+        PerfFlagEntry { name: crate::ttpf_packs::PACKS, label: "NVTXP001 .txp DirectStorage texture packs", default_on: false, value: crate::ttpf_packs::wanted() },
+        PerfFlagEntry { name: crate::ttpf_packs::CHECK, label: "NVTXP001 pack vs stock detile parity check", default_on: false, value: crate::ttpf_packs::checking() },
+        PerfFlagEntry { name: crate::ttpf_packs::SEAL, label: "NVTXP001 packs skip the runtime seal check (preflighted)", default_on: false, value: crate::ttpf_packs::preflighted() },
+        PerfFlagEntry { name: PLAIN_VIEWS, label: "plain staged views", default_on: true, value: plain_views() },
+        PerfFlagEntry { name: "LARP_PACK_SMALL_TAKEN", label: "pack small taken buffers", default_on: true, value: pack_small_taken() },
         PerfFlagEntry { name: "LARP_FAST_HEAP_TABLES", label: "fast heap table cache", default_on: true, value: fast_heap_tables() },
         PerfFlagEntry { name: "LARP_OPT_COPY_BATCH", label: "copy-upload batching & coalescing", default_on: true, value: opt_copy_batch() },
         PerfFlagEntry { name: "LARP_OPT_VIEW_MIRROR", label: "descriptor view mirror fast path", default_on: true, value: opt_view_mirror() },
@@ -995,24 +1261,82 @@ pub(crate) fn snapshot() -> Vec<PerfFlagEntry> {
         PerfFlagEntry { name: "LARP_MIPS_READ_POOL", label: "mips read pool", default_on: true, value: mips_read_pool() },
         PerfFlagEntry { name: "LARP_TEXHEAP_FAST_SEARCH", label: "texheap fast search", default_on: true, value: texheap_fast_search() },
         PerfFlagEntry { name: "LARP_ASYNC_RESIDENT", label: "async MakeResident", default_on: false, value: async_resident() },
+        PerfFlagEntry { name: ASYNC_NARROW_UNTOLD, label: "narrow untold cross-queue waits", default_on: true, value: async_narrow_untold() },
         PerfFlagEntry { name: BIND_PLAN, label: "bind from hoisted stage plan metadata", default_on: true, value: bind_plan() },
         PerfFlagEntry { name: DESC_BATCH_32, label: "batched 32-slot descriptor record reads", default_on: true, value: desc_batch_32() },
         PerfFlagEntry { name: CONST_RAW_SRV_CACHE, label: "per-list constant raw SRV dedup cache", default_on: true, value: const_raw_srv_cache() },
         PerfFlagEntry { name: PLACED_WORDS_FAST, label: "single-hash placed view record words", default_on: true, value: placed_words_fast() },
-        PerfFlagEntry { name: RT_NVAPI_NATIVE, label: "native NVAPI op98 RT triangle-vertex fetch", default_on: !crate::host::on_wine(), value: rt_nvapi_native() },
-        PerfFlagEntry { name: RT_NVAPI_ELIDE_COPIES, label: "elide BLAS position copies under NVAPI op98", default_on: !crate::host::on_wine(), value: rt_nvapi_elide_copies() },
-        PerfFlagEntry { name: PLACED_BUFFER_FAST, label: "zero-Arc placed buffer view writes", default_on: false, value: placed_buffer_fast() },
+        PerfFlagEntry { name: RT_NVAPI_NATIVE, label: "native NVAPI op98 RT triangle-vertex fetch", default_on: rt_nvapi_default_on(), value: rt_nvapi_native() },
+        PerfFlagEntry { name: RT_NVAPI_ELIDE_COPIES, label: "elide BLAS position copies under NVAPI op98", default_on: rt_nvapi_default_on(), value: rt_nvapi_elide_copies() },
+        PerfFlagEntry { name: SAFECOPY_AVX512, label: "cached AVX-512 guarded copies (512+ bytes)", default_on: false, value: safecopy_avx512() },
+        PerfFlagEntry { name: PIPELINE_READY_FAST, label: "settled pipeline lookups", default_on: true, value: pipeline_ready_fast() },
+        PerfFlagEntry { name: PLACED_BUFFER_FAST, label: "zero-Arc placed buffer view writes", default_on: true, value: placed_buffer_fast() },
+        PerfFlagEntry { name: RECORDER_LEASE_FAST, label: "asymmetric biased RecorderGate outer-lease fast path", default_on: false, value: recorder_lease_fast() },
         PerfFlagEntry { name: BATCH_REMAKE, label: "batched texture slot remakes", default_on: true, value: batch_remake() },
         PerfFlagEntry { name: CARD_SUBHEAPS, label: "stationary card subheaps on large cards", default_on: true, value: card_subheaps() },
         PerfFlagEntry { name: DXCACHE_PROBE, label: "driver shader cache compile probe", default_on: true, value: dxcache_probe() },
-        PerfFlagEntry { name: OWNED_SLAB, label: "place small host copies in reusable heaps", default_on: true, value: owned_slab() },
-        PerfFlagEntry { name: OWNED_SLAB_BUDGET, label: "gate owned slab growth on the card budget", default_on: false, value: owned_slab_budget() },
+        PerfFlagEntry { name: REUSABLE_SLAB, label: "place small host copies in reusable heaps", default_on: true, value: reusable_slab() },
+        PerfFlagEntry { name: REUSABLE_SLAB_BUDGET, label: "gate owned slab growth on the card budget", default_on: false, value: reusable_slab_budget() },
         PerfFlagEntry { name: REBAR_UPLOADED, label: "direct GPU_UPLOAD first fills of small uploaded buffer objects", default_on: false, value: rebar_uploaded() },
+        PerfFlagEntry { name: PC_BINDLESS_MODE, label: "Phase 2 native PC SM 6.6 bindless universal root & cache mode", default_on: true, value: pc_bindless_mode() },
+        PerfFlagEntry { name: PC_MATERIAL_CUT3, label: "direct PC material record binds", default_on: true, value: pc_material_cut3() },
+        PerfFlagEntry { name: PC_MATERIAL_VERIFY, label: "compare direct PC material binds with resolved ones", default_on: false, value: pc_material_verify() },
+        PerfFlagEntry { name: PC_ZERO_ARC_VIEW, label: "PC binds mirror title slots with the view they already decoded", default_on: true, value: pc_zero_arc_view() },
+        PerfFlagEntry { name: PC_DYNSLOTS, label: "native PC dynamic buffer slots", default_on: true, value: pc_dynslots() },
+        PerfFlagEntry { name: PC_NATIVE_EMIT, label: "native PC packets emitted at the root flush", default_on: true, value: pc_native_emit() },
+        PerfFlagEntry { name: PC_NATIVE_TELEMETRY, label: "native PC refusal and constant copy telemetry", default_on: false, value: pc_native_telemetry() },
     ]
 }
 
 #[cfg(test)]
+pub(crate) fn assert_in_flag_child(test: &str, env: &[(&str, &str)], check: impl FnOnce()) {
+    const CHILD: &str = "LARP_TEST_FLAG_CHILD";
+    let case = format!("{env:?}");
+    if let Ok(running) = std::env::var(CHILD) {
+        if running == case {
+            check();
+        }
+        return;
+    }
+    let name = test.split_once("::").expect("crate-qualified test path").1;
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", name, "--test-threads=1"]);
+    for (var, _) in std::env::vars_os() {
+        if var.to_str().is_some_and(|n| n.starts_with("LARP_")) {
+            child.env_remove(var);
+        }
+    }
+    let output = child.env(CHILD, &case).envs(env.iter().copied()).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{name} {case}: {stdout} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(test)]
 mod snapshot_tests {
+    #[test]
+    fn async_narrow_untold_defaults_on_and_allows_explicit_disable() {
+        const TEST: &str = concat!(module_path!(), "::async_narrow_untold_defaults_on_and_allows_explicit_disable");
+        super::assert_in_flag_child(TEST, &[], || assert!(super::async_narrow_untold()));
+        super::assert_in_flag_child(TEST, &[(super::ASYNC_NARROW_UNTOLD, "1")], || assert!(super::async_narrow_untold()));
+        for off in ["0", "false", "off"] {
+            super::assert_in_flag_child(TEST, &[(super::ASYNC_NARROW_UNTOLD, off)], || assert!(!super::async_narrow_untold()));
+        }
+    }
+
+    #[test]
+    fn pc_material_verify_accepts_boolean_values_and_sampling_strides() {
+        use std::ffi::OsStr;
+        for (value, stride) in [(None, 0), (Some("0"), 0), (Some("false"), 0), (Some("off"), 0),
+            (Some("1"), 1), (Some("true"), 1), (Some("on"), 1), (Some("16"), 16), (Some("-1"), 0)]
+        {
+            assert_eq!(super::parse_pc_material_verify_stride(value.map(OsStr::new)), stride, "{value:?}");
+        }
+    }
+
     #[test]
     fn every_snapshot_default_matches_its_getter_default() {
         const CHILD: &str = "LARP_TEST_PERF_FLAG_DEFAULTS_CHILD";
@@ -1034,5 +1358,21 @@ mod snapshot_tests {
             .map(|e| format!("{} default_on={} getter={}", e.name, e.default_on, e.value))
             .collect();
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}
+
+fn m6_enabled(baked: bool, value: Option<&str>) -> bool {
+    baked && flag_on_default_on(value)
+}
+
+#[test]
+fn m6_requires_a_validated_image_and_defaults_on_only_there() {
+    assert!(!m6_de_uma());
+    assert!(!m6_enabled(false, None));
+    assert!(!m6_enabled(false, Some("1")));
+    assert!(m6_enabled(true, None));
+    assert!(m6_enabled(true, Some("1")));
+    for off in ["0", "off", "false", "no"] {
+        assert!(!m6_enabled(true, Some(off)));
     }
 }

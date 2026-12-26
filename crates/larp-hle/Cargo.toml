@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde_json = "1.0"
 larp-core.workspace = true
 larp-gpu.workspace = true
 larp-ingame-ui.workspace = true
@@ -43,6 +44,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Media",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_WindowsProgramming",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Ioctl",
@@ -61,9 +63,13 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+larp-gpu = { workspace = true, features = ["test-hooks"] }
 loom = "0.7"
 
 [features]
+default = ["runtime-shader-compiler", "bcpack"]
+bcpack = ["larp-formats/bcpack"]
+runtime-shader-compiler = ["larp-gpu/runtime-shader-compiler"]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
 # NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).

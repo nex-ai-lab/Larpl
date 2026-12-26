@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "patches": [
+    {
+      "name": "constant_uploads_378dd",
+      "rva": "0x378dd",
+      "expected_hex": "41b810000000",
+      "replacement_hex": "41b800010000"
+    },
+    {
+      "name": "constant_uploads_4c11d",
+      "rva": "0x4c11d",
+      "expected_hex": "41b810000000",
+      "replacement_hex": "41b800010000"
+    },
+    {
+      "name": "constant_uploads_248d6ed",
+      "rva": "0x248d6ed",
+      "expected_hex": "41b810000000",
+      "replacement_hex": "41b800010000"
+    },
+    {
+      "name": "constant_uploads_248d79d",
+      "rva": "0x248d79d",
+      "expected_hex": "41b810000000",
+      "replacement_hex": "41b800010000"
+    },
+    {
+      "name": "range_allocator_jbe",
+      "rva": "0xad52e2",
+      "expected_hex": "74",
+      "replacement_hex": "76"
+    },
+    {
+      "name": "poolfull_trap",
+      "rva": "0xc3263b",
+      "expected_hex": "31ffe9a6000000cc31ff",
+      "replacement_hex": "31ffe9a6000000ebf7cc"
+    },
+    {
+      "name": "turn_limit",
+      "rva": "0x8752d4",
+      "expected_hex": "0f8726030000",
+      "replacement_hex": "909090909090"
+    },
+    {
+      "name": "hair_bit28",
+      "rva": "0x3b10a5",
+      "expected_hex": "803d349a9c0800741a8a0d758b9a08",
+      "replacement_hex": "8b45f0b900000010eb1e0f1f440000"
+    },
+    {
+      "name": "cas_xadd_93323",
+      "rva": "0x93321",
+      "expected_hex": "8b0e8d910000000489c8f00fb11639c189c175ee",
+      "replacement_hex": "b800000004f00fc10689c18d910000000439c190"
+    },
+    {
+      "name": "cas_xadd_139b5b",
+      "rva": "0x139b59",
+      "expected_hex": "8b0f8d91000000fc89c8f00fb11739c189c175ee",
+      "replacement_hex": "b8000000fcf00fc10789c18d91000000fc39c190"
+    },
+    {
+      "name": "cas_xadd_1406b0",
+      "rva": "0x1406ae",
+      "expected_hex": "8b0f8d91000000fc89c8f00fb11739c189c175ee",
+      "replacement_hex": "b8000000fcf00fc10789c18d91000000fc39c190"
+    },
+    {
+      "name": "cas_xadd_2490e46",
+      "rva": "0x2490e44",
+      "expected_hex": "8b0e8d91000000fc89c8f00fb11639c189c175ee",
+      "replacement_hex": "b8000000fcf00fc10689c18d91000000fc39c190"
+    },
+    {
+      "name": "cas_xadd_2490e9f",
+      "rva": "0x2490e9d",
+      "expected_hex": "8b0e8d910000000489c8f00fb11639c189c175ee",
+      "replacement_hex": "b800000004f00fc10689c18d910000000439c190"
+    },
+    {
+      "name": "cas_xadd_24921c9",
+      "rva": "0x24921c7",
+      "expected_hex": "8b0e8d910000000489c8f00fb11639c189c175ee",
+      "replacement_hex": "b800000004f00fc10689c18d910000000439c190"
+    },
+    {
+      "name": "cas_xadd_24921df",
+      "rva": "0x24921dd",
+      "expected_hex": "8b0e8d91000000fc89c8f00fb11639c189c175ee",
+      "replacement_hex": "b8000000fcf00fc10689c18d91000000fc39c190"
+    },
+    {
+      "name": "cas_xadd_325b229",
+      "rva": "0x325b229",
+      "expected_hex": "8d910000000489c8f00fb11639c189c175ee",
+      "replacement_hex": "b800000004f00fc10689c18d910000000490"
+    },
+    {
+      "name": "volume_record_arg",
+      "rva": "0x1f4c5c",
+      "expected_hex": "4c89f2",
+      "replacement_hex": "4889da"
+    },
+    {
+      "name": "volume_copy",
+      "rva": "0x1f4c70",
+      "expected_hex": "e8ebb8d405",
+      "replacement_hex": "e84a741e00"
+    },
+    {
+      "name": "volume_close",
+      "rva": "0x1f4c78",
+      "expected_hex": "e8535fc904",
+      "replacement_hex": "e852741e00"
+    },
+    {
+      "name": "rows_and_resume_close_or_failure",
+      "rva": "0x3a08719",
+      "expected_hex": "e8728f710184c00f8485020000488b4424308b4c2438",
+      "replacement_hex": "4889f2e8a623b1fc84c00f8482020000e94502000090"
+    },
+    {
+      "name": "publish_snapshot_or_clear_then_resume",
+      "rva": "0x13a0dbd",
+      "expected_hex": "e8ce08d80384c00f84be010000488b4424408b0d73d37a05488984cb886d2500",
+      "replacement_hex": "e81c9d17ff84c00f845300000090909090909090909090909090909090909090"
+    },
+    {
+      "name": "release_snapshot",
+      "rva": "0x15d673c",
+      "expected_hex": "48c784c1886d250000000000",
+      "replacement_hex": "89c2e8af43f4fe9090909090"
+    },
+    {
+      "name": "carry_result_wrapper",
+      "rva": "0xb97045",
+      "expected_hex": "c7463800000000",
+      "replacement_hex": "4889fa90909090"
+    }
+  ]
+}

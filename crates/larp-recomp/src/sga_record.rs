@@ -3,9 +3,12 @@
 //! instead of serialising put/limit packets. Opt-in through `LARP_SGA_RECORD=off|check|native`,
 //! default `off`; `check` runs every entry as the title wrote it and compares each call live.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+
+use crate::tables::CONTEXT_SLOT_WORDS;
 
 /// How the Step 2 recording path is engaged; anything but `check` or `native` means `Off`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -173,6 +176,10 @@ pub mod layout_field {
     pub const COMPUTE_SIGNATURE: usize = 0x118;
     pub const COMPUTE_PIPELINE: usize = 0x120;
     pub const TABLE_DESCRIPTORS: usize = 0x8;
+    pub const TABLE_SRVS: usize = 0xb;
+    pub const TABLE_UAVS: usize = 0xd;
+    pub const TABLE_CBVS: usize = 0xf;
+    pub const TABLE_ENTRIES: usize = 0x18;
     pub const PIPELINE_WORDS: usize = 0x10;
 }
 
@@ -223,8 +230,8 @@ pub mod title_rva {
     pub const SIGNATURE_MESH: usize = 0x75e_75f8;
     pub const INDIRECT_HEAP_BUFFER: usize = 0x75d_f108;
     pub const INDIRECT_HEAP_BASE: usize = 0x75d_f140;
-    pub const QUAD_STRIP_INDEX_BUFFER: usize = 0x75e_77c8;
-    pub const QUAD_LIST_INDEX_BUFFER: usize = 0x75e_77d0;
+    pub const QUAD_LIST_INDEX_BUFFER: usize = 0x75e_77c8;
+    pub const FAN_INDEX_BUFFER: usize = 0x75e_77d0;
     pub const TOPOLOGY_TABLE: usize = 0x61e_cf30;
 }
 
@@ -249,8 +256,8 @@ pub const ROOT_TABLES: usize = 4;
 pub const ROOT_INDEX_UNUSED: u8 = 0xff;
 pub const CALLBACK_GUARD: u32 = 0x0400_0000;
 pub const VERTEX_SLOT_CAPACITY: u32 = 32;
-pub const TOPOLOGY_QUAD_LIST: u8 = 0x06;
-pub const TOPOLOGY_QUAD_STRIP: u8 = 0x13;
+pub const TOPOLOGY_TRIANGLE_FAN: u8 = 0x06;
+pub const TOPOLOGY_QUAD_LIST: u8 = 0x13;
 pub const TOPOLOGY_TRIANGLE_LIST: u32 = 4;
 pub const FORMAT_R16_UINT: u32 = 0x39;
 pub const FORMAT_R32_UINT: u32 = 0x2a;
@@ -334,10 +341,31 @@ pub enum RecordCmd {
     RootView { stage: RootStage, kind: RootViewKind, index: u32, address: u64 },
 }
 
+// One root flush always has at most four tables, then one contiguous
+// SRV run, one UAV run and one constants run. Runs point into the context
+// until the synchronous bridge returns. Zero counts mean absent runs.
+type TableBind = (u32, u64, Option<u64>);
+type BindRun = (u32, usize, usize);
+type ApplyRoots = unsafe fn(*mut c_void, bool, &[TableBind], &[BindRun; 3]);
+type EmitFlush = unsafe fn(*mut c_void, &[usize; NATIVE_FLUSH_WORDS]) -> u8;
+
+/// One root flush as the host recorder takes it: whether it is compute, the context's object arrays, null records and
+/// record offsets, four tables of (root and mode, layout, handle, space), then the SRV, UAV and constant runs.
+pub const NATIVE_FLUSH_WORDS: usize = 34;
+const NATIVE_TABLES_AT: usize = 9;
+const NATIVE_RUNS_AT: usize = NATIVE_TABLES_AT + 4 * ROOT_TABLES;
+pub const NATIVE_REFUSED: u8 = 0;
+pub const NATIVE_STAGED: u8 = 1;
+pub const NATIVE_VERIFIED: u8 = 2;
+
 /// The host recorder's entry points; `apps/larp` fills it from `larp_gpu::sga_bridge`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Bridge {
+    pub take_layout: fn(u64) -> Option<u64>,
+    pub apply_roots: ApplyRoots,
+    pub emits: fn() -> bool,
+    pub emit_flush: EmitFlush,
     pub draw_instanced: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32),
     pub draw_indexed_instanced: unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32),
     pub dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32),
@@ -434,27 +462,27 @@ impl Memory for ProcessMemory {
     }
 }
 
-pub fn decode_topology(mem: &dyn Memory, ctx: usize) -> Option<u32> {
+pub fn decode_topology<M: Memory + ?Sized>(mem: &M, ctx: usize) -> Option<u32> {
     let wanted = mem.u8(ctx + ctx_field::TOPOLOGY);
     if wanted == mem.u8(ctx + ctx_field::TOPOLOGY_APPLIED) {
         return None;
     }
     Some(match wanted {
-        TOPOLOGY_QUAD_LIST | TOPOLOGY_QUAD_STRIP => TOPOLOGY_TRIANGLE_LIST,
+        TOPOLOGY_TRIANGLE_FAN | TOPOLOGY_QUAD_LIST => TOPOLOGY_TRIANGLE_LIST,
         other => other as u32,
     })
 }
 
-pub fn packet_topology(mem: &dyn Memory, image: usize, topology: u32) -> u32 {
+pub fn packet_topology<M: Memory + ?Sized>(mem: &M, image: usize, topology: u32) -> u32 {
     mem.u8(image + title_rva::TOPOLOGY_TABLE + topology as usize) as u32
 }
 
-fn buffer_bytes(mem: &dyn Memory, buffer: usize) -> (u32, u32) {
+fn buffer_bytes<M: Memory + ?Sized>(mem: &M, buffer: usize) -> (u32, u32) {
     let element = (mem.u16(buffer + buffer_field::ELEMENT_SIZE) & buffer_field::ELEMENT_SIZE_MASK) as u32;
     (element, element.wrapping_mul(mem.u32(buffer + buffer_field::ELEMENT_COUNT)))
 }
 
-pub fn decode_index_buffer(mem: &dyn Memory, ctx: usize) -> Option<IndexBufferView> {
+pub fn decode_index_buffer<M: Memory + ?Sized>(mem: &M, ctx: usize) -> Option<IndexBufferView> {
     let buffer = mem.u64(ctx + ctx_field::INDEX_BUFFER) as usize;
     if buffer == 0 {
         return None;
@@ -464,9 +492,12 @@ pub fn decode_index_buffer(mem: &dyn Memory, ctx: usize) -> Option<IndexBufferVi
     Some(IndexBufferView { location: mem.u64(buffer + buffer_field::GPU_ADDRESS), size, format })
 }
 
-pub fn decode_vertex_buffers(mem: &dyn Memory, ctx: usize) -> Vec<VertexBufferView> {
+pub const VERTEX_SLOTS: usize = VERTEX_SLOT_CAPACITY as usize;
+
+/// Writes the views of the bound vertex slots into the front of `views` and returns how many.
+pub fn decode_vertex_buffers<M: Memory + ?Sized>(mem: &M, ctx: usize, views: &mut [VertexBufferView; VERTEX_SLOTS]) -> usize {
     let slots = mem.u32(ctx + ctx_field::VERTEX_SLOT_COUNT).min(VERTEX_SLOT_CAPACITY) as usize;
-    let mut views = Vec::with_capacity(slots);
+    let mut bound = 0;
     for slot in 0..slots {
         let buffer = mem.u64(ctx + ctx_field::VERTEX_BUFFERS + 8 * slot) as usize;
         if buffer == 0 {
@@ -475,41 +506,84 @@ pub fn decode_vertex_buffers(mem: &dyn Memory, ctx: usize) -> Vec<VertexBufferVi
         let packed = mem.u64(ctx + ctx_field::VERTEX_PACKED + 8 * slot);
         let byte_offset = (packed >> 32) as u32;
         let (_, bytes) = buffer_bytes(mem, buffer);
-        views.push(VertexBufferView {
+        views[bound] = VertexBufferView {
             location: mem.u64(buffer + buffer_field::GPU_ADDRESS).wrapping_add(byte_offset as u64),
             size: bytes.wrapping_sub(byte_offset),
             stride: packed as u32,
-        });
+        };
+        bound += 1;
     }
-    views
+    bound
+}
+
+/// One input-assembler or stencil command of the graphics state flush, borrowing its vertex views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IaCmd<'a> {
+    PrimitiveTopology(u32),
+    IndexBuffer(Option<IndexBufferView>),
+    VertexBuffers(&'a [VertexBufferView]),
+    StencilRef(u32),
+}
+
+impl IaCmd<'_> {
+    pub fn to_record(self) -> RecordCmd {
+        match self {
+            Self::PrimitiveTopology(topology) => RecordCmd::PrimitiveTopology { topology },
+            Self::IndexBuffer(view) => RecordCmd::IndexBuffer { view },
+            Self::VertexBuffers(views) => RecordCmd::VertexBuffers { start_slot: 0, views: views.to_vec() },
+            Self::StencilRef(value) => RecordCmd::StencilRef { value },
+        }
+    }
+
+    /// Hands this command to the host recorder for `list`.
+    ///
+    /// # Safety
+    /// `list` must be a live command list the bridge accepts.
+    #[inline(always)]
+    pub unsafe fn replay(self, bridge: &Bridge, list: *mut c_void) {
+        unsafe {
+            match self {
+                Self::PrimitiveTopology(topology) => (bridge.ia_set_primitive_topology)(list, topology),
+                Self::IndexBuffer(Some(view)) => (bridge.ia_set_index_buffer)(list, &view),
+                Self::IndexBuffer(None) => (bridge.ia_set_index_buffer)(list, std::ptr::null()),
+                Self::VertexBuffers(views) => (bridge.ia_set_vertex_buffers)(list, 0, views.len() as u32, views.as_ptr()),
+                Self::StencilRef(value) => (bridge.om_set_stencil_ref)(list, value),
+            }
+        }
+    }
 }
 
 /// The input-assembler and stencil commands the title's graphics state flush records for
 /// `dirty`, in its emission order: topology, index buffer, vertex buffers, stencil reference.
-pub fn decode_ia_state(mem: &dyn Memory, ctx: usize, dirty: u64) -> Vec<RecordCmd> {
-    let mut cmds = Vec::new();
+#[inline(always)]
+pub fn walk_ia_state<M: Memory + ?Sized>(mem: &M, ctx: usize, dirty: u64, mut emit: impl FnMut(IaCmd<'_>)) {
     if let Some(topology) = decode_topology(mem, ctx) {
-        cmds.push(RecordCmd::PrimitiveTopology { topology });
+        emit(IaCmd::PrimitiveTopology(topology));
     }
     if dirty & DIRTY_INDEX_BUFFER != 0 {
-        cmds.push(RecordCmd::IndexBuffer { view: decode_index_buffer(mem, ctx) });
+        emit(IaCmd::IndexBuffer(decode_index_buffer(mem, ctx)));
     }
     if dirty & DIRTY_VERTEX_BUFFERS != 0 {
-        let views = decode_vertex_buffers(mem, ctx);
-        if !views.is_empty() {
-            cmds.push(RecordCmd::VertexBuffers { start_slot: 0, views });
+        let mut views = [VertexBufferView::default(); VERTEX_SLOTS];
+        let bound = decode_vertex_buffers(mem, ctx, &mut views);
+        if bound != 0 {
+            emit(IaCmd::VertexBuffers(&views[..bound]));
         }
     }
     if dirty & DIRTY_STENCIL_REF != 0 {
-        cmds.push(RecordCmd::StencilRef { value: mem.u32(ctx + ctx_field::STENCIL_REF) });
+        emit(IaCmd::StencilRef(mem.u32(ctx + ctx_field::STENCIL_REF)));
     }
-    cmds
+}
+
+/// [`walk_ia_state`] as the `RecordCmd`s the live comparison names.
+pub fn decode_ia_state<M: Memory + ?Sized>(mem: &M, ctx: usize, dirty: u64, mut emit: impl FnMut(RecordCmd)) {
+    walk_ia_state(mem, ctx, dirty, |cmd| emit(cmd.to_record()));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuadIndices {
+    Fan,
     List,
-    Strip,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,12 +601,12 @@ pub fn plan_draw(topology: u8, count: u32, instance_count: u32, start: u32) -> D
         start_instance: 0,
     };
     match topology {
-        TOPOLOGY_QUAD_LIST => DrawPlan {
-            quad_indices: Some(QuadIndices::List),
+        TOPOLOGY_TRIANGLE_FAN => DrawPlan {
+            quad_indices: Some(QuadIndices::Fan),
             cmd: indexed(count.wrapping_mul(3).wrapping_sub(6)),
         },
-        TOPOLOGY_QUAD_STRIP => DrawPlan {
-            quad_indices: Some(QuadIndices::Strip),
+        TOPOLOGY_QUAD_LIST => DrawPlan {
+            quad_indices: Some(QuadIndices::List),
             cmd: indexed(count.wrapping_mul(6) >> 2),
         },
         _ => DrawPlan {
@@ -542,7 +616,7 @@ pub fn plan_draw(topology: u8, count: u32, instance_count: u32, start: u32) -> D
     }
 }
 
-pub fn decode_indirect_item(mem: &dyn Memory, item: usize, extra: u32) -> (u64, u64) {
+pub fn decode_indirect_item<M: Memory + ?Sized>(mem: &M, item: usize, extra: u32) -> (u64, u64) {
     let base = if mem.u16(item + indirect_item::FLAGS) & indirect_item::OFFSET_FLAGS != 0 {
         mem.u32(item + indirect_item::OFFSET)
     } else {
@@ -555,12 +629,13 @@ pub const fn single_indirect(signature: u64, arguments: u64, arguments_offset: u
     RecordCmd::ExecuteIndirect { signature, max_count: 1, arguments, arguments_offset, count_buffer: 0, count_offset: 0 }
 }
 
-pub fn decode_cached_resource(mem: &dyn Memory, object: usize) -> RecordCmd {
+pub fn decode_cached_resource<M: Memory + ?Sized>(mem: &M, object: usize) -> RecordCmd {
     let resource = if object == 0 { 0 } else { mem.u64(object + cached_object::RESOURCE) };
     RecordCmd::ShadingRateImage { resource }
 }
 
 pub type ContextFn = unsafe extern "win64" fn(*mut u8);
+pub type ContextResultFn = unsafe extern "win64" fn(*mut u8) -> u64;
 pub type DirtyFlushFn = unsafe extern "win64" fn(*mut u8, u64);
 pub type DirtyCallbackFn = unsafe extern "win64" fn(*mut u8, u64, u64);
 pub type TableAllocFn = unsafe extern "win64" fn(*mut u8, *mut u64, u32);
@@ -569,7 +644,8 @@ pub type TableFillFn = unsafe extern "win64" fn(*mut u8, *const u8, u64);
 /// The title functions and globals the native entries still call or read.
 #[derive(Clone, Copy)]
 pub struct Title {
-    pub ensure_gfx_list: ContextFn,
+    pub image: usize,
+    pub ensure_gfx_list: ContextResultFn,
     pub ensure_compute_list: ContextFn,
     pub flush_gfx_state: DirtyFlushFn,
     pub flush_gfx_root_args: DirtyFlushFn,
@@ -577,7 +653,7 @@ pub struct Title {
     pub flush_compute_state_compute_list: ContextFn,
     pub gfx_pre_bind: ContextFn,
     pub compute_pre_dispatch: ContextFn,
-    pub cached_state_tail: ContextFn,
+    pub cached_state_tail: ContextResultFn,
     pub alloc_gfx_table: TableAllocFn,
     pub alloc_compute_table: TableAllocFn,
     pub fill_gfx_table: TableFillFn,
@@ -590,8 +666,8 @@ pub struct Title {
     pub signature_dispatch_gfx_list: usize,
     pub indirect_heap_buffer: usize,
     pub indirect_heap_base: usize,
+    pub fan_index_buffer: usize,
     pub quad_list_index_buffer: usize,
-    pub quad_strip_index_buffer: usize,
 }
 
 impl Title {
@@ -599,11 +675,13 @@ impl Title {
     /// `base` must be the mapped image of the title build the Step 2 targets were cut from.
     pub unsafe fn from_image(base: usize) -> Self {
         let context_fn = |rva: usize| unsafe { std::mem::transmute::<usize, ContextFn>(base + rva) };
+        let context_result = |rva: usize| unsafe { std::mem::transmute::<usize, ContextResultFn>(base + rva) };
         let flush_fn = |rva: usize| unsafe { std::mem::transmute::<usize, DirtyFlushFn>(base + rva) };
         let alloc_fn = |rva: usize| unsafe { std::mem::transmute::<usize, TableAllocFn>(base + rva) };
         let fill_fn = |rva: usize| unsafe { std::mem::transmute::<usize, TableFillFn>(base + rva) };
         Self {
-            ensure_gfx_list: context_fn(title_rva::ENSURE_GFX_LIST),
+            image: base,
+            ensure_gfx_list: context_result(title_rva::ENSURE_GFX_LIST),
             ensure_compute_list: context_fn(title_rva::ENSURE_COMPUTE_LIST),
             flush_gfx_state: flush_fn(title_rva::FLUSH_GFX_STATE),
             flush_gfx_root_args: flush_fn(title_rva::FLUSH_GFX_ROOT_ARGS),
@@ -611,7 +689,7 @@ impl Title {
             flush_compute_state_compute_list: context_fn(title_rva::FLUSH_COMPUTE_STATE_COMPUTE_LIST),
             gfx_pre_bind: context_fn(title_rva::GFX_PRE_BIND),
             compute_pre_dispatch: context_fn(title_rva::COMPUTE_PRE_DISPATCH),
-            cached_state_tail: context_fn(title_rva::CACHED_STATE_TAIL),
+            cached_state_tail: context_result(title_rva::CACHED_STATE_TAIL),
             alloc_gfx_table: alloc_fn(title_rva::ALLOC_GFX_TABLE),
             alloc_compute_table: alloc_fn(title_rva::ALLOC_COMPUTE_TABLE),
             fill_gfx_table: fill_fn(title_rva::FILL_GFX_TABLE),
@@ -624,8 +702,8 @@ impl Title {
             signature_dispatch_gfx_list: base + title_rva::SIGNATURE_DISPATCH_GFX_LIST,
             indirect_heap_buffer: base + title_rva::INDIRECT_HEAP_BUFFER,
             indirect_heap_base: base + title_rva::INDIRECT_HEAP_BASE,
+            fan_index_buffer: base + title_rva::FAN_INDEX_BUFFER,
             quad_list_index_buffer: base + title_rva::QUAD_LIST_INDEX_BUFFER,
-            quad_strip_index_buffer: base + title_rva::QUAD_STRIP_INDEX_BUFFER,
         }
     }
 }
@@ -634,9 +712,40 @@ impl Title {
 pub struct Runtime {
     pub title: Title,
     pub bridge: Bridge,
+    /// The `direct` bits of the flushes `apply` detoured here itself; prefixes call those natively.
+    pub direct: &'static AtomicU8,
+}
+
+pub mod direct {
+    pub const GFX_STATE: u8 = 1 << 0;
+    pub const GFX_ROOT_ARGS: u8 = 1 << 1;
+    pub const COMPUTE_STATE_GFX_LIST: u8 = 1 << 2;
+    pub const COMPUTE_STATE_COMPUTE_LIST: u8 = 1 << 3;
+
+    pub(super) const fn of(rva: usize) -> u8 {
+        match rva {
+            super::title_rva::FLUSH_GFX_STATE => GFX_STATE,
+            super::title_rva::FLUSH_GFX_ROOT_ARGS => GFX_ROOT_ARGS,
+            super::title_rva::FLUSH_COMPUTE_STATE_GFX_LIST => COMPUTE_STATE_GFX_LIST,
+            super::title_rva::FLUSH_COMPUTE_STATE_COMPUTE_LIST => COMPUTE_STATE_COMPUTE_LIST,
+            _ => 0,
+        }
+    }
+}
+
+thread_local! {
+    static ROOT_ARGS_HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn hold_root_args<R>(flush: impl FnOnce() -> R) -> R {
+    let held = ROOT_ARGS_HELD.replace(true);
+    let result = flush();
+    ROOT_ARGS_HELD.set(held);
+    result
 }
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static DIRECT: AtomicU8 = AtomicU8::new(0);
 static FLUSH_GFX_STATE_REST: AtomicUsize = AtomicUsize::new(0);
 
 unsafe fn load<T: Copy>(base: *mut u8, offset: usize) -> T {
@@ -658,7 +767,9 @@ unsafe fn command_list(rt: &Runtime, ctx: *mut u8, class: ContextClass) -> *mut 
             return list;
         }
         match class {
-            ContextClass::Gfx => (rt.title.ensure_gfx_list)(ctx.add(class.command_buffer())),
+            ContextClass::Gfx => {
+                (rt.title.ensure_gfx_list)(ctx.add(class.command_buffer()));
+            }
             ContextClass::Compute => (rt.title.ensure_compute_list)(ctx.add(class.command_buffer())),
         }
         load(ctx, class.command_list())
@@ -707,13 +818,34 @@ unsafe fn take_draw_dirty(ctx: *mut u8, bits: u64) -> u64 {
     }
 }
 
+unsafe fn flush_gfx_state_from(rt: &Runtime, ctx: *mut u8, dirty: u64) {
+    unsafe {
+        let rest = FLUSH_GFX_STATE_REST.load(Ordering::Relaxed);
+        if rt.direct.load(Ordering::Relaxed) & direct::GFX_STATE != 0 && rest != 0 {
+            native::flush_gfx_state(rt, ctx, dirty, std::mem::transmute::<usize, DirtyFlushFn>(rest));
+        } else {
+            (rt.title.flush_gfx_state)(ctx, dirty);
+        }
+    }
+}
+
+unsafe fn flush_gfx_root_args_from(rt: &Runtime, ctx: *mut u8, dirty: u64) {
+    unsafe {
+        if rt.direct.load(Ordering::Relaxed) & direct::GFX_ROOT_ARGS != 0 {
+            native::flush_gfx_root_args(rt, ctx, dirty);
+        } else {
+            (rt.title.flush_gfx_root_args)(ctx, dirty);
+        }
+    }
+}
+
 unsafe fn gfx_draw_prefix(rt: &Runtime, ctx: *mut u8) -> bool {
     unsafe {
         let merged = merge_pending_dirty(ctx);
         let bits = if run_dirty_callback(ctx, merged.lo) { load(ctx, ctx_field::DIRTY_LO) } else { merged.lo };
         match draw_flush(bits) {
-            DrawFlush::FullState => (rt.title.flush_gfx_state)(ctx, take_draw_dirty(ctx, bits)),
-            DrawFlush::RootArgs => (rt.title.flush_gfx_root_args)(ctx, take_draw_dirty(ctx, bits)),
+            DrawFlush::FullState => flush_gfx_state_from(rt, ctx, take_draw_dirty(ctx, bits)),
+            DrawFlush::RootArgs => flush_gfx_root_args_from(rt, ctx, take_draw_dirty(ctx, bits)),
             DrawFlush::None => {}
         }
         if merged.lo & DIRTY_TABLE_BITS != 0 {
@@ -730,7 +862,11 @@ unsafe fn compute_on_gfx_prefix(rt: &Runtime, ctx: *mut u8) {
         let merged = merge_pending_dirty(ctx);
         let bits = if run_dirty_callback(ctx, merged.hi) { load(ctx, ctx_field::DIRTY_HI) } else { merged.hi };
         if bits != 0 {
-            (rt.title.flush_compute_state_gfx_list)(ctx);
+            if rt.direct.load(Ordering::Relaxed) & direct::COMPUTE_STATE_GFX_LIST != 0 {
+                native::flush_compute_state_gfx_list(rt, ctx);
+            } else {
+                (rt.title.flush_compute_state_gfx_list)(ctx);
+            }
         }
         if merged.hi & DIRTY_TABLE_BITS != 0 {
             or_field(ctx, ctx_field::DIRTY_LO, DIRTY_TABLE_BITS);
@@ -743,7 +879,11 @@ unsafe fn compute_prefix(rt: &Runtime, ctx: *mut u8) {
         let pending: u64 = load(ctx, ctx_field::PENDING_DIRTY);
         let bits = if run_dirty_callback(ctx, pending) { load(ctx, ctx_field::PENDING_DIRTY) } else { pending };
         if bits != 0 {
-            (rt.title.flush_compute_state_compute_list)(ctx);
+            if rt.direct.load(Ordering::Relaxed) & direct::COMPUTE_STATE_COMPUTE_LIST != 0 {
+                native::flush_compute_state_compute_list(rt, ctx);
+            } else {
+                (rt.title.flush_compute_state_compute_list)(ctx);
+            }
         }
     }
 }
@@ -811,16 +951,70 @@ pub(crate) trait FlushEnv {
     fn pre_bind(&mut self, ctx: usize, class: ContextClass);
     fn fresh_table(&mut self, ctx: usize, class: ContextClass, layout: usize, descriptors: u32, cached_at: usize) -> u64;
     fn emit(&mut self, list: usize, cmd: RecordCmd);
+    fn finish_roots(&mut self) {}
+
+    fn emits_native(&self) -> bool {
+        false
+    }
+
+    fn table_space(&mut self, _ctx: usize, _class: ContextClass, _descriptors: u32) -> u64 {
+        0
+    }
+
+    fn table_handle(&self, space: u64) -> u64 {
+        space
+    }
+
+    fn fill_table(&mut self, _ctx: usize, _class: ContextClass, _layout: usize, _space: u64) {}
+
+    fn resolve_pending(&mut self, _ctx: usize, _class: ContextClass, _table_layout: usize) {}
+
+    fn context_slots(&self, _ctx: usize, _class: ContextClass) -> [usize; CONTEXT_SLOT_WORDS] {
+        [0; CONTEXT_SLOT_WORDS]
+    }
+
+    fn emit_native(&mut self, _list: usize, _words: &[usize; NATIVE_FLUSH_WORDS]) -> u8 {
+        NATIVE_REFUSED
+    }
+
+    fn emit_views(&mut self, list: usize, stage: RootStage, kind: RootViewKind, run: BindRun) {
+        let (first, values, count) = run;
+        for i in 0..count {
+            let address = self.u64(values + 8 * i);
+            self.emit(list, RecordCmd::RootView { stage, kind, index: first + i as u32, address });
+        }
+    }
+
+    fn emit_root_constants(&mut self, list: usize, stage: RootStage, index: u32, values: usize, count: usize) {
+        let values = (0..count).map(|word| self.u32(values + 4 * word)).collect();
+        self.emit(list, RecordCmd::RootConstants { stage, index, values, dest_offset: 0 });
+    }
+}
+
+#[derive(Default)]
+struct RootBatch {
+    target: Option<(usize, bool)>,
+    tables: [TableBind; ROOT_TABLES],
+    len: usize,
+    runs: [BindRun; 3],
 }
 
 struct LiveFlush<'a> {
     rt: &'a Runtime,
     mem: ProcessMemory,
+    batch: RootBatch,
 }
 
 impl<'a> LiveFlush<'a> {
     unsafe fn new(rt: &'a Runtime) -> Self {
-        Self { rt, mem: unsafe { ProcessMemory::new() } }
+        Self { rt, mem: unsafe { ProcessMemory::new() }, batch: RootBatch::default() }
+    }
+
+    fn roots(&mut self, list: usize, stage: RootStage) -> &mut RootBatch {
+        let target = (list, stage == RootStage::Compute);
+        debug_assert!(self.batch.target.is_none_or(|old| old == target));
+        self.batch.target = Some(target);
+        &mut self.batch
     }
 }
 
@@ -864,22 +1058,79 @@ impl FlushEnv for LiveFlush<'_> {
     }
 
     fn fresh_table(&mut self, ctx: usize, class: ContextClass, layout: usize, descriptors: u32, _cached_at: usize) -> u64 {
-        let title = &self.rt.title;
-        let (alloc, fill) = match class {
-            ContextClass::Gfx => (title.alloc_gfx_table, title.fill_gfx_table),
-            ContextClass::Compute => (title.alloc_compute_table, title.fill_compute_table),
-        };
-        unsafe {
-            let buffer = (ctx as *mut u8).add(class.command_buffer());
-            let mut space = 0u64;
-            alloc(buffer, &mut space, descriptors);
-            fill(buffer, layout as *const u8, space);
-            space.wrapping_add(global(title.table_gpu_offset))
-        }
+        let space = self.table_space(ctx, class, descriptors);
+        self.fill_table(ctx, class, layout, space);
+        self.table_handle(space)
     }
 
     fn emit(&mut self, list: usize, cmd: RecordCmd) {
+        if let RecordCmd::RootDescriptorTable { stage, index, base } = cmd {
+            // Take the single TLS note before another maker can replace it.
+            let layout = (self.rt.bridge.take_layout)(base);
+            let batch = self.roots(list, stage);
+            batch.tables[batch.len] = (index, base, layout);
+            batch.len += 1;
+            return;
+        }
+        self.finish_roots();
         unsafe { cmd.replay(&self.rt.bridge, list as *mut c_void) }
+    }
+
+    fn emits_native(&self) -> bool {
+        (self.rt.bridge.emits)()
+    }
+
+    fn table_space(&mut self, ctx: usize, class: ContextClass, descriptors: u32) -> u64 {
+        let alloc = match class {
+            ContextClass::Gfx => self.rt.title.alloc_gfx_table,
+            ContextClass::Compute => self.rt.title.alloc_compute_table,
+        };
+        let mut space = 0u64;
+        unsafe { alloc((ctx as *mut u8).add(class.command_buffer()), &mut space, descriptors) };
+        space
+    }
+
+    fn table_handle(&self, space: u64) -> u64 {
+        space.wrapping_add(unsafe { global(self.rt.title.table_gpu_offset) })
+    }
+
+    fn fill_table(&mut self, ctx: usize, class: ContextClass, layout: usize, space: u64) {
+        let fill = match class {
+            ContextClass::Gfx => self.rt.title.fill_gfx_table,
+            ContextClass::Compute => self.rt.title.fill_compute_table,
+        };
+        unsafe { fill((ctx as *mut u8).add(class.command_buffer()), layout as *const u8, space) }
+    }
+
+    fn resolve_pending(&mut self, ctx: usize, class: ContextClass, table_layout: usize) {
+        let buffer = (ctx + class.command_buffer()) as *mut u8;
+        unsafe { crate::tables::resolve_context(self.rt.title.image, buffer, table_layout as *const u8, class == ContextClass::Compute) }
+    }
+
+    fn context_slots(&self, ctx: usize, class: ContextClass) -> [usize; CONTEXT_SLOT_WORDS] {
+        crate::tables::context_slots(self.rt.title.image, ctx + class.command_buffer(), class == ContextClass::Compute)
+    }
+
+    fn emit_native(&mut self, list: usize, words: &[usize; NATIVE_FLUSH_WORDS]) -> u8 {
+        self.finish_roots();
+        unsafe { (self.rt.bridge.emit_flush)(list as *mut c_void, words) }
+    }
+
+    fn emit_views(&mut self, list: usize, stage: RootStage, kind: RootViewKind, run: BindRun) {
+        self.roots(list, stage).runs[kind as usize] = run;
+    }
+
+    fn emit_root_constants(&mut self, list: usize, stage: RootStage, index: u32, values: usize, count: usize) {
+        self.roots(list, stage).runs[2] = (index, values, count);
+    }
+
+    fn finish_roots(&mut self) {
+        let batch = &mut self.batch;
+        let Some((list, compute)) = batch.target.take() else { return };
+        // No title calls under the recorder lease. All makers have returned.
+        unsafe { (self.rt.bridge.apply_roots)(list as *mut c_void, compute, &batch.tables[..batch.len], &batch.runs) };
+        batch.len = 0;
+        batch.runs = [(0, 0, 0); 3];
     }
 }
 
@@ -890,7 +1141,7 @@ enum DirtyBits {
 }
 
 impl DirtyBits {
-    fn read(self, env: &dyn FlushEnv) -> u64 {
+    fn read<E: FlushEnv + ?Sized>(self, env: &E) -> u64 {
         match self {
             Self::Passed(bits) => bits,
             Self::Field(at) => env.u64(at),
@@ -919,7 +1170,7 @@ struct RootArgs {
     constants: RootRun,
 }
 
-fn flush_tables(env: &mut dyn FlushEnv, ctx: usize, list: usize, args: &RootArgs) {
+fn flush_tables<E: FlushEnv + ?Sized>(env: &mut E, ctx: usize, list: usize, args: &RootArgs) {
     let stage = args.stage;
     for table in 0..ROOT_TABLES {
         let index_at = args.table_indices + table;
@@ -953,27 +1204,130 @@ fn flush_tables(env: &mut dyn FlushEnv, ctx: usize, list: usize, args: &RootArgs
     }
 }
 
-fn flush_views(env: &mut dyn FlushEnv, list: usize, stage: RootStage, kind: RootViewKind, run: RootRun) {
-    let mut view = 0;
-    while view < usize::from(env.u8(run.count_at)) {
-        let index = u32::from(env.u8(run.index_at)) + view as u32;
-        let address = env.u64(run.values + 8 * view);
-        env.emit(list, RecordCmd::RootView { stage, kind, index, address });
-        view += 1;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableMode {
+    Unbound = 0,
+    Kept = 1,
+    Persistent = 2,
+    Filled = 3,
+}
+
+#[derive(Clone, Copy)]
+struct PlannedTable {
+    root: u8,
+    mode: TableMode,
+    layout: usize,
+    handle: u64,
+    space: u64,
+}
+
+impl PlannedTable {
+    const UNBOUND: Self = Self { root: ROOT_INDEX_UNUSED, mode: TableMode::Unbound, layout: 0, handle: 0, space: 0 };
+
+    fn words(&self) -> [usize; 4] {
+        [usize::from(self.root) | (self.mode as usize) << 8, self.layout, self.handle as usize, self.space as usize]
     }
 }
 
-fn flush_constants(env: &mut dyn FlushEnv, list: usize, stage: RootStage, run: RootRun) {
+fn plan_table<E: FlushEnv + ?Sized>(env: &mut E, ctx: usize, args: &RootArgs, table: usize) -> PlannedTable {
+    let root = env.u8(args.table_indices + table);
+    if root == ROOT_INDEX_UNUSED {
+        return PlannedTable::UNBOUND;
+    }
+    let bits = args.dirty.read(env);
+    let cached = env.u64(args.cached_tables + 8 * table);
+    if (bits >> table) & DIRTY_TABLE_0 == 0 && cached != 0 {
+        let mode = if bits & args.rebind != 0 { TableMode::Kept } else { TableMode::Unbound };
+        return PlannedTable { root, mode, handle: cached, ..PlannedTable::UNBOUND };
+    }
+    let persistent = env.u64(ctx + class_offset(args.class, ctx_field::PERSISTENT_TABLES) + 8 * table);
+    if persistent != 0 {
+        return PlannedTable { root, mode: TableMode::Persistent, handle: persistent, ..PlannedTable::UNBOUND };
+    }
+    let layout = env.u64(args.table_layouts + 8 * table) as usize;
+    let descriptors = u32::from(env.u16(layout + layout_field::TABLE_DESCRIPTORS));
+    if descriptors == 0 && args.skips_empty_tables {
+        return PlannedTable::UNBOUND;
+    }
+    let space = env.table_space(ctx, args.class, descriptors);
+    env.resolve_pending(ctx, args.class, layout);
+    PlannedTable { root, mode: TableMode::Filled, layout, handle: env.table_handle(space), space }
+}
+
+fn dirty_runs<E: FlushEnv + ?Sized>(env: &E, args: &RootArgs) -> [BindRun; 3] {
+    let bits = args.dirty.read(env);
+    let kinds = [(DIRTY_ROOT_SRVS, args.srvs), (DIRTY_ROOT_UAVS, args.uavs), (DIRTY_ROOT_CONSTANTS, args.constants)];
+    kinds.map(|(dirty, run)| {
+        let count = if bits & dirty != 0 { usize::from(env.u8(run.count_at)) } else { 0 };
+        if count == 0 { (0, 0, 0) } else { (u32::from(env.u8(run.index_at)), run.values, count) }
+    })
+}
+
+fn native_words<E: FlushEnv + ?Sized>(
+    env: &E, ctx: usize, args: &RootArgs, tables: &[PlannedTable; ROOT_TABLES],
+) -> [usize; NATIVE_FLUSH_WORDS] {
+    let mut words = [0; NATIVE_FLUSH_WORDS];
+    words[0] = usize::from(args.stage == RootStage::Compute);
+    words[1..NATIVE_TABLES_AT].copy_from_slice(&env.context_slots(ctx, args.class));
+    for (at, table) in words[NATIVE_TABLES_AT..NATIVE_RUNS_AT].as_chunks_mut::<4>().0.iter_mut().zip(tables) {
+        *at = table.words();
+    }
+    for (at, (first, values, count)) in words[NATIVE_RUNS_AT..].as_chunks_mut::<3>().0.iter_mut().zip(dirty_runs(env, args)) {
+        *at = [first as usize, values, count];
+    }
+    words
+}
+
+fn native_roots<E: FlushEnv + ?Sized>(env: &mut E, ctx: usize, list: usize, args: &RootArgs) {
+    let mut tables = [PlannedTable::UNBOUND; ROOT_TABLES];
+    for (at, table) in tables.iter_mut().enumerate() {
+        *table = plan_table(env, ctx, args, at);
+        if matches!(table.mode, TableMode::Persistent | TableMode::Filled) {
+            env.set_u64(args.cached_tables + 8 * at, table.handle);
+        }
+    }
+    if tables.iter().any(|table| table.mode == TableMode::Filled) {
+        let words = native_words(env, ctx, args, &tables);
+        if env.emit_native(list, &words) == NATIVE_STAGED {
+            return;
+        }
+    }
+    for table in tables.iter().filter(|table| table.mode != TableMode::Unbound) {
+        if table.mode == TableMode::Filled {
+            env.fill_table(ctx, args.class, table.layout, table.space);
+        }
+        env.emit(list, RecordCmd::RootDescriptorTable { stage: args.stage, index: u32::from(table.root), base: table.handle });
+    }
+    flush_root_runs(env, list, args);
+}
+
+fn flush_roots<E: FlushEnv + ?Sized>(env: &mut E, ctx: usize, list: usize, args: &RootArgs) {
+    if env.emits_native() {
+        native_roots(env, ctx, list, args);
+    } else {
+        flush_tables(env, ctx, list, args);
+        flush_root_runs(env, list, args);
+    }
+}
+
+fn flush_views<E: FlushEnv + ?Sized>(env: &mut E, list: usize, stage: RootStage, kind: RootViewKind, run: RootRun) {
+    let count = usize::from(env.u8(run.count_at));
+    if count != 0 {
+        let first = u32::from(env.u8(run.index_at));
+        env.emit_views(list, stage, kind, (first, run.values, count));
+    }
+}
+
+fn flush_constants<E: FlushEnv + ?Sized>(env: &mut E, list: usize, stage: RootStage, run: RootRun) {
     let count = usize::from(env.u8(run.count_at));
     if count == 0 {
         return;
     }
     let index = u32::from(env.u8(run.index_at));
-    let values = (0..count).map(|word| env.u32(run.values + 4 * word)).collect();
-    env.emit(list, RecordCmd::RootConstants { stage, index, values, dest_offset: 0 });
+    env.emit_root_constants(list, stage, index, run.values, count);
 }
 
-fn flush_root_runs(env: &mut dyn FlushEnv, list: usize, args: &RootArgs) {
+fn flush_root_runs<E: FlushEnv + ?Sized>(env: &mut E, list: usize, args: &RootArgs) {
     if args.dirty.read(env) & DIRTY_ROOT_SRVS != 0 {
         flush_views(env, list, args.stage, RootViewKind::Srv, args.srvs);
     }
@@ -983,9 +1337,10 @@ fn flush_root_runs(env: &mut dyn FlushEnv, list: usize, args: &RootArgs) {
     if args.dirty.read(env) & DIRTY_ROOT_CONSTANTS != 0 {
         flush_constants(env, list, args.stage, args.constants);
     }
+    env.finish_roots();
 }
 
-pub(crate) fn flush_root_args(env: &mut dyn FlushEnv, ctx: usize, dirty: u64) {
+pub(crate) fn flush_root_args<E: FlushEnv + ?Sized>(env: &mut E, ctx: usize, dirty: u64) {
     let layout = env.u64(ctx + ctx_field::GFX_PIPELINE_LAYOUT) as usize;
     let list = env.command_list(ctx, ContextClass::Gfx);
     let run = |index: usize, count: usize, values: usize| RootRun { index_at: layout + index, count_at: layout + count, values: ctx + values };
@@ -1002,11 +1357,10 @@ pub(crate) fn flush_root_args(env: &mut dyn FlushEnv, ctx: usize, dirty: u64) {
         uavs: run(layout_field::GFX_UAV_INDEX, layout_field::GFX_UAV_COUNT, ctx_field::GFX_ROOT_UAVS),
         constants: run(layout_field::GFX_CONSTANTS_INDEX, layout_field::GFX_CONSTANTS_COUNT, ctx_field::GFX_ROOT_CONSTANTS),
     };
-    flush_tables(env, ctx, list, &args);
-    flush_root_runs(env, list, &args);
+    flush_roots(env, ctx, list, &args);
 }
 
-pub(crate) fn flush_compute_state(env: &mut dyn FlushEnv, ctx: usize, class: ContextClass) {
+pub(crate) fn flush_compute_state<E: FlushEnv + ?Sized>(env: &mut E, ctx: usize, class: ContextClass) {
     let list = env.command_list(ctx, class);
     let layout = env.u64(ctx + ctx_field::COMPUTE_LAYOUT) as usize;
     let is_gfx = class == ContextClass::Gfx;
@@ -1055,10 +1409,11 @@ pub(crate) fn flush_compute_state(env: &mut dyn FlushEnv, ctx: usize, class: Con
             class_offset(class, ctx_field::COMPUTE_ROOT_CONSTANTS),
         ),
     };
-    if !(is_gfx && env.u32(layout + layout_field::COMPUTE_TABLE_INDICES) == u32::MAX) {
-        flush_tables(env, ctx, list, &args);
+    if is_gfx && env.u32(layout + layout_field::COMPUTE_TABLE_INDICES) == u32::MAX {
+        flush_root_runs(env, list, &args);
+    } else {
+        flush_roots(env, ctx, list, &args);
     }
-    flush_root_runs(env, list, &args);
     env.set_u64(dirty_at, 0);
 }
 
@@ -1069,6 +1424,7 @@ pub(crate) fn flush_compute_state(env: &mut dyn FlushEnv, ctx: usize, class: Con
 #[allow(clippy::missing_safety_doc)]
 pub mod native {
     use super::*;
+    use crate::mesh_producer::{LeafCall, MeshEmitKind, observe_leaf};
 
     pub unsafe fn dispatch_gfx_list(rt: &Runtime, ctx: *mut u8, x: u32, y: u32, z: u32) {
         unsafe { gfx_dispatch(rt, ctx, || RecordCmd::Dispatch { x, y, z }) }
@@ -1100,8 +1456,8 @@ pub mod native {
             };
             let saved: u64 = load(ctx, ctx_field::INDEX_BUFFER);
             swap_index_buffer(ctx, global(match quad {
+                QuadIndices::Fan => rt.title.fan_index_buffer,
                 QuadIndices::List => rt.title.quad_list_index_buffer,
-                QuadIndices::Strip => rt.title.quad_strip_index_buffer,
             }));
             if gfx_draw_prefix(rt, ctx) {
                 plan.cmd.replay(&rt.bridge, list.cast());
@@ -1121,6 +1477,7 @@ pub mod native {
 
     pub unsafe fn dispatch_mesh(rt: &Runtime, ctx: *mut u8, count: u32) {
         unsafe {
+            observe_leaf(ctx, LeafCall { kind: MeshEmitKind::DirectGroups, amount: count, target: 0 });
             if gfx_draw_prefix(rt, ctx) {
                 let list = command_list(rt, ctx, ContextClass::Gfx);
                 RecordCmd::DispatchMesh { x: count, y: 1, z: 1 }.replay(&rt.bridge, list.cast());
@@ -1162,7 +1519,7 @@ pub mod native {
         unsafe { gfx_draw(rt, ctx, || heap_indirect(rt, rt.title.signature_draw_indexed, address)) }
     }
 
-    pub unsafe fn reapply_cached_state(rt: &Runtime, ctx: *mut u8) {
+    pub unsafe fn reapply_cached_state(rt: &Runtime, ctx: *mut u8) -> u64 {
         unsafe {
             ctx.add(ctx_field::CACHED_STATE).write_bytes(0, ctx_field::CACHED_STATE_LEN);
             let list: *mut u8 = load(ctx, ContextClass::Gfx.command_list());
@@ -1171,7 +1528,8 @@ pub mod native {
                 decode_cached_resource(&ProcessMemory::new(), object).replay(&rt.bridge, list.cast());
             }
             store(ctx, ctx_field::CACHED_SLOT, 0xffu8);
-            (rt.title.cached_state_tail)(ctx.add(ContextClass::Gfx.command_buffer()));
+            // The retail entry tail-jumps here, so pass its result back to Step 4.
+            (rt.title.cached_state_tail)(ctx.add(ContextClass::Gfx.command_buffer()))
         }
     }
 
@@ -1188,14 +1546,23 @@ pub mod native {
     }
 
     pub unsafe fn indirect_mesh_item(rt: &Runtime, ctx: *mut u8, item: *const u8, extra: u32) {
-        unsafe { gfx_draw(rt, ctx, || item_indirect(rt.title.signature_mesh, item, extra)) }
+        unsafe {
+            observe_leaf(ctx, LeafCall { kind: MeshEmitKind::Indirect32BSlot, amount: extra, target: item as u64 });
+            gfx_draw(rt, ctx, || item_indirect(rt.title.signature_mesh, item, extra))
+        }
     }
 
     pub unsafe fn indirect_mesh_heap(rt: &Runtime, ctx: *mut u8, address: u64) {
-        unsafe { gfx_draw(rt, ctx, || heap_indirect(rt, rt.title.signature_mesh, address)) }
+        unsafe {
+            observe_leaf(ctx, LeafCall { kind: MeshEmitKind::Indirect16BSlot, amount: 0, target: address });
+            gfx_draw(rt, ctx, || heap_indirect(rt, rt.title.signature_mesh, address))
+        }
     }
 
     pub unsafe fn flush_gfx_root_args(rt: &Runtime, ctx: *mut u8, dirty: u64) {
+        if ROOT_ARGS_HELD.get() {
+            return;
+        }
         unsafe { flush_root_args(&mut LiveFlush::new(rt), ctx as usize, dirty) }
     }
 
@@ -1212,16 +1579,14 @@ pub mod native {
     pub unsafe fn flush_gfx_state(rt: &Runtime, ctx: *mut u8, dirty: u64, rest: DirtyFlushFn) {
         unsafe {
             let list = command_list(rt, ctx, ContextClass::Gfx);
-            for cmd in decode_ia_state(&ProcessMemory::new(), ctx as usize, dirty) {
+            walk_ia_state(&ProcessMemory::new(), ctx as usize, dirty, |cmd| {
                 match cmd {
-                    RecordCmd::PrimitiveTopology { .. } => {
-                        store(ctx, ctx_field::TOPOLOGY_APPLIED, load::<u8>(ctx, ctx_field::TOPOLOGY));
-                    }
-                    RecordCmd::StencilRef { value } => store(ctx, ctx_field::STENCIL_REF_APPLIED, value),
-                    _ => {}
+                    IaCmd::PrimitiveTopology(_) => store(ctx, ctx_field::TOPOLOGY_APPLIED, load::<u8>(ctx, ctx_field::TOPOLOGY)),
+                    IaCmd::StencilRef(value) => store(ctx, ctx_field::STENCIL_REF_APPLIED, value),
+                    IaCmd::IndexBuffer(_) | IaCmd::VertexBuffers(_) => {}
                 }
                 cmd.replay(&rt.bridge, list.cast());
-            }
+            });
             rest(ctx, dirty & !DIRTY_IA_STATE);
         }
     }
@@ -1232,6 +1597,11 @@ macro_rules! title_entries {
         /// The `extern "win64"` entries the detours jump to, named after the native body each runs.
         pub mod entry {
             use super::{RUNTIME, native};
+
+            pub extern "win64" fn reapply_cached_state(ctx: *mut u8) -> u64 {
+                RUNTIME.get().map_or(0, |rt| unsafe { native::reapply_cached_state(rt, ctx) })
+            }
+
             $(
                 pub extern "win64" fn $entry(ctx: *mut u8 $(, $arg: $ty)*) {
                     if let Some(rt) = RUNTIME.get() {
@@ -1258,7 +1628,6 @@ title_entries! {
     indirect_draw_heap => indirect_draw_heap(address: u64);
     indirect_draw_indexed_item => indirect_draw_indexed_item(item: *const u8, extra: u32);
     indirect_draw_indexed_heap => indirect_draw_indexed_heap(address: u64);
-    reapply_cached_state => reapply_cached_state();
     set_cached_resource => set_cached_resource(object: usize);
     indirect_mesh_item => indirect_mesh_item(item: *const u8, extra: u32);
     indirect_mesh_heap => indirect_mesh_heap(address: u64);
@@ -1269,7 +1638,7 @@ title_entries! {
 
 /// The detour entry of the graphics state flush; it needs the title body `apply` kept reachable.
 pub extern "win64" fn flush_gfx_state_entry(ctx: *mut u8, dirty: u64) {
-    let rest = super::bridge::host_original(title_rva::FLUSH_GFX_STATE).unwrap_or_else(|| FLUSH_GFX_STATE_REST.load(Ordering::Acquire));
+    let rest = FLUSH_GFX_STATE_REST.load(Ordering::Acquire);
     if let Some(rt) = RUNTIME.get().filter(|_| rest != 0) {
         unsafe { native::flush_gfx_state(rt, ctx, dirty, std::mem::transmute::<usize, DirtyFlushFn>(rest)) }
     }
@@ -1415,6 +1784,23 @@ pub struct Report {
     pub refused: usize,
 }
 
+#[cfg(windows)]
+unsafe fn init_runtime(base: usize, bridge: Bridge) -> Result<(), &'static str> {
+    RUNTIME.set(Runtime { title: unsafe { Title::from_image(base) }, bridge, direct: &DIRECT })
+        .map_err(|_| "SGA record runtime already initialized")
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn init_baked_state(base: usize, bridge: Bridge, continuation: usize) -> Result<(), &'static str> {
+    unsafe { init_runtime(base, bridge) }?;
+    FLUSH_GFX_STATE_REST.store(continuation, Ordering::Release);
+    let mask = STEP2_TARGETS.iter()
+        .filter(|target| target.owner == Owner::SgaRecord)
+        .fold(0, |mask, target| mask | direct::of(target.baked.rva));
+    DIRECT.store(mask, Ordering::Release);
+    Ok(())
+}
+
 /// Applies the mode read from `LARP_SGA_RECORD`.
 ///
 /// # Safety
@@ -1422,6 +1808,30 @@ pub struct Report {
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize, bridge: Option<Bridge>) -> Report {
     unsafe { apply(SgaRecordMode::from_env(), base, size, bridge) }
+}
+
+// larp_loader::detour publishes the trampoline immediately after its
+// 14-byte relay. A stray E9 or a claim alone is insufficient evidence.
+#[cfg(any(windows, test))]
+fn host_jump(rva: usize, entry: usize, live: [u8; 5], original: Option<usize>) -> bool {
+    if is_native_rva(rva) || live[0] != 0xe9 {
+        return false;
+    }
+    let rel = i32::from_le_bytes(live[1..].try_into().unwrap());
+    let relay = (entry + 5).wrapping_add_signed(rel as isize);
+    original.is_some_and(|copy| relay.checked_add(14) == Some(copy))
+}
+
+#[test]
+fn host_jump_requires_a_matching_host_relay_and_non_native_owner() {
+    for rva in [0x4d9efd0, 0x4eec8e0, 0x4da8bd0, title_rva::FLUSH_GFX_STATE] {
+        let jump = [0xe9, 0xf0, 0xff, 0xff, 0xff];
+        let claimed = Some(0x1003);
+        assert_eq!(host_jump(rva, 0x1000, jump, claimed), rva != title_rva::FLUSH_GFX_STATE);
+        assert!(!host_jump(rva, 0x1000, jump, None));
+        assert!(!host_jump(rva, 0x1000, jump, Some(0x1004)));
+        assert!(!host_jump(rva, 0x1000, [0; 5], claimed));
+    }
 }
 
 /// `Off` touches nothing. `Check` verifies every baked prologue and wraps each Step 2 entry in the
@@ -1451,7 +1861,16 @@ pub unsafe fn apply(mode: SgaRecordMode, base: usize, size: usize, bridge: Optio
             status => {
                 report.mismatched += 1;
                 owned_mismatched += usize::from(is_native_rva(baked.rva));
-                tracing::warn!(rva = baked.rva, name = baked.export, ?status, "sga record: prologue differs");
+                // Differs implies verify_target checked the entire prologue range.
+                if status == RecompStatus::Differs && host_jump(
+                    baked.rva, base + baked.rva,
+                    unsafe { ((base + baked.rva) as *const [u8; 5]).read() },
+                    super::bridge::host_original(baked.rva),
+                ) {
+                    tracing::info!(rva = baked.rva, name = baked.export, "sga record: host-owned");
+                } else {
+                    tracing::warn!(rva = baked.rva, name = baked.export, ?status, "sga record: prologue differs");
+                }
             }
         }
     }
@@ -1475,7 +1894,7 @@ pub unsafe fn apply(mode: SgaRecordMode, base: usize, size: usize, bridge: Optio
         tracing::warn!("sga record: native refused, no stub memory near the image");
         return report;
     };
-    if RUNTIME.set(Runtime { title: unsafe { Title::from_image(base) }, bridge }).is_err() {
+    if unsafe { init_runtime(base, bridge) }.is_err() {
         tracing::warn!("sga record: native refused, already applied");
         return report;
     }
@@ -1485,18 +1904,27 @@ pub unsafe fn apply(mode: SgaRecordMode, base: usize, size: usize, bridge: Optio
             continue;
         };
         let function = function(&target.baked, replacement);
+        let hosted = super::bridge::host_claimed(target.baked.rva);
         let status = if target.baked.rva == title_rva::FLUSH_GFX_STATE {
             unsafe { super::install_wrapper(base, size, &function, &FLUSH_GFX_STATE_REST) }
         } else {
             unsafe { super::install_detour(base, size, &mut pool, &function) }
         };
         match status {
-            RecompStatus::Done => report.installed += 1,
+            RecompStatus::Done => {
+                report.installed += 1;
+                if !hosted {
+                    DIRECT.fetch_or(direct::of(target.baked.rva), Ordering::Release);
+                }
+            }
             status => {
                 report.refused += 1;
                 tracing::warn!(rva = target.baked.rva, name = target.baked.export, ?status, "sga record: detour refused");
             }
         }
+    }
+    if let Some(rest) = super::bridge::host_original(title_rva::FLUSH_GFX_STATE) {
+        FLUSH_GFX_STATE_REST.store(rest, Ordering::Release);
     }
     tracing::info!(installed = report.installed, refused = report.refused, "sga record: native entries installed");
     report
@@ -1961,7 +2389,7 @@ pub fn check_packet_parity(native: &[RecordCmd], xbox: &[Wire], mem: &dyn Memory
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
 
     const CUTLIST: &str = include_str!("../testdata/sga_cutlist_step2.json");
@@ -1989,6 +2417,18 @@ mod tests {
 
     fn unhex(text: &str) -> Vec<u8> {
         (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("hex")).collect()
+    }
+
+    fn ia_state(mem: &dyn Memory, ctx: usize, dirty: u64) -> Vec<RecordCmd> {
+        let mut cmds = Vec::new();
+        decode_ia_state(mem, ctx, dirty, |cmd| cmds.push(cmd));
+        cmds
+    }
+
+    fn vertex_buffers(mem: &dyn Memory, ctx: usize) -> Vec<VertexBufferView> {
+        let mut views = [VertexBufferView::default(); VERTEX_SLOTS];
+        let bound = decode_vertex_buffers(mem, ctx, &mut views);
+        views[..bound].to_vec()
     }
 
     fn none() -> Vec<RecordCmd> {
@@ -2269,35 +2709,35 @@ mod tests {
             VertexBufferView { location: 0x2_0000_4040, size: 0x380, stride: 12 },
             VertexBufferView { location: 0x2_0000_1018, size: 0x8e8, stride: 48 },
         ];
-        assert_eq!(decode_vertex_buffers(&mem, CTX), expected);
+        assert_eq!(vertex_buffers(&mem, CTX), expected);
         assert_eq!(
-            decode_ia_state(&mem, CTX, DIRTY_VERTEX_BUFFERS),
+            ia_state(&mem, CTX, DIRTY_VERTEX_BUFFERS),
             vec![RecordCmd::VertexBuffers { start_slot: 0, views: expected }]
         );
         assert_eq!(DIRTY_VERTEX_BUFFERS, 0x2000_0000);
-        assert_eq!(decode_ia_state(&mem, CTX, !DIRTY_VERTEX_BUFFERS & !DIRTY_INDEX_BUFFER & !DIRTY_STENCIL_REF), none());
+        assert_eq!(ia_state(&mem, CTX, !DIRTY_VERTEX_BUFFERS & !DIRTY_INDEX_BUFFER & !DIRTY_STENCIL_REF), none());
     }
 
     #[test]
     fn vertex_buffer_flush_emits_nothing_without_bound_slots() {
         let mut mem = ia_memory();
         mem.put_u32(CTX + ctx_field::VERTEX_SLOT_COUNT, 0);
-        assert_eq!(decode_ia_state(&mem, CTX, DIRTY_VERTEX_BUFFERS), none());
+        assert_eq!(ia_state(&mem, CTX, DIRTY_VERTEX_BUFFERS), none());
         mem.put_u32(CTX + ctx_field::VERTEX_SLOT_COUNT, 2);
         vertex_slot(&mut mem, 0, 0, 0, 0);
-        assert_eq!(decode_ia_state(&mem, CTX, DIRTY_VERTEX_BUFFERS), none());
+        assert_eq!(ia_state(&mem, CTX, DIRTY_VERTEX_BUFFERS), none());
     }
 
     #[test]
     fn index_buffer_view_follows_the_element_size() {
         let mut mem = ia_memory();
         let narrow = IndexBufferView { location: 0x1_2345_6000, size: 0x600, format: FORMAT_R16_UINT };
-        assert_eq!(decode_ia_state(&mem, CTX, DIRTY_INDEX_BUFFER), vec![RecordCmd::IndexBuffer { view: Some(narrow) }]);
+        assert_eq!(ia_state(&mem, CTX, DIRTY_INDEX_BUFFER), vec![RecordCmd::IndexBuffer { view: Some(narrow) }]);
         buffer(&mut mem, 0x2000, 0x300, 0x0004, 0x1_2345_6000);
         let wide = IndexBufferView { location: 0x1_2345_6000, size: 0xc00, format: FORMAT_R32_UINT };
-        assert_eq!(decode_ia_state(&mem, CTX, DIRTY_INDEX_BUFFER), vec![RecordCmd::IndexBuffer { view: Some(wide) }]);
+        assert_eq!(ia_state(&mem, CTX, DIRTY_INDEX_BUFFER), vec![RecordCmd::IndexBuffer { view: Some(wide) }]);
         mem.put_u64(CTX + ctx_field::INDEX_BUFFER, 0);
-        assert_eq!(decode_ia_state(&mem, CTX, DIRTY_INDEX_BUFFER), vec![RecordCmd::IndexBuffer { view: None }]);
+        assert_eq!(ia_state(&mem, CTX, DIRTY_INDEX_BUFFER), vec![RecordCmd::IndexBuffer { view: None }]);
         assert_eq!(DIRTY_INDEX_BUFFER, 0x100_0000);
     }
 
@@ -2305,24 +2745,24 @@ mod tests {
     fn state_flush_records_topology_index_vertex_stencil_in_order() {
         let mut mem = ia_memory();
         mem.put_u8(CTX + ctx_field::TOPOLOGY, 5);
-        let cmds = decode_ia_state(&mem, CTX, DIRTY_INDEX_BUFFER | DIRTY_VERTEX_BUFFERS | DIRTY_STENCIL_REF);
+        let cmds = ia_state(&mem, CTX, DIRTY_INDEX_BUFFER | DIRTY_VERTEX_BUFFERS | DIRTY_STENCIL_REF);
         let kinds: Vec<&str> = cmds.iter().map(|cmd| cmd.fields().0).collect();
         assert_eq!(kinds, ["PrimitiveTopology", "IndexBuffer", "VertexBuffers", "StencilRef"]);
         assert_eq!(cmds[0], RecordCmd::PrimitiveTopology { topology: 5 });
         assert_eq!(cmds[3], RecordCmd::StencilRef { value: 0x7f });
-        for quad in [TOPOLOGY_QUAD_LIST, TOPOLOGY_QUAD_STRIP] {
+        for quad in [TOPOLOGY_TRIANGLE_FAN, TOPOLOGY_QUAD_LIST] {
             mem.put_u8(CTX + ctx_field::TOPOLOGY, quad);
-            assert_eq!(decode_ia_state(&mem, CTX, 0), vec![RecordCmd::PrimitiveTopology { topology: TOPOLOGY_TRIANGLE_LIST }]);
+            assert_eq!(ia_state(&mem, CTX, 0), vec![RecordCmd::PrimitiveTopology { topology: TOPOLOGY_TRIANGLE_LIST }]);
         }
         mem.put_u8(CTX + ctx_field::TOPOLOGY, 3);
-        assert_eq!(decode_ia_state(&mem, CTX, 0), none());
+        assert_eq!(ia_state(&mem, CTX, 0), none());
     }
 
     #[test]
     fn quad_topologies_draw_through_the_shared_index_buffers() {
         let indexed = |index_count| RecordCmd::DrawIndexedInstanced { index_count, instance_count: 2, start_index: 0, base_vertex: 3, start_instance: 0 };
-        assert_eq!(plan_draw(TOPOLOGY_QUAD_LIST, 8, 2, 3), DrawPlan { quad_indices: Some(QuadIndices::List), cmd: indexed(18) });
-        assert_eq!(plan_draw(TOPOLOGY_QUAD_STRIP, 8, 2, 3), DrawPlan { quad_indices: Some(QuadIndices::Strip), cmd: indexed(12) });
+        assert_eq!(plan_draw(TOPOLOGY_TRIANGLE_FAN, 8, 2, 3), DrawPlan { quad_indices: Some(QuadIndices::Fan), cmd: indexed(18) });
+        assert_eq!(plan_draw(TOPOLOGY_QUAD_LIST, 8, 2, 3), DrawPlan { quad_indices: Some(QuadIndices::List), cmd: indexed(12) });
         assert_eq!(
             plan_draw(4, 8, 2, 3),
             DrawPlan { quad_indices: None, cmd: RecordCmd::DrawInstanced { vertex_count: 8, instance_count: 2, start_vertex: 3, start_instance: 0 } }
@@ -2367,12 +2807,16 @@ mod tests {
         FillTable { class: ContextClass, buffer: usize, layout: usize, space: u64 },
         Callback { bits: u64, user: u64, guard: u32 },
         Record { list: usize, cmd: RecordCmd },
+        NativeEmit { list: usize, words: [usize; NATIVE_FLUSH_WORDS] },
     }
 
     thread_local! {
+        static NOTE: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+        static TABLE_BINDS: RefCell<Vec<TableBind>> = const { RefCell::new(Vec::new()) };
         static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
         static CALLBACK_WRITES: RefCell<Vec<(usize, u64)>> = const { RefCell::new(Vec::new()) };
         static CTX_BASE: Cell<usize> = const { Cell::new(0) };
+        static NATIVE_ANSWER: Cell<Option<u8>> = const { Cell::new(None) };
     }
 
     const GFX_LIST: usize = 0x5151_0000;
@@ -2388,9 +2832,10 @@ mod tests {
         pointer as usize - CTX_BASE.get()
     }
 
-    unsafe extern "win64" fn ensure_gfx_list(buffer: *mut u8) {
+    unsafe extern "win64" fn ensure_gfx_list(buffer: *mut u8) -> u64 {
         push(Event::EnsureGfxList(offset_in_ctx(buffer)));
         unsafe { store(buffer, COMMAND_LIST_IN_BUFFER, NEW_LIST) }
+        0
     }
 
     unsafe extern "win64" fn ensure_compute_list(buffer: *mut u8) {
@@ -2423,8 +2868,9 @@ mod tests {
         push(Event::ComputePreDispatch(offset_in_ctx(buffer)));
     }
 
-    unsafe extern "win64" fn cached_state_tail(buffer: *mut u8) {
+    unsafe extern "win64" fn cached_state_tail(buffer: *mut u8) -> u64 {
         push(Event::CachedStateTail(offset_in_ctx(buffer)));
+        0xff_ffff_ffff
     }
 
     const TABLE_SPACE: u64 = 0x0a0b_0000;
@@ -2444,6 +2890,7 @@ mod tests {
     }
 
     unsafe extern "win64" fn fill_gfx_table(buffer: *mut u8, layout: *const u8, space: u64) {
+        NOTE.set(Some((space + TABLE_GPU_OFFSET, layout as u64)));
         push(Event::FillTable { class: ContextClass::Gfx, buffer: offset_in_ctx(buffer), layout: layout as usize, space });
     }
 
@@ -2553,7 +3000,36 @@ mod tests {
         record(list, RecordCmd::RootView { stage: stage(raw_stage), kind, index, address });
     }
 
+    unsafe fn on_roots(list: *mut c_void, compute: bool, tables: &[TableBind], runs: &[BindRun; 3]) {
+        TABLE_BINDS.with_borrow_mut(|out| out.extend_from_slice(tables));
+        let stage = u32::from(compute);
+        for &(index, base, _) in tables {
+            unsafe { on_root_table(list, stage, index, base) };
+        }
+        for (kind, &(first, values, count)) in runs[..2].iter().enumerate() {
+            for i in 0..count {
+                unsafe {
+                    let address = (values as *const u64).add(i).read_unaligned();
+                    on_root_view(list, stage, kind as u32, first + i as u32, address);
+                }
+            }
+        }
+        let (index, values, count) = runs[2];
+        if count != 0 {
+            unsafe { on_root_constants(list, stage, index, count as u32, values as *const u32, 0) };
+        }
+    }
+
+    unsafe fn on_emit_flush(list: *mut c_void, words: &[usize; NATIVE_FLUSH_WORDS]) -> u8 {
+        push(Event::NativeEmit { list: list as usize, words: *words });
+        NATIVE_ANSWER.get().expect("a native flush with the gate off")
+    }
+
     const RECORDING_BRIDGE: Bridge = Bridge {
+        take_layout: |handle| NOTE.take().filter(|&(at, _)| at == handle).map(|(_, layout)| layout),
+        apply_roots: on_roots,
+        emits: || NATIVE_ANSWER.get().is_some(),
+        emit_flush: on_emit_flush,
         draw_instanced: on_draw_instanced,
         draw_indexed_instanced: on_draw_indexed_instanced,
         dispatch: on_dispatch,
@@ -2577,8 +3053,8 @@ mod tests {
     const SIGNATURE_DISPATCH_GFX_LIST: u64 = 0x7575_00f0;
     const HEAP_BUFFER: u64 = 0x0df1_0800;
     const HEAP_BASE: u64 = 0x4000_0000;
-    const QUAD_LIST_BUFFER: u64 = 0x77d0;
-    const QUAD_STRIP_BUFFER: u64 = 0x77c8;
+    const FAN_BUFFER: u64 = 0x77d0;
+    const QUAD_LIST_BUFFER: u64 = 0x77c8;
     const SIGNATURE_MESH: u64 = 0x7575_00f8;
 
     struct Fixture {
@@ -2597,13 +3073,14 @@ mod tests {
                 SIGNATURE_DISPATCH_GFX_LIST,
                 HEAP_BUFFER,
                 HEAP_BASE,
+                FAN_BUFFER,
                 QUAD_LIST_BUFFER,
-                QUAD_STRIP_BUFFER,
                 SIGNATURE_MESH,
                 TABLE_GPU_OFFSET,
             ]);
             let at = |index: usize| &globals[index] as *const u64 as usize;
             let title = Title {
+                image: IMAGE,
                 ensure_gfx_list,
                 ensure_compute_list,
                 flush_gfx_state,
@@ -2625,13 +3102,13 @@ mod tests {
                 signature_dispatch_gfx_list: at(3),
                 indirect_heap_buffer: at(4),
                 indirect_heap_base: at(5),
-                quad_list_index_buffer: at(6),
-                quad_strip_index_buffer: at(7),
+                fan_index_buffer: at(6),
+                quad_list_index_buffer: at(7),
             };
             let mut fixture = Self {
                 ctx: vec![0; 0x48000 / 8],
                 guard: Box::new(AtomicU32::new(0)),
-                rt: Runtime { title, bridge: RECORDING_BRIDGE },
+                rt: Runtime { title, bridge: RECORDING_BRIDGE, direct: Box::leak(Box::new(AtomicU8::new(0))) },
                 _globals: globals,
             };
             EVENTS.take();
@@ -2672,6 +3149,72 @@ mod tests {
             entry(&self.rt, ctx);
             EVENTS.take()
         }
+    }
+
+    thread_local! {
+        static DETOUR_RT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn detour_rt<'a>() -> &'a Runtime {
+        unsafe { &*(DETOUR_RT.get() as *const Runtime) }
+    }
+
+    unsafe extern "win64" fn detoured_flush_gfx_state(ctx: *mut u8, dirty: u64) {
+        unsafe { native::flush_gfx_state(detour_rt(), ctx, dirty, flush_gfx_state) }
+    }
+
+    unsafe extern "win64" fn detoured_flush_gfx_root_args(ctx: *mut u8, dirty: u64) {
+        unsafe { native::flush_gfx_root_args(detour_rt(), ctx, dirty) }
+    }
+
+    unsafe extern "win64" fn detoured_flush_compute_on_gfx_list(ctx: *mut u8) {
+        unsafe { native::flush_compute_state_gfx_list(detour_rt(), ctx) }
+    }
+
+    unsafe extern "win64" fn detoured_flush_compute_on_compute_list(ctx: *mut u8) {
+        unsafe { native::flush_compute_state_compute_list(detour_rt(), ctx) }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Route {
+        Title,
+        Detoured,
+        Direct,
+    }
+
+    fn routed(setup: &dyn Fn() -> Fixture, route: Route, entry: &dyn Fn(&Runtime, *mut u8)) -> (Vec<Event>, Vec<u64>) {
+        let mut fixture = setup();
+        match route {
+            Route::Title => {}
+            Route::Detoured => {
+                fixture.rt.title.flush_gfx_state = detoured_flush_gfx_state;
+                fixture.rt.title.flush_gfx_root_args = detoured_flush_gfx_root_args;
+                fixture.rt.title.flush_compute_state_gfx_list = detoured_flush_compute_on_gfx_list;
+                fixture.rt.title.flush_compute_state_compute_list = detoured_flush_compute_on_compute_list;
+            }
+            Route::Direct => {
+                let all = direct::GFX_STATE | direct::GFX_ROOT_ARGS | direct::COMPUTE_STATE_GFX_LIST | direct::COMPUTE_STATE_COMPUTE_LIST;
+                fixture.rt.direct = Box::leak(Box::new(AtomicU8::new(all)));
+            }
+        }
+        let events = fixture.run(|rt, ctx| {
+            DETOUR_RT.set(rt as *const Runtime as usize);
+            entry(rt, ctx)
+        });
+        fixture.set(ctx_field::CALLBACK_GUARD_PTR, 0usize);
+        (events, fixture.ctx.clone())
+    }
+
+    fn assert_direct_matches_the_detour(setup: &dyn Fn() -> Fixture, entry: &dyn Fn(&Runtime, *mut u8), title_flush: Event) {
+        let title = routed(setup, Route::Title, entry);
+        let detoured = routed(setup, Route::Detoured, entry);
+        let direct = routed(setup, Route::Direct, entry);
+        assert!(title.0.contains(&title_flush), "{:?}", title.0);
+        assert!(!direct.0.contains(&title_flush), "{:?}", direct.0);
+        assert!(direct.0.iter().any(|event| matches!(event, Event::Record { .. })), "{:?}", direct.0);
+        assert_ne!(direct.0, title.0);
+        assert_eq!(direct.0, detoured.0);
+        assert!(direct.1 == detoured.1);
     }
 
     fn recorded(list: usize, cmd: RecordCmd) -> Event {
@@ -2751,6 +3294,78 @@ mod tests {
     }
 
     #[test]
+    fn a_direct_prefix_flush_records_exactly_what_the_detoured_title_flush_would() {
+        let buffer = [0u64, 0x0002_0000_0300, 0, 0, 0, 0, 0, 0x1_2345_6000];
+        let full_state = || {
+            let mut gfx = Fixture::gfx();
+            gfx.set(ctx_field::TOPOLOGY, TOPOLOGY_TRIANGLE_FAN);
+            gfx.set(ctx_field::STENCIL_REF, 0x7fu32);
+            gfx.set(ctx_field::INDEX_BUFFER, buffer.as_ptr() as usize);
+            gfx.set(ctx_field::VERTEX_SLOT_COUNT, 2u32);
+            gfx.set(ctx_field::VERTEX_BUFFERS + 8, buffer.as_ptr() as usize);
+            gfx.set(ctx_field::VERTEX_PACKED + 8, 0x40_0000_0018u64);
+            gfx.set(ctx_field::PENDING_DIRTY, DIRTY_IA_STATE | 1 << 17);
+            gfx
+        };
+        let draw = |rt: &Runtime, ctx: *mut u8| unsafe {
+            native::draw_indexed_single(rt, ctx, 3, 0, 0);
+        };
+        let rest = FLUSH_GFX_STATE_REST.swap(flush_gfx_state as *const () as usize, Ordering::AcqRel);
+        assert_direct_matches_the_detour(&full_state, &draw, Event::FlushGfxState(DIRTY_IA_STATE));
+        FLUSH_GFX_STATE_REST.store(rest, Ordering::Release);
+
+        let three_descriptors = [0u64, 3];
+        let mut layout = Layout::new();
+        layout.set(layout_field::GFX_TABLE_INDICES, [4u8, ROOT_INDEX_UNUSED, ROOT_INDEX_UNUSED, ROOT_INDEX_UNUSED]);
+        layout.set(layout_field::GFX_TABLE_LAYOUTS, [three_descriptors.as_ptr() as usize, 0, 0, 0]);
+        layout.set(layout_field::GFX_CONSTANTS_INDEX, [14u8, 3]);
+        layout.set(layout_field::GFX_SRV_INDEX, [9u8, 2]);
+        layout.set(layout_field::GFX_UAV_INDEX, [12u8, 1]);
+        let root_args = || {
+            let mut gfx = Fixture::gfx();
+            gfx.set(ctx_field::GFX_PIPELINE_LAYOUT, layout.at());
+            gfx.set(ctx_field::GFX_ROOT_SRVS, [0x3_0000_1000u64, 0x3_0000_2000]);
+            gfx.set(ctx_field::GFX_ROOT_UAVS, 0x3_0000_3000u64);
+            gfx.set(ctx_field::GFX_ROOT_CONSTANTS, [7u32, 8, 9]);
+            gfx.set(ctx_field::PENDING_DIRTY, 0x1 | DIRTY_ROOT_ARGS);
+            gfx
+        };
+        assert_direct_matches_the_detour(&root_args, &draw, Event::FlushGfxRootArgs(0x1 | DIRTY_ROOT_ARGS));
+
+        let pipeline = [0u64, 0, 0xa1a1, 0xa2a2, 0xa3a3, 0xa4a4];
+        let table_layout = [0u64, 2];
+        let compute = compute_layout(&pipeline, &table_layout);
+        let mut list = vec![0u64; 0x570 / 8];
+        let list_at = list.as_mut_ptr() as usize;
+        let on_gfx = || {
+            let mut gfx = Fixture::gfx();
+            gfx.set(ContextClass::Gfx.command_list(), list_at);
+            gfx.set(ctx_field::COMPUTE_LAYOUT, compute.at());
+            gfx.set(ctx_field::DIRTY_HI, 1u64);
+            gfx.set(ctx_field::STATE_APPLIED_HEAD, u64::MAX);
+            gfx.set(ctx_field::COMPUTE_ROOT_SRVS, 0x3_0000_5000u64);
+            gfx.set(ctx_field::COMPUTE_ROOT_CONSTANTS, [1u32, 2]);
+            gfx
+        };
+        let dispatch_gfx = |rt: &Runtime, ctx: *mut u8| unsafe { native::dispatch_gfx_list(rt, ctx, 1, 1, 1) };
+        assert_direct_matches_the_detour(&on_gfx, &dispatch_gfx, Event::FlushComputeOnGfxList);
+
+        let shifted = |gfx_offset: usize| gfx_offset - COMPUTE_CONTEXT_SHIFT;
+        let on_compute = || {
+            let mut fixture = Fixture::compute();
+            fixture.set(ContextClass::Compute.command_list(), list_at);
+            fixture.set(ctx_field::COMPUTE_LAYOUT, compute.at());
+            fixture.set(shifted(ctx_field::COMPUTE_SIGNATURE), 0xb0b0u64);
+            fixture.set(shifted(ctx_field::GFX_CACHED_TABLES), 0x6666u64);
+            fixture.set(ctx_field::PENDING_DIRTY, DIRTY_COMPUTE_TABLES_REBIND | DIRTY_ROOT_CONSTANTS);
+            fixture.set(shifted(ctx_field::COMPUTE_ROOT_CONSTANTS), [3u32, 4]);
+            fixture
+        };
+        let dispatch_compute = |rt: &Runtime, ctx: *mut u8| unsafe { native::dispatch_compute_list(rt, ctx, 1, 1, 1) };
+        assert_direct_matches_the_detour(&on_compute, &dispatch_compute, Event::FlushComputeOnComputeList);
+    }
+
+    #[test]
     fn gfx_draws_without_a_pipeline_record_nothing() {
         let mut gfx = Fixture::gfx();
         gfx.set(ctx_field::PIPELINE, 0u64);
@@ -2804,7 +3419,7 @@ mod tests {
 
     #[test]
     fn quad_draws_swap_in_the_shared_index_buffer_and_restore_it() {
-        for (topology, shared, index_count) in [(TOPOLOGY_QUAD_LIST, QUAD_LIST_BUFFER, 18), (TOPOLOGY_QUAD_STRIP, QUAD_STRIP_BUFFER, 12)] {
+        for (topology, shared, index_count) in [(TOPOLOGY_TRIANGLE_FAN, FAN_BUFFER, 18), (TOPOLOGY_QUAD_LIST, QUAD_LIST_BUFFER, 12)] {
             let mut gfx = Fixture::gfx();
             gfx.set(ctx_field::TOPOLOGY, topology);
             gfx.set(ctx_field::INDEX_BUFFER, 0x1111u64);
@@ -2877,7 +3492,7 @@ mod tests {
     fn the_state_flush_records_the_input_assembler_half_and_hands_the_rest_to_the_title() {
         let buffer = [0u64, 0x0002_0000_0300, 0, 0, 0, 0, 0, 0x1_2345_6000];
         let mut gfx = Fixture::gfx();
-        gfx.set(ctx_field::TOPOLOGY, TOPOLOGY_QUAD_LIST);
+        gfx.set(ctx_field::TOPOLOGY, TOPOLOGY_TRIANGLE_FAN);
         gfx.set(ctx_field::STENCIL_REF, 0x7fu32);
         gfx.set(ctx_field::INDEX_BUFFER, buffer.as_ptr() as usize);
         gfx.set(ctx_field::VERTEX_SLOT_COUNT, 2u32);
@@ -2899,7 +3514,7 @@ mod tests {
                 Event::FlushGfxState(others),
             ]
         );
-        assert_eq!(gfx.get::<u8>(ctx_field::TOPOLOGY_APPLIED), TOPOLOGY_QUAD_LIST);
+        assert_eq!(gfx.get::<u8>(ctx_field::TOPOLOGY_APPLIED), TOPOLOGY_TRIANGLE_FAN);
         assert_eq!(gfx.get::<u32>(ctx_field::STENCIL_REF_APPLIED), 0x7f);
 
         let events = gfx.run(|rt, ctx| unsafe { native::flush_gfx_state(rt, ctx, others, flush_gfx_state) });
@@ -2934,6 +3549,231 @@ mod tests {
 
     fn table(stage: RootStage, index: u32, base: u64) -> RecordCmd {
         RecordCmd::RootDescriptorTable { stage, index, base }
+    }
+
+    #[test]
+    fn each_table_takes_its_note_before_the_next_fill_and_binds_after_all_fills() {
+        let tables = [[0u64, 2], [0, 3]];
+        let ptrs = tables.each_ref().map(|t| t.as_ptr() as usize);
+        let mut layout = Layout::new();
+        layout.set(layout_field::GFX_TABLE_INDICES, [5u8, 2, ROOT_INDEX_UNUSED, ROOT_INDEX_UNUSED]);
+        layout.set(layout_field::GFX_TABLE_LAYOUTS, ptrs);
+        let mut gfx = Fixture::gfx();
+        gfx.set(ctx_field::GFX_PIPELINE_LAYOUT, layout.at());
+        TABLE_BINDS.take();
+        let events = gfx.run(|rt, ctx| unsafe { native::flush_gfx_root_args(rt, ctx, DIRTY_TABLE_BITS) });
+        let base = TABLE_SPACE + TABLE_GPU_OFFSET;
+        assert_eq!(TABLE_BINDS.take(), [(5, base + 2, Some(ptrs[0] as u64)), (2, base + 3, Some(ptrs[1] as u64))]);
+        assert!(matches!(&events[..], [Event::AllocTable { .. }, Event::FillTable { .. },
+            Event::AllocTable { .. }, Event::FillTable { .. }, Event::Record { .. }, Event::Record { .. }]));
+    }
+
+    fn table_layout(counts: [u8; 3], entries: &[u32]) -> Vec<u32> {
+        let mut words = vec![0u32; layout_field::TABLE_ENTRIES / 4];
+        words[layout_field::TABLE_DESCRIPTORS / 4] = entries.len() as u32;
+        let bytes = words.as_mut_ptr().cast::<u8>();
+        for (at, count) in [layout_field::TABLE_SRVS, layout_field::TABLE_UAVS, layout_field::TABLE_CBVS].into_iter().zip(counts) {
+            unsafe { bytes.add(at).write(count) };
+        }
+        words.extend_from_slice(entries);
+        words
+    }
+
+    fn native_fixture(tables: &[Vec<u32>; 2]) -> (Layout, Fixture) {
+        let mut layout = Layout::new();
+        layout.set(layout_field::GFX_TABLE_INDICES, [5u8, ROOT_INDEX_UNUSED, 2, ROOT_INDEX_UNUSED]);
+        layout.set(layout_field::GFX_TABLE_LAYOUTS, [tables[0].as_ptr() as usize, 0, tables[1].as_ptr() as usize, 0]);
+        layout.set(layout_field::GFX_CONSTANTS_INDEX, [14u8, 2]);
+        let mut gfx = Fixture::gfx();
+        gfx.set(ctx_field::GFX_PIPELINE_LAYOUT, layout.at());
+        gfx.set(ctx_field::GFX_ROOT_CONSTANTS, [7u32, 8]);
+        (layout, gfx)
+    }
+
+    fn answered<T>(answer: u8, flush: impl FnOnce() -> T) -> T {
+        NATIVE_ANSWER.set(Some(answer));
+        let flushed = flush();
+        NATIVE_ANSWER.set(None);
+        flushed
+    }
+
+    fn native_words_of(events: &[Event]) -> Vec<[usize; NATIVE_FLUSH_WORDS]> {
+        let words = |event: &Event| match event {
+            Event::NativeEmit { words, .. } => Some(*words),
+            _ => None,
+        };
+        events.iter().filter_map(words).collect()
+    }
+
+    fn table_words(words: &[usize; NATIVE_FLUSH_WORDS]) -> [[usize; 4]; ROOT_TABLES] {
+        std::array::from_fn(|table| std::array::from_fn(|word| words[NATIVE_TABLES_AT + 4 * table + word]))
+    }
+
+    fn modes(words: &[usize; NATIVE_FLUSH_WORDS]) -> [usize; ROOT_TABLES] {
+        table_words(words).map(|[head, ..]| head >> 8)
+    }
+
+    fn fills(events: &[Event]) -> usize {
+        events.iter().filter(|event| matches!(event, Event::FillTable { .. })).count()
+    }
+
+    #[test]
+    fn a_staged_graphics_flush_hands_over_its_tables_and_runs_and_fills_nothing() {
+        let tables = [table_layout([2, 0, 1], &[3, 4 | 1 << 16, 9 | 2 << 16]), table_layout([1, 1, 0], &[6, 1 | 1 << 16])];
+        let (_layout, mut gfx) = native_fixture(&tables);
+        gfx.set(ctx_field::GFX_CACHED_TABLES, [0x1111u64, 0x2222, 0, 0x4444]);
+        TABLE_BINDS.take();
+        let dirty = DIRTY_TABLE_0 | DIRTY_TABLE_0 << 2 | DIRTY_ROOT_CONSTANTS;
+        let events = answered(NATIVE_STAGED, || gfx.run(|rt, ctx| unsafe { native::flush_gfx_root_args(rt, ctx, dirty) }));
+        let ctx = gfx.ctx() as usize;
+        let [words] = native_words_of(&events)[..] else { panic!("not one native flush: {events:?}") };
+        assert_eq!(words[0], 0);
+        assert_eq!(words[1..4], [0x40, 0x39c0, 0x5540].map(|at| ctx + at));
+        assert_eq!(words[7..9], [0x18, 0x38]);
+        let filled = |root: usize, table: &Vec<u32>, descriptors: u64| {
+            let space = TABLE_SPACE + descriptors;
+            [root | 3 << 8, table.as_ptr() as usize, (space + TABLE_GPU_OFFSET) as usize, space as usize]
+        };
+        let unbound = [usize::from(ROOT_INDEX_UNUSED), 0, 0, 0];
+        assert_eq!(table_words(&words), [filled(5, &tables[0], 3), unbound, filled(2, &tables[1], 2), unbound]);
+        assert_eq!(words[NATIVE_RUNS_AT..], [0, 0, 0, 0, 0, 0, 14, ctx + ctx_field::GFX_ROOT_CONSTANTS, 2]);
+        assert_eq!((fills(&events), TABLE_BINDS.take()), (0, vec![]));
+        assert!(!events.iter().any(|event| matches!(event, Event::Record { .. })));
+        let base = TABLE_SPACE + TABLE_GPU_OFFSET;
+        assert_eq!(gfx.get::<[u64; 4]>(ctx_field::GFX_CACHED_TABLES), [base + 3, 0x2222, base + 2, 0x4444]);
+    }
+
+    #[test]
+    fn a_native_flush_keeps_clean_tables_and_calls_the_host_only_with_a_table_to_fill() {
+        let tables = [table_layout([1, 0, 0], &[3]), table_layout([1, 0, 0], &[6])];
+        let (_layout, mut gfx) = native_fixture(&tables);
+        let mut flush = |cached: [u64; 2], persistent: u64, bits: u64| {
+            gfx.set(ctx_field::GFX_CACHED_TABLES, [cached[0], 0, cached[1], 0]);
+            gfx.set(ctx_field::PERSISTENT_TABLES + 16, persistent);
+            let events = answered(NATIVE_STAGED, || gfx.run(|rt, ctx| unsafe { native::flush_gfx_root_args(rt, ctx, bits) }));
+            (native_words_of(&events).first().map(modes), events)
+        };
+        assert_eq!(flush([0, 0], 0, 0).0, Some([3, 0, 3, 0]));
+        assert_eq!(flush([0x1000, 0], 0, 0).0, Some([0, 0, 3, 0]));
+        assert_eq!(flush([0x1000, 0], 0, DIRTY_GFX_TABLES_REBIND).0, Some([1, 0, 3, 0]));
+        assert_eq!(flush([0, 0], 0x5_0000, 0).0, Some([3, 0, 2, 0]));
+        assert_eq!(flush([0x1000, 0x2000], 0, 0), (None, vec![]));
+        let bound = |index: u32, base: u64| recorded(GFX_LIST, table(RootStage::Graphics, index, base));
+        assert_eq!(flush([0x1000, 0], 0x5_0000, 0), (None, vec![bound(2, 0x5_0000)]));
+        assert_eq!(flush([0x1000, 0x2000], 0, DIRTY_GFX_TABLES_REBIND), (None, vec![bound(5, 0x1000), bound(2, 0x2000)]));
+    }
+
+    #[test]
+    fn a_refused_or_verified_native_flush_fills_the_tables_it_offered_and_binds_them() {
+        let tables = [table_layout([1, 0, 0], &[3]), table_layout([1, 0, 0], &[6])];
+        let ptrs = tables.each_ref().map(|table| table.as_ptr() as usize);
+        for answer in [NATIVE_REFUSED, NATIVE_VERIFIED] {
+            let (_layout, mut gfx) = native_fixture(&tables);
+            let bits = DIRTY_TABLE_BITS | DIRTY_ROOT_CONSTANTS;
+            let events = answered(answer, || gfx.run(|rt, ctx| unsafe { native::flush_gfx_root_args(rt, ctx, bits) }));
+            let (_layout, mut stock) = native_fixture(&tables);
+            let wanted = stock.run(|rt, ctx| unsafe { native::flush_gfx_root_args(rt, ctx, bits) });
+            let records = |events: &[Event]| -> Vec<Event> {
+                events.iter().filter(|event| matches!(event, Event::Record { .. })).cloned().collect()
+            };
+            assert_eq!(records(&events), records(&wanted));
+            assert_eq!((native_words_of(&events).len(), fills(&events)), (1, 2));
+            let filled = |event: &Event| match event {
+                Event::FillTable { layout, space, .. } => Some((*layout, *space)),
+                _ => None,
+            };
+            let spaces: Vec<_> = events.iter().filter_map(filled).collect();
+            assert_eq!(spaces, ptrs.map(|layout| (layout, TABLE_SPACE + 1)));
+            let base = TABLE_SPACE + TABLE_GPU_OFFSET;
+            assert_eq!(gfx.get::<[u64; 4]>(ctx_field::GFX_CACHED_TABLES), [base + 1, 0, base + 1, 0]);
+        }
+    }
+
+    #[test]
+    fn staged_compute_flushes_name_the_context_their_list_belongs_to() {
+        let pipeline = [0u64, 0, 1, 2, 3, 4];
+        let filled = table_layout([1, 1, 1], &[3, 1 | 1 << 16, 9 | 2 << 16]);
+        for class in [ContextClass::Gfx, ContextClass::Compute] {
+            let mut layout = compute_layout(&pipeline, &[0; 2]);
+            layout.set(layout_field::COMPUTE_TABLE_LAYOUTS, filled.as_ptr() as usize);
+            let mut list = vec![0u64; 0x570 / 8];
+            let list_at = list.as_mut_ptr() as usize;
+            let mut fixture = Fixture::new();
+            fixture.set(class.command_list(), list_at);
+            fixture.set(ctx_field::COMPUTE_LAYOUT, layout.at());
+            fixture.set(ctx_field::COMPUTE_ROOT_SRVS, 0x3_0000_5000u64);
+            let events = answered(NATIVE_STAGED, || {
+                fixture.run(|rt, ctx| unsafe {
+                    match class {
+                        ContextClass::Gfx => native::flush_compute_state_gfx_list(rt, ctx),
+                        ContextClass::Compute => native::flush_compute_state_compute_list(rt, ctx),
+                    }
+                })
+            });
+            let ctx = fixture.ctx() as usize;
+            let [words] = native_words_of(&events)[..] else { panic!("not one native flush: {events:?}") };
+            assert_eq!((words[0], modes(&words), fills(&events)), (1, [3, 0, 0, 0], 0));
+            assert_eq!(words[1..4], [0x40, 0x39c0, 0x5540].map(|at| ctx + at));
+            assert_eq!(words[4..7], [0x75e_7540, 0x75e_7570, 0x75e_7598].map(|rva| IMAGE + rva));
+            assert_eq!(words[NATIVE_RUNS_AT..NATIVE_RUNS_AT + 3], [5, ctx + ctx_field::COMPUTE_ROOT_SRVS, 1]);
+            let constants = ctx + class_offset(class, ctx_field::COMPUTE_ROOT_CONSTANTS);
+            assert_eq!(words[NATIVE_RUNS_AT + 6..], [8, constants, 2]);
+            let allocated = |event: &Event| matches!(event, Event::AllocTable { class: of, .. } if *of == class);
+            assert!(events.iter().any(allocated), "{events:?}");
+            let (cached_at, dirty_at) = match class {
+                ContextClass::Gfx => (ctx_field::CACHED_STATE, ctx_field::DIRTY_HI),
+                ContextClass::Compute => (class_offset(class, ctx_field::GFX_CACHED_TABLES), ctx_field::PENDING_DIRTY),
+            };
+            assert_eq!(fixture.get::<u64>(cached_at), TABLE_SPACE + 3 + TABLE_GPU_OFFSET);
+            assert_eq!(fixture.get::<u64>(dirty_at), 0);
+        }
+    }
+
+    #[test]
+    fn non_root_commands_drain_pending_binds_in_order() {
+        let mut gfx = Fixture::gfx();
+        let first = table(RootStage::Graphics, 1, 11);
+        let second = table(RootStage::Graphics, 2, 22);
+        let pso = RecordCmd::PipelineState { pipeline: PIPELINE };
+        let draw = RecordCmd::Dispatch { x: 2, y: 3, z: 4 };
+        let events = gfx.run(|rt, _| {
+            let mut env = unsafe { LiveFlush::new(rt) };
+            for cmd in [&first, &pso, &second, &draw] {
+                env.emit(GFX_LIST, cmd.clone());
+            }
+            env.finish_roots();
+        });
+        assert_eq!(events, [first, pso, second, draw].map(|cmd| recorded(GFX_LIST, cmd)));
+    }
+
+    unsafe extern "win64" fn title_state_flush_with_its_roots(ctx: *mut u8, dirty: u64) {
+        unsafe {
+            flush_gfx_state(ctx, dirty);
+            detoured_flush_gfx_root_args(ctx, dirty | DIRTY_GFX_TABLES_REBIND | DIRTY_ROOT_ARGS);
+        }
+    }
+
+    #[test]
+    fn a_state_flush_leaves_the_roots_of_a_caller_that_holds_them() {
+        let mut layout = Layout::new();
+        layout.set(layout_field::GFX_TABLE_INDICES, [4u8, ROOT_INDEX_UNUSED, ROOT_INDEX_UNUSED, ROOT_INDEX_UNUSED]);
+        layout.set(layout_field::GFX_SRV_INDEX, [9u8, 1]);
+        let mut gfx = Fixture::gfx();
+        gfx.set(ctx_field::GFX_PIPELINE_LAYOUT, layout.at());
+        gfx.set(ctx_field::GFX_CACHED_TABLES, 0x1111u64);
+        gfx.set(ctx_field::GFX_ROOT_SRVS, 0x3_0000_1000u64);
+        DETOUR_RT.set(&raw const gfx.rt as usize);
+        let state = 1u64 << 19;
+        let flush = |rt: &Runtime, ctx| unsafe { native::flush_gfx_state(rt, ctx, state, title_state_flush_with_its_roots) };
+        let roots = [
+            Event::FlushGfxState(state),
+            recorded(GFX_LIST, table(RootStage::Graphics, 4, 0x1111)),
+            recorded(GFX_LIST, RecordCmd::RootView { stage: RootStage::Graphics, kind: RootViewKind::Srv, index: 9, address: 0x3_0000_1000 }),
+        ];
+        assert_eq!(gfx.run(flush), roots);
+        let held = gfx.run(|rt, ctx| hold_root_args(|| hold_root_args(|| flush(rt, ctx))));
+        assert_eq!(held, [Event::FlushGfxState(state)]);
+        assert_eq!(gfx.run(flush), roots);
     }
 
     #[test]
@@ -3119,13 +3959,17 @@ mod tests {
         let mut gfx = Fixture::gfx();
         gfx.set(ctx_field::CACHED_STATE, [u64::MAX; 4]);
         gfx.set(ctx_field::CACHED_RESOURCE, object_at);
-        let events = gfx.run(|rt, ctx| unsafe { native::reapply_cached_state(rt, ctx) });
+        let events = gfx.run(|rt, ctx| {
+            assert_eq!(unsafe { native::reapply_cached_state(rt, ctx) }, 0xff_ffff_ffff);
+        });
         assert_eq!(events, [recorded(GFX_LIST, RecordCmd::ShadingRateImage { resource: 0x7000_3000 }), Event::CachedStateTail(0x12780)]);
         assert_eq!(gfx.get::<[u64; 4]>(ctx_field::CACHED_STATE), [0; 4]);
         assert_eq!(gfx.get::<u8>(ctx_field::CACHED_SLOT), 0xff);
 
         gfx.set(ContextClass::Gfx.command_list(), 0usize);
-        assert_eq!(gfx.run(|rt, ctx| unsafe { native::reapply_cached_state(rt, ctx) }), [Event::CachedStateTail(0x12780)]);
+        assert_eq!(gfx.run(|rt, ctx| {
+            assert_eq!(unsafe { native::reapply_cached_state(rt, ctx) }, 0xff_ffff_ffff);
+        }), [Event::CachedStateTail(0x12780)]);
         assert_eq!(gfx.run(|rt, ctx| unsafe { native::set_cached_resource(rt, ctx, object_at) }), Vec::<Event>::new());
 
         let other = [0u64, 0, 0, 0, 0x7000_4000];
@@ -3332,7 +4176,7 @@ mod tests {
     fn flushed_topology(wanted: u8) -> RecordCmd {
         let mut mem = ia_memory();
         mem.put_u8(CTX + ctx_field::TOPOLOGY, wanted);
-        let mut cmds = decode_ia_state(&mem, CTX, 0);
+        let mut cmds = ia_state(&mem, CTX, 0);
         assert_eq!(cmds.len(), 1);
         cmds.remove(0)
     }
@@ -3642,6 +4486,7 @@ mod tests {
         }
         assert_eq!(detoured, 21);
         assert!(image == expected);
+        assert_eq!(DIRECT.load(Ordering::Acquire), direct::GFX_ROOT_ARGS | direct::COMPUTE_STATE_GFX_LIST | direct::COMPUTE_STATE_COMPUTE_LIST);
 
         assert_eq!(
             run(Native, bridge),

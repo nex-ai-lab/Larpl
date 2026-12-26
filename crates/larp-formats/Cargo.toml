@@ -7,5 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["bcpack"]
+bcpack = []
+
 [lints]
 workspace = true

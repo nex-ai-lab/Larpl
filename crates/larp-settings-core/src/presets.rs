@@ -21,6 +21,11 @@ impl Preset {
             inherit: BTreeSet::new(),
         }
     }
+
+    /// Whether loading this preset sets `key` or returns it to its default.
+    pub fn decides(&self, section: &str, key: &str) -> bool {
+        self.settings.get(section, key).is_some() || self.inherit.iter().any(|&owned| owned == (section, key))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,7 +98,7 @@ fn builtin(
 ) -> Preset {
     let mut doc = LmbDoc::new();
     let low_spec = name == "low_spec_8gb";
-    let beer_rr = matches!(name, "ps5_pro" | "high_end_pc");
+    let crisp = matches!(name, "ps5_pro" | "high_end_pc");
     doc.set("meta", "console", console);
     for (key, value) in [
         ("upscaler", "dlss"),
@@ -108,8 +113,7 @@ fn builtin(
         ("low_memory", if low_spec { "on" } else { "auto" }),
         ("ui_half", "default"),
         ("vram_limit", if low_spec { "85" } else { "off" }),
-        ("rr_rt_blend", "off"),
-        ("rt_ultra", if beer_rr { "crisp" } else { "off" }),
+        ("rt_ultra", if crisp { "crisp" } else { "off" }),
         ("dlss_preset", "default"),
     ] {
         doc.set("graphics", key, value);
@@ -131,9 +135,6 @@ fn builtin(
         "stream_budget",
         LmbValue::Int(if low_spec { 3600 } else { 0 }),
     );
-    if beer_rr {
-        doc.set("graphics", "rr_raw", LmbValue::Bool(true));
-    }
 
     // Built-in presets own and reset EVERY PresetScope::Quality row and EVERY
     // RAW_BLOCK_REGISTRY key not explicitly stamped by this preset.
@@ -390,7 +391,6 @@ const HIGH_END_GAME: &[(&str, &str)] = &[
     ("shadow_long_shadows", "on"),
     ("shadow_particle_shadows", "on"),
     ("ssro_sample_count", "8"),
-    ("vehicle_lod_bias", "-0.5"),
     ("vehicle_max_texture_quality", "ultra"),
     ("vehicle_hd_count", "8"),
     ("volumetrics_lighting_quality", "ultra"),
@@ -466,3 +466,32 @@ const PS5_PRO_GAME: &[(&str, &str)] = &[
     ("shadow_soft_shadows", "high"),
     ("directional_screen_space_shadow_quality", "2"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_end_pc_restores_the_game_vehicle_lod_bias() {
+        let mut doc = LmbDoc::new();
+        doc.set("raw_block", "vehicle_lod_bias", "-0.5");
+        let preset = BUILTIN_PRESETS.iter().find(|p| p.name == "high_end_pc").unwrap();
+        apply_preset(&mut doc, preset);
+        assert!(doc.get("raw_block", "vehicle_lod_bias").is_none());
+        assert_eq!(detect_active_preset(&doc, &BUILTIN_PRESETS[..]), "high_end_pc");
+    }
+
+    #[test]
+    fn no_built_in_preset_turns_an_experimental_ray_tracing_switch_on() {
+        for key in ["path_tracing", "standalone_rtao", "rt_distant_full"] {
+            let row = REGISTRY.iter().find(|def| def.key == key).unwrap();
+            assert_eq!(row.default, "off");
+            for preset in BUILTIN_PRESETS.iter() {
+                assert!(preset.settings.get("graphics", key).is_none(), "{}", preset.name);
+                let mut doc = LmbDoc::new();
+                apply_preset(&mut doc, preset);
+                assert!(doc.get("graphics", key).is_none(), "{}", preset.name);
+            }
+        }
+    }
+}

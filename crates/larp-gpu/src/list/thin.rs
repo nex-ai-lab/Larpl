@@ -412,8 +412,8 @@ impl Retained {
 #[derive(Default)]
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
-    captures_surfaces: bool,
     deferred_rr: bool,
+    tail_views: Vec<usize>,
     words: Vec<u64>,
     refs: Vec<usize>,
     retained: Retained,
@@ -473,17 +473,16 @@ impl Front {
         if self.words.capacity() == 0 {
             self.words = take_word_buf();
         }
-        let recording = Arc::new(Recording::new(kind));
-        self.captures_surfaces = recording.surfaces.is_some() && crate::pipeline::captures_rr_surfaces(pipeline);
-        self.recording = Some(recording);
+        self.recording = Some(Arc::new(Recording::new(kind)));
         self.unrecorded.clear();
         self.has_work = false;
         self.deferred_rr = false;
+        self.tail_views.clear();
         self.handed_any = false;
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
-        self.put([RESET, pipeline as u64]);
+        self.put([RESET, pipeline as u64, u64::from(crate::rr_sun::recording_seed())]);
     }
 
     #[inline]
@@ -494,18 +493,9 @@ impl Front {
         }
         let op = command[0];
         self.has_work |= !is_pure_state_op(op);
-        if op == Plain::SET_PIPELINE as u64 && self.recording.as_ref().is_some_and(|r| r.surfaces.is_some()) {
-            self.captures_surfaces = crate::pipeline::captures_rr_surfaces(command[1] as This);
-        }
-        let captures = self.captures_surfaces
-            && (op == Plain::DISPATCH as u64 || op == Plain::DISPATCH_X as u64 || op == Plain::EXECUTE_INDIRECT as u64);
-        if captures {
-            // Publish producer membership before the chunk can become runnable.
-            self.recording.as_ref().unwrap().surface_producer.store(true, Release);
-        }
         command[0] |= (N as u64 - 1) << 16;
         self.words.extend_from_slice(&command);
-        if captures || self.words.len() >= chunk() {
+        if self.words.len() >= chunk() {
             self.hand_over();
         }
     }
@@ -1053,16 +1043,50 @@ impl Inner {
     }
 }
 
-use crate::rrraw::guides::surfaces::{self, FrameKey};
+type PlaneLayouts = Vec<(usize, Option<u32>)>;
+
+thread_local! {
+    static TAIL_LAYOUTS: std::cell::RefCell<Option<Arc<PlaneLayouts>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn tail_layout0(copy: &Arc<crate::resource::HostTexture>) -> Option<u32> {
+    TAIL_LAYOUTS.with_borrow(|layouts| {
+        let at = Arc::as_ptr(copy) as usize;
+        layouts.as_ref()?.iter().find(|(view, _)| *view == at)?.1
+    })
+}
+
+fn with_tail_layouts<T>(layouts: Arc<PlaneLayouts>, run: impl FnOnce() -> T) -> T {
+    let before = TAIL_LAYOUTS.replace(Some(layouts));
+    let result = run();
+    TAIL_LAYOUTS.replace(before);
+    result
+}
+
+fn tail_view_layouts(views: &[usize]) -> PlaneLayouts {
+    let live = crate::resource::lock_texture_table();
+    views
+        .iter()
+        .filter_map(|&view| {
+            if !live.contains(&view) {
+                return None;
+            }
+            let backing = crate::resource::alias_of(view as This).map_or(view, |alias| alias as usize);
+            if !live.contains(&backing) {
+                return None;
+            }
+            let copy = crate::resource::host_copy_made(backing as This)?;
+            let layout = copy.layout_of(0).filter(|&layout| layout != crate::barriers::LAYOUT_UNDEFINED);
+            (!copy.pooled()).then(|| (Arc::as_ptr(&copy) as usize, layout))
+        })
+        .collect()
+}
 
 type RrEvaluate = Box<dyn FnOnce(This) + Send>;
 
 pub(crate) struct Recording {
     kind: u32,
-    surfaces: Option<FrameKey>,
-    captures: Option<Arc<Mutex<surfaces::Held>>>,
-    surface_producer: AtomicBool,
-    rr_prefix: std::sync::OnceLock<(FrameKey, Arc<surfaces::PrefixLayouts>)>,
+    tail_layouts: std::sync::OnceLock<Arc<PlaneLayouts>>,
     inner: Mutex<Inner>,
     done: AtomicBool,
     required: AtomicBool,
@@ -1079,16 +1103,9 @@ pub(crate) struct Recording {
 
 impl Recording {
     fn new(kind: u32) -> Self {
-        Self::with_surface_key(kind, surfaces::render_key())
-    }
-
-    fn with_surface_key(kind: u32, surfaces: Option<FrameKey>) -> Self {
         Self {
             kind,
-            surfaces,
-            captures: surfaces.map(|_| Arc::new(Mutex::new(surfaces::Held::default()))),
-            surface_producer: AtomicBool::new(false),
-            rr_prefix: std::sync::OnceLock::new(),
+            tail_layouts: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner::new()),
             done: AtomicBool::new(false),
             required: AtomicBool::new(false),
@@ -1341,13 +1358,10 @@ impl Recording {
             }
 
             let start = tracing.then(trace::Start::now);
-            let run = || surfaces::translating(
-                self.surfaces, self.captures.clone(), || translate(back, &chunk, &self.abandoned),
-            );
-            let (calls, closed) = if let Some((key, layouts)) = self.rr_prefix.get() {
-                surfaces::submitted(*key, layouts.clone(), run)
-            } else {
-                run()
+            let run = || translate(back, &chunk, &self.abandoned);
+            let (calls, closed) = match self.tail_layouts.get() {
+                Some(layouts) => with_tail_layouts(layouts.clone(), run),
+                None => run(),
             };
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
@@ -1363,6 +1377,7 @@ fn drop_chunk_payloads(words: &[u64]) {
         unsafe {
             match op {
                 UPLOAD => drop(Box::from_raw(args[0] as *mut Upload)),
+                FOREIGN_PASS => finish_foreign(args, None),
                 RR_EVALUATE => drop(Box::from_raw(args[0] as *mut RrEvaluate)),
                 _ => {}
             }
@@ -1553,6 +1568,76 @@ fn is_front_when_active(this: This, active: bool) -> bool {
         || table == super::NEWER_THIN_FUNCTIONS.0.as_ptr().cast()
 }
 
+// One sized allocation for an inline callback. The drop path uses the
+// very same monomorphized function with no back list on abandonment.
+type FinishForeign = unsafe fn(usize, Option<This>);
+
+unsafe fn finish_foreign(args: &[u64], back: Option<This>) {
+    // SAFETY: defer_foreign_pass wrote this pair together to a private chunk.
+    let finish: FinishForeign = unsafe { std::mem::transmute(args[0] as usize) };
+    unsafe { finish(args[1] as usize, back) };
+}
+
+impl crate::host::HostList {
+    /// # Safety
+    /// A non-null pointer must be a live title list. Its kind is immutable.
+    pub(crate) unsafe fn direct_title_list(this: This) -> bool {
+        !this.is_null() && super::list_type(this) == 0
+    }
+
+    pub(crate) unsafe fn title_pass_refused(this: This, reason: usize) -> bool {
+        if unsafe { Self::direct_title_list(this) } {
+            return false;
+        }
+        if !this.is_null() {
+            crate::queues::record_compute_fallback_direct(reason);
+        }
+        true
+    }
+
+    pub(crate) unsafe fn foreign_recording(this: This) -> Option<std::sync::Weak<Recording>> {
+        if !is_front(this) || !unsafe { Self::direct_title_list(this) } {
+            return None;
+        }
+        let front = locked_front(this);
+        if front.closed {
+            return None;
+        }
+        front.recording.as_ref().map(Arc::downgrade)
+    }
+
+    /// Record in program order on a DIRECT back list. This does not split the
+    /// stream, arm the RR tail, or wait for a translator. Non-thin callers
+    /// already own their list and run the same command synchronously.
+    pub(crate) unsafe fn defer_foreign_pass<F>(this: This, resources: &[This], run: F) -> bool
+    where
+        F: FnOnce(This) + Send + 'static,
+    {
+        unsafe fn finish<F: FnOnce(This)>(ptr: usize, back: Option<This>) {
+            // SAFETY: the matching F is transferred exactly once by Front::put.
+            let owned = unsafe { Box::from_raw(ptr as *mut F) };
+            if let Some(back) = back { owned(back); }
+        }
+        // SAFETY: caller owns an open title List. kind is immutable.
+        if unsafe { Self::title_pass_refused(this, crate::queues::FALLBACK_RR_PASS) } {
+            return false;
+        }
+        if !is_front(this) {
+            if unsafe { (*this.cast::<List>()).host.is_none() } { return false; }
+            run(this);
+            return true;
+        }
+        let mut front = locked_front(this);
+        if front.closed || front.recording.is_none() {
+            return false;
+        }
+        for &resource in resources { front.retain(resource); }
+        let finish: FinishForeign = finish::<F>;
+        front.put([FOREIGN_PASS, finish as usize as u64, Box::into_raw(Box::new(run)) as u64]);
+        true
+    }
+}
+
 /// Store the foreign call and all later commands in a tail that cannot be
 /// translated until the submitter has closed the preceding producer lists.
 pub(crate) fn defer_rr_evaluate(this: This, resources: &[This], run: impl FnOnce(This) + Send + 'static) -> bool {
@@ -1570,6 +1655,7 @@ fn defer_rr_on_front(front: &mut Front, resources: &[This], run: RrEvaluate) -> 
     front.deferred_rr = true;
     for &resource in resources {
         front.retain(resource);
+        front.tail_views.push(resource as usize);
     }
     front.put([RR_EVALUATE, Box::into_raw(Box::new(run)) as u64]);
     true
@@ -1581,24 +1667,24 @@ fn release_rr_tail(front: &mut Front) {
     front.clear_refs();
 }
 
-fn publish_surfaces(recording: &Recording, sequence: u64) {
-    if recording.surface_producer.load(Acquire)
-        && let (Some(key), Some(captures)) = (recording.surfaces, recording.captures.as_ref())
-    {
-        surfaces::publish(key.submitted(sequence), captures);
-    }
-}
-
-fn finish_rr_prefix(slots: &[Option<Arc<Recording>>], sequence: u64) {
+fn finish_rr_prefix(slots: &[Option<Arc<Recording>>]) {
     for producer in slots.iter().flatten() {
         producer.wait(true);
-        publish_surfaces(producer, sequence);
     }
 }
 
-fn overlay_rr_prefix_layouts(back: This, layouts: &mut surfaces::PrefixLayouts) {
+pub(crate) fn retain_until_translated(this: This, resources: &[This]) {
+    if is_front(this) {
+        let mut front = locked_front(this);
+        for &resource in resources {
+            front.retain(resource);
+        }
+    }
+}
+
+fn overlay_tail_layouts(back: This, layouts: &mut PlaneLayouts) {
     for host in super::host_lists_of(back) {
-        host.raw_surface_prefix_layouts(layouts);
+        host.overlay_layouts0(layouts);
     }
 }
 
@@ -1713,7 +1799,6 @@ fn promote_pending(
 /// (with largest-first promotion, demand boost, and submitter work-stealing),
 /// and returns the host-backed lists in submission order.
 pub(crate) fn submitted(lists: &[This], graphics: bool) -> Vec<This> {
-    let sequence = crate::queue::presented() + 1;
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
     let prioritize = early_priority();
@@ -1766,29 +1851,23 @@ pub(crate) fn submitted(lists: &[This], graphics: bool) -> Vec<This> {
         }
     }
 
-    let mut published = 0;
+    let mut finished = 0;
     for (index, title_list) in rr_tails {
-        if graphics {
-            finish_rr_prefix(&slots[published..index], sequence);
-            if let Some(recording) = &slots[index]
-                && let Some(key) = recording.surfaces
-            {
-                let key = key.submitted(sequence);
-                let mut layouts = surfaces::prefix_views(key);
-                if !layouts.is_empty() {
-                    for (slot, &list) in slots[..index].iter().zip(&out) {
-                        let back = slot.as_ref().map_or(list, |recording| recording.back());
-                        overlay_rr_prefix_layouts(back, &mut layouts);
-                    }
+        if graphics && let Some(recording) = &slots[index] {
+            finish_rr_prefix(&slots[finished..index]);
+            recording.wait(false);
+            let views = std::mem::take(&mut locked_front(title_list).tail_views);
+            let mut layouts = tail_view_layouts(&views);
+            if !layouts.is_empty() {
+                for (slot, &list) in slots[..=index].iter().zip(&out) {
+                    let back = slot.as_ref().map_or(list, |recording| recording.back());
+                    overlay_tail_layouts(back, &mut layouts);
                 }
-                let _ = recording.rr_prefix.set((key, Arc::new(layouts)));
             }
+            let _ = recording.tail_layouts.set(Arc::new(layouts));
+            finished = index;
         }
         release_rr_tail(&mut locked_front(title_list));
-        if graphics {
-            finish_rr_prefix(&slots[index..=index], sequence);
-        }
-        published = index + 1;
     }
 
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
@@ -1867,12 +1946,6 @@ pub(crate) fn submitted(lists: &[This], graphics: bool) -> Vec<This> {
                     waits += 1;
                 }
             }
-        }
-    }
-    // Surface lists in batches without an evaluate can feed a later submission.
-    if graphics {
-        for producer in slots[published..].iter().flatten() {
-            publish_surfaces(producer, sequence);
         }
     }
     drop(priority);
@@ -2158,6 +2231,7 @@ const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 const RR_EVALUATE: u64 = after(19);
+const FOREIGN_PASS: u64 = after(20);
 
 const fn is_pure_state_op(op: u64) -> bool {
     matches!(
@@ -2626,6 +2700,11 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             }
             continue;
         }
+        if op == FOREIGN_PASS {
+            // SAFETY: each command is translated once or dropped with the chunk.
+            unsafe { finish_foreign(w, (!skip).then_some(list)) };
+            continue;
+        }
         if op == RR_EVALUATE {
             // SAFETY: the front allocates one owned callback for this command.
             let evaluate = unsafe { Box::from_raw(w[0] as *mut RrEvaluate) };
@@ -2742,13 +2821,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
                 counts.draws += 1;
                 let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
-                if y * z != 1 {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| {
-                        tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)")
-                    });
-                }
-                super::with_back_state(list, |host, s| s.dispatch_mesh(host, x));
+                super::with_back_state(list, |host, s| s.dispatch_mesh(host, [x, y, z]));
             }
             op if op == Plain::DISPATCH_MESH_X as u64 => {
                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
@@ -2758,7 +2831,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
                 } else {
-                    super::with_back_state(list, |host, s| s.dispatch_mesh(host, x));
+                    super::with_back_state(list, |host, s| s.dispatch_mesh(host, [x, 1, 1]));
                 }
             }
             VERTEX_BUFFERS => {
@@ -2824,6 +2897,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             RESET => {
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                 super::reset(list, allocator, w[0] as This);
+                super::with_back_state(list, |_, s| s.set_sun_seed(w[1] as u32));
             }
             CLOSE => {
                 super::close(list);
@@ -3194,47 +3268,6 @@ mod tests {
     }
 
     #[test]
-    fn rrhit_gpu_camera_ordering_preserved_under_deferred_replay() {
-        let mut list = boxed(0, std::ptr::null(), Made::Front);
-        let rec = Arc::new(Recording::new(0));
-        let back = back_list_boxed(0);
-        let back_ptr: This = (&raw const *back).cast();
-        rec.back_ptr.store(back_ptr as usize, Release);
-
-        let rec_worker = Arc::clone(&rec);
-        let worker = std::thread::spawn(move || {
-            let cam = crate::rrhit::GpuCamera {
-                world_to_view_lh: [
-                    [1.0, 0.0, 0.0, 0.0],
-                    [0.0, 1.0, 0.0, 0.0],
-                    [0.0, 0.0, 1.0, 0.0],
-                    [12.0, 34.0, 56.0, 1.0],
-                ],
-                scale: [1.5, 2.25],
-            };
-            crate::rrhit::clear_camera();
-            crate::rrhit::note_camera(cam, 901);
-            rec_worker.mark_empty_done();
-        });
-
-        {
-            let f = list.thin.get_mut().unwrap();
-            f.recording = Some(Arc::clone(&rec));
-            f.closed = true;
-        }
-        let front_ptr: This = (&raw const *list).cast();
-        let out = submitted(&[front_ptr], true);
-        worker.join().unwrap();
-        assert_eq!(out, vec![back_ptr]);
-        let got = crate::rrhit::take_camera_for_frame(901, || None).expect("camera published before submitted() returned");
-        assert_eq!(got.world_to_view_lh[3], [12.0, 34.0, 56.0, 1.0]);
-        assert_eq!(got.scale, [1.5, 2.25]);
-        crate::rrhit::clear_camera();
-        rec.back_ptr.store(0, Release);
-        drop(back);
-    }
-
-    #[test]
     fn rewriting_depth_and_per_table_rwlock_block_readers_during_nested_drain() {
         let outer = Rewriting::begin();
         assert!(rewriting());
@@ -3255,52 +3288,254 @@ mod tests {
     }
 
     #[test]
-    fn rrraw_surface_evaluate_recorded_first_consumes_producer_submitted_first() {
-        let key = FrameKey::Boot { generation: crate::rrraw::state::boot_generation(), sequence: 70_017 };
-        let evaluate_key = key.submitted(70_019);
-        let init = |list: &mut List, key| {
+    fn legacy_rr_tail_accepts_a_compute_front_while_native_passes_require_direct() {
+        let mut compute = boxed(2, std::ptr::null(), Made::Front);
+        compute.thin.get_mut().unwrap().begin(2, std::ptr::null());
+        let this = std::ptr::from_ref(&compute.object);
+        assert!(!unsafe { crate::host::HostList::direct_title_list(this) });
+        for reason in [crate::queues::FALLBACK_PT_PASS, crate::queues::FALLBACK_RR_PASS] {
+            let before = crate::queues::compute_fallback_direct_counts()[reason];
+            assert!(unsafe { crate::host::HostList::title_pass_refused(this, reason) });
+            assert!(crate::queues::compute_fallback_direct_counts()[reason] > before);
+        }
+        assert!(!unsafe { crate::host::HostList::defer_foreign_pass(this, &[], |_| panic!("ran on a compute list")) });
+        assert!(defer_rr_evaluate(this, &[], |_| {}));
+        assert!(compute.thin.get_mut().unwrap().deferred_rr);
+    }
+
+    #[test]
+    fn foreign_pass_is_inline_before_later_work_and_is_dropped_on_abandon() {
+        use crate::host::HostList;
+        let mut list = boxed(0, std::ptr::null(), Made::Front);
+        list.thin.get_mut().unwrap().begin(0, std::ptr::null());
+        let front: This = (&raw const *list).cast();
+        let order = Arc::new(AtomicUsize::new(0));
+        for step in 0..3 {
+            let seen = order.clone();
+            assert!(unsafe { HostList::defer_foreign_pass(front, &[], move |back| {
+                assert!(!is_front(back));
+                assert_eq!(seen.fetch_add(1, std::sync::atomic::Ordering::AcqRel), step);
+            }) });
             let f = list.thin.get_mut().unwrap();
-            f.begin(0, std::ptr::null());
-            f.recording = Some(Arc::new(Recording::with_surface_key(0, Some(key))));
+            assert!(!f.deferred_rr);
+            if step == 1 { f.hand_over(); }
+        }
+        list_close(front);
+        let _ = submitted(&[front], true);
+        assert_eq!(order.load(Acquire), 3);
+        let mut abandoned = boxed(0, std::ptr::null(), Made::Front);
+        abandoned.thin.get_mut().unwrap().begin(0, std::ptr::null());
+        let id: This = (&raw const *abandoned).cast();
+        let count = order.clone();
+        assert!(unsafe { HostList::defer_foreign_pass(id, &[], move |_| { count.store(99, Release); }) });
+        drop(abandoned);
+        assert_eq!(Arc::strong_count(&order), 1);
+        assert_eq!(order.load(Acquire), 3);
+    }
+
+    #[test]
+    fn a_deferred_pane_prepass_pairs_from_a_later_recording_once_its_hashed_dispatch_ran() {
+        use crate::host::HostList;
+        use crate::rrhit::{PanePrepass, PanePrepassError};
+        use larp_shader_abi::emit::{
+            rr::{RR_GLASS_GATE_SLOT, RR_WATER_GATE_SLOT},
+            sites::sun_shadows_abi::{RR_ON, USER_SUN_RR},
         };
-        let mut evaluation = boxed(0, std::ptr::null(), Made::Front);
-        init(&mut evaluation, evaluate_key);
+        for slot in [RR_GLASS_GATE_SLOT, RR_WATER_GATE_SLOT] {
+            for hashed in [false, true] {
+                let mut list = boxed(0, std::ptr::null(), Made::Front);
+                list.thin.get_mut().unwrap().begin(0, std::ptr::null());
+                let front: This = (&raw const *list).cast();
+                let prepass = unsafe { PanePrepass::record(front as usize, 0, slot) }.unwrap();
+                let flush = |list: &mut List| {
+                    let chunk = list.thin.get_mut().unwrap();
+                    chunk.hand_over();
+                    chunk.recording.as_ref().unwrap().wait(false);
+                };
+                flush(&mut list);
+                let observed = Arc::new(AtomicU32::new(u32::MAX));
+                let word = observed.clone();
+                assert!(unsafe { HostList::defer_foreign_pass(front, &[], move |back| {
+                    crate::list::with_state(back, |_, state| {
+                        if hashed {
+                            let value = crate::rr_sun::word(USER_SUN_RR, slot, state.pane_noise(), 0).unwrap();
+                            word.store(value, Release);
+                        }
+                        state.pane_noise().unwrap().note_dispatch();
+                    });
+                }) });
+                unsafe { prepass.end(front as usize) }.unwrap();
+                assert!(prepass.hashed_noise().is_ok(), "still to be translated");
+                flush(&mut list);
+                let expected = if hashed { None } else { Some(PanePrepassError::StockNoise) };
+                assert_eq!(observed.load(Acquire), if hashed { RR_ON } else { u32::MAX });
+                assert_eq!(prepass.hashed_noise().err(), expected);
+                assert!(unsafe { prepass.same_recording(front as usize) });
+                list_close(front);
+                let _ = submitted(&[front], true);
+                list.thin.get_mut().unwrap().begin(0, std::ptr::null());
+                assert!(!unsafe { prepass.same_recording(front as usize) });
+                assert_eq!(prepass.hashed_noise().err(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_keeps_the_seed_of_the_frame_it_was_recorded_in() {
+        use crate::host::HostList;
+        let test = "list::thin::tests::a_list_keeps_the_seed_of_the_frame_it_was_recorded_in";
+        if crate::descriptor::host::rig::in_child(test).is_some() {
+            return;
+        }
+        crate::rr_sun::upscaled(true);
+        crate::rr_sun::frame_posted(0);
+        let seed = crate::rr_sun::recording_seed();
+        let mut list = boxed(0, std::ptr::null(), Made::Front);
+        let front: This = (&raw const *list).cast();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sees = || {
+            let seen = seen.clone();
+            assert!(unsafe { HostList::defer_foreign_pass(front, &[], move |back| {
+                crate::list::with_state(back, |_, state| seen.lock().unwrap().push(state.seed_word()));
+            }) });
+        };
+        list.thin.get_mut().unwrap().begin(0, std::ptr::null());
+        sees();
+        crate::rr_sun::upscaled(true);
+        sees();
+        crate::rr_sun::frame_posted(0);
+        sees();
+        list_close(front);
+        let _ = submitted(&[front], true);
+        assert_eq!(*seen.lock().unwrap(), [seed; 3]);
+        list.thin.get_mut().unwrap().begin(0, std::ptr::null());
+        sees();
+        list_close(front);
+        let _ = submitted(&[front], true);
+        assert_eq!(seen.lock().unwrap()[3], seed + 1);
+
+        let title = boxed(0, std::ptr::null(), Made::Title);
+        let this: This = (&raw const *title).cast();
+        let word = || {
+            let mut word = None;
+            crate::list::with_state(this, |_, state| word = Some(state.seed_word()));
+            word.unwrap()
+        };
+        assert_eq!(word(), seed + 1);
+        crate::rr_sun::upscaled(true);
+        assert_eq!(word(), seed + 1, "an upscale between two uses of one frame");
+        crate::rr_sun::frame_posted(0);
+        assert_eq!(word(), seed + 1, "the frame posted next");
+        title.host.as_ref().unwrap().close();
+    }
+
+    #[test]
+    fn a_closed_pane_prepass_pairs_with_a_resolve_on_the_next_list_only_with_hashed_rays() {
+        use crate::rrhit::{PanePrepass, PanePrepassError};
+        use larp_shader_abi::emit::{
+            rr::{RR_GLASS_GATE_SLOT, RR_WATER_GATE_SLOT},
+            sites::sun_shadows_abi::{RR_ON, USER_SUN_RR},
+        };
+        for slot in [RR_GLASS_GATE_SLOT, RR_WATER_GATE_SLOT] {
+            for (worded, dispatched, expected) in [
+                (true, true, None),
+                (false, true, Some(PanePrepassError::StockNoise)),
+                (true, false, Some(PanePrepassError::Unavailable)),
+            ] {
+                let first = boxed(0, std::ptr::null(), Made::Title);
+                let this: This = (&raw const *first).cast();
+                let prepass = unsafe { PanePrepass::record(this as usize, 0, slot) }.unwrap();
+                assert_eq!(prepass.hashed_noise().err(), Some(PanePrepassError::Unavailable));
+                crate::list::with_state(this, |_, state| {
+                    if worded {
+                        assert_eq!(crate::rr_sun::word(USER_SUN_RR, slot, state.pane_noise(), 0), Some(RR_ON));
+                    }
+                    if dispatched {
+                        state.pane_noise().unwrap().note_dispatch();
+                    }
+                });
+                unsafe { prepass.end(this as usize) }.unwrap();
+                assert!(unsafe { prepass.same_recording(this as usize) });
+                assert_eq!(prepass.hashed_noise().err(), expected);
+                first.host.as_ref().unwrap().close();
+
+                let next = boxed(0, std::ptr::null(), Made::Title);
+                let resolve = (&raw const *next) as usize;
+                assert!(!unsafe { prepass.same_recording(resolve) });
+                assert_ne!(unsafe { crate::rrhit::pane_list_id(resolve) }, Some(prepass.list_id()));
+                assert_eq!(prepass.hashed_noise().err(), expected);
+                crate::list::with_state(resolve as This, |_, state| {
+                    assert_eq!(crate::rr_sun::word(USER_SUN_RR, slot, state.pane_noise(), 0), Some(0));
+                });
+                next.host.as_ref().unwrap().close();
+            }
+        }
+    }
+
+    #[test]
+    fn a_pane_prepass_whose_list_changed_under_its_dispatch_is_refused() {
+        use crate::rrhit::{PanePrepass, PanePrepassError};
+        use larp_shader_abi::emit::{rr::RR_GLASS_GATE_SLOT, sites::sun_shadows_abi::USER_SUN_RR};
+        let lists = [(); 2].map(|_| boxed(0, std::ptr::null(), Made::Title));
+        let [first, next] = lists.each_ref().map(|list| (&raw const **list) as usize);
+        let prepass = unsafe { PanePrepass::record(first, 0, RR_GLASS_GATE_SLOT) }.unwrap();
+        assert_eq!(unsafe { prepass.end(next) }, Err(PanePrepassError::DifferentList));
+        crate::list::with_state(first as This, |_, state| {
+            assert_eq!(crate::rr_sun::word(USER_SUN_RR, RR_GLASS_GATE_SLOT, state.pane_noise(), 0), Some(0));
+        });
+        assert!(prepass.hashed_noise().is_err());
+        for list in &lists {
+            list.host.as_ref().unwrap().close();
+        }
+    }
+
+    #[test]
+    fn an_evaluation_recorded_first_runs_after_the_producer_submitted_before_it() {
+        let begin = |list: &mut List| list.thin.get_mut().unwrap().begin(0, std::ptr::null());
+        let produced = Arc::new(AtomicBool::new(false));
         let ran = Arc::new(AtomicBool::new(false));
-        let evaluated = ran.clone();
+        let mut evaluation = boxed(0, std::ptr::null(), Made::Front);
+        begin(&mut evaluation);
         let evaluation_ptr: This = (&raw const *evaluation).cast();
+        let (seen, evaluated) = (produced.clone(), ran.clone());
         assert!(defer_rr_evaluate(evaluation_ptr, &[], move |_| {
-            let submitted = surfaces::capture_key().unwrap();
-            assert_ne!(submitted, evaluate_key);
-            assert!(surfaces::test_has_owners(submitted), "evaluate must see the submitted producer");
+            assert!(seen.load(Acquire), "the evaluation must see the submitted producer");
             evaluated.store(true, Release);
         }));
         list_close(evaluation_ptr);
-        assert!(!ran.load(Acquire), "recording must not run or wait for the evaluate");
+        assert!(!ran.load(Acquire), "recording must not run or wait for the evaluation");
 
-        // Establish the producer only after the evaluate and its close have
-        // returned. Submit in dependency order, independent of recording order.
         let mut producer = boxed(0, std::ptr::null(), Made::Front);
-        init(&mut producer, key);
-        let f = producer.thin.get_mut().unwrap();
-        let capture: RrEvaluate = Box::new(move |_| surfaces::test_capture_owners(key));
-        f.recording.as_ref().unwrap().surface_producer.store(true, Release);
-        f.put([RR_EVALUATE, Box::into_raw(Box::new(capture)) as u64]);
-        f.hand_over();
-        assert!(!surfaces::test_has_owners(key), "only submitted producer captures are visible globally");
+        begin(&mut producer);
+        let writes = produced.clone();
+        let produce: RrEvaluate = Box::new(move |_| writes.store(true, Release));
+        producer.thin.get_mut().unwrap().put([RR_EVALUATE, Box::into_raw(Box::new(produce)) as u64]);
         let producer_ptr: This = (&raw const *producer).cast();
         let back = submitted(&[producer_ptr, evaluation_ptr], true);
-        assert_eq!(back.len(), 2);
-        assert_eq!(back[0], submitted_as(producer_ptr));
-        assert_eq!(back[1], submitted_as(evaluation_ptr));
+        assert_eq!(back, vec![submitted_as(producer_ptr), submitted_as(evaluation_ptr)]);
         assert!(ran.load(Acquire));
     }
 
     #[test]
-    fn rrraw_prefix_scans_earlier_host_parts_in_recording_order() {
+    fn a_tail_starts_from_the_layouts_of_every_earlier_host_part_in_recording_order() {
         use crate::barriers::{ACCESS_SHADER_RESOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
-        let shader_resource = windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
+        let shader_resource = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
         let host = crate::host::host().unwrap();
-        let copy = surfaces::test_owners_copy();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 2,
+            Height: 2,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let texture = crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COMMON).unwrap();
+        let copy = Arc::new(crate::resource::HostTexture::new_for_test(texture, LAYOUT_COMMON));
         let record = |before, after| {
             let list = host.new_list().unwrap();
             let [mut barrier, _] = crate::barriers::around(&copy.texture, [0; 6], before, ACCESS_SHADER_RESOURCE);
@@ -3315,9 +3550,67 @@ mod tests {
         let tail = host.new_list().unwrap();
         tail.close();
         predecessor.host = Some(Box::new(tail));
-        let mut layouts = vec![(copy.clone(), None)];
-        overlay_rr_prefix_layouts(std::ptr::from_ref(&*predecessor).cast(), &mut layouts);
+        let references = crate::host::references(&copy.texture);
+        let mut layouts = vec![(Arc::as_ptr(&copy) as usize, None)];
+        overlay_tail_layouts(std::ptr::from_ref(&*predecessor).cast(), &mut layouts);
         assert_eq!(layouts[0].1, Some(shader_resource));
+        assert_eq!(tail_layout0(&copy), None, "no tail is being translated here");
+        assert_eq!(with_tail_layouts(Arc::new(layouts), || tail_layout0(&copy)), Some(shader_resource));
+        assert_eq!(tail_layout0(&copy), None);
+        assert_eq!(crate::host::references(&copy.texture), references);
+    }
+
+    #[test]
+    fn a_deferred_rr_tail_starts_from_depth_plane_0_and_a_retired_guide_s_kept_layout() {
+        use crate::barriers::{ACCESS_NO_ACCESS, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, SYNC_NONE, title_texture};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+        const DEPTH_WRITTEN: u32 = 4;
+        crate::host::host().unwrap();
+        let (depth, depth_copy) = title_texture(DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        let (guide, guide_copy) = title_texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        assert_eq!(depth_copy.shape(), [1, 1, 2]);
+
+        let mut evaluation = boxed(0, std::ptr::null(), Made::Front);
+        evaluation.thin.get_mut().unwrap().begin(0, std::ptr::null());
+        let evaluation_ptr: This = (&raw const *evaluation).cast();
+        let seen = Arc::new(Mutex::new(None));
+        let (sink, of) = (seen.clone(), [depth_copy.clone(), guide_copy.clone()]);
+        assert!(defer_rr_on_front(
+            &mut locked_front(evaluation_ptr),
+            &[depth.as_raw().cast_const().cast(), guide.as_raw().cast_const().cast()],
+            Box::new(move |_| *sink.lock().unwrap() = Some(of.each_ref().map(tail_layout0))),
+        ));
+        list_close(evaluation_ptr);
+
+        let mut producer = boxed(0, std::ptr::null(), Made::Front);
+        producer.thin.get_mut().unwrap().begin(0, std::ptr::null());
+        let producer_ptr: This = (&raw const *producer).cast();
+        assert!(unsafe {
+            crate::host::HostList::defer_foreign_pass(producer_ptr, &[], move |back| {
+                super::super::with_state(back, |list, _| {
+                    let state = |copy: &Arc<crate::resource::HostTexture>, plane, layout, access, sync| {
+                        let [mut entry, _] = crate::barriers::around(
+                            &copy.texture,
+                            [0, 1, 0, 1, plane, 1],
+                            LAYOUT_RENDER_TARGET,
+                            crate::barriers::ACCESS_SHADER_RESOURCE,
+                        );
+                        (entry.layout, entry.access[1], entry.sync[1]) = (layout, access, sync);
+                        list.stated_all(std::slice::from_ref(copy), &[entry], &[(0, false)], false);
+                    };
+                    let sampled = crate::barriers::ACCESS_SHADER_RESOURCE;
+                    state(&depth_copy, 0, [DEPTH_WRITTEN, LAYOUT_SHADER_RESOURCE], sampled, 1);
+                    state(&depth_copy, 1, [LAYOUT_SHADER_RESOURCE, DEPTH_WRITTEN], sampled, 1);
+                    state(&guide_copy, 0, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE], sampled, 1);
+                    state(&guide_copy, 0, [LAYOUT_SHADER_RESOURCE; 2], ACCESS_NO_ACCESS, SYNC_NONE);
+                });
+            })
+        });
+        list_close(producer_ptr);
+        let _ = submitted(&[producer_ptr, evaluation_ptr], true);
+        assert_eq!(*seen.lock().unwrap(), Some([Some(LAYOUT_SHADER_RESOURCE); 2]));
     }
 
     #[test]

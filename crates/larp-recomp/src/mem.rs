@@ -50,16 +50,10 @@ pub struct Callbacks {
     pub on_alloc: usize,
     /// `extern "system" fn(addr: u64)`
     pub on_free: usize,
-    /// `extern "system" fn(size: u64, align: u64, cpu_access: u8, heap_bits: u8) -> u64`, an address to use in place of the heap's, or 0.
-    pub on_place: usize,
-    /// `extern "system" fn(addr: u64) -> u8`, nonzero when `addr` was placed by `on_place` and is now released.
-    pub on_release: usize,
 }
 
 type OnAllocFn = unsafe extern "system" fn(u64, u64, u8, u8);
 type OnFreeFn = unsafe extern "system" fn(u64);
-type OnPlaceFn = unsafe extern "system" fn(u64, u64, u8, u8) -> u64;
-type OnReleaseFn = unsafe extern "system" fn(u64) -> u8;
 
 type HeapAllocFn = unsafe extern "win64" fn(u64, u64) -> *mut u8;
 type CheckSpecialFn = unsafe extern "win64" fn(*mut u8) -> u8;
@@ -68,8 +62,6 @@ type HeapFreeFn = unsafe extern "win64" fn(*mut u8);
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static ON_ALLOC_CB: AtomicUsize = AtomicUsize::new(0);
 static ON_FREE_CB: AtomicUsize = AtomicUsize::new(0);
-static ON_PLACE_CB: AtomicUsize = AtomicUsize::new(0);
-static ON_RELEASE_CB: AtomicUsize = AtomicUsize::new(0);
 
 /// Pure calculation of `(effective_size, effective_align)` matching
 /// `vic_AllocResourceMemoryFromHeap0or2` bit-for-bit.
@@ -96,25 +88,15 @@ unsafe extern "win64" fn recomp_alloc_heap0or2(
     }
     let (eff_size, eff_align) = effective_size_align(cpu_access, size, align);
     let base = IMAGE_BASE.load(Relaxed);
-    let place = ON_PLACE_CB.load(Relaxed);
-    let placed = if place == 0 {
-        0
-    } else {
-        unsafe { std::mem::transmute::<usize, OnPlaceFn>(place)(eff_size, eff_align, (cpu_access & 3) as u8, heap_bits) }
-    };
     // SAFETY: `IMAGE_BASE` is published before detours are installed; targets
     // verified against target title 1.0.2.1.
-    let ptr = if placed != 0 {
-        placed as *mut u8
-    } else {
-        unsafe {
-            let alloc_fn: HeapAllocFn = if heap_bits <= 1 {
-                std::mem::transmute::<usize, HeapAllocFn>(base + ALLOC_HEAP2_WC_RVA)
-            } else {
-                std::mem::transmute::<usize, HeapAllocFn>(base + ALLOC_HEAP0_CACHED_RVA)
-            };
-            alloc_fn(eff_size, eff_align)
-        }
+    let ptr = unsafe {
+        let alloc_fn: HeapAllocFn = if heap_bits <= 1 {
+            std::mem::transmute::<usize, HeapAllocFn>(base + ALLOC_HEAP2_WC_RVA)
+        } else {
+            std::mem::transmute::<usize, HeapAllocFn>(base + ALLOC_HEAP0_CACHED_RVA)
+        };
+        alloc_fn(eff_size, eff_align)
     };
     if !ptr.is_null() {
         STATS.mem_allocs.fetch_add(1, Relaxed);
@@ -133,15 +115,6 @@ unsafe extern "win64" fn recomp_alloc_heap0or2(
 /// Replacement for `vic_FreeResourceMemoryFromHeap0or2` (`+0x1086b0`).
 unsafe extern "win64" fn recomp_free_heap0or2(heap_bits: u8, ptr: *mut u8) {
     let base = IMAGE_BASE.load(Relaxed);
-    let release = ON_RELEASE_CB.load(Relaxed);
-    if release != 0 && unsafe { std::mem::transmute::<usize, OnReleaseFn>(release)(ptr as u64) } != 0 {
-        STATS.mem_frees.fetch_add(1, Relaxed);
-        let cb = ON_FREE_CB.load(Relaxed);
-        if cb != 0 {
-            unsafe { std::mem::transmute::<usize, OnFreeFn>(cb)(ptr as u64) };
-        }
-        return;
-    }
     // SAFETY: verified against `FUN_1401086b0`.
     unsafe {
         let check: CheckSpecialFn = std::mem::transmute(base + CHECK_SPECIAL_POOL_RVA);
@@ -204,8 +177,6 @@ pub(crate) unsafe fn install(
     IMAGE_BASE.store(base, Release);
     ON_ALLOC_CB.store(callbacks.on_alloc, Release);
     ON_FREE_CB.store(callbacks.on_free, Release);
-    ON_PLACE_CB.store(callbacks.on_place, Release);
-    ON_RELEASE_CB.store(callbacks.on_release, Release);
 
     for target in &targets {
         // SAFETY: verified above, no thread executing title code yet.

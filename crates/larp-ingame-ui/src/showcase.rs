@@ -37,6 +37,8 @@ pub struct RecordingHost {
     pub held: Option<Settings>,
     pub fixed: Vec<SettingId>,
     pub clamped: Vec<SettingId>,
+    pub held_back: Vec<(SettingId, &'static str)>,
+    pub running_bvh: Option<&'static str>,
     pub bundles: usize,
     pub refuse_bundle: bool,
     pub bundle_done: Option<BundleNotice>,
@@ -95,6 +97,14 @@ impl OverlayHost for RecordingHost {
 
     fn trigger_toast(&mut self, kind: ToastKind) {
         self.toasts.push(kind);
+    }
+
+    fn held_reason(&self, id: SettingId) -> Option<&'static str> {
+        self.held_back.iter().find(|(held, _)| *held == id).map(|(_, why)| *why)
+    }
+
+    fn running_bvh_tier(&self) -> Option<&'static str> {
+        self.running_bvh
     }
 
     fn timing(&self, id: SettingId) -> When {
@@ -209,6 +219,7 @@ pub fn rtx_50_caps() -> SystemCaps {
         has_streamline_dll: true,
         has_dlssg_dll: true,
         has_mfg_unlocker_dll: true,
+        has_sm86_fg_dll: true,
         has_xess_fg_dll: true,
         has_dlss5_fp8: true,
         has_dlss5_fp16: true,
@@ -462,7 +473,7 @@ mod tests {
         let conflict = &s[3].1;
         assert_eq!(conflict.sheet_state(), SheetState::Open);
         assert_eq!(conflict.truth().count(), 1);
-        assert_eq!(conflict.pending_restart().count(), 1);
+        assert_eq!(conflict.pending_restart().count(), 0);
         assert_eq!(conflict.focused(), Some(SettingId::RtQuality));
         assert_eq!(
             conflict.settings().get(SettingId::RtQuality),
@@ -470,8 +481,8 @@ mod tests {
         );
         let fixed = &s[4].1;
         assert!(fixed.truth().is_empty());
-        assert_eq!(fixed.pending_restart().count(), 1);
-        assert!(fixed.restart_banner_visible());
+        assert_eq!(fixed.pending_restart().count(), 0);
+        assert!(!fixed.restart_banner_visible());
         assert!(fixed.undo_available());
         assert_eq!(fixed.toast_state(), ToastState::Visible);
         assert!(fixed.view().flash[SettingId::Upscaler.index()] > 0.2);

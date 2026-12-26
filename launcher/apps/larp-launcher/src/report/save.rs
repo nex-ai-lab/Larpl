@@ -260,10 +260,11 @@ pub(super) fn patterns(canaries: &[&str]) -> Result<regex::bytes::RegexSet> {
         .ok()
         .filter(|s| include_canary("USERNAME", s));
     let user_dir = ["", "users", ""].join("/");
+    let home_dir = ["", "home", ""].join("/");
     for needle in [
         "privacy_canary",
         &user_dir,
-        "/home/",
+        &home_dir,
         "bearer ",
         "token=",
         "/unattend/",

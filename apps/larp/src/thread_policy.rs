@@ -9,11 +9,15 @@ const MAX_EXACT_SLOTS: usize = 64;
 const SLOT_POOL: usize = 0x08;
 const POOL_QUEUES: usize = 0x08;
 const POOL_TOP_PRIORITY: usize = 0x18;
+const POOL_RUNNING: usize = 0x20;
 const POOL_LINKED: usize = 0x30;
 const QUEUE_STRIDE: usize = 0x6008;
+const QUEUE_ENQUEUE: usize = 0x00;
 const QUEUE_DEQUEUE: usize = 0x04;
 const QUEUE_SEQS: usize = 0x08;
 const QUEUE_MASK: u32 = 0x7FF;
+const QUEUE_CAPACITY: u32 = QUEUE_MASK + 1;
+const MAX_QUEUE_LEVELS: i32 = 64;
 
 fn parse_render_park(raw: Option<&str>) -> bool {
     raw.is_some_and(|value| {
@@ -143,6 +147,92 @@ pub(crate) unsafe fn linked_job_waiting(slot: usize) -> bool {
     unsafe { pool_has_published_job(linked) }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) unsafe fn own_or_linked_job_waiting(pool: usize) -> bool {
+    fence(Ordering::SeqCst);
+    if pool == 0 {
+        return false;
+    }
+    if unsafe { pool_has_published_job(pool) } {
+        return true;
+    }
+    let linked = unsafe { &*((pool + POOL_LINKED) as *const AtomicUsize) }.load(Ordering::Acquire);
+    unsafe { pool_has_published_job(linked) }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) unsafe fn pool_running(pool: usize) -> bool {
+    pool == 0 || unsafe { &*((pool + POOL_RUNNING) as *const AtomicU32) }.load(Ordering::Acquire) != 0
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) unsafe fn pool_queued_upper_bound(pool: usize, limit: i32) -> i32 {
+    let limit = limit.max(0) as usize;
+    unsafe { queued_depth(pool, limit) }.min(limit) as i32
+}
+
+/// Read the dequeue cursor first so a concurrent pop can only inflate the
+/// estimate. Tail reservations count even before the sequence is published.
+/// MAX distinguishes invalid metadata from actually reaching the budget.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) unsafe fn queued_depth(pool: usize, limit: usize) -> usize {
+    if pool == 0 {
+        return usize::MAX;
+    }
+    if limit == 0 {
+        return 0;
+    }
+    let linked = unsafe { &*((pool + POOL_LINKED) as *const AtomicUsize) }.load(Ordering::Acquire);
+    let mut total = 0usize;
+    for p in [pool, linked] {
+        if p == 0 {
+            continue;
+        }
+        let top = unsafe { ((p + POOL_TOP_PRIORITY) as *const i32).read_volatile() };
+        let queues = unsafe { ((p + POOL_QUEUES) as *const usize).read_volatile() };
+        if !(0..MAX_QUEUE_LEVELS).contains(&top) || queues == 0 {
+            return usize::MAX;
+        }
+        for level in 0..=top as usize {
+            let q = queues + level * QUEUE_STRIDE;
+            let pop = unsafe { &*((q + QUEUE_DEQUEUE) as *const AtomicU32) }.load(Ordering::Acquire);
+            let push = unsafe { &*((q + QUEUE_ENQUEUE) as *const AtomicU32) }.load(Ordering::Acquire);
+            let depth = push.wrapping_sub(pop);
+            if depth > QUEUE_CAPACITY {
+                return usize::MAX;
+            }
+            total = total.saturating_add(depth as usize);
+            if total >= limit {
+                return limit;
+            }
+        }
+    }
+    total
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) unsafe fn running_pool_drained(pool: usize) -> bool {
+    fence(Ordering::SeqCst);
+    unsafe { pool_running(pool) && pool_queued_upper_bound(pool, 1) == 0 }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueueView {
+    pub(crate) cap: Option<i32>,
+    pub(crate) published: usize,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) unsafe fn pool_queue_view(pool: usize, need: i32, capped: bool, sample_published: bool) -> QueueView {
+    // Queue depth limits surplus wakes. Always allow the final wake when a producer still needs one.
+    QueueView {
+        cap: (capped && need > 1 && unsafe { pool_running(pool) })
+            .then(|| unsafe { pool_queued_upper_bound(pool, need) }),
+        published: if sample_published { unsafe { published_prefix(pool, need.max(0) as usize) } } else { 0 },
+    }
+}
+
 pub(crate) fn note_linked_recheck_hit() -> u64 {
     static HITS: AtomicU64 = AtomicU64::new(0);
     let hits = HITS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -180,6 +270,7 @@ pub(crate) struct WakeStats {
     pub(crate) published: usize,
     pub(crate) extra: u32,
     pub(crate) failed: u32,
+    pub(crate) suppressed: u32,
 }
 
 #[cfg(test)]
@@ -201,14 +292,32 @@ pub(crate) fn wake_exact<'a>(
     .map(|stats| stats.woken)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn wake_exact_with_stats<'a>(
     n: usize,
     ask: i32,
     policy: QueueWake,
     traced: bool,
     slot: impl Fn(usize) -> &'a AtomicU32,
+    wake: impl FnMut(usize),
+    snapshot: impl FnOnce(usize) -> usize,
+) -> Option<WakeStats> {
+    wake_exact_gated(n, ask, (policy, traced), slot, wake, snapshot, |need, _| need)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn empty_wake_budget(need: usize, awake: usize, drained: impl FnOnce() -> bool) -> usize {
+    if need > 0 && awake > 0 && drained() { 0 } else { need }
+}
+
+pub(crate) fn wake_exact_gated<'a>(
+    n: usize,
+    ask: i32,
+    (policy, traced): (QueueWake, bool),
+    slot: impl Fn(usize) -> &'a AtomicU32,
     mut wake: impl FnMut(usize),
     snapshot: impl FnOnce(usize) -> usize,
+    budget: impl FnOnce(usize, usize) -> usize,
 ) -> Option<WakeStats> {
     if n > MAX_EXACT_SLOTS {
         return None;
@@ -225,8 +334,13 @@ pub(crate) fn wake_exact_with_stats<'a>(
             sleepers += 1;
         }
     }
-    // A notified worker can consume the last job before the producer logs it.
-    let covered = need <= 0;
+    let legacy = (need.max(0) as usize).min(sleepers);
+    if sleepers > 0 && (legacy > 0 || (ask == 0 && sleepers == n)) {
+        need = budget(legacy, n - sleepers) as i64;
+    }
+    let suppressed = if need == 0 { legacy as u32 } else { 0 };
+    // Preserve QueueWake's covered-ask policy even for a zero-ask safety wake.
+    let covered = legacy == 0 || need == 0;
     let limit = match policy {
         QueueWake::Cap2 if covered => sleepers.min(2),
         QueueWake::Exact if covered => sleepers,
@@ -238,6 +352,10 @@ pub(crate) fn wake_exact_with_stats<'a>(
     } else {
         snapshot(limit).min(limit)
     };
+    if covered && policy != QueueWake::Off && published != 0 {
+        // The extra claim below already provides the zero-ask safety wake.
+        need = 0;
+    }
     let mut failed = 0;
     let mut claim = |i: u8| {
         let i = usize::from(i);
@@ -252,14 +370,18 @@ pub(crate) fn wake_exact_with_stats<'a>(
         claimed
     };
     let mut woken = 0u32;
-    for &i in &asleep[..sleepers] {
+    // A competing claim may already be running a different payload. Keep
+    // the original attempt limit, but spend the reduced budget only on wins.
+    // With an unchanged ask this examines exactly the same slots as before.
+    let attempts = if legacy == 0 && need > 0 { sleepers } else { legacy };
+    for &i in &asleep[..attempts] {
         if need <= 0 {
             break;
         }
         if claim(i) {
             woken += 1;
+            need -= 1;
         }
-        need -= 1;
     }
     let extra = match policy {
         // The one-worker policy skips contested slots until one claim wins.
@@ -279,7 +401,95 @@ pub(crate) fn wake_exact_with_stats<'a>(
         published,
         extra,
         failed,
+        suppressed,
     })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Peer {
+    Cold,
+    Spinning,
+    Woken,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WakeV2 {
+    pub(crate) stats: WakeStats,
+    pub(crate) kernel: u32,
+    pub(crate) capped: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn wake_exact_v2<'a>(
+    n: usize,
+    ask: i32,
+    cursor: &AtomicU32,
+    slot: impl Fn(usize) -> &'a AtomicU32,
+    peer: impl Fn(usize) -> Peer,
+    mut wake: impl FnMut(usize) -> bool,
+    queued: impl FnOnce(i32) -> QueueView,
+) -> Option<WakeV2> {
+    if n > MAX_EXACT_SLOTS {
+        return None;
+    }
+    fence(Ordering::SeqCst);
+    let mut need = i64::from(ask).min(n as i64);
+    let mut spinners = [0u8; MAX_EXACT_SLOTS];
+    let mut sleepers = [0u8; MAX_EXACT_SLOTS];
+    let (mut s, mut z) = (0, 0);
+    for i in 0..n {
+        if slot(i).load(Ordering::SeqCst) != 0 {
+            need -= 1;
+        } else if peer(i) == Peer::Spinning {
+            spinners[s] = i as u8;
+            s += 1;
+        } else {
+            sleepers[z] = i as u8;
+            z += 1;
+        }
+    }
+    let mut out = WakeV2 {
+        stats: WakeStats { woken: 0, awake: n - s - z, sleepers: s + z, published: 0, extra: 0, failed: 0, suppressed: 0 },
+        kernel: 0,
+        capped: false,
+    };
+    if need <= 0 {
+        return Some(out);
+    }
+    let view = queued(need.min(i64::from(i32::MAX)) as i32);
+    out.stats.published = view.published;
+    if let Some(depth) = view.cap.map(|depth| i64::from(depth.max(0)))
+        && depth < need
+    {
+        out.capped = true;
+        need = depth;
+    }
+    let turn = if s + z == 0 { 0 } else { cursor.fetch_add(1, Ordering::Relaxed) as usize };
+    let (hot, cold) = (if s == 0 { 0 } else { turn % s }, if z == 0 { 0 } else { turn % z });
+    let order = spinners[hot..s]
+        .iter()
+        .chain(&spinners[..hot])
+        .chain(&sleepers[cold..z])
+        .chain(&sleepers[..cold]);
+    for &i in order {
+        if need <= 0 {
+            break;
+        }
+        let i = usize::from(i);
+        if slot(i).compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+            out.stats.woken += 1;
+            out.kernel += u32::from(wake(i));
+            need -= 1;
+        } else {
+            out.stats.failed += 1;
+            if !out.capped {
+                need -= 1;
+            }
+        }
+    }
+    Some(out)
 }
 
 pub(crate) fn start() {
@@ -311,8 +521,15 @@ pub(crate) mod sysdep_fake {
 
     const SLOT_POOL: usize = 0x08;
     const SLOT_AWAKE: usize = 0x10;
+    const SLOT_INDEX: usize = 0x20;
+    const SLOT_STRIDE: usize = 0x40;
+    const POOL_SLOTS: usize = 0x00;
     const POOL_QUEUES: usize = 0x08;
+    const POOL_ID: usize = 0x10;
+    const POOL_COUNT: usize = 0x14;
     const POOL_TOP_PRIORITY: usize = 0x18;
+    const POOL_RUNNING: usize = 0x20;
+    const POOL_OVERFLOW: usize = 0x28;
     const POOL_LINKED: usize = 0x30;
     const QUEUE_STRIDE: usize = 0x6008;
     const QUEUE_DEQUEUE: usize = 0x04;
@@ -391,6 +608,22 @@ pub(crate) mod sysdep_fake {
             write_u64(self.at() + POOL_LINKED, other.map_or(0, |p| p.at() as u64));
         }
 
+        pub(crate) fn overflow_to(&self, other: Option<&Pool>) {
+            write_u64(self.at() + POOL_OVERFLOW, other.map_or(0, |p| p.at() as u64));
+        }
+
+        pub(crate) fn set_id(&self, id: u32) {
+            write_u32(self.at() + POOL_ID, id);
+        }
+
+        pub(crate) fn set_running(&self, running: bool) {
+            write_u32(self.at() + POOL_RUNNING, u32::from(running));
+        }
+
+        pub(crate) fn queues_base(&self) -> usize {
+            self.queues.at()
+        }
+
         pub(crate) fn reserve(&self, priority: usize) -> u32 {
             let queue = self.queue(priority);
             let pos = read_u32(queue);
@@ -420,6 +653,32 @@ pub(crate) mod sysdep_fake {
             let job = unsafe { (item_at(queue, pos) as *const u64).read_volatile() };
             write_u32(seq_at(queue, pos), pos.wrapping_add(QUEUE_SLOTS));
             Some(job)
+        }
+    }
+
+    pub(crate) struct Crew {
+        words: Words,
+    }
+
+    impl Crew {
+        pub(crate) fn new(pool: &Pool, n: usize) -> Self {
+            let crew = Self { words: Words::new(n.max(1) * SLOT_STRIDE / 8) };
+            for i in 0..n {
+                write_u64(crew.slot(i) + SLOT_POOL, pool.at() as u64);
+                write_u32(crew.slot(i) + SLOT_AWAKE, 1);
+                write_u32(crew.slot(i) + SLOT_INDEX, i as u32);
+            }
+            write_u64(pool.at() + POOL_SLOTS, crew.slot(0) as u64);
+            write_u32(pool.at() + POOL_COUNT, n as u32);
+            crew
+        }
+
+        pub(crate) fn slot(&self, i: usize) -> usize {
+            self.words.at() + i * SLOT_STRIDE
+        }
+
+        pub(crate) fn awake(&self, i: usize) -> &std::sync::atomic::AtomicU32 {
+            unsafe { &*((self.slot(i) + SLOT_AWAKE) as *const std::sync::atomic::AtomicU32) }
         }
     }
 
@@ -757,7 +1016,84 @@ mod tests {
             published,
             extra,
             failed: 0,
+            suppressed: 0,
         }
+    }
+
+    fn gated(awake: &[u32], ask: i32, drained: bool) -> (WakeStats, Vec<usize>, u32) {
+        let s = slots(awake);
+        let mut hit = Vec::new();
+        let mut asked = 0;
+        let stats = wake_exact_gated(
+            s.len(),
+            ask,
+            (QueueWake::Off, false),
+            |i| &s[i],
+            |i| hit.push(i),
+            |_| unreachable!(),
+            |need, awake| empty_wake_budget(need, awake, || {
+                asked += 1;
+                drained
+            }),
+        )
+        .unwrap();
+        (stats, hit, asked)
+    }
+
+    #[test]
+    fn empty_gate_suppresses_only_surplus_wakes_behind_an_awake_worker() {
+        for (ask, surplus) in [(2, 1), (3, 2), (99, 3)] {
+            assert_eq!(
+                gated(&[0, 1, 0, 0], ask, true),
+                (WakeStats { suppressed: surplus, ..stats(0, 1, 3, 0, 0) }, vec![], 1)
+            );
+            let all = [0, 2, 3];
+            assert_eq!(
+                gated(&[0, 1, 0, 0], ask, false),
+                (stats(surplus, 1, 3, 0, 0), all[..surplus as usize].to_vec(), 1)
+            );
+        }
+    }
+
+    #[test]
+    fn empty_gate_is_never_consulted_without_an_awake_worker_or_a_sleeper() {
+        for ask in 1..=3 {
+            assert_eq!(
+                gated(&[0, 0, 0], ask, true),
+                (stats(ask as u32, 0, 3, 0, 0), (0..ask as usize).collect(), 0)
+            );
+        }
+        assert_eq!(gated(&[1, 1], 9, true), (stats(0, 2, 0, 0, 0), vec![], 0));
+        assert_eq!(gated(&[1, 0], 1, true), (stats(0, 1, 1, 0, 0), vec![], 0));
+    }
+
+    #[test]
+    fn drained_needs_a_running_pool_with_no_reserved_or_linked_job() {
+        let (local, linked, _worker) = linked_pair(19);
+        let drained = |pool: &sysdep_fake::Pool| unsafe { running_pool_drained(pool.at()) };
+        assert!(!drained(&local));
+        local.set_running(true);
+        assert!(drained(&local));
+        for priority in [0, 7, 19] {
+            for pool in [&local, &linked] {
+                let hole = pool.reserve(priority);
+                assert_eq!(unsafe { published_prefix(pool.at(), 8) }, 0);
+                assert!(!drained(&local));
+                pool.publish(priority, hole, 1);
+                assert!(!drained(&local));
+                assert_eq!(pool.pop(priority), Some(1));
+                assert!(drained(&local));
+            }
+        }
+        linked.push(3, 1);
+        local.link_to(None);
+        assert!(drained(&local));
+        local.set_top(-1);
+        assert!(!drained(&local));
+        local.set_top(19);
+        local.clear_queues();
+        assert!(!drained(&local));
+        assert!(!unsafe { running_pool_drained(0) });
     }
 
     #[test]
@@ -876,6 +1212,324 @@ mod tests {
         assert_eq!(wake_exact(s.len(), 1, |i| &s[i], |_| calls += 1), None);
         assert_eq!(calls, 0);
         assert!(s.iter().all(|a| a.load(Ordering::SeqCst) == 0));
+    }
+
+    fn read_word(at: usize) -> u64 {
+        unsafe { (at as *const u64).read_volatile() }
+    }
+
+    #[test]
+    fn futex_v2_fake_pool_layout_matches_retail_offsets() {
+        let pool = sysdep_fake::Pool::new(6);
+        let other = sysdep_fake::Pool::new(6);
+        let crew = sysdep_fake::Crew::new(&pool, 8);
+        pool.set_id(1);
+        pool.set_running(true);
+        pool.overflow_to(Some(&other));
+        pool.link_to(Some(&other));
+        let at = pool.at();
+        assert_eq!(read_word(at) as usize, crew.slot(0));
+        assert_eq!(read_word(at + 0x08) as usize, pool.queues_base());
+        assert_eq!(read_word(at + 0x10), 1 | (8 << 32));
+        assert_eq!(read_word(at + 0x18) as u32, 6);
+        assert_eq!(read_word(at + 0x20) as u32, 1);
+        assert_eq!(read_word(at + 0x28) as usize, other.at());
+        assert_eq!(read_word(at + 0x30) as usize, other.at());
+        for i in 0..8 {
+            assert_eq!(crew.slot(i), crew.slot(0) + i * 0x40);
+            assert_eq!(read_word(crew.slot(i) + 0x08) as usize, at);
+            assert_eq!(crew.awake(i).load(Ordering::SeqCst), 1);
+            assert_eq!(read_word(crew.slot(i) + 0x20) as u32, i as u32);
+        }
+        assert!(unsafe { pool_running(at) });
+        pool.set_running(false);
+        assert!(!unsafe { pool_running(at) });
+        assert!(unsafe { pool_running(0) });
+    }
+
+    #[test]
+    fn futex_v2_own_or_linked_recheck_sees_both_pools_only_when_published() {
+        let (local, linked, _worker) = linked_pair(2);
+        assert!(!unsafe { own_or_linked_job_waiting(local.at()) });
+        let pos = local.reserve(2);
+        assert!(!unsafe { own_or_linked_job_waiting(local.at()) });
+        local.publish(2, pos, 1);
+        assert!(unsafe { own_or_linked_job_waiting(local.at()) });
+        assert_eq!(local.pop(2), Some(1));
+        linked.push(0, 2);
+        assert!(unsafe { own_or_linked_job_waiting(local.at()) });
+        local.link_to(None);
+        assert!(!unsafe { own_or_linked_job_waiting(local.at()) });
+        assert!(!unsafe { own_or_linked_job_waiting(0) });
+    }
+
+    #[test]
+    fn futex_v2_queue_depth_cap_ignores_stale_inflight_peers_and_sums_steal_pool() {
+        let (local, linked, _worker) = linked_pair(6);
+        let elsewhere = sysdep_fake::Pool::new(6);
+        local.overflow_to(Some(&elsewhere));
+        local.set_running(true);
+        let bound = |limit| unsafe { pool_queued_upper_bound(local.at(), limit) };
+        assert_eq!(bound(4), 0);
+        local.push(3, 1);
+        assert_eq!(bound(4), 1);
+        let _reserved = local.reserve(6);
+        assert_eq!(bound(4), 2);
+        linked.push(0, 2);
+        assert_eq!(bound(4), 3);
+        elsewhere.push(0, 3);
+        elsewhere.push(1, 4);
+        assert_eq!(bound(4), 3);
+        assert_eq!(bound(2), 2);
+        assert_eq!(bound(0), 0);
+        assert_eq!(bound(-3), 0);
+
+        let crew = sysdep_fake::Crew::new(&local, 8);
+        for i in 0..8 {
+            crew.awake(i).store(if i < 4 { 1 } else { 0 }, Ordering::SeqCst);
+        }
+        let cursor = AtomicU32::new(0);
+        let mut hit = vec![];
+        let out = wake_exact_v2(8, 17, &cursor, |i| crew.awake(i), |_| Peer::Cold, |i| { hit.push(i); true }, |need| {
+            assert_eq!(need, 4);
+            unsafe { pool_queue_view(local.at(), need, true, true) }
+        })
+        .unwrap();
+        assert!(out.capped);
+        assert_eq!((out.stats.woken, out.kernel, hit.len(), out.stats.published), (3, 3, 3, 1));
+        for i in 0..8 {
+            crew.awake(i).store(if i < 4 { 1 } else { 0 }, Ordering::SeqCst);
+        }
+        let in_flight = |i: usize| if i < 2 { Peer::Woken } else { Peer::Cold };
+        let out = wake_exact_v2(8, 17, &cursor, |i| crew.awake(i), in_flight, |_| false, |need| {
+            assert_eq!(need, 4);
+            unsafe { pool_queue_view(local.at(), need, true, false) }
+        })
+        .unwrap();
+        assert!(out.capped);
+        assert_eq!((out.stats.woken, out.kernel, out.stats.published), (3, 0, 0));
+        for i in 0..8 {
+            crew.awake(i).store(if i < 4 { 1 } else { 0 }, Ordering::SeqCst);
+        }
+        let out = wake_exact_v2(8, 17, &cursor, |i| crew.awake(i), |_| Peer::Cold, |_| false, |need| {
+            unsafe { pool_queue_view(local.at(), need, false, false) }
+        })
+        .unwrap();
+        assert!(!out.capped);
+        assert_eq!(out.stats.woken, 4);
+
+        let wrapped = sysdep_fake::Pool::new(0);
+        unsafe { &*(wrapped.queues_base() as *const AtomicU32) }.store(QUEUE_CAPACITY + 1, Ordering::SeqCst);
+        assert_eq!(unsafe { pool_queued_upper_bound(wrapped.at(), 5) }, 5);
+        let empty = sysdep_fake::Pool::new(0);
+        empty.set_top(-1);
+        assert_eq!(unsafe { pool_queued_upper_bound(empty.at(), 5) }, 5);
+        empty.set_top(0);
+        empty.clear_queues();
+        assert_eq!(unsafe { pool_queued_upper_bound(empty.at(), 5) }, 5);
+        local.link_to(Some(&empty));
+        assert_eq!(bound(4), 4);
+    }
+
+    fn uncapped(_: i32) -> QueueView {
+        QueueView { cap: None, published: 0 }
+    }
+
+    #[test]
+    fn futex_v2_single_wake_bypasses_queue_depth_cap() {
+        let pool = sysdep_fake::Pool::new(6);
+        pool.set_running(true);
+        let crew = sysdep_fake::Crew::new(&pool, 2);
+        let cursor = AtomicU32::new(0);
+        crew.awake(1).store(0, Ordering::SeqCst);
+        let out = wake_exact_v2(2, 2, &cursor, |i| crew.awake(i), |_| Peer::Cold, |i| {
+            assert_eq!(i, 1);
+            assert_eq!(pool.pop(0), Some(0xa));
+            true
+        }, |need| {
+            assert_eq!(need, 1);
+            let view = unsafe { pool_queue_view(pool.at(), need, true, false) };
+            // Publish after the view, before the claim.
+            pool.push(0, 0xa);
+            view
+        })
+        .unwrap();
+        assert_eq!((out.stats.woken, out.kernel, out.capped), (1, 1, false));
+        assert_eq!(pool.pop(0), None);
+
+        crew.awake(0).store(0, Ordering::SeqCst);
+        crew.awake(1).store(0, Ordering::SeqCst);
+        pool.push(0, 0xb);
+        let out = wake_exact_v2(2, 2, &cursor, |i| crew.awake(i), |_| Peer::Cold, |_| {
+            assert_eq!(pool.pop(0), Some(0xb));
+            true
+        }, |need| {
+            assert_eq!(need, 2);
+            unsafe { pool_queue_view(pool.at(), need, true, false) }
+        })
+        .unwrap();
+        assert_eq!((out.stats.woken, out.kernel, out.capped), (1, 1, true));
+    }
+
+    #[test]
+    fn futex_v2_woken_peer_pop_does_not_suppress_needed_wake() {
+        let pool = sysdep_fake::Pool::new(0);
+        pool.set_running(true);
+        let crew = sysdep_fake::Crew::new(&pool, 2);
+        crew.awake(0).store(1, Ordering::SeqCst);
+        crew.awake(1).store(0, Ordering::SeqCst);
+        pool.push(0, 0xa);
+        pool.push(0, 0xb);
+        let state = std::cell::Cell::new(Peer::Woken);
+        let cursor = AtomicU32::new(0);
+        let mut hit = vec![];
+        let out = wake_exact_v2(2, 2, &cursor, |i| crew.awake(i), |i| if i == 0 { state.get() } else { Peer::Cold }, |i| {
+            hit.push(i);
+            true
+        }, |need| {
+            state.set(Peer::Cold);
+            assert_eq!(pool.pop(0), Some(0xa));
+            unsafe { pool_queue_view(pool.at(), need, true, true) }
+        })
+        .unwrap();
+        assert_eq!(hit, vec![1]);
+        assert_eq!((out.stats.woken, out.kernel, out.capped, out.stats.published), (1, 1, false, 1));
+        assert_eq!(crew.awake(1).load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn futex_v2_contested_slot_does_not_spend_last_capped_wake() {
+        let pool = sysdep_fake::Pool::new(0);
+        pool.set_running(true);
+        let crew = sysdep_fake::Crew::new(&pool, 2);
+        crew.awake(0).store(0, Ordering::SeqCst);
+        crew.awake(1).store(0, Ordering::SeqCst);
+        pool.push(0, 0xa);
+        pool.push(0, 0xb);
+        let cursor = AtomicU32::new(0);
+        let mut hit = vec![];
+        let out = wake_exact_v2(2, 2, &cursor, |i| crew.awake(i), |_| Peer::Cold, |i| {
+            hit.push(i);
+            true
+        }, |need| {
+            assert_eq!(need, 2);
+            crew.awake(0).store(1, Ordering::SeqCst);
+            assert_eq!(pool.pop(0), Some(0xa));
+            let view = unsafe { pool_queue_view(pool.at(), need, true, true) };
+            assert_eq!(view.cap, Some(1));
+            view
+        })
+        .unwrap();
+        assert_eq!(hit, vec![1]);
+        assert_eq!((out.stats.woken, out.stats.failed, out.kernel, out.capped), (1, 1, 1, true));
+        assert_eq!(crew.awake(1).load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn futex_v2_shutdown_bypasses_queue_depth_cap() {
+        let pool = sysdep_fake::Pool::new(0);
+        let crew = sysdep_fake::Crew::new(&pool, 6);
+        let cursor = AtomicU32::new(0);
+        let sleep_all = || (0..6).for_each(|i| crew.awake(i).store(0, Ordering::SeqCst));
+        let wake_all = |hit: &mut Vec<usize>| {
+            wake_exact_v2(6, 6, &cursor, |i| crew.awake(i), |_| Peer::Cold, |i| {
+                hit.push(i);
+                true
+            }, |need| unsafe { pool_queue_view(pool.at(), need, true, false) })
+            .unwrap()
+        };
+        pool.set_running(true);
+        sleep_all();
+        let mut hit = vec![];
+        let out = wake_all(&mut hit);
+        assert_eq!((out.stats.woken, out.capped, hit.len()), (0, true, 0));
+        pool.set_running(false);
+        assert_eq!(unsafe { pool_queued_upper_bound(pool.at(), 6) }, 0);
+        sleep_all();
+        let mut hit = vec![];
+        let out = wake_all(&mut hit);
+        hit.sort_unstable();
+        assert_eq!(hit, (0..6).collect::<Vec<_>>());
+        assert_eq!((out.stats.woken, out.kernel, out.capped), (6, 6, false));
+        assert!((0..6).all(|i| crew.awake(i).load(Ordering::SeqCst) == 1));
+    }
+
+    #[test]
+    fn futex_v2_lifo_spinning_first_picks_spinner_over_cold_sleeper() {
+        let pool = sysdep_fake::Pool::new(0);
+        let crew = sysdep_fake::Crew::new(&pool, 6);
+        let reset = |awake: [u32; 6]| {
+            for (i, a) in awake.iter().enumerate() {
+                crew.awake(i).store(*a, Ordering::SeqCst);
+            }
+        };
+        let cursor = AtomicU32::new(0);
+        let run = |ask: i32, spinners: &[usize]| {
+            let mut hit = vec![];
+            let peer = |i| if spinners.contains(&i) { Peer::Spinning } else { Peer::Cold };
+            let out = wake_exact_v2(6, ask, &cursor, |i| crew.awake(i), peer, |i| {
+                hit.push(i);
+                !spinners.contains(&i)
+            }, uncapped)
+            .unwrap();
+            (out, hit)
+        };
+        reset([0; 6]);
+        let (out, hit) = run(1, &[5]);
+        assert_eq!((hit, out.kernel, out.stats.woken, out.capped), (vec![5], 0, 1, false));
+        reset([0; 6]);
+        let (out, mut hit) = run(2, &[2, 5]);
+        hit.sort_unstable();
+        assert_eq!((hit, out.kernel), (vec![2, 5], 0));
+        reset([0; 6]);
+        let (out, hit) = run(3, &[2, 5]);
+        let mut hot = hit[..2].to_vec();
+        hot.sort_unstable();
+        assert_eq!((hit.len(), hot, out.kernel), (3, vec![2, 5], 1));
+        assert!(![2, 5].contains(&hit[2]));
+        let hot_firsts: Vec<usize> = (0..4).map(|_| {
+            reset([0; 6]);
+            run(1, &[2, 5]).1[0]
+        }).collect();
+        assert!(hot_firsts.contains(&2) && hot_firsts.contains(&5), "rotated spinner cursor {hot_firsts:?}");
+        let firsts: Vec<usize> = (0..5).map(|_| {
+            reset([1, 0, 0, 0, 0, 0]);
+            run(2, &[]).1[0]
+        }).collect();
+        let mut sorted = firsts.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, vec![1, 2, 3, 4, 5], "rotated sleeper cursor {firsts:?}");
+        reset([0, 0, 0, 0, 0, 1]);
+        let (out, hit) = run(1, &[]);
+        assert_eq!((out.stats.awake, out.stats.woken, hit.len()), (1, 0, 0));
+        reset([0; 6]);
+        let only_four = |i| if i == 4 { Peer::Spinning } else { Peer::Cold };
+        let contested = wake_exact_v2(6, 1, &cursor, |i| crew.awake(i), only_four, |_| unreachable!(), |need| {
+            crew.awake(4).store(1, Ordering::SeqCst);
+            uncapped(need)
+        })
+        .unwrap();
+        assert_eq!((contested.stats.failed, contested.stats.woken), (1, 0));
+        reset([1, 1, 0, 1, 0, 1]);
+        let probed = std::cell::RefCell::new(vec![]);
+        let out = wake_exact_v2(
+            6,
+            5,
+            &cursor,
+            |i| crew.awake(i),
+            |i| {
+                probed.borrow_mut().push(i);
+                if i == 2 { Peer::Spinning } else { Peer::Cold }
+            },
+            |_| false,
+            uncapped,
+        )
+        .unwrap();
+        assert_eq!(*probed.borrow(), vec![2, 4]);
+        assert_eq!((out.stats.awake, out.stats.woken), (4, 1));
+        let big = slots(&[0; MAX_EXACT_SLOTS + 1]);
+        assert!(wake_exact_v2(big.len(), 1, &cursor, |i| &big[i], |_| Peer::Cold, |_| unreachable!(), uncapped).is_none());
     }
 
     #[test]
