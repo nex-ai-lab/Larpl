@@ -61,8 +61,8 @@ fn a_titles_texture_is_lit_through_the_heap_its_programs_are_bound_with() {
     let host = crate::host::host().unwrap();
     let title = world.heap.host().expect("the title heap's host heap");
     let pc = title.identity().expect("an identity heap");
-    // 0.5 in each channel (R9G9B9E5): 256 * 2^(15 - 24).
-    let half = 256 | 256 << 9 | 256 << 18 | 15 << 27;
+    // Half of the pass's white (1, 0.98, 0.94) in R9G9B9E5: 512 to 1 at this exponent.
+    let half = 256 | 251 << 9 | 241 << 18 | 15 << 27;
 
     // A view as the title describes it, and one that is the texture's own.
     let described = D3D12_UNORDERED_ACCESS_VIEW_DESC {
