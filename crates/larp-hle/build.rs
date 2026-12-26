@@ -390,7 +390,13 @@ fn build_opus(compiler: Compiler, out_dir: &Path) {
         .join("..")
         .join("third-party")
         .join("opus-1.5.2");
+    // On Windows the canonical path starts with `\\?\`, under which `/` separates nothing: the
+    // sources' `#include "x86/vq_sse.h"` would not be found.
     let root = root.canonicalize().unwrap_or(root);
+    let root = match root.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
+        _ => root,
+    };
     println!("cargo:rerun-if-changed={}", root.display());
     assert!(
         root.join("include").join("opus.h").exists(),

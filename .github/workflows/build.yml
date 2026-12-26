@@ -38,6 +38,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Shader translator
         run: cargo test --locked -p larp-shader --lib
+      # The tests start D3D12 from D3D12\D3D12Core.dll beside them, as larp.exe does.
+      - name: The D3D12 runtime of the official 0.8.1 package
+        shell: pwsh
+        run: |
+          Invoke-WebRequest $env:BASE_URL -OutFile $env:RUNNER_TEMP/base.zip
+          $got = (Get-FileHash $env:RUNNER_TEMP/base.zip -Algorithm SHA256).Hash
+          if ($got -ne $env:BASE_SHA256.ToUpper()) { throw "SHA-256 of the official package is $got" }
+          Expand-Archive $env:RUNNER_TEMP/base.zip -DestinationPath $env:RUNNER_TEMP/base
+          New-Item -ItemType Directory -Force target/debug/deps/D3D12 | Out-Null
+          Copy-Item $env:RUNNER_TEMP/base/LarpMoreBetter-0.8.1/bin/D3D12/D3D12Core.dll target/debug/deps/D3D12/
       - name: Light estimate
         shell: pwsh
         run: |
