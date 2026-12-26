@@ -987,6 +987,12 @@ impl IdentityHeap {
         self.transient_by(list, slots, facts, kind == ViewKind::RawBuffer, make, |at| null_for(view, at))
     }
 
+    /// [`Self::transient`] of a texture's view, also one without a description (the texture's
+    /// own), which names no [`ViewKind`]: for a pass of the layer's own, which knows what it is.
+    pub(crate) fn transient_texture(&self, list: &crate::host::HostList, slots: &mut ListSlots, view: &View) -> Option<PcView> {
+        self.transient_by(list, slots, [0; 3], false, |at, _| make(view, at), |at| null_for(view, at))
+    }
+
     pub(crate) fn transient_placed(
         &self,
         list: &crate::host::HostList,

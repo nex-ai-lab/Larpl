@@ -64,10 +64,17 @@ fn a_titles_texture_is_lit_through_the_heap_its_programs_are_bound_with() {
     // 0.5 in each channel (R9G9B9E5): 256 * 2^(15 - 24).
     let half = 256 | 256 << 9 | 256 << 18 | 15 << 27;
 
-    for converted in [true, false] {
+    // A view as the title describes it, and one that is the texture's own.
+    let described = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_UINT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    for (converted, desc) in [(true, Some(&described)), (true, None), (false, Some(&described)), (false, None)] {
         let (name, texture) = crate::barriers::title_texture(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let resource = name.as_raw().cast_const().cast();
-        create_uav(std::ptr::null(), resource, std::ptr::null(), std::ptr::null(), world.handle(TABLE + ENTRY));
+        let words = desc.map_or(std::ptr::null(), |desc| std::ptr::from_ref(desc).cast());
+        create_uav(std::ptr::null(), resource, std::ptr::null(), words, world.handle(TABLE + ENTRY));
         let list = host.new_list().unwrap();
         let mut state = state_over(&world);
         state.set_table(true, 2, world.handle(TABLE));
@@ -87,7 +94,7 @@ fn a_titles_texture_is_lit_through_the_heap_its_programs_are_bound_with() {
         };
         assert_eq!(state.pc_heaps_bound(), converted);
         let texels = lit(&mut state, &list, &texture.texture, heap);
-        println!("converted title {converted}: {:#x}", texels[0]);
+        println!("converted title {converted}, described {}: {:#x}", desc.is_some(), texels[0]);
         assert!(texels.iter().all(|&texel| texel == half), "every texel is the pass's: {:x?}", &texels[..4]);
 
         // With neither heap set there is no slot to be had.

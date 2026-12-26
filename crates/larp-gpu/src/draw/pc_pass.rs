@@ -1415,7 +1415,7 @@ impl State {
         }
         let (_, pc) = self.pc_heap()?;
         let rec = self.pc.as_deref_mut().filter(|rec| rec.list == list.id())?;
-        let own = pc.transient(list, &mut rec.slots, view, None)?;
+        let own = pc.transient_texture(list, &mut rec.slots, view)?;
         // (none: a null view was made there)
         own.held.as_ref()?;
         own.hold(list);
