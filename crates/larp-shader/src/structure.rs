@@ -95,10 +95,69 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     /// Memo of forced literals per BDD node: `(start, len)` in `forced_pool` (`FORCED_NONE` = unsat).
-    forced: Map<Bool, (u32, u32)>,
+    forced: Vec<(u32, u32)>,
     forced_pool: Vec<(u32, bool)>,
+    forgotten: Scratch,
+    forgotten_from: usize,
+    decided: Scratch,
+    decided_by: Bool,
+    literals: Vec<(u32, bool)>,
+    visited: Scratch,
     overflow: bool,
     node_limit: usize,
+    spacing: u32,
+    newest: Option<u32>,
+    named: Vec<bool>,
+    reordered: bool,
+}
+
+#[derive(Debug)]
+struct Scratch {
+    stamp: u32,
+    slots: Vec<(u32, Bool)>,
+}
+
+impl Clone for Scratch {
+    fn clone(&self) -> Self {
+        Scratch {
+            stamp: self.stamp,
+            slots: Vec::new(),
+        }
+    }
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Scratch {
+            stamp: 1,
+            slots: Vec::new(),
+        }
+    }
+
+    fn restart(&mut self) {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.slots.fill((0, Bool::FALSE));
+            self.stamp = 1;
+        }
+    }
+
+    #[inline]
+    fn get(&self, b: Bool) -> Option<Bool> {
+        match self.slots.get(b.0 as usize) {
+            Some(&(stamp, r)) if stamp == self.stamp => Some(r),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, b: Bool, r: Bool) {
+        let at = b.0 as usize;
+        if at >= self.slots.len() {
+            self.slots.resize((at + 1).next_power_of_two(), (0, Bool::FALSE));
+        }
+        self.slots[at] = (self.stamp, r);
+    }
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -139,6 +198,10 @@ const MAX_NODES: usize = 1 << 21;
 const MAX_RT_NODES: usize = 1 << 25;
 const RT_NODES_PER_BLOCK_PAIR: usize = 8;
 const FORCED_NONE: (u32, u32) = (u32::MAX, 0);
+const FORCED_UNKNOWN: (u32, u32) = (u32::MAX, u32::MAX);
+const NOTHING_FORGOTTEN: usize = usize::MAX;
+const IMPLIES: u32 = u32::MAX - 1;
+const EXCLUDES: u32 = u32::MAX - 2;
 const MAX_FORCED: usize = 1 << 24;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
@@ -189,15 +252,14 @@ impl Meets {
         }
     }
 
-    fn contains(&self, set: &[u32]) -> bool {
-        !self.slots.is_empty() && self.slot(set, Self::hash(set)).is_ok()
+    fn contains(&self, set: &[u32], h: u64) -> bool {
+        !self.slots.is_empty() && self.slot(set, h).is_ok()
     }
 
-    fn insert(&mut self, set: &[u32]) {
+    fn insert(&mut self, set: &[u32], h: u64) {
         if 2 * (self.spans.len() + 1) > self.slots.len() {
             self.grow();
         }
-        let h = Self::hash(set);
         if let Err(at) = self.slot(set, h) {
             self.spans.push((self.words.len(), set.len()));
             self.words.extend_from_slice(set);
@@ -239,13 +301,15 @@ fn unique_slot<const NODE_BITS: u32>(h: u64, b: Bool) -> u32 {
     ((h >> (32 + NODE_BITS)) as u32) << NODE_BITS | b.0
 }
 
+const UNNAMED: Atom = Atom::Constant(0);
+const ATOM_SPACING: u32 = 16;
 const MEMO_MIN: usize = 1 << 8;
 const MEMO_MAX: usize = 1 << 20;
 
 #[inline]
-fn memo_slot(f: Bool, g: Bool, h: Bool, len: usize) -> usize {
-    let x = (u64::from(f.0) | u64::from(g.0) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ u64::from(h.0).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+fn memo_slot(f: u32, g: u32, h: u32, len: usize) -> usize {
+    let x = (u64::from(f) | u64::from(g) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(h).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     ((x ^ x >> 29) as usize) & (len - 1)
 }
 
@@ -262,10 +326,20 @@ impl Bools {
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
-            forced: Map::default(),
+            forced: Vec::new(),
             forced_pool: Vec::new(),
+            forgotten: Scratch::new(),
+            forgotten_from: NOTHING_FORGOTTEN,
+            decided: Scratch::new(),
+            decided_by: Bool::TRUE,
+            literals: Vec::new(),
+            visited: Scratch::new(),
             overflow: false,
             node_limit: MAX_NODES,
+            spacing: 1,
+            newest: None,
+            named: Vec::new(),
+            reordered: false,
         }
     }
 
@@ -277,8 +351,13 @@ impl Bools {
         self.atoms.clear();
         self.born.clear();
         self.ids.clear();
+        self.newest = None;
+        self.named.clear();
+        self.reordered = false;
         self.forced.clear();
         self.forced_pool.clear();
+        self.forgotten_from = NOTHING_FORGOTTEN;
+        self.decided_by = Bool::TRUE;
         self.overflow = false;
     }
 
@@ -289,7 +368,13 @@ impl Bools {
         b.node_limit = self.node_limit;
         b.atoms = self.atoms.iter().rev().copied().collect();
         b.born = self.born.iter().rev().copied().collect();
-        b.ids = b.atoms.iter().enumerate().map(|(v, &a)| (a, v as u32)).collect();
+        b.ids = b
+            .atoms
+            .iter()
+            .enumerate()
+            .filter(|&(_, &a)| a != UNNAMED)
+            .map(|(v, &a)| (a, v as u32))
+            .collect();
         b
     }
 
@@ -303,21 +388,34 @@ impl Bools {
             atoms: self.atoms.clone(),
             born: self.born.clone(),
             ids: self.ids.clone(),
-            forced: Map::default(),
+            forced: Vec::new(),
             forced_pool: Vec::new(),
+            forgotten: Scratch::new(),
+            forgotten_from: NOTHING_FORGOTTEN,
+            decided: Scratch::new(),
+            decided_by: Bool::TRUE,
+            literals: Vec::new(),
+            visited: Scratch::new(),
             overflow: self.overflow,
             node_limit: self.node_limit,
+            spacing: self.spacing,
+            newest: self.newest,
+            named: self.named.clone(),
+            reordered: self.reordered,
         }
     }
 
     /// `x`, a node of `other`, as a node here: its Shannon expansion rebuilt in this
     /// table's order, so the same function. `memo` holds the nodes of `other` this
     /// made before. Every atom of `other` has a variable here.
-    fn import(&mut self, other: &Bools, x: Bool, memo: &mut Map<Bool, Bool>) -> Bool {
+    fn import(&mut self, other: &Bools, x: Bool, memo: &mut Scratch) -> Bool {
         if x == Bool::TRUE || x == Bool::FALSE {
             return x;
         }
-        if let Some(&r) = memo.get(&x) {
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        if let Some(r) = memo.get(x) {
             return r;
         }
         let (v, lo, hi) = other.nodes[x.0 as usize];
@@ -326,7 +424,7 @@ impl Bools {
         let var = self.ids[&other.atoms[v as usize]];
         let var = self.mk(var, Bool::FALSE, Bool::TRUE);
         let r = self.ite(var, hi, lo);
-        memo.insert(x, r);
+        memo.set(x, r);
         r
     }
 
@@ -362,12 +460,59 @@ impl Bools {
     }
 
     fn atom(&mut self, atom: Atom, born: usize) -> Bool {
-        let v = *self.ids.entry(atom).or_insert_with(|| {
-            self.atoms.push(atom);
-            self.born.push(born);
-            (self.atoms.len() - 1) as u32
-        });
+        let v = match self.ids.get(&atom) {
+            Some(&v) if self.named[v as usize] => v,
+            known => {
+                let v = known.copied().unwrap_or_else(|| self.after_newest());
+                self.name(v, atom, born);
+                v
+            }
+        };
         self.mk(v, Bool::FALSE, Bool::TRUE)
+    }
+
+    fn after_newest(&self) -> u32 {
+        let low = self.newest.map_or(0, |v| v + 1);
+        match (low as usize..self.atoms.len()).find(|&v| self.atoms[v] != UNNAMED) {
+            Some(next) => low + (next as u32 - low) / 2,
+            None => self.newest.map_or(self.spacing - 1, |v| v + self.spacing),
+        }
+    }
+
+    fn name(&mut self, v: u32, atom: Atom, born: usize) {
+        let at = v as usize;
+        if at >= self.atoms.len() {
+            self.atoms.resize(at + 1, UNNAMED);
+            self.born.resize(at + 1, 0);
+            self.named.resize(at + 1, false);
+        }
+        if self.newest.is_some_and(|newest| v <= newest) || self.atoms[at] != UNNAMED && self.atoms[at] != atom {
+            self.reordered = true;
+            return;
+        }
+        self.atoms[at] = atom;
+        self.born[at] = born;
+        self.named[at] = true;
+        self.newest = Some(v);
+        self.ids.insert(atom, v);
+    }
+
+    fn spaced() -> Self {
+        Bools {
+            spacing: ATOM_SPACING,
+            ..Bools::new()
+        }
+    }
+
+    fn recycled(mut self) -> Self {
+        if self.overflow {
+            self.clear();
+        }
+        self.newest = None;
+        self.named.fill(false);
+        self.reordered = false;
+        self.forgotten_from = NOTHING_FORGOTTEN;
+        self
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
@@ -435,52 +580,146 @@ impl Bools {
         }
     }
 
+    #[inline]
+    fn recall(&self, f: u32, g: u32, h: u32) -> Option<u32> {
+        let slot = memo_slot(f, g, h, self.memo.len());
+        for at in [slot, slot ^ 1] {
+            let e = &self.memo[at];
+            if e[0] == f && e[1] == g && e[2] == h {
+                return Some(e[3]);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn remember(&mut self, f: u32, g: u32, h: u32, r: u32) {
+        self.memo_stored += 1;
+        if self.memo_stored * 8 > self.memo.len() && self.memo.len() < MEMO_MAX {
+            self.grow_memo();
+        }
+        self.place([f, g, h, r]);
+    }
+
+    #[inline]
+    fn place(&mut self, e: [u32; 4]) {
+        let slot = memo_slot(e[0], e[1], e[2], self.memo.len());
+        if self.memo[slot][0] != u32::MAX {
+            self.memo[slot ^ 1] = self.memo[slot];
+        }
+        self.memo[slot] = e;
+    }
+
+    #[cold]
+    fn grow_memo(&mut self) {
+        let grown = (self.memo.len() * 4).min(MEMO_MAX);
+        let old = std::mem::replace(&mut self.memo, vec![[u32::MAX; 4]; grown]);
+        for e in old.into_iter().filter(|e| e[0] != u32::MAX) {
+            self.place(e);
+        }
+        self.memo_stored = 0;
+    }
+
+    #[inline]
+    fn split_both(&self, a: Bool, b: Bool) -> (u32, (Bool, Bool), (Bool, Bool)) {
+        let (x, y) = (self.nodes[a.0 as usize], self.nodes[b.0 as usize]);
+        let v = x.0.min(y.0);
+        let of = |n: (u32, Bool, Bool), whole: Bool| if n.0 == v { (n.1, n.2) } else { (whole, whole) };
+        (v, of(x, a), of(y, b))
+    }
+
     fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
         if f == Bool::TRUE || g == h {
             return g;
         }
         if f == Bool::FALSE {
             return h;
         }
-        if (g, h) == (Bool::TRUE, Bool::FALSE) {
-            return f;
+        if g == Bool::TRUE || f == g {
+            return self.or(f, h);
         }
-        let slot = memo_slot(f, g, h, self.memo.len());
-        let e = self.memo[slot];
-        if e[0] == f.0 && e[1] == g.0 && e[2] == h.0 {
-            return Bool(e[3]);
+        if h == Bool::FALSE || f == h {
+            return self.and(f, g);
+        }
+        if let Some(r) = self.recall(f.0, g.0, h.0) {
+            return Bool(r);
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
         let ((f0, f1), (g0, g1), (h0, h1)) = (self.split(f, v), self.split(g, v), self.split(h, v));
         let lo = self.ite(f0, g0, h0);
+        if self.overflow {
+            return Bool::FALSE;
+        }
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
-        self.memo_stored += 1;
-        if self.memo_stored * 8 > self.memo.len() && self.memo.len() < MEMO_MAX {
-            let grown = (self.memo.len() * 4).min(MEMO_MAX);
-            let old = std::mem::replace(&mut self.memo, vec![[u32::MAX; 4]; grown]);
-            for e in old.into_iter().filter(|e| e[0] != u32::MAX) {
-                let at = memo_slot(Bool(e[0]), Bool(e[1]), Bool(e[2]), self.memo.len());
-                self.memo[at] = e;
-            }
-            self.memo_stored = 0;
-        }
-        let slot = memo_slot(f, g, h, self.memo.len());
-        self.memo[slot] = [f.0, g.0, h.0, r.0];
+        self.remember(f.0, g.0, h.0, r.0);
         r
     }
 
     pub(crate) fn and(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, b, Bool::FALSE)
+        let (a, b) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+        if a == b || a == Bool::FALSE {
+            return a;
+        }
+        if a == Bool::TRUE {
+            return b;
+        }
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        if let Some(r) = self.recall(a.0, b.0, Bool::FALSE.0) {
+            return Bool(r);
+        }
+        let (v, (a0, a1), (b0, b1)) = self.split_both(a, b);
+        let lo = self.and(a0, b0);
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        let hi = self.and(a1, b1);
+        let r = self.mk(v, lo, hi);
+        self.remember(a.0, b.0, Bool::FALSE.0, r.0);
+        r
     }
 
     pub(crate) fn or(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, Bool::TRUE, b)
+        let (a, b) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+        if a == b || a == Bool::TRUE {
+            return a;
+        }
+        if a == Bool::FALSE {
+            return b;
+        }
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        if let Some(r) = self.recall(a.0, Bool::TRUE.0, b.0) {
+            return Bool(r);
+        }
+        let (v, (a0, a1), (b0, b1)) = self.split_both(a, b);
+        let lo = self.or(a0, b0);
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        let hi = self.or(a1, b1);
+        let r = self.mk(v, lo, hi);
+        self.remember(a.0, Bool::TRUE.0, b.0, r.0);
+        r
     }
 
     pub(crate) fn not(&mut self, a: Bool) -> Bool {
         self.ite(a, Bool::FALSE, Bool::TRUE)
+    }
+
+    fn and_not(&mut self, a: Bool, b: Bool) -> Bool {
+        self.ite(b, Bool::FALSE, a)
+    }
+
+    fn or_not(&mut self, a: Bool, b: Bool) -> Bool {
+        self.ite(b, a, Bool::TRUE)
     }
 
     pub(crate) fn xor(&mut self, a: Bool, b: Bool) -> Bool {
@@ -561,7 +800,8 @@ impl Bools {
             }
         }
         work.truncate(end);
-        if seen.contains(&work[at..]) {
+        let h = Meets::hash(&work[at..]);
+        if seen.contains(&work[at..], h) {
             work.truncate(at);
             return false;
         }
@@ -580,39 +820,83 @@ impl Bools {
             }
         }
         if !found && seen.len() < MAX_MEETS {
-            seen.insert(&work[at..end]);
+            seen.insert(&work[at..end], h);
         }
         work.truncate(at);
         found
     }
 
     pub(crate) fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+        if a == b || a == Bool::FALSE || b == Bool::TRUE {
+            return true;
+        }
+        if a == Bool::TRUE || b == Bool::FALSE {
+            return false;
+        }
+        if let Some(r) = self.recall(a.0, b.0, IMPLIES) {
+            return r != 0;
+        }
+        let (_, (a0, a1), (b0, b1)) = self.split_both(a, b);
+        let r = self.implies(a0, b0) && self.implies(a1, b1);
+        self.remember(a.0, b.0, IMPLIES, u32::from(r));
+        r
+    }
+
+    fn excludes(&mut self, a: Bool, b: Bool) -> bool {
+        let (a, b) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+        if a == Bool::FALSE {
+            return true;
+        }
+        if a == b || a == Bool::TRUE {
+            return false;
+        }
+        if let Some(r) = self.recall(a.0, b.0, EXCLUDES) {
+            return r != 0;
+        }
+        let (_, (a0, a1), (b0, b1)) = self.split_both(a, b);
+        let r = self.excludes(a0, b0) && self.excludes(a1, b1);
+        self.remember(a.0, b.0, EXCLUDES, u32::from(r));
+        r
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
     /// existentially quantified: what still holds once those are redefined.
-    fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
+    fn forget(&mut self, b: Bool, from: usize) -> Bool {
+        if self.forgotten_from != from {
+            self.forgotten.restart();
+            self.forgotten_from = from;
+        }
+        self.forget_from(b, from)
+    }
+
+    fn forget_from(&mut self, b: Bool, from: usize) -> Bool {
         let (v, lo, hi) = self.nodes[b.0 as usize];
         if v == TERMINAL {
             return b;
         }
-        if let Some(&r) = memo.get(&b) {
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        if let Some(r) = self.forgotten.get(b) {
             return r;
         }
-        let lo = self.forget(lo, from, memo);
-        let hi = self.forget(hi, from, memo);
+        let lo = self.forget_from(lo, from);
+        let hi = self.forget_from(hi, from);
         let r = if self.born[v as usize] >= from {
             self.or(lo, hi)
         } else {
             self.mk(v, lo, hi)
         };
-        memo.insert(b, r);
+        self.forgotten.set(b, r);
         r
     }
 
-    fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
+    fn restrict(&mut self, b: Bool, v: u32, value: bool) -> Bool {
+        self.visited.restart();
+        self.restrict_in(b, v, value)
+    }
+
+    fn restrict_in(&mut self, b: Bool, v: u32, value: bool) -> Bool {
         let (bv, lo, hi) = self.nodes[b.0 as usize];
         if bv == TERMINAL || bv > v {
             return b;
@@ -620,13 +904,16 @@ impl Bools {
         if bv == v {
             return if value { hi } else { lo };
         }
-        if let Some(&r) = memo.get(&b) {
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        if let Some(r) = self.visited.get(b) {
             return r;
         }
-        let l = self.restrict(lo, v, value, memo);
-        let h = self.restrict(hi, v, value, memo);
+        let l = self.restrict_in(lo, v, value);
+        let h = self.restrict_in(hi, v, value);
         let r = self.mk(bv, l, h);
-        memo.insert(b, r);
+        self.visited.set(b, r);
         r
     }
 
@@ -637,7 +924,7 @@ impl Bools {
 
     /// The variable of `atom` as a boolean, if any function so far depends on it.
     pub(crate) fn var(&mut self, atom: Atom) -> Option<Bool> {
-        let v = *self.ids.get(&atom)?;
+        let v = *self.ids.get(&atom).filter(|&&v| self.named[v as usize])?;
         Some(self.mk(v, Bool::FALSE, Bool::TRUE))
     }
 
@@ -647,29 +934,33 @@ impl Bools {
         if v == TERMINAL {
             return b;
         }
-        let hi = self.restrict(b, v, true, &mut Map::default());
-        let lo = self.restrict(b, v, false, &mut Map::default());
+        let hi = self.restrict(b, v, true);
+        let lo = self.restrict(b, v, false);
         self.ite(f, hi, lo)
     }
 
     /// `b` with every atom born at a reverse-postorder index for which `gone` holds
     /// existentially quantified: what still holds for some value of those atoms.
     pub(crate) fn forget_where(&mut self, b: Bool, gone: &dyn Fn(usize) -> bool) -> Bool {
-        fn go(s: &mut Bools, b: Bool, gone: &dyn Fn(usize) -> bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        fn go(s: &mut Bools, b: Bool, gone: &dyn Fn(usize) -> bool) -> Bool {
             let (v, lo, hi) = s.nodes[b.0 as usize];
             if v == TERMINAL {
                 return b;
             }
-            if let Some(&r) = memo.get(&b) {
+            if s.overflow {
+                return Bool::FALSE;
+            }
+            if let Some(r) = s.visited.get(b) {
                 return r;
             }
-            let lo = go(s, lo, gone, memo);
-            let hi = go(s, hi, gone, memo);
+            let lo = go(s, lo, gone);
+            let hi = go(s, hi, gone);
             let r = if gone(s.born[v as usize]) { s.or(lo, hi) } else { s.mk(v, lo, hi) };
-            memo.insert(b, r);
+            s.visited.set(b, r);
             r
         }
-        go(self, b, gone, &mut Map::default())
+        self.visited.restart();
+        go(self, b, gone)
     }
 
     /// The literals that hold in every lane satisfying `b`, as `(start, len)` in `forced_pool`
@@ -681,7 +972,9 @@ impl Bools {
         if b == Bool::TRUE {
             return (0, 0);
         }
-        if let Some(&r) = self.forced.get(&b) {
+        if let Some(&r) = self.forced.get(b.0 as usize)
+            && r != FORCED_UNKNOWN
+        {
             return r;
         }
         let (v, lo, hi) = self.nodes[b.0 as usize];
@@ -717,31 +1010,34 @@ impl Bools {
             (true, true) => return FORCED_NONE,
         }
         let r = (start as u32, (self.forced_pool.len() - start) as u32);
-        self.forced.insert(b, r);
+        let at = b.0 as usize;
+        if at >= self.forced.len() {
+            self.forced.resize((at + 1).next_power_of_two(), FORCED_UNKNOWN);
+        }
+        self.forced[at] = r;
         r
     }
 
-    /// `b` with all literals of `forced_pool[start..start + len]` applied in one pass.
-    fn restrict_forced(&mut self, b: Bool, start: usize, len: usize, memo: &mut Map<Bool, Bool>) -> Bool {
+    fn decide(&mut self, b: Bool, last: u32) -> Bool {
         let (bv, lo, hi) = self.nodes[b.0 as usize];
-        if bv == TERMINAL || bv > self.forced_pool[start + len - 1].0 {
+        if bv == TERMINAL || bv > last {
             return b;
         }
-        if let Some(&r) = memo.get(&b) {
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        if let Some(r) = self.decided.get(b) {
             return r;
         }
-        let r = match self.forced_pool[start..start + len].binary_search_by_key(&bv, |l| l.0) {
-            Ok(k) => {
-                let child = if self.forced_pool[start + k].1 { hi } else { lo };
-                self.restrict_forced(child, start, len, memo)
-            }
-            Err(_) => {
-                let l = self.restrict_forced(lo, start, len, memo);
-                let h = self.restrict_forced(hi, start, len, memo);
+        let r = match self.literals.get(bv as usize) {
+            Some(&(stamp, value)) if stamp == self.decided.stamp => self.decide(if value { hi } else { lo }, last),
+            _ => {
+                let l = self.decide(lo, last);
+                let h = self.decide(hi, last);
                 self.mk(bv, l, h)
             }
         };
-        memo.insert(b, r);
+        self.decided.set(b, r);
         r
     }
 
@@ -765,7 +1061,22 @@ impl Bools {
         if len == 0 {
             return b;
         }
-        self.restrict_forced(b, start as usize, len as usize, &mut Map::default())
+        let known_literals = start as usize..(start + len) as usize;
+        let last = self.forced_pool[known_literals.end - 1].0;
+        if self.decided_by != known {
+            self.decided_by = known;
+            self.decided.restart();
+            if self.decided.stamp == 1 {
+                self.literals.clear();
+            }
+            if self.literals.len() <= last as usize {
+                self.literals.resize(last as usize + 1, (0, false));
+            }
+            for &(v, value) in &self.forced_pool[known_literals] {
+                self.literals[v as usize] = (self.decided.stamp, value);
+            }
+        }
+        self.decide(b, last)
     }
 }
 
@@ -785,10 +1096,10 @@ impl Bools {
 pub(crate) struct Reordered {
     b: Bools,
     /// The nodes of the structurisation's table imported so far, and theirs here.
-    from: Map<Bool, Bool>,
+    from: Scratch,
     /// Diagnostics builds: a table with the structurisation's nodes, and the nodes of
     /// this one imported back into it.
-    back: Option<(Bools, Map<Bool, Bool>)>,
+    back: Option<(Bools, Scratch)>,
 }
 
 impl Reordered {
@@ -796,7 +1107,7 @@ impl Reordered {
     pub(crate) fn new(of: &Bools) -> Self {
         Reordered {
             b: of.reversed(),
-            from: Map::default(),
+            from: Scratch::new(),
             back: None,
         }
     }
@@ -809,7 +1120,7 @@ impl Reordered {
             return None;
         }
         if cfg!(feature = "diagnostics") {
-            let (back, memo) = self.back.get_or_insert_with(|| (of.same_nodes(), Map::default()));
+            let (back, memo) = self.back.get_or_insert_with(|| (of.same_nodes(), Scratch::new()));
             let again = back.import(&self.b, r, memo);
             // (a copy too full to finish proves nothing either way)
             assert!(
@@ -823,6 +1134,28 @@ impl Reordered {
     /// [`Bools::node`] of a node of this table.
     pub(crate) fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         self.b.node(b)
+    }
+}
+
+#[derive(Default)]
+struct Paired {
+    of: Map<Bool, Bool>,
+}
+
+impl Paired {
+    fn alike(&mut self, x: &Bools, a: Bool, y: &Bools, b: Bool) -> bool {
+        if let Some(&known) = self.of.get(&a) {
+            return known == b;
+        }
+        let same = match (x.node(a), y.node(b)) {
+            (None, None) => a == b,
+            (Some((v, lo, hi)), Some((w, l, h))) => v == w && self.alike(x, lo, y, l) && self.alike(x, hi, y, h),
+            _ => false,
+        };
+        if same {
+            self.of.insert(a, b);
+        }
+        same
     }
 }
 
@@ -909,6 +1242,30 @@ impl Joins {
 }
 
 impl Structured {
+    fn same_lanes(&self, other: &Structured) -> bool {
+        let mut pairs = Paired::default();
+        let mut alike = |a: Bool, b: Bool| pairs.alike(&self.bools, a, &other.bools, b);
+        self.reach.len() == other.reach.len()
+            && self.reach.iter().zip(&other.reach).all(|(&a, &b)| alike(a, b))
+            && self.guards.iter().flatten().zip(other.guards.iter().flatten()).all(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => alike(*a, *b),
+                (a, b) => a == b,
+            })
+            && self.exits.iter().zip(&other.exits).all(|(a, b)| match (*a, *b) {
+                (
+                    LaneExit::Branch { when: a, taken, not_taken },
+                    LaneExit::Branch { when: b, taken: t, not_taken: n },
+                ) => (taken, not_taken) == (t, n) && alike(a, b),
+                (a, b) => a == b,
+            })
+            && self.masks.len() == other.masks.len()
+            && self.masks.iter().all(|(v, &a)| other.masks.get(v).is_some_and(|&b| alike(a, b)))
+            && self.phi_masks.len() == other.phi_masks.len()
+            && self.phi_masks.iter().all(|(v, a)| {
+                other.phi_masks.get(v).is_some_and(|b| a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| alike(a, b)))
+            })
+    }
+
     pub(crate) fn joins(&self) -> &Joins {
         &self.joins
     }
@@ -997,11 +1354,30 @@ pub(crate) fn structure_wide_after(
     wide: &HashSet<usize>,
     earlier: &Joins,
 ) -> Result<Structured, ShaderError> {
+    structure_wide_reusing(program, wide, earlier, None)
+}
+
+pub(crate) fn structure_reusing(program: &Program, table: Bools) -> Result<Structured, ShaderError> {
+    structure_wide_reusing(program, &HashSet::default(), &Joins::default(), Some(table))
+}
+
+pub(crate) fn structure_wide_reusing(
+    program: &Program,
+    wide: &HashSet<usize>,
+    earlier: &Joins,
+    table: Option<Bools>,
+) -> Result<Structured, ShaderError> {
     let _zone = larp_tracy::zone!("shader: structurise");
-    if earlier.is_empty() {
-        return Lanes::over(program, wide)?.settle();
+    let mut seeded = None;
+    if let Some(table) = table {
+        let mut lanes = Lanes::over(program, wide)?;
+        lanes.b = table.recycled();
+        seeded = lanes.settled_from(earlier);
     }
-    let Some(seeded) = Lanes::over(program, wide)?.settled_from(earlier) else {
+    if seeded.is_none() && !earlier.is_empty() {
+        seeded = Lanes::over(program, wide)?.settled_from(earlier);
+    }
+    let Some(seeded) = seeded else {
         return Lanes::over(program, wide)?.settle();
     };
     if checking_seeds() {
@@ -1010,6 +1386,7 @@ pub(crate) fn structure_wide_after(
             plain.joins.unresolved == seeded.joins.unresolved && plain.joins.derived == seeded.joins.derived,
             "joins settled otherwise from an earlier structure"
         );
+        assert!(plain.same_lanes(&seeded), "lane conditions otherwise in a table used before");
     }
     Ok(seeded)
 }
@@ -1147,7 +1524,7 @@ impl<'a> Lanes<'a> {
             phis,
             unresolved: HashSet::default(),
             derived_phis: HashSet::default(),
-            b: Bools::new(),
+            b: Bools::spaced(),
             masks: Map::default(),
             other: Map::default(),
             seen: Vec::new(),
@@ -1203,10 +1580,10 @@ impl<'a> Lanes<'a> {
         let execs = self.masks_in_order();
         let cond = self.paths().ok()?;
         let (wrong, new_derived) = self.check_joins(&cond);
-        if self.b.overflow || !wrong.is_empty() || !new_derived.is_empty() {
+        if self.b.overflow || self.b.reordered || !wrong.is_empty() || !new_derived.is_empty() {
             return None;
         }
-        self.finish(&execs, &cond).ok()
+        self.finish(&execs, &cond).ok().filter(|st| !st.bools.reordered)
     }
 
     fn reset(&mut self) {
@@ -1302,10 +1679,7 @@ impl<'a> Lanes<'a> {
         }
         match self.when[q] {
             Some(w) if taken => self.b.and(c, w),
-            Some(w) => {
-                let nw = self.b.not(w);
-                self.b.and(c, nw)
-            }
+            Some(w) => self.b.and_not(c, w),
             None => c,
         }
     }
@@ -1331,7 +1705,7 @@ impl<'a> Lanes<'a> {
                 for (n, a) in self.joins[j].args.clone().into_iter().enumerate() {
                     let (q, taken) = self.incoming[block][n];
                     let e = self.edge(cond[q], q, taken);
-                    let (mut m, d) = self.mask(a);
+                    let (m, d) = self.mask(a);
                     if !was_derived
                         && d
                         && !self.derived_phis.contains(&id)
@@ -1339,10 +1713,7 @@ impl<'a> Lanes<'a> {
                     {
                         new_derived.push(id);
                     }
-                    if !value {
-                        m = self.b.not(m);
-                    }
-                    if !failed && !self.b.implies(e, m) {
+                    if !failed && !if value { self.b.implies(e, m) } else { self.b.excludes(e, m) } {
                         wrong.push(id);
                         failed = true;
                     }
@@ -1693,10 +2064,9 @@ impl<'a> Lanes<'a> {
         if !self.unresolved.contains(&id) {
             for value in [true, false] {
                 let b = &mut self.b;
-                let holds = forward.iter().all(|&(e, m)| {
-                    let m = if value { m } else { b.not(m) };
-                    b.implies(e, m)
-                });
+                let holds = forward
+                    .iter()
+                    .all(|&(e, m)| if value { b.implies(e, m) } else { b.excludes(e, m) });
                 if holds {
                     self.joins.push(Join {
                         block,
@@ -1858,22 +2228,10 @@ impl<'a> Lanes<'a> {
             "and" => b.and(a, c),
             "or" => b.or(a, c),
             "xor" => b.xor(a, c),
-            "andn2" => {
-                let nc = b.not(c);
-                b.and(a, nc)
-            }
-            "orn2" => {
-                let nc = b.not(c);
-                b.or(a, nc)
-            }
-            "andn1" => {
-                let na = b.not(a);
-                b.and(na, c)
-            }
-            "orn1" => {
-                let na = b.not(a);
-                b.or(na, c)
-            }
+            "andn2" => b.and_not(a, c),
+            "orn2" => b.or_not(a, c),
+            "andn1" => b.and_not(c, a),
+            "orn1" => b.or_not(c, a),
             "nand" => {
                 let r = b.and(a, c);
                 b.not(r)
@@ -2100,7 +2458,6 @@ impl<'a> Lanes<'a> {
             changed_at[entry] = stamp;
         }
         let mut forget_cache: Map<(Bool, usize), Bool> = Map::default();
-        let mut forget_memo: Map<Bool, Bool> = Map::default();
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
             for i in 1..self.order.len() {
@@ -2114,10 +2471,7 @@ impl<'a> Lanes<'a> {
                     let (q, taken) = self.incoming[s][k];
                     let mut e = self.edge(cond[q], q, taken);
                     if i <= self.index[q] {
-                        e = *forget_cache.entry((e, i)).or_insert_with(|| {
-                            forget_memo.clear();
-                            self.b.forget(e, i, &mut forget_memo)
-                        });
+                        e = *forget_cache.entry((e, i)).or_insert_with(|| self.b.forget(e, i));
                     }
                     c = self.b.or(c, e);
                 }
@@ -2328,29 +2682,117 @@ mod tests {
         assert_eq!(b.nodes, c.nodes);
     }
 
+    fn functions(b: &mut Bools, order: &[u32], born: fn(u32) -> usize, seed: u64, steps: usize) -> Vec<Bool> {
+        let mut state = seed;
+        let mut pool: Vec<Bool> = order.iter().map(|&a| b.atom(Atom::Lane(Value(a)), born(a))).collect();
+        for _ in 0..steps {
+            let mut pick = || pool[next(&mut state) as usize % pool.len()];
+            let (f, g, h) = (pick(), pick(), pick());
+            let made = match next(&mut state) % 6 {
+                0 => b.and(f, g),
+                1 => b.or(f, g),
+                2 => b.xor(f, g),
+                3 => b.forget(f, order.len() / 2),
+                4 => b.given(f, g),
+                _ => b.ite(f, g, h),
+            };
+            pool.push(made);
+        }
+        pool
+    }
+
+    #[test]
+    fn a_table_used_before_makes_the_same_functions() {
+        let before: Vec<u32> = (0..12).filter(|a| a % 3 != 1).collect();
+        let after: Vec<u32> = (0..12).filter(|a| a % 4 != 0).collect();
+        let mut used = Bools::spaced();
+        functions(&mut used, &before, |a| 12 - a as usize, 0xD1B5_4A32_D192_ED03, 2_000);
+        let mut used = used.recycled();
+        let got = functions(&mut used, &after, |a| a as usize, 0xA076_1D64_78BD_642F, 2_000);
+        let mut fresh = Bools::new();
+        let want = functions(&mut fresh, &after, |a| a as usize, 0xA076_1D64_78BD_642F, 2_000);
+        assert!(!used.reordered && !used.overflowed());
+        let mut pairs = Paired::default();
+        assert!(got.iter().zip(&want).all(|(&a, &b)| pairs.alike(&used, a, &fresh, b)));
+        for (&a, &b) in got.iter().zip(&want) {
+            assert_eq!(used.support(a), fresh.support(b));
+        }
+        for (x, y) in got.windows(2).zip(want.windows(2)) {
+            assert_eq!(used.implies(x[0], x[1]), fresh.implies(y[0], y[1]));
+            assert_eq!(used.excludes(x[0], x[1]), fresh.excludes(y[0], y[1]));
+            assert_eq!(used.meet(&[(x[0], true), (x[1], false)]), fresh.meet(&[(y[0], true), (y[1], false)]));
+        }
+    }
+
+    #[test]
+    fn a_table_used_in_another_order_says_so() {
+        let mut used = Bools::spaced();
+        functions(&mut used, &[0, 1, 2], |a| a as usize, 7, 0);
+        let mut used = used.recycled();
+        functions(&mut used, &[2, 1, 0], |a| a as usize, 7, 0);
+        assert!(used.reordered);
+        let mut again = used.recycled();
+        functions(&mut again, &[0, 1, 2], |a| a as usize, 7, 0);
+        assert!(!again.reordered);
+    }
+
+    #[test]
+    fn questions_answer_as_the_functions_they_ask_about() {
+        let order: Vec<u32> = (0..9).collect();
+        let mut b = Bools::new();
+        let pool = functions(&mut b, &order, |a| a as usize, 0x8EBC_6AF0_9C88_C6E3, 600);
+        for (n, &x) in pool.iter().enumerate() {
+            for &y in &pool[n.saturating_sub(40)..n] {
+                let count = b.nodes.len();
+                let (implied, excluded) = (b.implies(x, y), b.excludes(x, y));
+                assert_eq!(b.nodes.len(), count, "a question made a node");
+                let ny = b.not(y);
+                assert_eq!(implied, b.and(x, ny) == Bool::FALSE);
+                assert_eq!(excluded, b.and(x, y) == Bool::FALSE);
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_table_says_so_and_stops() {
+        let mut b = Bools::new();
+        b.node_limit = 64;
+        let order: Vec<u32> = (0..12).collect();
+        functions(&mut b, &order, |a| a as usize, 0xE703_7ED1_A0B4_28DB, 400);
+        assert!(b.overflowed());
+        assert!(b.nodes.len() <= 64);
+        b.node_limit = MAX_NODES;
+        let mut b = b.recycled();
+        let got = functions(&mut b, &order, |a| a as usize, 0xE703_7ED1_A0B4_28DB, 400);
+        let mut fresh = Bools::new();
+        let want = functions(&mut fresh, &order, |a| a as usize, 0xE703_7ED1_A0B4_28DB, 400);
+        assert_eq!(got, want);
+    }
+
     #[test]
     fn meets_keep_each_condition_set_by_its_words() {
         let work: Vec<u32> = (0..9).map(|n| 0x9E37_79B9u32.wrapping_mul(n + 1)).collect();
         let mut seen = Meets::default();
         for len in 0..=6 {
             let cut = &work[3..3 + len];
-            assert!(!seen.contains(cut), "length {len}");
-            seen.insert(cut);
-            seen.insert(cut);
-            assert!(seen.contains(cut), "length {len}");
+            assert!(!seen.contains(cut, Meets::hash(cut)), "length {len}");
+            seen.insert(cut, Meets::hash(cut));
+            seen.insert(cut, Meets::hash(cut));
+            assert!(seen.contains(cut, Meets::hash(cut)), "length {len}");
         }
         assert_eq!(seen.len(), 7);
         for len in 0..=6 {
             let padded: Vec<u32> = work[3..3 + len].iter().copied().chain([0]).collect();
-            assert!(!seen.contains(&padded[..]), "length {len} and a zero");
+            assert!(!seen.contains(&padded, Meets::hash(&padded)), "length {len} and a zero");
         }
         let many: Vec<Vec<u32>> = (0..500u32).map(|n| vec![n, n.wrapping_mul(0x9E37_79B9), 7]).collect();
         for set in &many {
-            seen.insert(set);
+            seen.insert(set, Meets::hash(set));
         }
         assert_eq!(seen.len(), 507);
-        assert!(many.iter().all(|set| seen.contains(set)));
-        assert!(!seen.contains(&[500, 500u32.wrapping_mul(0x9E37_79B9), 7]));
+        assert!(many.iter().all(|set| seen.contains(set, Meets::hash(set))));
+        let absent = [500, 500u32.wrapping_mul(0x9E37_79B9), 7];
+        assert!(!seen.contains(&absent, Meets::hash(&absent)));
     }
 }
 

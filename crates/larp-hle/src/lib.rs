@@ -31,8 +31,8 @@ macro_rules! assert_layout {
 pub mod achievements;
 pub mod crashguard;
 pub mod firstperson;
+pub mod rt_distant;
 pub mod rtultra;
-pub mod rrtitle;
 mod host;
 pub mod joinwake;
 pub mod mousehook;
@@ -44,8 +44,10 @@ pub mod runtime;
 pub mod scriptevents;
 pub mod mapmouse;
 pub mod native_pause;
+pub mod hal_bridge;
 pub mod settings;
 pub mod spin_floor;
+pub mod sunreach;
 pub mod water_order;
 pub mod vehicle;
 

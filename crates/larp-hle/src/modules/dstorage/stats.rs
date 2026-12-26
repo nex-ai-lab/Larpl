@@ -6,7 +6,7 @@
 //! the phase a stretch is in when it ends is charged it alone), the waits
 //! (in the queue before a worker takes the request; from the title's
 //! Submit to the status entry it polls), the queue's depth, the staging
-//! refusals and the decoded-result store's counts. A release build keeps
+//! refusals. A release build keeps
 //! the same calls, which do nothing.
 
 /// Where a worker's time goes while it runs a request.
@@ -16,13 +16,12 @@ pub(super) enum Phase {
     Read,
     Inflate,
     /// BCPack.
+    #[cfg_attr(not(feature = "bcpack"), allow(dead_code))]
     Unpack,
     /// Writing the destination: everything in `into_destination` outside
     /// the decode it runs (page arrays, views, a buffer's copy).
     Write,
-    /// Looking up and reading the decoded-result store, and copying a
-    /// decoded result for it.
-    Store,
+
 }
 
 /// How a request was served.
@@ -32,8 +31,8 @@ pub(super) enum Served {
     Plain,
     /// Inflated and/or unpacked.
     Decoded,
-    /// Its decoded bytes came from the store.
-    Stored,
+    /// Served by a prebaked texture or the native queue.
+    Bridged,
     Failed,
 }
 
@@ -74,7 +73,7 @@ mod on {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
-    use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
+    use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
     use super::{Phase, Served};
 
     /// When a request or status entry was submitted.
@@ -87,8 +86,8 @@ mod on {
         }
     }
 
-    const PHASES: usize = 5;
-    /// Plain, decoded, stored (failed requests are counted, not timed).
+    const PHASES: usize = 4;
+    /// Plain, decoded, bridged (failed requests are counted, not timed).
     const SERVED: usize = 3;
     /// Kinds: plain, zlib, BCPack by BC format (2 + format), zlib then
     /// BCPack (18 + format).
@@ -176,7 +175,7 @@ mod on {
         let served = match served {
             Served::Plain => 0,
             Served::Decoded => 1,
-            Served::Stored => 2,
+            Served::Bridged => 2,
             Served::Failed => {
                 FAILED.fetch_add(1, Relaxed);
                 return;
@@ -271,7 +270,7 @@ mod on {
             sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5], sizes[6], sizes[7]
         );
         let mut busy = 0;
-        let served: Vec<String> = ["plain", "decoded", "from the store"]
+        let served: Vec<String> = ["plain", "decoded", "bridged"]
             .iter()
             .enumerate()
             .map(|(s, what)| {
@@ -281,14 +280,13 @@ mod on {
                 busy += ns.iter().sum::<u64>();
                 let per = |p: usize| ns[p] as f64 / 1e6 / n.max(1) as f64;
                 format!(
-                    "{what} {n} ({:.1} MB): read {:.2}, inflate {:.2}, unpack {:.2}, write {:.2}, store {:.2} \
+                    "{what} {n} ({:.1} MB): read {:.2}, inflate {:.2}, unpack {:.2}, write {:.2} \
                      ({:.1} s in all)",
                     mb(b),
                     per(0),
                     per(1),
                     per(2),
                     per(3),
-                    per(4),
                     ns.iter().sum::<u64>() as f64 / 1e9
                 )
             })
@@ -307,6 +305,5 @@ mod on {
             take(&DEPTH),
             take(&REFUSED)
         );
-        store::report();
     }
 }

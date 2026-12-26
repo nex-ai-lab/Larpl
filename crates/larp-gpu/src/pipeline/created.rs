@@ -45,7 +45,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 #[cfg(windows)]
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -210,6 +210,8 @@ pub(crate) fn note_quad(key: &str) {
 /// A draw asked for the graphics pipeline with `key` (called at most once per
 /// pipeline per run from `make::ready`).
 pub(crate) fn note_drawn(key: &str) {
+    #[cfg(test)]
+    NOTE_DRAWN_CALLS.with(|count| count.set(count.get() + 1));
     if super::blobs::dir().is_none() {
         return;
     }
@@ -218,6 +220,11 @@ pub(crate) fn note_drawn(key: &str) {
     if noted.drawn.insert(key.to_owned()) {
         noted.fresh_drawn.push(key.to_owned());
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static NOTE_DRAWN_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn note_dispatched_compute(key: &str) {
@@ -689,25 +696,102 @@ impl<'a> ListedShaders<'a> {
     }
 }
 
+const SEED_PIPELINES_DIR_NAME: &str = "seed-pipelines";
+
+fn resolve_seed_dir(env_override: Option<&std::ffi::OsStr>, exe_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.to_str().map(str::trim);
+        if trimmed.is_some_and(str::is_empty) {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed.map_or(raw, std::ffi::OsStr::new)));
+    }
+    exe_path?.parent().map(|dir| dir.join(SEED_PIPELINES_DIR_NAME))
+}
+
+fn seed_pipelines_dir() -> Option<PathBuf> {
+    resolve_seed_dir(
+        std::env::var_os("LARP_SEED_PIPELINES_DIR").as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    )
+}
+
+fn read_key_file_at(dir: &Path, file: &str, use_drawn_index: bool) -> HashSet<String> {
+    if use_drawn_index {
+        std::fs::read(dir.join(file))
+            .ok()
+            .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
+    } else {
+        read_key_file(dir, file)
+    }
+}
+
+/// Reads a key list from `local_dir/<file>`, falling back to the read-only
+/// external seed `<seed_dir>/<file>` only when the local file is missing or
+/// empty (and `allow_seed` is true). Local non-empty user files always take
+/// precedence once populated; seed files are never modified.
+fn read_key_file_with_seed(
+    local_dir: Option<&Path>,
+    seed_dir: Option<&Path>,
+    file: &str,
+    allow_seed: bool,
+    use_drawn_index: bool,
+) -> HashSet<String> {
+    let local = local_dir.map_or_else(HashSet::new, |dir| read_key_file_at(dir, file, use_drawn_index));
+    if !local.is_empty() || !allow_seed {
+        return local;
+    }
+    let Some(seed_dir) = seed_dir else {
+        return local;
+    };
+    let seeded = read_key_file_at(seed_dir, file, use_drawn_index);
+    if !seeded.is_empty() {
+        tracing::info!(
+            file,
+            keys = seeded.len(),
+            seed_path = %seed_dir.join(file).display(),
+            "pipelines: using read-only Boot-1 seed key list fallback (local cache list missing or empty)"
+        );
+    }
+    seeded
+}
+
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
-    let local = super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, QUADS_FILE));
+    let seed_dir = seed_pipelines_dir();
+    let local = read_key_file_with_seed(
+        super::blobs::dir().map(PathBuf::as_path),
+        seed_dir.as_deref(),
+        QUADS_FILE,
+        seeding(),
+        false,
+    );
     seeded(local, |seed| seed.quads)
 }
 
 /// The keys of the graphics pipelines draws of earlier runs asked for.
 pub(crate) fn drawn() -> HashSet<String> {
-    let local = super::blobs::dir()
-        .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
-        .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0);
+    let seed_dir = seed_pipelines_dir();
+    let local = read_key_file_with_seed(
+        super::blobs::dir().map(PathBuf::as_path),
+        seed_dir.as_deref(),
+        DRAWN_FILE,
+        seeding(),
+        true,
+    );
     seeded(local, |seed| seed.drawn)
 }
 
 pub(crate) fn dispatched_compute() -> HashSet<String> {
-    super::blobs::dir()
-        .and_then(|dir| std::fs::read(dir.join(DISPATCHED_COMPUTE_FILE)).ok())
-        .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
+    let seed_dir = seed_pipelines_dir();
+    read_key_file_with_seed(
+        super::blobs::dir().map(PathBuf::as_path),
+        seed_dir.as_deref(),
+        DISPATCHED_COMPUTE_FILE,
+        seeding(),
+        true,
+    )
 }
 
 struct Seed {
@@ -1153,6 +1237,75 @@ mod tests {
         assert_eq!(visit_listed(&file, |_| visited += 1), whole);
         assert_eq!(visited, 1);
         assert_eq!(visit_listed(b"wrong tag", |_| panic!("unexpected recipe")), 0);
+    }
+
+    #[test]
+    fn seed_hash_list_fallback_applies_when_local_missing_or_empty_and_local_wins_once_populated() {
+        let base = std::env::temp_dir().join(format!(
+            "larp-seed-fallback-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let local = base.join("pipelines");
+        let seed = base.join("seed-pipelines");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+
+        for (file, use_drawn_index) in [
+            (DRAWN_FILE, true),
+            (DISPATCHED_COMPUTE_FILE, true),
+            (QUADS_FILE, false),
+        ] {
+            let k1 = "0123456789abcdef0123456789abcdef";
+            let k2 = "fedcba9876543210fedcba9876543210";
+            let local_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            std::fs::write(seed.join(file), format!("{k1}\n{k2}\n")).unwrap();
+
+            // Missing local file -> falls back to seed file.
+            assert_eq!(
+                read_key_file_with_seed(Some(&local), Some(&seed), file, true, use_drawn_index),
+                HashSet::from([k1.to_owned(), k2.to_owned()])
+            );
+
+            // Seeding disabled -> returns empty set instead of seed fallback.
+            assert!(
+                read_key_file_with_seed(Some(&local), Some(&seed), file, false, use_drawn_index).is_empty()
+            );
+
+            // Empty / whitespace-only local file -> still falls back to seed file.
+            std::fs::write(local.join(file), "  \n\t\n").unwrap();
+            assert_eq!(
+                read_key_file_with_seed(Some(&local), Some(&seed), file, true, use_drawn_index),
+                HashSet::from([k1.to_owned(), k2.to_owned()])
+            );
+
+            // Populated local file -> local takes precedence over external seed file.
+            std::fs::write(local.join(file), format!("{local_key}\n")).unwrap();
+            assert_eq!(
+                read_key_file_with_seed(Some(&local), Some(&seed), file, true, use_drawn_index),
+                HashSet::from([local_key.to_owned()])
+            );
+
+            // Seed file remained strictly read-only.
+            assert_eq!(std::fs::read_to_string(seed.join(file)).unwrap(), format!("{k1}\n{k2}\n"));
+        }
+
+        // resolve_seed_dir honors explicit LARP_SEED_PIPELINES_DIR override, else <exe_dir>/seed-pipelines.
+        let fake_exe = base.join("bin").join("larp.exe");
+        assert_eq!(
+            resolve_seed_dir(None, Some(&fake_exe)),
+            Some(base.join("bin").join(SEED_PIPELINES_DIR_NAME))
+        );
+        assert_eq!(
+            resolve_seed_dir(Some(seed.as_os_str()), Some(&fake_exe)),
+            Some(seed.clone())
+        );
+        assert_eq!(resolve_seed_dir(Some(std::ffi::OsStr::new("   ")), Some(&fake_exe)), None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

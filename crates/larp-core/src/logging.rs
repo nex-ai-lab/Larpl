@@ -30,8 +30,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::LevelFilter;
+use std::str::FromStr;
+
+use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -129,12 +130,21 @@ fn write_sink(stderr: &mut std::io::Stderr, file: Option<&Mutex<File>>, line: &[
     write_sink_to(stderr, file, line, STDERR_ANSI.load(Ordering::Relaxed));
 }
 
+fn parse_filter(spec: &str) -> Result<Targets, tracing_subscriber::filter::ParseError> {
+    let directives = spec.split(',').map(str::trim).filter(|part| !part.is_empty()).collect::<Vec<_>>();
+    if directives.is_empty() {
+        Targets::from_str(DEFAULT)
+    } else {
+        Targets::from_str(&directives.join(","))
+    }
+}
+
 pub fn init() {
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
-        .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+        .and_then(|v| parse_filter(&v).ok())
+        .unwrap_or_else(|| parse_filter(DEFAULT).expect("default log filter is valid"));
     if LOG_FILE.get().is_none()
         && let Some(path) = std::env::var_os("LARP_LOG_FILE").filter(|p| !p.is_empty())
     {
@@ -425,5 +435,31 @@ mod tests {
         let mut tty = Vec::new();
         write_sink_to(&mut tty, None, line, true);
         assert_eq!(tty, line);
+    }
+
+    #[test]
+    fn targets_filter_uses_project_defaults_for_empty_directives() {
+        let expected = parse_filter(DEFAULT).unwrap().to_string();
+        for spec in ["", " ", " , , "] {
+            assert_eq!(parse_filter(spec).unwrap().to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn targets_filter_trims_directives_without_changing_the_default_level() {
+        let filter = parse_filter(" info, , larp_gpu=trace, ").unwrap();
+        assert_eq!(filter.default_level(), Some(LevelFilter::INFO));
+        assert_eq!(filter.to_string(), parse_filter("info,larp_gpu=trace").unwrap().to_string());
+    }
+
+    #[test]
+    fn targets_filter_parses_larp_log_directives_without_regex() {
+        let f = parse_filter("info,larp_gpu::pc_dstorage=info,larp_gpu::ttpf_packs=info").unwrap();
+        assert_eq!(f.default_level(), Some(LevelFilter::INFO));
+        let d = parse_filter(DEFAULT).unwrap();
+        assert_eq!(d.default_level(), Some(LevelFilter::INFO));
+        let t = parse_filter("larp_loader=trace,info").unwrap();
+        assert_eq!(t.default_level(), Some(LevelFilter::INFO));
+        assert!(parse_filter("not=a=valid=level").is_err());
     }
 }

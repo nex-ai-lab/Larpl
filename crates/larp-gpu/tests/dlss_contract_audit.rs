@@ -8,7 +8,7 @@ use larp_gpu::{dlss, ffx, mfg, nr, sampler, sharpen};
 
 #[unsafe(no_mangle)]
 #[used]
-pub static D3D12SDKVersion: u32 = 620;
+pub static D3D12SDKVersion: u32 = 621;
 
 #[unsafe(no_mangle)]
 #[used]
@@ -18,49 +18,10 @@ static UPSCALER_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn contract_nyquist_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
-    let console_word12 = |scale: f32| (scale.log2() - 1.0).clamp(-2.0, 31.0 / 16.0);
-    let effective_bias = |scale: f32| {
-        let sec = console_word12(scale);
-        let off = sampler::nyquist_offset_for_scale(scale, sec);
-        sampler::level_bias_with_offset(0.0, sec, off)
-    };
-
-    // 1.0x DLAA: +1.0 offset -> 0.0 effective secondary bias (no -0.42 native shimmer).
-    assert_eq!(sampler::nyquist_offset_for_scale(1.0, -1.0), 1.0);
-    assert_eq!(effective_bias(1.0), 0.0);
-
-    for &(label, scale) in &[
-        ("UltraQuality 0.77x", 0.77_f32),
-        ("Quality 0.67x", 0.67_f32),
-        ("Quality 2/3", 2.0 / 3.0),
-        ("Balanced 0.58x", 0.58_f32),
-        ("Performance 0.50x", 0.50_f32),
-        ("UltraPerformance 0.33x", 0.33_f32),
-        ("UltraPerformance 1/3", 1.0 / 3.0),
-    ] {
-        let eff = effective_bias(scale);
-        let want = scale.log2().clamp(sampler::AUTO_BIAS_FLOOR, 0.0);
-        assert!(
-            (eff - want).abs() < 1e-4,
-            "{label}: effective bias {eff} diverged from Nyquist target {want}"
-        );
-    }
-
-    // Also holds under 6-bit s2.4 (1/16) hardware quantization of console word 12.
-    for &(scale, q_sec) in &[
-        (0.77_f32, -22.0 / 16.0),
-        (0.67_f32, -25.0 / 16.0),
-        (0.58_f32, -28.0 / 16.0),
-        (0.50_f32, -32.0 / 16.0),
-        (0.33_f32, -32.0 / 16.0),
-    ] {
-        let off = sampler::nyquist_offset_for_scale(scale, q_sec);
-        let eff = sampler::level_bias_with_offset(0.0, q_sec, off);
-        let want = scale.log2().clamp(sampler::AUTO_BIAS_FLOOR, 0.0);
-        assert!(
-            (eff - want).abs() <= 1.0 / 16.0,
-            "quantized scale={scale}: eff={eff} vs nyquist={want}"
-        );
+    for w in [3840, 2960, 2560, 2224, 1920, 1280] {
+        let bias = sampler::mip_bias_for_env(Some("nyquist"), false, w, 3840);
+        let want = (w as f32 / 3840.0).log2().max(sampler::AUTO_BIAS_FLOOR);
+        assert!((bias - want).abs() < 1e-4, "render={w}: {bias} vs {want}");
     }
 
     // Manual LARP_SECONDARY_MIP_BIAS override remains intact.
@@ -71,25 +32,26 @@ fn contract_nyquist_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
 }
 
 #[test]
-fn contract_default_mip_bias_follows_the_nvidia_dlss_guide_and_nyquist_stays_opt_in() {
-    let effective_bias = |env: Option<&str>, scale: f32| {
-        let sec = (scale.log2() - 1.0).clamp(-2.0, 31.0 / 16.0);
-        sampler::level_bias_with_offset(0.0, sec, sampler::auto_offset_for_env(env, scale, sec))
-    };
-    let scales = [1.0_f32, 2.0 / 3.0, 0.58, 0.50];
-    let guide = [0.0_f32, -1.535, -1.736, -1.95];
-    let nyquist = [0.0_f32, -0.585, -0.786, -1.0];
-
-    for env in [None, Some(""), Some("auto"), Some("nvidia")] {
-        for (scale, want) in scales.into_iter().zip(guide) {
-            let eff = effective_bias(env, scale);
-            assert!((eff - want).abs() < 2e-3, "{env:?} scale={scale}: effective bias {eff} vs guide {want}");
-        }
-    }
-    for env in [Some("nyquist"), Some("soft")] {
-        for (scale, want) in scales.into_iter().zip(nyquist) {
-            let eff = effective_bias(env, scale);
-            assert!((eff - want).abs() < 2e-3, "{env:?} scale={scale}: effective bias {eff} vs nyquist {want}");
+fn contract_auto_mip_bias_softens_sr_below_quality_uses_nyquist_for_rr_and_honors_explicit_curves() {
+    for rr in [false, true] {
+        for (w, guide, soft, nyquist) in [
+            (3840, 0.0, 0.0, 0.0),
+            (2560, -1.535, -1.150, -0.585),
+            (1920, -1.95, -1.475, -1.0),
+            (1280, -2.535, -1.7675, -1.0),
+        ] {
+            let auto = if rr { nyquist } else { soft };
+            for (env, want) in [
+                (None, auto),
+                (Some(""), auto),
+                (Some("auto"), auto),
+                (Some("nvidia"), guide),
+                (Some("nyquist"), nyquist),
+                (Some("soft"), nyquist),
+            ] {
+                let bias = sampler::mip_bias_for_env(env, rr, w, 3840);
+                assert!((bias - want).abs() < 2e-3, "{env:?} rr={rr} width={w}: {bias} vs {want}");
+            }
         }
     }
 }
@@ -180,10 +142,9 @@ fn contract_sr_and_rr_preset_defaults_and_explicit_overrides() {
     assert_eq!(dlss::RR_PRESET_DEFAULT, 0);
     assert!(rr_default.iter().all(|&(_, p)| p == 0), "{rr_default:?}");
 
-    // Driver-aware RR default maps to explicit Preset F (6) on driver >= 580.00 (#188, #267),
-    // safely downgrading to Preset E (5) on older drivers.
-    assert_eq!(dlss::rr_render_preset_for_driver(dlss::RR_PRESET_DEFAULT, Some(580_00)), (dlss::RR_PRESET_F, false));
-    assert_eq!(dlss::rr_render_preset_for_driver(dlss::RR_PRESET_DEFAULT, Some(566_36)), (dlss::RR_PRESET_E, true));
+    assert_eq!(dlss::rr_render_preset_for_driver(dlss::RR_PRESET_DEFAULT, Some(580_00)), (dlss::RR_PRESET_E, false));
+    assert_eq!(dlss::rr_render_preset_for_driver(dlss::RR_PRESET_DEFAULT, Some(566_36)), (dlss::RR_PRESET_E, false));
+    assert_eq!(dlss::rr_render_preset_for_driver(dlss::RR_PRESET_F, Some(580_00)), (dlss::RR_PRESET_F, false));
     assert!(dlss::rr_preset_hints(dlss::RR_PRESET_F).iter().all(|&(_, p)| p == dlss::RR_PRESET_F));
 
     // Explicit d (4), e (5), f (6) overrides apply uniformly.

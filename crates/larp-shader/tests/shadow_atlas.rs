@@ -150,3 +150,20 @@ fn corpus_shadow_atlas_shaders_match_anchored_writer_and_reader_counts() {
         assert!(!translated.dxil.is_empty());
     }
 }
+
+#[test]
+fn local_shadow_denoisers_average_the_nine_samples() {
+    for fnv in ["0xb4e6_f7a4_f66f_a67a", "0xc068_29c0_7137_5be2"] {
+        let words = rule_words(fnv);
+        assert_eq!(words.len(), 23, "{fnv}: exact 92-byte patch range");
+        let insts = text(&words);
+        assert_eq!(
+            insts[insts.len() - 2..],
+            [
+                "v_add_f32 v5, v11, v0",
+                "v_mul_f32 v5, lit(0x3de38e39), v5",
+            ],
+            "{fnv}: must average the 9-tap sum by 1/9 before the join"
+        );
+    }
+}

@@ -1,0 +1,104 @@
+# 9-zone weather and night stress route v1 for LARP_BENCH_ROUTE.
+# Covers: rain at 12:00, thunderstorm at 21:30, clear dawn at 05:00, night rain at 22:30.
+# Total duration: 10.0s start + 9*4.0s settle + 120.0s flight = 166.0s
+
+route stability_weather_night_v1
+start 10.0
+settle 4.0
+fov 55
+
+# Zone 1: Highway traffic in noon rain
+zone highway_cars_noon 16
+clock 12
+weather rain
+point 0.0 -2054.644 -5476.835 16.679 -6.00 2.00
+point 1.0 -2050.575 -5427.012 16.667 -6.00 3.38
+point 2.0 -2051.043 -5377.037 16.595 -6.00 4.75
+point 3.0 -2056.652 -5327.372 16.705 -6.00 6.12
+point 4.0 -2066.367 -5278.338 16.965 -6.00 7.50
+point 5.0 -2079.775 -5230.182 17.214 -6.00 8.88
+point 6.0 -2096.654 -5183.128 17.443 -6.00 10.25
+point 7.0 -2116.114 -5137.083 18.250 -6.00 11.62
+point 8.0 -2137.000 -5091.694 20.121 -6.00 13.00
+point 9.0 -2158.264 -5046.533 22.986 -6.00 14.38
+point 10.0 -2179.517 -5001.409 26.469 -6.00 15.75
+point 11.0 -2200.752 -4956.291 30.133 -6.00 17.12
+point 12.0 -2221.943 -4911.142 33.669 -6.00 18.50
+point 13.0 -2242.675 -4865.752 36.817 -6.00 19.88
+point 14.0 -2262.301 -4819.833 39.275 -6.00 21.25
+point 15.0 -2282.064 -4773.929 40.716 -6.00 22.62
+point 16.0 -2302.462 -4728.281 40.909 -6.00 24.00
+
+# Zone 2: Downtown glass, noon rain, then a mid-flight switch to a 21:30 thunderstorm at t=8s
+zone downtown_day_to_night 16
+clock 12
+clock 8.0 21 30 0
+weather rain
+weather 8.0 thunderstorm
+point 0.0 -765.245 -810.482 15.820 -6.00 -16.00
+point 4.0 -751.449 -736.762 15.820 -5.75 -13.25
+point 8.0 -737.652 -663.042 15.820 -5.50 -10.50
+point 12.0 -723.856 -589.321 15.820 -5.25 -7.75
+point 16.0 -710.060 -515.601 15.820 -5.00 -5.00
+
+# Zone 3: Beach water, wet sand and palms in noon rain
+zone coast_beach_water_sand 18
+clock 12
+weather rain
+point 0.0 2183.743 1087.094 14.360 -9.00 158.00
+point 4.5 2175.000 1053.000 14.360 -9.50 161.50
+point 9.0 2166.000 1019.000 14.360 -10.00 165.00
+point 13.5 2157.000 985.000 14.360 -10.50 168.50
+point 18.0 2148.000 951.000 14.360 -11.00 172.00
+
+# Zone 4: Harbor, boats and water at clear 05:00 dawn
+zone port_harbor_boats 14
+clock 5
+weather clear
+point 0.0 -6638.154 4243.032 35.350 -9.00 -170.00
+point 3.5 -6620.560 4182.474 32.120 -8.50 -166.75
+point 7.0 -6602.967 4121.916 28.890 -8.00 -163.50
+point 10.5 -6585.373 4061.357 25.660 -7.50 -160.25
+point 14.0 -6567.779 4000.799 22.430 -7.00 -157.00
+
+# Zone 5: Night light/shadow flicker spot in a 21:30 thunderstorm
+zone urban_night_flicker 12
+clock 21 30 0
+weather thunderstorm
+point 0.0 -458.299 1224.583 2.872 -6.80 -44.00
+point 9.0 -456.995 1226.101 2.872 -6.80 -32.00
+point 12.0 -456.995 1226.101 2.872 -6.80 -32.00
+
+# Zone 6: Balcony ferns and trees in noon rain
+zone balcony_ferns_foliage 10
+clock 12
+weather rain
+point 0.0 2014.826 1596.349 25.809 -10.50 10.00
+point 5.0 2015.300 1596.507 25.809 -10.50 18.50
+point 10.0 2015.774 1596.666 25.809 -10.50 27.00
+
+# Zone 7: Mirror spot in a 21:30 thunderstorm
+zone downtown_rt_mirrors 10
+clock 21 30 0
+weather thunderstorm
+point 0.0 -352.250 1518.516 3.218 -15.00 -97.00
+point 5.0 -352.238 1518.016 3.218 -15.00 -88.50
+point 10.0 -352.226 1517.516 3.218 -15.00 -80.00
+
+# Zone 8: Trees and ground shadows at clear 05:00 dawn
+zone overlook_sun_shadow 10
+clock 5
+weather clear
+point 0.0 -5356.800 3486.600 66.710 -15.00 70.00
+point 7.0 -5355.997 3487.461 66.710 -15.00 82.00
+point 10.0 -5355.997 3487.461 66.710 -15.00 82.00
+
+# Zone 9: Nightclub strip neon in 22:30 night rain
+zone nightclub_nine1nine_vault 14
+clock 22 30 0
+weather rain
+point 0.0 -795.000 469.800 15.800 -10.00 -90.00
+point 3.5 -758.000 474.000 13.500 -9.62 -87.00
+point 7.0 -720.000 478.200 12.500 -9.25 -84.00
+point 10.5 -685.000 482.100 12.000 -8.88 -81.00
+point 14.0 -676.000 483.100 12.000 -8.50 -78.00

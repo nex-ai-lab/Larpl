@@ -170,7 +170,7 @@ impl Event {
 #[repr(align(64))]
 struct Shard {
     tid: AtomicU32,
-    entries: [Entry; SLOTS],
+    entries: Box<[Entry]>,
     ring: OnceLock<Box<[Event]>>,
     written: AtomicUsize,
     filtered: AtomicU64,
@@ -178,10 +178,14 @@ struct Shard {
 }
 
 impl Shard {
-    const fn new() -> Self {
+    fn new() -> Self {
+        let mut entries = Vec::with_capacity(SLOTS);
+        for _ in 0..SLOTS {
+            entries.push(Entry::new());
+        }
         Self {
             tid: AtomicU32::new(0),
-            entries: [const { Entry::new() }; SLOTS],
+            entries: entries.into_boxed_slice(),
             ring: OnceLock::new(),
             written: AtomicUsize::new(0),
             filtered: AtomicU64::new(0),
@@ -228,7 +232,25 @@ impl Shard {
     }
 }
 
-static TABLES: [Shard; THREADS] = [const { Shard::new() }; THREADS];
+static TABLES: OnceLock<Box<[Shard]>> = OnceLock::new();
+
+fn tables() -> &'static [Shard] {
+    TABLES.get_or_init(|| {
+        let mut shards = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            shards.push(Shard::new());
+        }
+        shards.into_boxed_slice()
+    })
+}
+
+pub(crate) fn init_tables() {
+    let _ = tables();
+}
+
+fn tables_if_init() -> &'static [Shard] {
+    TABLES.get().map_or(&[], |tables| &**tables)
+}
 
 thread_local! {
     static SHARD: Cell<Option<usize>> = const { Cell::new(None) };
@@ -237,17 +259,18 @@ thread_local! {
 }
 
 fn shard() -> Option<&'static Shard> {
+    let tables = tables();
     SHARD.with(|slot| {
         let index = slot.get().unwrap_or_else(|| {
             let index = NEXT.fetch_add(1, Relaxed);
-            if let Some(shard) = TABLES.get(index) {
+            if let Some(shard) = tables.get(index) {
                 shard.claim(RING.load(Relaxed), MIN_TICKS.load(Relaxed));
                 shard.tid.store(unsafe { GetCurrentThreadId() }, Release);
             }
             slot.set(Some(index));
             index
         });
-        TABLES.get(index)
+        tables.get(index)
     })
 }
 
@@ -862,6 +885,7 @@ pub(crate) fn install(hash: &str, base: usize, size: usize, trace_path: PathBuf)
         }
     }
 
+    init_tables();
     // Cumulative timing and counts have the same origin.
     let _ = REPORT.set(Report {
         start: Instant::now(),
@@ -968,7 +992,7 @@ pub(crate) extern "C" fn exit() {
 fn dump_ring(path: &Path) -> std::io::Result<()> {
     let mut out = BufWriter::new(std::fs::File::create(path)?);
     write_ring(
-        &TABLES,
+        tables_if_init(),
         MAIN_TID.load(Relaxed),
         DROPPED.load(Relaxed),
         &mut out,
@@ -1039,7 +1063,7 @@ impl Report {
         let main_tid = MAIN_TID.load(Relaxed);
         let mut rows: HashMap<u32, (Totals, Totals)> = HashMap::new();
         let mut busy_rows = 0usize;
-        for shard in &TABLES {
+        for shard in tables_if_init() {
             let tid = shard.tid.load(Acquire);
             if tid == 0 {
                 continue;
@@ -1463,7 +1487,7 @@ mod tests {
             note_push(image, other.as_ptr() as usize + 1);
             note_push(image, anim.as_ptr() as usize + 1);
             let index = SHARD.with(Cell::get).unwrap();
-            let mut events: Vec<_> = TABLES[index]
+            let mut events: Vec<_> = tables()[index]
                 .ring
                 .get()
                 .unwrap()
@@ -1778,7 +1802,7 @@ mod tests {
                 let index = SHARD
                     .with(Cell::get)
                     .expect("shard claimed before the timer");
-                let shard = &TABLES[index];
+                let shard = &tables()[index];
                 let ring = shard
                     .ring
                     .get()
@@ -1794,7 +1818,7 @@ mod tests {
                 probe = Some(index);
             });
             let index = probe.unwrap();
-            let mut events: Vec<_> = TABLES[index]
+            let mut events: Vec<_> = tables()[index]
                 .ring
                 .get()
                 .unwrap()
@@ -1807,7 +1831,7 @@ mod tests {
         })
         .join()
         .unwrap();
-        let shard = &TABLES[index];
+        let shard = &tables()[index];
         let (outer_start, outer_end, outer_subject, outer_tag) = outer;
         let (inner_start, inner_end, inner_subject, inner_tag) = inner;
         assert!(outer_start <= inner_start && inner_end <= outer_end);

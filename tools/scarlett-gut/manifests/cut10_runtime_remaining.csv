@@ -1,0 +1,224 @@
+site_rva,family,kind,retail_call_target,call_rva
+0x33ef9,pieces,cell,,
+0x3433e,pieces,cell,,
+0x37a5d,subrender index/track/shadow,inline,,
+0x63e71,tupdate_trace,indirect,qword ptr [rbx + 0x50],0x63e75
+0xc530a,particle offsets,cell,,
+0xc5335,particle offsets,cell,,
+0x1204ca,virtual HUD,cell,,
+0x1204e1,virtual HUD,cell,,
+0x1dc3de,subrender build,after,0x51d1b40,0x1dc3de
+0x20b464,virtual HUD,cell,,
+0x20b46c,virtual HUD,cell,,
+0x48d881,subrender build,after,0x5f40580,0x48d881
+0x4aa60d,particle offsets,cell,,
+0x4aa666,particle offsets,cell,,
+0x4aa698,particle offsets,cell,,
+0x511a91,tupdate_trace,redirect,0x511b10,0x511a91
+0x511af0,reset,special,,
+0x592e7e,mapmouse,before,0xa2deb0,0x592e7e
+0x5df640,joinwake + tupdate_trace,redirect,0x1784d0,0x5df640
+0x654996,subrender build,after,0x51d1b40,0x654996
+0x73c7c0,virtual HUD,cell,,
+0x73c7c8,virtual HUD,cell,,
+0x77a75d,mips,redirect,0x4fd2940,0x77a75d
+0x77a876,mips,redirect,0x979bc0,0x77a876
+0x7c5ee1,vehicle,before,0xb69900,0x7c5ee1
+0x961776,virtual HUD,cell,,
+0x96177c,virtual HUD,cell,,
+0x9d3995,pieces,cell,,
+0xb9a3bd,pad speaker/radio,inline,,
+0xcab820,virtual HUD,cell,,
+0xcab828,virtual HUD,cell,,
+0xcc552c,dynamic compaction,cell,,
+0xcdfe4d,subrender build,after,0x5f40560,0xcdfe4d
+0xd1ab6a,vehicle_notch (via playstation),redirect,0xd1b510,0xd1ab6a
+0xdab0ee,crashguard,indirect,qword ptr [rax + 0x28],0xdab0f1
+0xdab157,crashguard,indirect,qword ptr [rax + 0x90],0xdab162
+0xef5f6f,pieces,cell,,
+0x1064b45,subrender index/track/shadow,inline,,
+0x1065347,subrender index/track/shadow,inline,,
+0x1065707,subrender build,after,0x5f40560,0x1065707
+0x1065e98,subrender build,after,0x51d17a0,0x1065e98
+0x1258b62,subrender LPT,redirect,0x369a50,0x1258b62
+0x12590ba,subrender LPT,redirect,0x369a50,0x12590ba
+0x14201c5,pieces,cell,,
+0x1491356,copyback,redirect,0x4fd2940,0x1491356
+0x156b7a7,virtual HUD,cell,,
+0x156b7d7,virtual HUD,cell,,
+0x15b4b71,subrender LPT,redirect,0x369a50,0x15b4b71
+0x15b5120,subrender LPT,redirect,0x50ccb70,0x15b5120
+0x15b58ae,subrender LPT,redirect,0x369a50,0x15b58ae
+0x15b5c14,subrender LPT,redirect,0x369a50,0x15b5c14
+0x15b5c66,subrender LPT,redirect,0x369a50,0x15b5c66
+0x15b6207,subrender LPT,redirect,0x3298510,0x15b6207
+0x15b63b4,subrender LPT,redirect,0x52d22e0,0x15b63b4
+0x15b644a,subrender LPT,redirect,0x369a50,0x15b644a
+0x15e08d1,subrender size/count/mask,cell,,
+0x16efb58,tlas,before,0x4ee1860,0x16efb58
+0x17c0bfa,virtual HUD,cell,,
+0x17c0c08,virtual HUD,cell,,
+0x1833fe3,virtual HUD,cell,,
+0x1833fed,virtual HUD,cell,,
+0x1914942,letterbox,cell,,
+0x19f4f78,subrender size/count/mask,cell,,
+0x1a4b883,virtual HUD,cell,,
+0x1a4b88f,virtual HUD,cell,,
+0x1d18650,subrender build,after,0x5f40560,0x1d18650
+0x1d488ac,alias cap,cell,,
+0x1d488b1,alias cap,cell,,
+0x1d70b98,display,cell,,
+0x1d881a5,subrender size/count/mask,cell,,
+0x1d885ff,subrender size/count/mask,cell,,
+0x1d88669,subrender size/count/mask,cell,,
+0x1d886e7,subrender size/count/mask,cell,,
+0x1edb02d,virtual HUD,cell,,
+0x1edb046,virtual HUD,cell,,
+0x1edc2b4,virtual HUD,cell,,
+0x1edc2bb,virtual HUD,cell,,
+0x1f6587d,tupdate_trace,redirect,0x5930,0x1f6587d
+0x1fb4e38,virtual HUD,cell,,
+0x1fb4e3e,virtual HUD,cell,,
+0x200ec63,subrender build,after,0x5355850,0x200ec63
+0x2064e5a,tupdate_trace,redirect,0x1784d0,0x2064e5a
+0x21c3b7d,tupdate_trace,redirect,0x5930,0x21c3b7d
+0x221c297,tupdate_trace,indirect,qword ptr [rbx],0x221c29a
+0x221c315,tupdate_trace,redirect,0x4da41a0,0x221c315
+0x221c34a,tupdate_trace,redirect,0x4da41a0,0x221c34a
+0x221c3b9,sysdep,redirect,0x1784d0,0x221c3bd
+0x2322ec3,mapmouse,before,0x2324020,0x2322ec3
+0x2323392,mapmouse,before,0x23246d0,0x2323392
+0x232470f,mapmouse,before,0x23247b0,0x232470f
+0x23402dd,virtual HUD,cell,,
+0x23402f3,virtual HUD,cell,,
+0x2356cc2,pause exit,cell,0x23ad380,0x2356cc5
+0x2470ce4,subrender size/count/mask,cell,,
+0x2473fa1,alias cap,cell,,
+0x2474079,alias cap,cell,,
+0x24740ec,alias cap,cell,,
+0x24789ac,subrender size/count/mask,cell,,
+0x24789c8,async queue,redirect,0x247a670,0x24789c8
+0x24792e5,subrender build,after,0x6de60,0x24792e5
+0x247ad45,display,cell,,
+0x247ad4a,display,cell,,
+0x247af2b,display,cell,,
+0x248b607,subrender size/count/mask,cell,,
+0x256fb79,tupdate_trace,indirect,qword ptr [rsi + 0xb0],0x256fb7d
+0x256fbd5,tupdate_trace,indirect,qword ptr [rsi + 0xb0],0x256fbd9
+0x2570357,tupdate_trace,indirect,qword ptr [rsi + 0x30],0x257035b
+0x2570651,tupdate_trace,indirect,qword ptr [rdx + 0x50],0x2570658
+0x258dba1,tupdate_trace,redirect,0x1784d0,0x258dba1
+0x258dc16,tupdate_trace,indirect,qword ptr [rbx + 0x50],0x258dc1a
+0x25d3945,virtual HUD,cell,,
+0x25d394b,virtual HUD,cell,,
+0x25efad0,virtual HUD,cell,,
+0x25efae0,virtual HUD,cell,,
+0x2627eef,virtual HUD,cell,,
+0x2627ef5,virtual HUD,cell,,
+0x27f6bc7,virtual HUD,cell,,
+0x27f6bcd,virtual HUD,cell,,
+0x28c0794,virtual HUD,cell,,
+0x28c07b1,virtual HUD,cell,,
+0x28edcbb,virtual HUD,cell,,
+0x28edd00,virtual HUD,cell,,
+0x28f1e7e,display,cell,,
+0x28fde4a,virtual HUD,cell,,
+0x28fde50,virtual HUD,cell,,
+0x323910e,virtual HUD,cell,,
+0x323911c,virtual HUD,cell,,
+0x325219d,subrender build,after,0x51d17a0,0x325219d
+0x325a33b,pieces,cell,,
+0x3262703,RT collector,inline,,
+0x3296154,subrender size/count/mask,cell,,
+0x329b604,subrender size/count/mask,cell,,
+0x32b0b04,subrender size/count/mask,cell,,
+0x32b2e09,subrender build,after,0x51d17a0,0x32b2e09
+0x32b439b,subrender build,after,0x51d17a0,0x32b439b
+0x32b5cb1,subrender build,after,0x51d17a0,0x32b5cb1
+0x32b9e34,subrender size/count/mask,cell,,
+0x32bcf46,virtual HUD,cell,,
+0x32bcf56,virtual HUD,cell,,
+0x32be26d,virtual HUD,cell,,
+0x32be275,virtual HUD,cell,,
+0x32be289,HUD bounds,cell,,
+0x354c846,subrender build,after,0x51d17a0,0x354c846
+0x359defd,rain,redirect,0x11a9430,0x359defd
+0x359df10,rain,redirect,0x11a9430,0x359df10
+0x3921c1c,tupdate_trace,redirect,0x5930,0x3921c1c
+0x39db069,pieces,cell,,
+0x39db2f6,pieces,cell,,
+0x3a00051,virtual HUD,cell,,
+0x3a00086,virtual HUD,cell,,
+0x3a00efc,pieces,cell,,
+0x3c2dd60,virtual HUD,cell,,
+0x3c2dd68,virtual HUD,cell,,
+0x3d97304,tupdate_trace,redirect,0x26786c0,0x3d97304
+0x3d97310,tupdate_trace,redirect,0x2097ac0,0x3d97310
+0x3d9731c,tupdate_trace,redirect,0x3d97350,0x3d9731c
+0x3d9739a,tupdate_trace,redirect,0x1784d0,0x3d9739a
+0x3e95141,weather,cell,,
+0x43c38dc,subrender size/count/mask,cell,,
+0x43c3b41,subrender LPT,redirect,0x4e9b640,0x43c3b41
+0x43c3b96,subrender LPT,redirect,0x4e9b630,0x43c3b96
+0x43c3c08,subrender LPT,redirect,0x4e9b630,0x43c3c08
+0x43c407a,subrender LPT,redirect,0x5930,0x43c407a
+0x43c41db,subrender index/track/shadow,inline,,
+0x43c42ac,subrender LPT,redirect,0x4e9b640,0x43c42ac
+0x43c430f,subrender LPT,redirect,0x43c4370,0x43c430f
+0x43c5937,pieces,cell,,
+0x48b46b9,tupdate_trace,indirect,rax,0x48b46bc
+0x48b471d,tupdate_trace,indirect,rax,0x48b4720
+0x4ade444,subrender size/count/mask,cell,,
+0x4b95c27,pieces,cell,,
+0x4d9da60,mpmc_pop_hook,special,,
+0x4da415c,tupdate_trace,redirect,0x4da41a0,0x4da415c
+0x4dbd74d,subrender index/track/shadow,inline,,
+0x4dbd7e0,subrender index/track/shadow,inline,,
+0x4dbd7e9,subrender index/track/shadow,inline,,
+0x4dbe4ef,subrender index/track/shadow,inline,,
+0x4dbe572,subrender index/track/shadow,inline,,
+0x4dbe57c,subrender index/track/shadow,inline,,
+0x4de565f,particle offsets,cell,,
+0x4de69cf,pad speaker/radio,inline,,
+0x4de6bc0,pad speaker/radio,inline,,
+0x4deb657,subrender size/count/mask,cell,,
+0x4e53aac,tupdate_trace,redirect,0x5930,0x4e53aac
+0x4e96cbb,pieces,cell,,
+0x4f21f00,virtual HUD,cell,,
+0x4f21f10,virtual HUD,cell,,
+0x4f5dd35,particle offsets,cell,,
+0x4f5dd60,particle offsets,cell,,
+0x4f801c6,pieces,cell,,
+0x4fa8650,replay,special,,
+0x5098988,tupdate_trace,redirect,0x1784d0,0x5098988
+0x5098990,ended,special,,
+0x50f6be1,tupdate_trace,redirect,0x4da41a0,0x50f6be1
+0x5180d5e,tupdate_trace,redirect,0x1784d0,0x5180d5e
+0x5267747,audio,cell,,
+0x5271933,tupdate_trace,redirect,0x4da41a0,0x5271933
+0x5338c0e,particle offsets,cell,,
+0x55774cc,subrender build,after,0x5355850,0x55774cc
+0x55cc060,subrender size/count/mask,cell,,
+0x55cc066,subrender size/count/mask,cell,,
+0x55ff285,display,cell,,
+0x5ada160,jobpool,redirect,0x50cef40,0x5ada160
+0x5b67adc,virtual HUD,cell,,
+0x5b67ae3,virtual HUD,cell,,
+0x5b67bba,virtual HUD,cell,,
+0x5b67bc1,virtual HUD,cell,,
+0x5b6d756,virtual HUD,cell,,
+0x5b6d7bf,virtual HUD,cell,,
+0x5b6d9ca,virtual HUD,cell,,
+0x5b6d9d2,virtual HUD,cell,,
+0x5bc2a2c,virtual HUD,cell,,
+0x5bc2a32,virtual HUD,cell,,
+0x5bfa640,virtual HUD,cell,,
+0x5bfa648,virtual HUD,cell,,
+0x5c0c668,subrender build,after,0x51d17a0,0x5c0c668
+0x5c0c6a4,subrender build,after,0x51d17a0,0x5c0c6a4
+0x5c0c6e0,subrender build,after,0x51d17a0,0x5c0c6e0
+0x5cb302b,pad haptics,tail,0x58fbaa0,0x5cb302b
+0x5d448d7,subrender build,after,0x51d17a0,0x5d448d7
+0x5eb278d,alias cap,cell,,
+0x5efbd20,virtual HUD,cell,,
+0x5efbd28,virtual HUD,cell,,

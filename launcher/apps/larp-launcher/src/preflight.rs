@@ -33,6 +33,35 @@ pub struct HealthReport {
 }
 
 impl HealthReport {
+    /// Append Native-VI checks to the existing health UI and diagnostics.
+    pub fn append_native_preflight(
+        &mut self,
+        report: &crate::native_preflight::NativePreflightReport,
+    ) {
+        use crate::native_preflight::CheckSeverity;
+        for check in &report.checks {
+            let severity = match check.severity {
+                CheckSeverity::Pass => HealthSeverity::Ok,
+                CheckSeverity::Advisory => HealthSeverity::Tip,
+                CheckSeverity::Warn => HealthSeverity::Warning,
+                CheckSeverity::Block => HealthSeverity::Critical,
+            };
+            self.checks.push(HealthCheck {
+                id: check.id.into(),
+                title: check.title.clone(),
+                severity,
+                detail: check.detail.clone(),
+                action: check.action.map(str::to_owned),
+            });
+            use std::fmt::Write;
+            let _ = writeln!(
+                self.system_log,
+                "[{severity:?}] {}: {}",
+                check.title, check.detail
+            );
+        }
+    }
+
     pub fn issue_count(&self) -> usize {
         self.checks
             .iter()
@@ -197,13 +226,45 @@ pub fn ensure_game_bar_registration(exe_paths: &[PathBuf]) -> Result<usize> {
     }
 }
 
-/// Collect all runtime executable paths present under `<root>/bin/` for registry registration.
+/// Collect installed runtime executable paths for registry registration.
 pub fn runtime_exe_paths(root: &Path) -> Vec<PathBuf> {
     ["larp.exe", "larp-znver5.exe", "larp-alderlake.exe"]
         .into_iter()
         .map(|leaf| root.join("bin").join(leaf))
         .filter(|p| p.is_file())
+        .chain(
+            crate::native_setup::GENERATIONS
+                .into_iter()
+                .map(|names| root.join(names.exe))
+                .filter(|exe| crate::native_setup::is_native_exe(exe)),
+        )
         .collect()
+}
+
+#[test]
+fn runtime_registration_includes_only_installed_native_and_hosted_images() -> Result<()> {
+    use crate::native_setup::{LEGACY, MANIFEST_FILE, NATIVE_EXE};
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::create_dir(root.join("bin"))?;
+    fs::write(root.join("bin/larp.exe"), b"hosted")?;
+    fs::write(root.join("bin/larp-launcher.exe"), b"launcher")?;
+    assert_eq!(runtime_exe_paths(root), [root.join("bin/larp.exe")]);
+    fs::write(root.join(LEGACY.exe), b"native")?;
+    assert_eq!(
+        runtime_exe_paths(root),
+        [root.join("bin/larp.exe"), root.join(LEGACY.exe)]
+    );
+    fs::remove_file(root.join(LEGACY.exe))?;
+    fs::write(root.join(NATIVE_EXE), b"native")?;
+    assert_eq!(runtime_exe_paths(root), [root.join("bin/larp.exe")]);
+    fs::write(root.join(MANIFEST_FILE), b"{}")?;
+    assert_eq!(
+        runtime_exe_paths(root),
+        [root.join("bin/larp.exe"), root.join(NATIVE_EXE)]
+    );
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,7 +411,30 @@ pub fn run_health_checks(
     nv_heap_mib: Option<u32>,
     game_dir: Option<&Path>,
 ) -> Result<HealthReport> {
-    let mut checks = game_dir.map(game_file_checks).unwrap_or_default();
+    run_health_checks_with_wine(
+        root,
+        cfg,
+        hw,
+        nv_heap_mib,
+        game_dir,
+        crate::nv_heap::is_running_under_wine(),
+    )
+}
+
+pub fn run_health_checks_with_wine(
+    root: &Path,
+    cfg: &LmbConfig,
+    hw: &discover::Hardware,
+    nv_heap_mib: Option<u32>,
+    game_dir: Option<&Path>,
+    under_wine: bool,
+) -> Result<HealthReport> {
+    let native = discover::launch_target(root) == discover::LaunchTarget::NativeDirect;
+    let mut checks = if native {
+        Vec::new()
+    } else {
+        game_dir.map(game_file_checks).unwrap_or_default()
+    };
     let vendor = hw.vendor_name();
     let fg_on = matches!(
         cfg.graphics.frame_generation.as_str(),
@@ -383,28 +467,39 @@ pub fn run_health_checks(
             None => {}
         }
 
-        match nv_heap_mib {
-            Some(mb) if mb < MIN_NV_HEAP_MIB => {
-                checks.push(HealthCheck {
-                    id: "nvidia.shader_heap".into(),
-                    title: format!("NVIDIA shader heap too small ({mb} MiB)"),
-                    severity: HealthSeverity::Warning,
-                    detail: format!(
-                        "Current NVIDIA shader heap is {mb} MiB (< {MIN_NV_HEAP_MIB} MiB). Increase it to prevent 0x887A0005 Device Removed crashes."
-                    ),
-                    action: Some("Fix NVIDIA shader heap".into()),
-                });
+        if under_wine {
+            checks.push(HealthCheck {
+                id: "nvidia.shader_heap".into(),
+                title: crate::nv_heap::WINE_SKIP_STATUS.into(),
+                severity: HealthSeverity::Ok,
+                detail: "Windows NVIDIA driver profile (DRS) checks are skipped under Wine/Proton."
+                    .into(),
+                action: None,
+            });
+        } else {
+            match nv_heap_mib {
+                Some(mb) if mb < MIN_NV_HEAP_MIB => {
+                    checks.push(HealthCheck {
+                        id: "nvidia.shader_heap".into(),
+                        title: format!("NVIDIA shader heap too small ({mb} MiB)"),
+                        severity: HealthSeverity::Warning,
+                        detail: format!(
+                            "Current NVIDIA shader heap is {mb} MiB (< {MIN_NV_HEAP_MIB} MiB). Increase it to prevent 0x887A0005 Device Removed crashes."
+                        ),
+                        action: Some("Fix NVIDIA shader heap".into()),
+                    });
+                }
+                Some(mb) => {
+                    checks.push(HealthCheck {
+                        id: "nvidia.shader_heap".into(),
+                        title: format!("NVIDIA shader heap {mb} MiB"),
+                        severity: HealthSeverity::Ok,
+                        detail: format!("Shader heap ({mb} MiB) is adequate."),
+                        action: None,
+                    });
+                }
+                None => {}
             }
-            Some(mb) => {
-                checks.push(HealthCheck {
-                    id: "nvidia.shader_heap".into(),
-                    title: format!("NVIDIA shader heap {mb} MiB"),
-                    severity: HealthSeverity::Ok,
-                    detail: format!("Shader heap ({mb} MiB) is adequate."),
-                    action: None,
-                });
-            }
-            None => {}
         }
     }
 
@@ -463,6 +558,16 @@ pub fn run_health_checks(
         });
     }
 
+    if root.join("lmb.toml").is_file() && root.join("env.ini").is_file() {
+        checks.push(HealthCheck {
+            id: "config.ignored_env_ini".into(),
+            title: "env.ini is ignored once lmb.toml exists".into(),
+            severity: HealthSeverity::Warning,
+            detail: crate::migrate::IGNORED_ENV_INI_WARNING.into(),
+            action: None,
+        });
+    }
+
     // 8. Windows Power Saver plan
     if hw.power_saver_active == Some(true) {
         checks.push(HealthCheck {
@@ -516,14 +621,30 @@ pub fn run_health_checks(
         log.push_str(&format!("check[{}] {:?}: {}\n", c.id, c.severity, c.title));
     }
 
-    let logs_dir = inside(root, Path::new("logs"))?;
-    fs::create_dir_all(&logs_dir)?;
-    atomic(&logs_dir.join("system.log"), log.as_bytes())?;
-
-    Ok(HealthReport {
+    let mut report = HealthReport {
         checks,
         system_log: log,
-    })
+    };
+    if native {
+        use crate::native_preflight::*;
+        let recorded = crate::native_setup::recorded_source(root);
+        let request = NativeProbeRequest {
+            source_dir: recorded.as_deref().or(game_dir).unwrap_or(root),
+            install_dir: root,
+            adapter_luid: None,
+        };
+        if let Ok(native_report) = run_native_preflight(
+            &SystemCapabilityProbe,
+            &request,
+            &NativePreflightPolicy::default(),
+        ) {
+            report.append_native_preflight(&native_report);
+        }
+    }
+    let logs_dir = inside(root, Path::new("logs"))?;
+    fs::create_dir_all(&logs_dir)?;
+    atomic(&logs_dir.join("system.log"), report.system_log.as_bytes())?;
+    Ok(report)
 }
 
 fn game_file_checks(dir: &Path) -> Vec<HealthCheck> {
@@ -603,6 +724,8 @@ pub struct CrashDiagnosis {
     pub faulting_pipelines: Vec<String>,
     #[serde(default)]
     pub mods_active: bool,
+    #[serde(default)]
+    pub launch_id: Option<String>,
     pub actions: Vec<CrashAction>,
 }
 
@@ -620,9 +743,40 @@ pub fn parse_pipelines_in_flight(text: &str) -> Vec<String> {
     hashes
 }
 
+fn device_removed(vendor: &str) -> (String, Vec<CrashAction>) {
+    if vendor == "nvidia" {
+        return (
+            format!(
+                "The GPU driver reset or timed out. Check your NVIDIA shader heap (>= {MIN_NV_HEAP_MIB} MiB) and GPU driver (>= {}.{:02}), or clear the shader cache.",
+                MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1
+            ),
+            vec![
+                CrashAction::FixNvidiaHeap,
+                CrashAction::ClearShaderCache,
+                CrashAction::CreateBugReport,
+            ],
+        );
+    }
+    let driver = match vendor {
+        "amd" => "AMD Software: Adrenalin Edition",
+        "intel" => "the Intel graphics driver",
+        _ => "your graphics driver",
+    };
+    (
+        format!(
+            "The GPU driver reset or timed out. Update {driver}, remove any GPU overclock or undervolt, lower texture and ray tracing quality if video memory is full, or clear the shader cache."
+        ),
+        vec![
+            CrashAction::ClearShaderCache,
+            CrashAction::RestoreLastSettings,
+            CrashAction::CreateBugReport,
+        ],
+    )
+}
+
 /// Decode a non-zero game exit code and inspect `logs/pipelines-in-flight.txt`
 /// to produce an actionable recovery card for Stage 2 UI.
-pub fn decode_crash(exit_code: i32, root: &Path) -> CrashDiagnosis {
+pub fn decode_crash(exit_code: i32, root: &Path, gpu_vendor: &str) -> CrashDiagnosis {
     let code = exit_code as u32;
     let code_hex = format!("0x{code:08X}");
 
@@ -633,18 +787,14 @@ pub fn decode_crash(exit_code: i32, root: &Path) -> CrashDiagnosis {
         .unwrap_or_default();
 
     let (title, summary, mut actions) = match code {
-        0x887A0005 | 0x887A0006 => (
-            "GPU Device Removed / Hung (DXGI)".to_string(),
-            format!(
-                "The GPU driver reset or timed out. Check your NVIDIA shader heap (>= {MIN_NV_HEAP_MIB} MiB) and GPU driver (>= {}.{:02}), or clear the shader cache.",
-                MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1
-            ),
-            vec![
-                CrashAction::FixNvidiaHeap,
-                CrashAction::ClearShaderCache,
-                CrashAction::CreateBugReport,
-            ],
-        ),
+        0x887A0005 | 0x887A0006 => {
+            let (summary, actions) = device_removed(gpu_vendor);
+            (
+                "GPU Device Removed / Hung (DXGI)".to_string(),
+                summary,
+                actions,
+            )
+        }
         0xC0000409 => (
             "Stack Buffer Overrun (0xC0000409)".to_string(),
             "The runtime exited with STATUS_STACK_BUFFER_OVERRUN. This is often caused by conflicting overlays, outdated drivers, or a corrupted shader cache.".to_string(),
@@ -654,11 +804,23 @@ pub fn decode_crash(exit_code: i32, root: &Path) -> CrashDiagnosis {
                 CrashAction::CreateBugReport,
             ],
         ),
-        0xC000001D => (
-            "CPU Instruction Set Mismatch (0xC000001D)".to_string(),
-            "An illegal CPU instruction was encountered (commonly launching bin\\larp-znver5.exe directly on an Intel or non-Zen 5 CPU). Launch through larp-launcher.exe or switch to the universal x86-64-v3 binary (bin\\larp.exe).".to_string(),
-            vec![CrashAction::SwitchToV3Cpu, CrashAction::CreateBugReport],
-        ),
+        0xC000001D => {
+            let (summary, actions) = match discover::launch_target(root) {
+                discover::LaunchTarget::Hosted => (
+                    "The runtime encountered an illegal CPU instruction. Switch to the universal x86-64-v3 binary (bin\\larp.exe) and try again.",
+                    vec![CrashAction::SwitchToV3Cpu, CrashAction::CreateBugReport],
+                ),
+                discover::LaunchTarget::NativeDirect => (
+                    "The native runtime encountered an illegal CPU instruction. Run Native Setup to verify the runtime for this PC. If the crash repeats, create a bug report.",
+                    vec![CrashAction::CreateBugReport],
+                ),
+            };
+            (
+                "CPU Instruction Set Mismatch (0xC000001D)".to_owned(),
+                summary.to_owned(),
+                actions,
+            )
+        }
         0x4E4F4350 => (
             "Unsupported CPU (NOCP / Missing AVX2+FMA)".to_string(),
             "This CPU does not advertise required x86-64-v3 (AVX2/FMA) features needed by the runtime.".to_string(),
@@ -691,14 +853,26 @@ pub fn decode_crash(exit_code: i32, root: &Path) -> CrashDiagnosis {
         );
     }
 
-    let mods_active = inside(root, Path::new("logs/session.json"))
+    let session_json = inside(root, Path::new("logs/session.json"))
         .ok()
         .and_then(|p| read(&p, 65536).ok())
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .is_some_and(|v| {
-            v["mods_active"].as_bool().unwrap_or(false)
-                && !v["clean_launch"].as_bool().unwrap_or(false)
-        });
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let mods_active = session_json.as_ref().is_some_and(|v| {
+        v["mods_active"].as_bool().unwrap_or(false)
+            && !v["clean_launch"].as_bool().unwrap_or(false)
+    });
+    let launch_id = session_json
+        .as_ref()
+        .and_then(|v| v["launch_id"].as_str())
+        .map(str::trim)
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .map(str::to_owned);
 
     let mut summary = summary;
     if mods_active {
@@ -715,6 +889,7 @@ pub fn decode_crash(exit_code: i32, root: &Path) -> CrashDiagnosis {
         summary,
         faulting_pipelines,
         mods_active,
+        launch_id,
         actions,
     }
 }
@@ -749,6 +924,10 @@ pub fn apply_skip_pipelines(root: &Path, hashes: &[String]) -> Result<Vec<String
 
 /// 1-click remediation: force universal `x86-64-v3` binary (`larp.exe`) in `lmb.toml` `[overrides]`.
 pub fn apply_force_v3(root: &Path) -> Result<()> {
+    ensure!(
+        discover::launch_target(root) == discover::LaunchTarget::Hosted,
+        "Switching CPU binaries requires a hosted installation"
+    );
     let mut cfg = store::load_lmb(root)?;
     cfg.overrides
         .insert("LARP_CPU_VARIANT".into(), "x86-64-v3".into());
@@ -1022,7 +1201,7 @@ mod tests {
             developer_mode: Some(false),
             ..Default::default()
         };
-        let report = run_health_checks(root, &cfg, &hw, Some(512), None)?;
+        let report = run_health_checks_with_wine(root, &cfg, &hw, Some(512), None, false)?;
         assert!(
             report
                 .checks
@@ -1095,7 +1274,7 @@ mod tests {
             Some(MIN_NV_HEAP_MIB)
         );
         let heap_check = |mib: u32| -> Result<HealthCheck> {
-            run_health_checks(root, &LmbConfig::default(), &hw, Some(mib), None)?
+            run_health_checks_with_wine(root, &LmbConfig::default(), &hw, Some(mib), None, false)?
                 .checks
                 .into_iter()
                 .find(|c| c.id == "nvidia.shader_heap")
@@ -1112,7 +1291,7 @@ mod tests {
             assert_eq!(check.severity, HealthSeverity::Ok, "{adequate}");
             assert_eq!(check.action, None, "{adequate}");
         }
-        let dxgi = decode_crash(0x887A0005u32 as i32, root);
+        let dxgi = decode_crash(0x887A0005u32 as i32, root, hw.vendor_name());
         assert!(
             dxgi.summary.contains("shader heap (>= 2048 MiB)"),
             "{}",
@@ -1131,7 +1310,7 @@ mod tests {
             "slot 0: 0x0ae87df57872cddb (PS)\nslot 1: A9F81CB27F8ACF70\n",
         )?;
 
-        let dxgi = decode_crash(0x887A0005u32 as i32, root);
+        let dxgi = decode_crash(0x887A0005u32 as i32, root, "nvidia");
         assert_eq!(dxgi.code_hex, "0x887A0005");
         assert_eq!(
             dxgi.faulting_pipelines,
@@ -1143,10 +1322,10 @@ mod tests {
         ));
         assert!(dxgi.actions.contains(&CrashAction::FixNvidiaHeap));
 
-        let stack = decode_crash(0xC0000409u32 as i32, root);
+        let stack = decode_crash(0xC0000409u32 as i32, root, "nvidia");
         assert!(stack.title.contains("Stack Buffer Overrun"));
 
-        let isa = decode_crash(0xC000001Du32 as i32, root);
+        let isa = decode_crash(0xC000001Du32 as i32, root, "nvidia");
         assert!(isa.actions.contains(&CrashAction::SwitchToV3Cpu));
 
         // 1-click remediations persist cleanly into lmb.toml
@@ -1186,16 +1365,57 @@ mod tests {
             root.join("logs/session.json"),
             r#"{"mods_active":true,"clean_launch":false,"exit_code":-1073741819}"#,
         )?;
-        let diag = decode_crash(0xC0000005u32 as i32, root);
+        let diag = decode_crash(0xC0000005u32 as i32, root, "nvidia");
         assert!(diag.mods_active);
         assert_eq!(diag.actions[0], CrashAction::CleanLaunchMods);
         assert!(diag.summary.contains("Relaunch Without Mods"));
         Ok(())
     }
     #[test]
+    fn device_removed_advice_names_the_shader_heap_only_on_nvidia() {
+        let dir = tempfile::tempdir().unwrap();
+        for (vendor, gpu, driver) in [
+            (Some(0x10de), "NVIDIA GeForce RTX 5090", None),
+            (
+                Some(0x1002),
+                "AMD Radeon RX 9070 XT",
+                Some("AMD Software: Adrenalin Edition"),
+            ),
+            (
+                Some(0x8086),
+                "Intel Arc B580",
+                Some("the Intel graphics driver"),
+            ),
+            (None, "Unnamed adapter", Some("your graphics driver")),
+        ] {
+            let hw = discover::Hardware {
+                vendor,
+                gpu: Some(gpu.into()),
+                ..Default::default()
+            };
+            for code in [0x887A0005_u32, 0x887A0006] {
+                let diag = decode_crash(code as i32, dir.path(), hw.vendor_name());
+                let nvidia = driver.is_none();
+                let summary = &diag.summary;
+                assert_eq!(summary.contains("NVIDIA"), nvidia, "{gpu}: {summary}");
+                assert_eq!(summary.contains("shader heap"), nvidia, "{gpu}: {summary}");
+                assert_eq!(
+                    diag.actions.contains(&CrashAction::FixNvidiaHeap),
+                    nvidia,
+                    "{gpu}"
+                );
+                assert!(diag.actions.contains(&CrashAction::ClearShaderCache));
+                if let Some(driver) = driver {
+                    assert!(summary.contains(driver), "{gpu}: {summary}");
+                    assert!(summary.contains("video memory"), "{gpu}: {summary}");
+                }
+            }
+        }
+    }
+    #[test]
     fn device_removed_crash_hint_uses_min_nvidia_driver_floor() {
         let dir = tempfile::tempdir().unwrap();
-        let diag = decode_crash(0x887A0005_u32 as i32, dir.path());
+        let diag = decode_crash(0x887A0005_u32 as i32, dir.path(), "nvidia");
         assert!(
             diag.summary.contains("576.00"),
             "expected MIN_NVIDIA_DRIVER (576.00) in summary: {}",
@@ -1206,5 +1426,48 @@ mod tests {
             "stale 621.01 floor must not appear in summary: {}",
             diag.summary
         );
+    }
+
+    #[test]
+    fn health_checks_skip_drs_under_wine_and_warn_on_ignored_env_ini() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("lmb.toml"), "[graphics]\n")?;
+        fs::write(root.join("env.ini"), "LARP_MOUSE_CAMERA=off\n")?;
+        let hw = discover::Hardware {
+            vendor: Some(0x10de),
+            gpu: Some("NVIDIA GeForce RTX 4090".into()),
+            dedicated_mib: Some(24 * 1024),
+            driver_version: Some("621.47".into()),
+            ..Default::default()
+        };
+        let cfg = LmbConfig::default();
+
+        let wine_report = run_health_checks_with_wine(root, &cfg, &hw, Some(512), None, true)?;
+        let heap_wine = wine_report
+            .checks
+            .iter()
+            .find(|c| c.id == "nvidia.shader_heap")
+            .unwrap();
+        assert_eq!(heap_wine.severity, HealthSeverity::Ok);
+        assert_eq!(heap_wine.title, crate::nv_heap::WINE_SKIP_STATUS);
+        assert!(heap_wine.action.is_none());
+        let env_check = wine_report
+            .checks
+            .iter()
+            .find(|c| c.id == "config.ignored_env_ini")
+            .unwrap();
+        assert_eq!(env_check.severity, HealthSeverity::Warning);
+        assert_eq!(env_check.detail, crate::migrate::IGNORED_ENV_INI_WARNING);
+
+        let native_report = run_health_checks_with_wine(root, &cfg, &hw, Some(512), None, false)?;
+        let heap_native = native_report
+            .checks
+            .iter()
+            .find(|c| c.id == "nvidia.shader_heap")
+            .unwrap();
+        assert_eq!(heap_native.severity, HealthSeverity::Warning);
+        assert!(heap_native.action.is_some());
+        Ok(())
     }
 }

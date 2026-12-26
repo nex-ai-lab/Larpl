@@ -1,8 +1,8 @@
-//! Persistent TLAS (`LARP_PTLAS=1`, strictly default-OFF).
+//! Persistent TLAS (default ON, `LARP_PTLAS=0` opts out).
 //!
 //! `scarlett.exe` creates and rebuilds its 4 per-partition TLASes from scratch every frame
 //! (`scene=0, partitions 0..3`, zero `ALLOW_UPDATE`), reusing the same guest destination VAs
-//! (`job.dest`) across frames. When `LARP_PTLAS=1` is explicitly enabled, this state machine:
+//! (`job.dest`) across frames. When enabled, this state machine:
 //! - Adds `ALLOW_UPDATE` on initial / refresh full builds when destination and scratch budgets
 //!   satisfy the `ALLOW_UPDATE` prebuild requirements.
 //! - Converts steady-state subsequent builds at the same `guest_dest_va` with identical
@@ -27,13 +27,14 @@ pub(super) const PERFORM_UPDATE: u32 =
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
 pub(super) const DEFAULT_REBUILD_EVERY: u32 = 30;
 const MAX_REBUILD_EVERY: u32 = 10_000;
+const CADENCE_STAGGER_SLOTS: u64 = 4;
 /// Root constants count for [`INSTANCES_PTLAS`]: `(count, entries, bias, unused, inert_lo, inert_hi)`.
 pub(super) const INSTANCES_PTLAS_CONSTANTS: u32 = 6;
 
 /// PTLAS-only variant of [`super::INSTANCES`].
 ///
 /// DXR forbids an instance in a TLAS from transitioning between inactive (`AccelerationStructure == 0`)
-/// and active across in-place `PERFORM_UPDATE` builds. Whenever `LARP_PTLAS=1` is active, this pass
+/// and active across in-place `PERFORM_UPDATE` builds. When PTLAS is active, this pass
 /// substitutes a layer-owned inert stand-in BLAS (`inert_lo | (inert_hi << 32)`, containing one NaN-x
 /// inactive triangle) with `InstanceMask = 0` on both `Live`-table misses AND null title BLAS
 /// addresses so every instance in every PTLAS-tracked TLAS keeps a valid non-null BLAS pointer across
@@ -98,7 +99,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 ";
 
-/// Whether persistent TLAS promotion is allowed to activate: requires `LARP_PTLAS=1` AND a valid
+/// Whether persistent TLAS promotion is allowed to activate: requires PTLAS to be enabled and a valid
 /// non-null layer-owned inert stand-in BLAS GPU VA so no instance can ever become inactive (`0`).
 #[inline]
 pub(super) fn can_activate(is_enabled: bool, inert_blas_gpu: Option<u64>) -> bool {
@@ -106,7 +107,7 @@ pub(super) fn can_activate(is_enabled: bool, inert_blas_gpu: Option<u64>) -> boo
 }
 
 /// Builds a single layer-owned inert BLAS (1 triangle with `v0.x = NaN`, which DXR marks as an
-/// inactive primitive) once at `Ready` creation when `LARP_PTLAS=1`. Kept alive for process
+/// inactive primitive) once at `Ready` creation when PTLAS is enabled. Kept alive for process
 /// lifetime so PTLAS instances can safely swap between real BLASes and this stand-in under
 /// `PERFORM_UPDATE` without ever writing a null `AccelerationStructure` address.
 pub(super) fn build_inert_blas(
@@ -158,7 +159,7 @@ pub(super) fn build_inert_blas(
     )?;
     crate::host::name(&structure, || "host ray tracing: PTLAS inert stand-in BLAS".into());
     let list = host.new_list().ok()?;
-    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    let l4 = list.list().cast::<ID3D12GraphicsCommandList4>().ok()?;
     list.mark_work();
     // SAFETY: open list with live buffers held until `host.execute` finishes.
     let gpu = unsafe {
@@ -170,7 +171,7 @@ pub(super) fn build_inert_blas(
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
-        crate::barriers::t4_order_builds(&list.list);
+        crate::barriers::t4_order_builds(list.list());
         gpu
     };
     list.keep(&verts);
@@ -210,16 +211,6 @@ fn translate_instance_word3(
     (d3, copy, missed)
 }
 
-/// Parse a strictly default-OFF opt-in boolean (`1`/`on`/`true`/`yes` enable; all else disables).
-pub(super) fn parse_enabled(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|v| {
-        v == "1"
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-    })
-}
-
 /// Parse `LARP_PTLAS_REBUILD_EVERY` (default `30`, clamped to `1..=10_000`).
 pub(super) fn parse_rebuild_every(value: Option<&str>) -> u32 {
     value
@@ -227,7 +218,7 @@ pub(super) fn parse_rebuild_every(value: Option<&str>) -> u32 {
         .map_or(DEFAULT_REBUILD_EVERY, |n| n.clamp(1, MAX_REBUILD_EVERY))
 }
 
-/// Whether `LARP_PTLAS=1` is enabled (strictly default-OFF).
+/// Whether persistent TLAS is enabled. Defaults on and honors explicit opt-outs.
 #[inline]
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -241,12 +232,12 @@ pub(super) fn enabled() -> bool {
 #[inline(never)]
 fn enabled_init(cell: &OnceLock<bool>) -> bool {
     *cell.get_or_init(|| {
-        let on = parse_enabled(std::env::var("LARP_PTLAS").ok().as_deref());
+        let on = crate::perf_flags::flag_on_default_on(std::env::var("LARP_PTLAS").ok().as_deref());
         if on {
             let every = rebuild_every();
             tracing::info!(
                 every,
-                "host ray tracing: persistent TLAS (LARP_PTLAS=1) enabled; SAH full rebuild every {every} frames"
+                "host ray tracing: persistent TLAS (LARP_PTLAS) enabled; SAH full rebuild every {every} frames"
             );
         }
         on
@@ -270,6 +261,8 @@ pub(super) struct Slot {
     pub(super) base_flags: u32,
     /// Host GPU VA where the TLAS is resident.
     pub(super) gpu: u64,
+    /// Resident TLAS byte span (for shadow/gut overlap invalidation).
+    pub(super) dest_bytes: u64,
     /// Consecutive `PERFORM_UPDATE`s completed since the last full `ALLOW_UPDATE` build.
     pub(super) updates_since_rebuild: u32,
     /// Recording ID that created/updated this slot (for unsubmitted-recording rollback).
@@ -391,12 +384,65 @@ pub(super) fn decide(
 }
 
 /// Slot table keyed by `guest_dest_va`.
+static NEXT_SLOT_PHASE: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn stagger_phase_offset(slot_index: u64, every: u32) -> u32 {
+    let cadence = every.max(1);
+    (((slot_index % CADENCE_STAGGER_SLOTS) * u64::from(cadence)) / CADENCE_STAGGER_SLOTS) as u32
+}
+
+#[inline]
+pub(super) fn initial_updates_since_rebuild(reason: FullReason, every: u32) -> u32 {
+    match reason {
+        FullReason::Initial => {
+            stagger_phase_offset(NEXT_SLOT_PHASE.fetch_add(1, Ordering::Relaxed), every)
+        }
+        FullReason::CountChanged | FullReason::CadenceRefresh | FullReason::Incompatible => 0,
+    }
+}
+
 static SLOTS: Mutex<Option<HashMap<u64, Slot>>> = Mutex::new(None);
-/// Lock-free fast gate so `put`/`gone` never contend on `SLOTS` while `LARP_PTLAS` is off.
-static HAS_SLOTS: AtomicBool = AtomicBool::new(false);
+/// Low bit is occupancy. The generation distinguishes envelopes across empty-table transitions.
+static SLOTS_STATE: AtomicU64 = AtomicU64::new(0);
+/// Guest and GPU VA envelopes only expand while the table is nonempty.
+static GUEST_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
+static GUEST_MAX: AtomicU64 = AtomicU64::new(0);
+static GPU_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
+static GPU_MAX: AtomicU64 = AtomicU64::new(0);
+
+// The SLOTS mutex serializes all writers to the state and envelopes.
+fn expand_envelope(min: &AtomicU64, max: &AtomicU64, start: u64, end: u64) {
+    if start < min.load(Ordering::Relaxed) {
+        min.store(start, Ordering::Release);
+    }
+    if end > max.load(Ordering::Relaxed) {
+        max.store(end, Ordering::Release);
+    }
+}
+
+fn advance_slots_state() {
+    let state = SLOTS_STATE.load(Ordering::Relaxed);
+    SLOTS_STATE.store(state.wrapping_add(1), Ordering::Release);
+}
+
+fn clear_envelopes() {
+    // Publish empty before clearing the bounds. A reader that observes a
+    // reset bound must see this transition when it rechecks the state.
+    advance_slots_state();
+    GUEST_MIN.store(u64::MAX, Ordering::Release);
+    GUEST_MAX.store(0, Ordering::Release);
+    GPU_MIN.store(u64::MAX, Ordering::Release);
+    GPU_MAX.store(0, Ordering::Release);
+}
+
+#[inline]
+pub(super) fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < a_end && b_start < b_end && a_start < b_end && b_start < a_end
+}
 
 pub(super) fn get(dest: u64) -> Option<Slot> {
-    if !HAS_SLOTS.load(Ordering::Acquire) {
+    if SLOTS_STATE.load(Ordering::Acquire) & 1 == 0 {
         return None;
     }
     SLOTS
@@ -407,23 +453,27 @@ pub(super) fn get(dest: u64) -> Option<Slot> {
 }
 
 pub(super) fn note(dest: u64, slot: Option<Slot>) {
-    if slot.is_none() && !HAS_SLOTS.load(Ordering::Acquire) {
+    if slot.is_none() && SLOTS_STATE.load(Ordering::Acquire) & 1 == 0 {
         return;
     }
     let mut guard = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    match slot {
-        Some(s) => {
-            guard.get_or_insert_with(HashMap::new).insert(dest, s);
-            HAS_SLOTS.store(true, Ordering::Release);
+    if let Some(s) = slot {
+        let bytes = s.dest_bytes.max(1);
+        expand_envelope(&GUEST_MIN, &GUEST_MAX, dest, dest.saturating_add(bytes));
+        if s.gpu != 0 {
+            expand_envelope(&GPU_MIN, &GPU_MAX, s.gpu, s.gpu.saturating_add(bytes));
         }
-        None => {
-            if let Some(m) = guard.as_mut() {
-                m.remove(&dest);
-                if m.is_empty() {
-                    HAS_SLOTS.store(false, Ordering::Release);
-                }
-            }
+        let slots = guard.get_or_insert_with(HashMap::new);
+        let was_empty = slots.is_empty();
+        slots.insert(dest, s);
+        if was_empty {
+            advance_slots_state();
         }
+    } else if let Some(slots) = guard.as_mut()
+        && slots.remove(&dest).is_some()
+        && slots.is_empty()
+    {
+        clear_envelopes();
     }
 }
 
@@ -432,13 +482,87 @@ pub(super) fn cancel_recording(record_id: u64, dests: &[u64]) {
         return;
     }
     let mut guard = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = guard.as_mut() {
+    if let Some(slots) = guard.as_mut().filter(|slots| !slots.is_empty()) {
         for &dest in dests {
-            if m.get(&dest).is_some_and(|s| s.record_id == record_id) {
-                m.remove(&dest);
+            if slots.get(&dest).is_some_and(|s| s.record_id == record_id) {
+                slots.remove(&dest);
+            }
+        }
+        if slots.is_empty() {
+            clear_envelopes();
+        }
+    }
+}
+
+/// Stacking hazard guard (`PTLAS × shadow/gut`): if a shadow upload (`Shadow::copy` / `copy_stale`)
+/// writes into any live PTLAS slot's guest VA span or host GPU VA span between frames, invalidate
+/// that slot so the next TLAS build performs a safe full rebuild instead of corrupting `PERFORM_UPDATE`.
+///
+/// Fast path: single atomic `Acquire` load when `LARP_PTLAS` is OFF (0 lock/call overhead).
+#[inline]
+pub(crate) fn invalidate_shadow_upload(guest_from: u64, guest_to: u64, gpu_from: u64, gpu_to: u64) -> u64 {
+    let state = SLOTS_STATE.load(Ordering::Acquire);
+    if state & 1 == 0 {
+        return 0;
+    }
+    invalidate_shadow_upload_slow(state, guest_from, guest_to, gpu_from, gpu_to)
+}
+
+#[cold]
+#[inline(never)]
+fn invalidate_shadow_upload_slow(state: u64, guest_from: u64, guest_to: u64, gpu_from: u64, gpu_to: u64) -> u64 {
+    let guest_may = ranges_overlap(
+        guest_from,
+        guest_to,
+        GUEST_MIN.load(Ordering::Acquire),
+        GUEST_MAX.load(Ordering::Acquire),
+    );
+    let gpu_may = ranges_overlap(
+        gpu_from,
+        gpu_to,
+        GPU_MIN.load(Ordering::Acquire),
+        GPU_MAX.load(Ordering::Acquire),
+    );
+    if !guest_may && !gpu_may && SLOTS_STATE.load(Ordering::Acquire) == state {
+        return 0;
+    }
+    let mut removed = 0u64;
+    {
+        let mut guard = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = guard.as_mut() {
+            m.retain(|&dest, slot| {
+                let bytes = slot.dest_bytes.max(1);
+                let hit_guest = ranges_overlap(guest_from, guest_to, dest, dest.saturating_add(bytes));
+                let hit_gpu = slot.gpu != 0
+                    && ranges_overlap(gpu_from, gpu_to, slot.gpu, slot.gpu.saturating_add(bytes));
+                if hit_guest || hit_gpu {
+                    removed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            if removed > 0 && m.is_empty() {
+                clear_envelopes();
             }
         }
     }
+    if removed > 0 {
+        let prev = PTLAS_SHADOW_OVERLAPS.fetch_add(removed, Ordering::Relaxed);
+        let total = prev + removed;
+        if prev == 0 || total.is_power_of_two() || total % 64 == 0 {
+            tracing::warn!(
+                guest_from = format_args!("{guest_from:#x}"),
+                guest_to = format_args!("{guest_to:#x}"),
+                gpu_from = format_args!("{gpu_from:#x}"),
+                gpu_to = format_args!("{gpu_to:#x}"),
+                invalidated = removed,
+                ptlas_shadow_overlaps = total,
+                "PTLAS: shadow upload overlapped live TLAS dest range; invalidated slot to force safe full rebuild"
+            );
+        }
+    }
+    removed
 }
 
 // ---- Atomic counters ----
@@ -450,6 +574,7 @@ pub(super) struct Counters {
     pub(super) ptlas_size_fallbacks: u64,
     pub(super) ptlas_cadence_refreshes: u64,
     pub(super) ptlas_count_change_rebuilds: u64,
+    pub(super) ptlas_shadow_overlaps: u64,
 }
 
 static PTLAS_UPDATES: AtomicU64 = AtomicU64::new(0);
@@ -457,6 +582,7 @@ static PTLAS_FULL_REBUILDS: AtomicU64 = AtomicU64::new(0);
 static PTLAS_SIZE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static PTLAS_CADENCE_REFRESHES: AtomicU64 = AtomicU64::new(0);
 static PTLAS_COUNT_CHANGE_REBUILDS: AtomicU64 = AtomicU64::new(0);
+static PTLAS_SHADOW_OVERLAPS: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN_LOGGED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn record_decision(decision: Decision) {
@@ -493,17 +619,19 @@ pub(super) fn snapshot_counters() -> Counters {
         ptlas_size_fallbacks: PTLAS_SIZE_FALLBACKS.load(Ordering::Relaxed),
         ptlas_cadence_refreshes: PTLAS_CADENCE_REFRESHES.load(Ordering::Relaxed),
         ptlas_count_change_rebuilds: PTLAS_COUNT_CHANGE_REBUILDS.load(Ordering::Relaxed),
+        ptlas_shadow_overlaps: PTLAS_SHADOW_OVERLAPS.load(Ordering::Relaxed),
     }
 }
 
-/// Logs persistent TLAS counters once at shutdown (only when `LARP_PTLAS=1` or any counter > 0).
+/// Logs persistent TLAS counters once at shutdown (when PTLAS is enabled or any counter is nonzero).
 pub(super) fn log_shutdown() {
     let c = snapshot_counters();
     let any = c.ptlas_updates
         | c.ptlas_full_rebuilds
         | c.ptlas_size_fallbacks
         | c.ptlas_cadence_refreshes
-        | c.ptlas_count_change_rebuilds;
+        | c.ptlas_count_change_rebuilds
+        | c.ptlas_shadow_overlaps;
     if (!enabled() && any == 0) || SHUTDOWN_LOGGED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -514,6 +642,7 @@ pub(super) fn log_shutdown() {
         ptlas_size_fallbacks = c.ptlas_size_fallbacks,
         ptlas_cadence_refreshes = c.ptlas_cadence_refreshes,
         ptlas_count_change_rebuilds = c.ptlas_count_change_rebuilds,
+        ptlas_shadow_overlaps = c.ptlas_shadow_overlaps,
         "host ray tracing: persistent TLAS (LARP_PTLAS) shutdown counters"
     );
 }
@@ -521,6 +650,8 @@ pub(super) fn log_shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static SLOT_TESTS: Mutex<()> = Mutex::new(());
 
     fn generous_sizes() -> SizeBudget {
         SizeBudget {
@@ -537,27 +668,31 @@ mod tests {
     }
 
     #[test]
-    fn default_off_and_env_parsing() {
-        // Strictly default-OFF when unset or falsy.
-        assert!(!parse_enabled(None));
-        assert!(!parse_enabled(Some("")));
-        assert!(!parse_enabled(Some("0")));
-        assert!(!parse_enabled(Some("off")));
-        assert!(!parse_enabled(Some("false")));
-        assert!(!parse_enabled(Some("no")));
-        assert!(!parse_enabled(Some("2")));
-        // Explicit opt-in enables.
-        assert!(parse_enabled(Some("1")));
-        assert!(parse_enabled(Some(" 1 ")));
-        assert!(parse_enabled(Some("on")));
-        assert!(parse_enabled(Some("TRUE")));
-        assert!(parse_enabled(Some("yes")));
-        // Default cadence is 30, clamped to [1, 10_000].
-        assert_eq!(parse_rebuild_every(None), 30);
-        assert_eq!(parse_rebuild_every(Some("invalid")), 30);
-        assert_eq!(parse_rebuild_every(Some("0")), 1);
-        assert_eq!(parse_rebuild_every(Some("15")), 15);
-        assert_eq!(parse_rebuild_every(Some("999999")), 10_000);
+    fn rebuild_cadence_defaults_and_clamps() {
+        for (input, expected) in [(None, 30), (Some("invalid"), 30), (Some("0"), 1), (Some("15"), 15), (Some("999999"), 10_000)] {
+            assert_eq!(parse_rebuild_every(input), expected);
+        }
+    }
+
+    #[test]
+    fn ptlas_defaults_on_and_honors_opt_out() {
+        const EXPECTED: &str = "LARP_TEST_PTLAS_EXPECTED";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            assert_eq!(enabled(), expected == "on");
+            return;
+        }
+        for setting in [None, Some("0"), Some("oFf"), Some(" false "), Some("no")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "rt::ptlas::tests::ptlas_defaults_on_and_honors_opt_out"]);
+            if let Some(setting) = setting {
+                child.env("LARP_PTLAS", setting).env(EXPECTED, "off");
+            } else {
+                child.env_remove("LARP_PTLAS").env(EXPECTED, "on");
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success(), "PTLAS {setting:?}: {}", String::from_utf8_lossy(&output.stdout));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
     }
 
     #[test]
@@ -573,6 +708,7 @@ mod tests {
             num_descs: 2829,
             base_flags: raw_flags | ALLOW_UPDATE,
             gpu,
+            dest_bytes: 256 << 10,
             updates_since_rebuild: 0,
             record_id: 1,
         };
@@ -597,6 +733,7 @@ mod tests {
             num_descs: 2829,
             base_flags: 0x4 | ALLOW_UPDATE,
             gpu,
+            dest_bytes: 256 << 10,
             updates_since_rebuild: 2,
             record_id: 10,
         };
@@ -618,6 +755,7 @@ mod tests {
             num_descs: 2829,
             base_flags: 0x4 | ALLOW_UPDATE,
             gpu,
+            dest_bytes: 256 << 10,
             updates_since_rebuild: 1,
             record_id: 20,
         };
@@ -653,6 +791,7 @@ mod tests {
             num_descs: 2829,
             base_flags: 0x4 | ALLOW_UPDATE,
             gpu,
+            dest_bytes: 256 << 10,
             updates_since_rebuild: 1,
             record_id: 30,
         };
@@ -719,12 +858,13 @@ mod tests {
 
     #[test]
     fn slot_store_rollback_and_counters_track_transitions() {
+        let _serial = SLOT_TESTS.lock().unwrap();
         let dest_a = 0xDEAD_BEEF_0000_1000;
         let dest_b = 0xDEAD_BEEF_0000_2000;
         let rec1 = 900_001;
         let rec2 = 900_002;
-        note(dest_a, Some(Slot { num_descs: 10, base_flags: 0x5, gpu: 0x1000, updates_since_rebuild: 0, record_id: rec1 }));
-        note(dest_b, Some(Slot { num_descs: 10, base_flags: 0x5, gpu: 0x2000, updates_since_rebuild: 0, record_id: rec2 }));
+        note(dest_a, Some(Slot { num_descs: 10, base_flags: 0x5, gpu: 0x1000, dest_bytes: 4096, updates_since_rebuild: 0, record_id: rec1 }));
+        note(dest_b, Some(Slot { num_descs: 10, base_flags: 0x5, gpu: 0x2000, dest_bytes: 4096, updates_since_rebuild: 0, record_id: rec2 }));
         cancel_recording(rec1, &[dest_a, dest_b]);
         assert!(get(dest_a).is_none(), "discarded recording must drop its own slot");
         assert_eq!(get(dest_b).map(|s| s.record_id), Some(rec2), "newer owner must survive rollback");
@@ -890,6 +1030,7 @@ mod tests {
             num_descs: 1,
             base_flags: raw_flags | ALLOW_UPDATE,
             gpu: tlas_gpu,
+            dest_bytes: tlas_info.ResultDataMaxSizeInBytes.max(256),
             updates_since_rebuild: 0,
             record_id: 1,
         };
@@ -907,7 +1048,7 @@ mod tests {
 
         // 4. Record BLAS -> UAV barrier -> TLAS ALLOW_UPDATE -> UAV barrier -> TLAS in-place PERFORM_UPDATE
         let list = host.new_list().expect("list");
-        let l4: ID3D12GraphicsCommandList4 = list.list.cast().expect("cl4");
+        let l4: ID3D12GraphicsCommandList4 = list.list().cast().expect("cl4");
         list.mark_work();
         unsafe {
             l4.BuildRaytracingAccelerationStructure(
@@ -919,7 +1060,7 @@ mod tests {
                 },
                 None,
             );
-            crate::barriers::t4_order_builds(&list.list);
+            crate::barriers::t4_order_builds(list.list());
             l4.BuildRaytracingAccelerationStructure(
                 &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: tlas_gpu,
@@ -929,7 +1070,7 @@ mod tests {
                 },
                 None,
             );
-            crate::barriers::t4_order_builds(&list.list);
+            crate::barriers::t4_order_builds(list.list());
             let tlas_update_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                 Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
                     | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE
@@ -946,7 +1087,7 @@ mod tests {
                 },
                 None,
             );
-            crate::barriers::t4_order_builds(&list.list);
+            crate::barriers::t4_order_builds(list.list());
         }
         list.close();
         host.wait_for_t4_test(&[&list]);
@@ -1009,6 +1150,7 @@ mod tests {
             num_descs: 1,
             base_flags: 0x8 | ALLOW_UPDATE,
             gpu: tlas_gpu,
+            dest_bytes: 256 << 10,
             updates_since_rebuild: 0,
             record_id: 1,
         };
@@ -1158,7 +1300,7 @@ mod tests {
         // Build real triangle BLAS once.
         let blas_scratch = host.uav_buffer(Pool::Bind, blas_info.ScratchDataSizeInBytes.max(256)).expect("blas scratch");
         let init_list = host.new_list().expect("init blas list");
-        let init_l4: ID3D12GraphicsCommandList4 = init_list.list.cast().expect("cl4");
+        let init_l4: ID3D12GraphicsCommandList4 = init_list.list().cast().expect("cl4");
         init_list.mark_work();
         unsafe {
             init_l4.BuildRaytracingAccelerationStructure(
@@ -1170,7 +1312,7 @@ mod tests {
                 },
                 None,
             );
-            crate::barriers::t4_order_builds(&init_list.list);
+            crate::barriers::t4_order_builds(init_list.list());
         }
         init_list.close();
         host.wait_for_t4_test(&[&init_list]);
@@ -1222,7 +1364,7 @@ mod tests {
         }
         let zero_miss = host.new_list().expect("zero misses");
         zero_miss.mark_work();
-        unsafe { zero_miss.list.CopyBufferRegion(&miss_uav, 0, &zero_up, 0, 16) };
+        unsafe { zero_miss.list().CopyBufferRegion(&miss_uav, 0, &zero_up, 0, 16) };
         zero_miss.close();
         host.wait_for_t4_test(&[&zero_miss]);
 
@@ -1240,14 +1382,14 @@ mod tests {
 
         let run_step = |use_ptlas_shader: bool, entries: u32, perform_update: Option<bool>| -> ([u32; 16], u32, u32) {
             let list = host.new_list().expect("step list");
-            let l4: ID3D12GraphicsCommandList4 = list.list.cast().expect("cl4");
+            let l4: ID3D12GraphicsCommandList4 = list.list().cast().expect("cl4");
             list.mark_work();
             unsafe {
                 let common = D3D12_RESOURCE_STATE_COMMON;
                 let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 let csrc = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                list.list.ResourceBarrier(&[
+                list.list().ResourceBarrier(&[
                     crate::host::transition(&out_uav, common, uav),
                     crate::host::transition(&miss_uav, common, uav),
                     crate::host::transition(&arr_uav, common, uav),
@@ -1255,20 +1397,20 @@ mod tests {
                 if use_ptlas_shader {
                     ptlas_pass.bind(&list);
                     let c = [1u32, entries, 0u32, 0u32, inert_blas_gpu as u32, (inert_blas_gpu >> 32) as u32];
-                    list.list.SetComputeRoot32BitConstants(0, 6, c.as_ptr().cast(), 0);
+                    list.list().SetComputeRoot32BitConstants(0, 6, c.as_ptr().cast(), 0);
                 } else {
                     stock_pass.bind(&list);
                     let c = [1u32, entries, 0u32, 0u32];
-                    list.list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                    list.list().SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
                 }
-                list.list.SetComputeRootShaderResourceView(1, src_buf.GetGPUVirtualAddress());
-                list.list.SetComputeRootShaderResourceView(2, tbl_buf.GetGPUVirtualAddress());
-                list.list.SetComputeRootShaderResourceView(3, cpy_buf.GetGPUVirtualAddress());
-                list.list.SetComputeRootUnorderedAccessView(4, out_uav.GetGPUVirtualAddress());
-                list.list.SetComputeRootUnorderedAccessView(5, miss_uav.GetGPUVirtualAddress());
-                list.list.SetComputeRootUnorderedAccessView(6, arr_uav.GetGPUVirtualAddress());
-                list.list.Dispatch(1, 1, 1);
-                list.list.ResourceBarrier(&[
+                list.list().SetComputeRootShaderResourceView(1, src_buf.GetGPUVirtualAddress());
+                list.list().SetComputeRootShaderResourceView(2, tbl_buf.GetGPUVirtualAddress());
+                list.list().SetComputeRootShaderResourceView(3, cpy_buf.GetGPUVirtualAddress());
+                list.list().SetComputeRootUnorderedAccessView(4, out_uav.GetGPUVirtualAddress());
+                list.list().SetComputeRootUnorderedAccessView(5, miss_uav.GetGPUVirtualAddress());
+                list.list().SetComputeRootUnorderedAccessView(6, arr_uav.GetGPUVirtualAddress());
+                list.list().Dispatch(1, 1, 1);
+                list.list().ResourceBarrier(&[
                     crate::host::transition(&out_uav, uav, srv),
                     crate::host::transition(&miss_uav, uav, csrc),
                     crate::host::transition(&arr_uav, uav, csrc),
@@ -1294,13 +1436,13 @@ mod tests {
                         },
                     };
                     l4.BuildRaytracingAccelerationStructure(&desc, None);
-                    crate::barriers::t4_order_builds(&list.list);
+                    crate::barriers::t4_order_builds(list.list());
                 }
-                list.list.ResourceBarrier(&[crate::host::transition(&out_uav, srv, csrc)]);
-                list.list.CopyBufferRegion(&out_read.0, 0, &out_uav, 0, 64);
-                list.list.CopyBufferRegion(&miss_read.0, 0, &miss_uav, 0, 4);
-                list.list.CopyBufferRegion(&arr_read.0, 0, &arr_uav, 0, 4);
-                list.list.ResourceBarrier(&[
+                list.list().ResourceBarrier(&[crate::host::transition(&out_uav, srv, csrc)]);
+                list.list().CopyBufferRegion(&out_read.0, 0, &out_uav, 0, 64);
+                list.list().CopyBufferRegion(&miss_read.0, 0, &miss_uav, 0, 4);
+                list.list().CopyBufferRegion(&arr_read.0, 0, &arr_uav, 0, 4);
+                list.list().ResourceBarrier(&[
                     crate::host::transition(&out_uav, csrc, common),
                     crate::host::transition(&miss_uav, csrc, common),
                     crate::host::transition(&arr_uav, csrc, common),
@@ -1385,5 +1527,207 @@ mod tests {
             "hw_ptlas_flips: 4-frame active->miss(inert)->null(inert)->active PERFORM_UPDATE passed (inert_blas={inert_blas_gpu:#x}, debug_layer={}, debug_errors=0) + stock negative control confirmed null BLAS",
             info_queue.is_some(),
         );
+    }
+
+    #[test]
+    fn shadow_upload_overlap_invalidates_ptlas_slot_and_forces_full_rebuild() {
+        let _serial = SLOT_TESTS.lock().unwrap();
+        let dest_guest = 0x0000_7A00_0010_0000u64;
+        let dest_gpu = 0x0000_0009_4000_0000u64;
+        let dest_bytes = 0x4_0000u64; // 256 KiB
+        let sizes = generous_sizes();
+        let raw_flags = 0x4;
+
+        // Clean any prior test state for our unique test address.
+        note(dest_guest, None);
+        let c0 = snapshot_counters();
+
+        // Register a live PTLAS slot.
+        let live_slot = Slot {
+            num_descs: 512,
+            base_flags: raw_flags | ALLOW_UPDATE,
+            gpu: dest_gpu,
+            dest_bytes,
+            updates_since_rebuild: 3,
+            record_id: 777_001,
+        };
+        note(dest_guest, Some(live_slot));
+        assert_eq!(
+            decide(get(dest_guest), Some(resident(dest_gpu)), 512, raw_flags, sizes, 30),
+            Decision::PerformUpdate { next_updates: 4 }
+        );
+
+        // Adjacent boundary intervals (strictly before / strictly after) must NOT false-positive.
+        assert_eq!(
+            invalidate_shadow_upload(dest_guest - 4096, dest_guest, dest_gpu - 4096, dest_gpu),
+            0
+        );
+        assert_eq!(
+            invalidate_shadow_upload(
+                dest_guest + dest_bytes,
+                dest_guest + dest_bytes + 4096,
+                dest_gpu + dest_bytes,
+                dest_gpu + dest_bytes + 4096,
+            ),
+            0
+        );
+        assert!(get(dest_guest).is_some(), "non-overlapping shadow upload must preserve PTLAS slot");
+        assert_eq!(snapshot_counters().ptlas_shadow_overlaps, c0.ptlas_shadow_overlaps);
+
+        // Guest-VA shadow upload overlapping a single page inside the TLAS must invalidate it.
+        let hit_guest = invalidate_shadow_upload(dest_guest + 0x1000, dest_guest + 0x2000, 0, 0);
+        assert_eq!(hit_guest, 1);
+        assert!(get(dest_guest).is_none(), "guest-VA overlap must invalidate live PTLAS slot");
+        assert_eq!(snapshot_counters().ptlas_shadow_overlaps, c0.ptlas_shadow_overlaps + 1);
+        assert_eq!(
+            decide(get(dest_guest), Some(resident(dest_gpu)), 512, raw_flags, sizes, 30),
+            Decision::FullAllowUpdate(FullReason::Initial),
+            "invalidated PTLAS slot must force a safe full rebuild instead of PERFORM_UPDATE"
+        );
+
+        // Re-register and verify host-GPU-VA shadow upload overlap also invalidates.
+        note(dest_guest, Some(live_slot));
+        let hit_gpu = invalidate_shadow_upload(0x1000, 0x2000, dest_gpu + dest_bytes - 4096, dest_gpu + dest_bytes + 4096);
+        assert_eq!(hit_gpu, 1);
+        assert!(get(dest_guest).is_none(), "host-GPU-VA overlap must invalidate live PTLAS slot");
+        assert_eq!(snapshot_counters().ptlas_shadow_overlaps, c0.ptlas_shadow_overlaps + 2);
+    }
+
+    #[test]
+    fn envelopes_reset_when_the_last_slot_is_removed() {
+        let _serial = SLOT_TESTS.lock().unwrap();
+        let dest = 0x6000;
+        let slot = Slot {
+            num_descs: 1,
+            base_flags: ALLOW_UPDATE,
+            gpu: 0xa000,
+            dest_bytes: 0x100,
+            updates_since_rebuild: 0,
+            record_id: 1000,
+        };
+        let bounds = || {
+            [&GUEST_MIN, &GUEST_MAX, &GPU_MIN, &GPU_MAX].map(|bound| bound.load(Ordering::Acquire))
+        };
+        let empty = [u64::MAX, 0, u64::MAX, 0];
+        note(dest, Some(slot));
+        let first = SLOTS_STATE.load(Ordering::Acquire);
+        note(dest, Some(Slot { gpu: 0xb000, dest_bytes: 0x200, ..slot }));
+        assert_eq!(SLOTS_STATE.load(Ordering::Acquire), first);
+        assert_eq!(bounds(), [dest, dest + 0x200, 0xa000, 0xb200]);
+        note(dest, None);
+        assert_eq!(bounds(), empty);
+        assert_eq!(SLOTS_STATE.load(Ordering::Acquire) & 1, 0);
+
+        note(dest + 0x1000, Some(slot));
+        assert_eq!(bounds(), [dest + 0x1000, dest + 0x1100, 0xa000, 0xa100]);
+        cancel_recording(slot.record_id, &[dest + 0x1000]);
+        assert_eq!(bounds(), empty);
+
+        note(dest, Some(slot));
+        assert_eq!(invalidate_shadow_upload(dest, dest + 1, 0, 0), 1);
+        assert_eq!(bounds(), empty);
+        assert_eq!(SLOTS_STATE.load(Ordering::Acquire) & 1, 0);
+    }
+
+    #[test]
+    fn cadence_stagger_spreads_four_partitions_without_collision() {
+        let offsets = [0u64, 1, 2, 3].map(|i| stagger_phase_offset(i, DEFAULT_REBUILD_EVERY));
+        assert_eq!(offsets, [0, 7, 15, 22]);
+        assert_eq!(stagger_phase_offset(4, DEFAULT_REBUILD_EVERY), 0);
+        for every in [0u32, 1, 2, 3, 4, 30, 60, 120] {
+            let cadence = every.max(1);
+            for slot_idx in 0u64..8 {
+                assert!(stagger_phase_offset(slot_idx, every) < cadence);
+            }
+        }
+        assert_eq!(initial_updates_since_rebuild(FullReason::CountChanged, 30), 0);
+        assert_eq!(initial_updates_since_rebuild(FullReason::CadenceRefresh, 30), 0);
+        assert_eq!(initial_updates_since_rebuild(FullReason::Incompatible, 30), 0);
+
+        let sizes = SizeBudget {
+            dest_size: Some(1 << 22),
+            scratch_size: Some(1 << 22),
+            result_bytes: 1 << 18,
+            build_scratch_bytes: 1 << 17,
+            update_scratch_bytes: 1 << 16,
+        };
+        let every = DEFAULT_REBUILD_EVERY;
+        let mut slots: [Option<Slot>; 4] = [None; 4];
+        let mut init_offsets = Vec::new();
+        for (i, slot_cell) in slots.iter_mut().enumerate() {
+            let gpu = 0x9000_0000 + (i as u64) * 0x10_0000;
+            let title_descs = 1400 + (i as u32) * 10;
+            let dec = decide(None, None, title_descs, 0, sizes, every);
+            let Decision::FullAllowUpdate(reason) = dec else {
+                panic!("expected Initial full build for slot {i}, got {dec:?}");
+            };
+            assert_eq!(reason, FullReason::Initial);
+            let init_updates = initial_updates_since_rebuild(reason, every);
+            assert!(init_updates < every);
+            init_offsets.push(init_updates);
+            *slot_cell = Some(Slot {
+                num_descs: title_descs,
+                base_flags: ALLOW_UPDATE,
+                gpu,
+                dest_bytes: sizes.result_bytes,
+                updates_since_rebuild: init_updates,
+                record_id: 1,
+            });
+        }
+        init_offsets.sort_unstable();
+        assert_eq!(init_offsets, vec![0, 7, 15, 22]);
+
+        let mut refresh_frames: [Vec<u32>; 4] = Default::default();
+        for frame in 1u32..=120 {
+            let mut refreshed_this_frame = 0u32;
+            for (i, slot_cell) in slots.iter_mut().enumerate() {
+                let gpu = 0x9000_0000 + (i as u64) * 0x10_0000;
+                let title_descs = 1400 + (i as u32) * 10;
+                let prev = *slot_cell;
+                let dec = decide(prev, Some(resident(gpu)), title_descs, 0, sizes, every);
+                match dec {
+                    Decision::PerformUpdate { next_updates } => {
+                        *slot_cell = Some(Slot {
+                            num_descs: title_descs,
+                            base_flags: ALLOW_UPDATE,
+                            gpu,
+                            dest_bytes: sizes.result_bytes,
+                            updates_since_rebuild: next_updates,
+                            record_id: u64::from(frame) + 1,
+                        });
+                    }
+                    Decision::FullAllowUpdate(reason) => {
+                        assert_eq!(reason, FullReason::CadenceRefresh);
+                        refreshed_this_frame += 1;
+                        refresh_frames[i].push(frame);
+                        *slot_cell = Some(Slot {
+                            num_descs: title_descs,
+                            base_flags: ALLOW_UPDATE,
+                            gpu,
+                            dest_bytes: sizes.result_bytes,
+                            updates_since_rebuild: initial_updates_since_rebuild(reason, every),
+                            record_id: u64::from(frame) + 1,
+                        });
+                    }
+                    other => panic!("unexpected decision on frame {frame} slot {i}: {other:?}"),
+                }
+            }
+            assert!(
+                refreshed_this_frame <= 1,
+                "same-frame rebuild collision on frame {frame}: {refreshed_this_frame} slots rebuilt"
+            );
+        }
+
+        let mut mod_phases = Vec::new();
+        for (i, frames) in refresh_frames.iter().enumerate() {
+            assert_eq!(frames.len(), 4, "slot {i} expected 4 refreshes in 120 frames, got {frames:?}");
+            for pair in frames.windows(2) {
+                assert_eq!(pair[1] - pair[0], every, "slot {i} cadence drift: {frames:?}");
+            }
+            mod_phases.push(frames[0] % every);
+        }
+        mod_phases.sort_unstable();
+        mod_phases.dedup();
+        assert_eq!(mod_phases.len(), 4, "expected 4 distinct mod-30 refresh phases, got {refresh_frames:?}");
     }
 }

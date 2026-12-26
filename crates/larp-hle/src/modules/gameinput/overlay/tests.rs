@@ -3,14 +3,16 @@ use larp_ingame_ui::showcase::{RecordingHost, display_4k};
 use larp_ingame_ui::input::PadButton;
 use larp_ingame_ui::{GamePauseState, InputEvent, OverlayShell, Replays, Routed, SettingId, Settings, SheetState};
 
-use super::super::{A, B, DOWN, KeyState, MENU, PADS, PadState, RIGHT_SHOULDER, VIEW};
-use super::{Bridge, Router};
+use super::super::{A, B, DOWN, KeyState, MENU, PADS, PadState, RIGHT_SHOULDER, VIEW, menu_held, menu_reads};
+use super::{Bridge, Router, live, tick_classic};
+use crate::settings::MenuProbe;
 
 struct Rig {
     shell: OverlayShell,
     host: RecordingHost,
     t: f64,
     bench: bool,
+    taken: usize,
 }
 
 impl Router for Rig {
@@ -37,6 +39,10 @@ impl Router for Rig {
     fn now(&self) -> f64 {
         self.t
     }
+
+    fn handing_off(&self) -> bool {
+        classic_picks(&self.host) > self.taken
+    }
 }
 
 struct Game {
@@ -52,7 +58,7 @@ impl Game {
 
     fn booted(pause: GamePauseState, chord: bool, bench: bool) -> Self {
         let boot = Settings::defaults().with(SettingId::BootHint, value::OFF).with(SettingId::PadChord, u16::from(chord));
-        let rig = Rig { shell: OverlayShell::new(boot, display_4k(), 0.0), host: RecordingHost::default(), t: 0.0, bench };
+        let rig = Rig { shell: OverlayShell::new(boot, display_4k(), 0.0), host: RecordingHost::default(), t: 0.0, bench, taken: 0 };
         Self { rig, bridge: Bridge::default(), pause }
     }
 
@@ -74,6 +80,18 @@ impl Game {
         self.tap(t, held, A)
     }
 
+    fn reach_menu_style(&mut self, mut t: f64) -> f64 {
+        while self.rig.shell.tab() != SettingId::OverlayStyle.spec().home {
+            assert!(t < 50.0, "RB reaches the menu style's tab");
+            t = self.tap(t, 0, RIGHT_SHOULDER);
+        }
+        while self.rig.shell.focused() != Some(SettingId::OverlayStyle) {
+            assert!(t < 50.0, "Down reaches the menu style row");
+            t = self.tap(t, 0, DOWN);
+        }
+        t
+    }
+
     fn chord_on(&self) -> bool {
         self.rig.shell.settings().is_on(SettingId::PadChord)
     }
@@ -85,6 +103,7 @@ impl Game {
 
     fn poll_pads(&mut self, t: f64, held: &[Option<u32>], vks: &[u8]) -> ([Option<u32>; PADS], Vec<u8>) {
         self.rig.t = t;
+        self.rig.taken = classic_picks(&self.rig.host);
         let mut pads = pads_of(held);
         let mut keys = keys_of(vks);
         self.bridge.poll(&mut self.rig, &mut pads, &keys, self.pause, true);
@@ -99,6 +118,10 @@ impl Game {
     fn open(&self) -> bool {
         self.rig.shell.sheet_state() == SheetState::Open
     }
+}
+
+fn classic_picks(host: &RecordingHost) -> usize {
+    host.persisted.iter().filter(|&&(id, v)| id == SettingId::OverlayStyle && v == value::OVERLAY_STYLE_CLASSIC).count()
 }
 
 fn pads_of(held: &[Option<u32>]) -> [Option<PadState>; PADS] {
@@ -332,6 +355,76 @@ fn two_pads_never_make_one_chord() {
 }
 
 #[test]
+fn picking_classic_closes_the_sheet_and_hands_over_to_the_classic_menu() {
+    let mut g = Game::new(GamePauseState::Playing, true);
+    g.poll(1.0, 0, &[0x79]);
+    g.poll(1.1, 0, &[]);
+    let t = g.reach_menu_style(2.0);
+    let (buttons, keys) = g.poll(t, A, &[]);
+    assert_eq!(classic_picks(&g.rig.host), 1, "Classic is saved before the hand-off");
+    assert!(g.rig.handing_off());
+    assert!(!g.open(), "the modern sheet closes when Classic is picked");
+    assert_eq!((buttons, keys), (0, vec![]), "the game never sees the press");
+}
+
+struct Host {
+    game: Game,
+    full: MenuProbe,
+    stood_down: bool,
+}
+
+impl Host {
+    fn poll(&mut self, t: f64, vks: &[u8]) {
+        self.poll_with(t, 0, vks);
+    }
+
+    fn poll_with(&mut self, t: f64, buttons: u32, vks: &[u8]) {
+        let host = (pads_of(&[Some(buttons)]), keys_of(vks));
+        let (mut pads, mut keys) = (host.0, host.1.clone());
+        let overlay = live(true, self.full.open());
+        if overlay {
+            if std::mem::take(&mut self.stood_down) {
+                self.game.bridge = Bridge::seeded(&host.0, &host.1);
+            }
+            let g = &mut self.game;
+            g.rig.t = t;
+            g.rig.taken = classic_picks(&g.rig.host);
+            g.bridge.poll(&mut g.rig, &mut pads, &keys, g.pause, true);
+            g.bridge.filter_keys(&mut keys);
+        } else {
+            self.stood_down = true;
+        }
+        let handed = self.game.rig.handing_off() && self.full.hand_over();
+        self.game.rig.taken = classic_picks(&self.game.rig.host);
+        let (menu_pads, menu_keys) = menu_reads(handed, (&host.0, host.1.as_slice()), (&pads, keys.as_slice()));
+        self.full.poll(menu_held(menu_pads, menu_keys, overlay, self.full.open()));
+    }
+}
+
+#[test]
+fn the_classic_pick_held_into_the_classic_menu_fires_nothing_there_and_a_fresh_f10_closes_it() {
+    let mut h = Host { game: Game::new(GamePauseState::Playing, true), full: MenuProbe::new(), stood_down: false };
+    h.poll(1.0, &[0x79]);
+    h.poll(1.1, &[]);
+    let t = h.game.reach_menu_style(2.0);
+    h.poll_with(t, A, &[]);
+    assert_eq!(classic_picks(&h.game.rig.host), 1);
+    assert!(h.full.open() && !h.game.open(), "the classic menu takes over in the poll Classic is picked");
+    assert!(crate::settings::legacy_open(), "the bridge stands down while the classic menu is open");
+    h.poll_with(t + 0.1, A, &[]);
+    h.poll_with(t + 0.2, A, &[]);
+    assert!(h.full.open(), "A held across the hand-off fires nothing in the classic menu");
+    h.poll(t + 0.3, &[]);
+    assert!(h.full.open());
+    assert!(crate::settings::is_open(), "the mouse stays sealed from the title while the classic menu is open");
+    assert!(h.full.poll(0), "the title gets no pad or keyboard input while the classic menu is open");
+    h.poll(t + 0.4, &[0x79]);
+    assert!(!h.full.open(), "a fresh F10 closes the classic menu");
+    assert!(!crate::settings::legacy_open());
+    assert_eq!(classic_picks(&h.game.rig.host), 1);
+}
+
+#[test]
 fn a_bridge_made_while_input_is_held_fires_nothing_until_it_is_let_go() {
     let mut g = Game::new(GamePauseState::Playing, true);
     g.bridge = Bridge::seeded(&pads_of(&[Some(MENU | VIEW)]), &keys_of(&[0x79]));
@@ -341,6 +434,31 @@ fn a_bridge_made_while_input_is_held_fires_nothing_until_it_is_let_go() {
     g.poll_pads(1.10, &[Some(0)], &[]);
     g.poll(1.20, 0, &[0x79]);
     assert!(g.open(), "the next press is the overlay's");
+}
+
+#[test]
+fn the_quick_sheet_stands_down_while_the_full_menu_is_open() {
+    assert!(live(true, false));
+    assert!(!live(true, true), "never both menus at once");
+    assert!(!live(false, false));
+}
+
+#[test]
+fn the_classic_menu_forwards_the_end_of_loading_and_raises_the_storage_warning() {
+    use larp_ingame_ui::ToastKind;
+    let mut rig = Game::new(GamePauseState::Loading, true).rig;
+    rig.shell.set_prewarm_only(true);
+    rig.shell.queue_storage_warning();
+    let mut poll = |t: f64, pause: GamePauseState| {
+        rig.t = t;
+        let followed = rig.shell.pause_state() == pause;
+        tick_classic(&mut rig, pause, followed);
+        (rig.shell.pause_state(), rig.host.toasts.clone())
+    };
+    assert_eq!(poll(0.0, GamePauseState::Loading), (GamePauseState::Loading, vec![]));
+    assert_eq!(poll(30.0, GamePauseState::Loading), (GamePauseState::Loading, vec![]));
+    assert_eq!(poll(30.1, GamePauseState::Playing), (GamePauseState::Playing, vec![ToastKind::StorageWarning]));
+    assert_eq!(poll(30.2, GamePauseState::Playing), (GamePauseState::Playing, vec![ToastKind::StorageWarning]));
 }
 
 #[test]
@@ -363,13 +481,13 @@ fn frontend_start_select_opens_the_sheet_and_f9_cycles_the_hud() {
 }
 
 #[test]
-fn frontend_f10_opens_the_drawer_and_passes_start_through_when_closed() {
-    let mut g = Game::new(GamePauseState::Loading, true);
-    g.poll(0.0, 0, &[]);
-    g.poll(0.1, 0, &[0x79]);
-    assert!(g.open());
-    g.poll(0.2, 0, &[]);
-    g.poll(0.3, 0, &[0x79]);
-    assert!(!g.open());
-    assert_eq!(g.game_buttons(0.4, MENU), MENU);
+fn frontend_f10_opens_only_the_quick_sheet_and_passes_start_through_when_closed() {
+    let mut h = Host { game: Game::new(GamePauseState::Loading, true), full: MenuProbe::new(), stood_down: false };
+    h.poll(0.0, &[]);
+    h.poll(0.1, &[0x79]);
+    assert!(h.game.open() && !h.full.open());
+    h.poll(0.2, &[]);
+    h.poll(0.3, &[0x79]);
+    assert!(!h.game.open() && !h.full.open());
+    assert_eq!(h.game.game_buttons(0.4, MENU), MENU);
 }

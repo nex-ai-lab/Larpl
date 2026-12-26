@@ -95,7 +95,11 @@ fn validate_dll(data: &[u8]) -> Result<()> {
 
 // ZipArchive indexes entries by filename and can hide repeated identical paths.
 // Count the central headers without opening their compressed data.
-fn check_zip_entry_count(mut file: impl Read + Seek, mut offset: u64, count: usize) -> Result<()> {
+pub(crate) fn check_zip_entry_count(
+    mut file: impl Read + Seek,
+    mut offset: u64,
+    count: usize,
+) -> Result<()> {
     const CENTRAL_HEADER: &[u8; 4] = b"PK\x01\x02";
     for _ in 0..count {
         file.seek(SeekFrom::Start(offset))?;
@@ -115,22 +119,26 @@ fn check_zip_entry_count(mut file: impl Read + Seek, mut offset: u64, count: usi
     Ok(())
 }
 
+pub(crate) fn check_zip_entry_path<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> Result<()> {
+    let name = entry.name();
+    ensure!(
+        entry.enclosed_name().is_some()
+            && !name.starts_with(['/', '\\'])
+            && !name.contains(':')
+            && !name.split(['/', '\\']).any(|part| part == ".."),
+        "Unsafe ZIP entry path {name:?}"
+    );
+    Ok(())
+}
+
 fn zip_dll(reader: impl Read + Seek) -> Result<(usize, Vec<u8>)> {
     let mut archive = zip::ZipArchive::new(reader).context("Could not open the ZIP archive")?;
     let mut candidates = [Vec::new(), Vec::new()];
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i)?;
         let name = entry.name();
-        let mut parts = name.rsplit(['/', '\\']);
-        let leaf = parts.next().unwrap_or_default();
-        ensure!(
-            entry.enclosed_name().is_some()
-                && !name.starts_with(['/', '\\'])
-                && !name.contains(':')
-                && leaf != ".."
-                && !parts.any(|part| part == ".."),
-            "Unsafe ZIP entry path {name:?}"
-        );
+        let leaf = name.rsplit(['/', '\\']).next().unwrap_or_default();
+        check_zip_entry_path(&entry)?;
         ensure!(
             entry.size() <= MAX_DLL,
             "ZIP entry {name:?} exceeds the 64 MiB uncompressed limit"
@@ -178,6 +186,12 @@ pub fn installed_mfg_unlockers(root: &Path) -> impl Iterator<Item = &'static str
     NAMES.into_iter().filter(|name| {
         crate::inside(root, &Path::new(DIR).join(name)).is_ok_and(|path| path.is_file())
     })
+}
+
+pub(crate) fn installed_proxy(root: &Path) -> Option<PathBuf> {
+    installed_mfg_unlockers(root)
+        .last()
+        .map(|name| root.join("bin").join("mfg").join(name))
 }
 
 /// Install a user-supplied DLL and return its canonical filename.

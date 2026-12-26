@@ -71,7 +71,7 @@ fn corpus_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("LARP_CORPUS_DXBC_DIR") {
         return Some(PathBuf::from(dir));
     }
-    let default_cq = PathBuf::from("./shader-corpus");
+    let default_cq = PathBuf::from("./fixtures/p0-flm3-diff/shader-db-backtest/corpus");
     default_cq.is_dir().then_some(default_cq)
 }
 

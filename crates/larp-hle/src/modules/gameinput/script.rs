@@ -208,7 +208,7 @@ static SCRIPT_ISOLATION_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomi
 /// controllers (XInput/SDL/HID), keyboard keys, and mouse/raw deltas are
 /// neutralized at ingress — even when NO `LARP_INPUT_SCRIPT` is active.
 /// Cached once in `OnceLock` so normal play pays zero env lookups on hot paths.
-pub(crate) fn physical_input_locked() -> bool {
+pub fn physical_input_locked() -> bool {
     *PHYSICAL_LOCKED.get_or_init(|| {
         parse_bench_lock(std::env::var("LARP_BENCH_LOCK_PHYSICAL_INPUT").ok().as_deref())
     })

@@ -27,6 +27,7 @@ tokens!(Upscaler, Dlss, Off => "off", Dlss => "dlss", Fsr => "fsr", DittoSr => "
 tokens!(FgMultiplier, Off, Off => "off", X2 => "2x", X3 => "3x", X4 => "4x", X5 => "5x", X6 => "6x");
 tokens!(LatencyMode, Reflex, Off => "off", Reflex => "reflex", ReflexBoost => "reflex_boost", FrameWarp => "frame_warp");
 tokens!(MfgUnlocker, Auto, Auto => "auto", Off => "off", On => "on");
+tokens!(Sm86FgEngine, Xess, Xess => "xess", Dlss => "dlss");
 tokens!(DlssNrBuild, Auto, Auto => "auto", Fp8 => "fp8", Fp16 => "fp16");
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -133,6 +134,9 @@ pub struct PipelineIntent {
     pub fg_multiplier: FgMultiplier,
     /// On also represents the forced legacy/environment setting.
     pub mfg_unlocker: MfgUnlocker,
+    pub sm86_fg: bool,
+    pub sm86_fg_engine: Sm86FgEngine,
+    pub sm86_fg_hud: bool,
     pub latency_mode: LatencyMode,
     pub frame_warp_with_fg: bool,
     pub dlss_nr: bool,
@@ -169,18 +173,16 @@ impl PipelineIntent {
         Self {
             upscaler: crate::pipeline::Upscaler::from_token(&value(Upscaler)).unwrap_or_default(),
             ray_reconstruction: flag(RayReconstruction),
-            fg_backend: crate::pipeline::FgBackend::from_token(&value(FgBackend))
-                .unwrap_or_default(),
-            fg_multiplier: crate::pipeline::FgMultiplier::from_token(&value(FgMultiplier))
-                .unwrap_or_default(),
-            mfg_unlocker: crate::pipeline::MfgUnlocker::from_token(&value(MfgUnlocker))
-                .unwrap_or_default(),
-            latency_mode: crate::pipeline::LatencyMode::from_token(&value(LatencyMode))
-                .unwrap_or_default(),
+            fg_backend: crate::pipeline::FgBackend::from_token(&value(FgBackend)).unwrap_or_default(),
+            fg_multiplier: crate::pipeline::FgMultiplier::from_token(&value(FgMultiplier)).unwrap_or_default(),
+            mfg_unlocker: crate::pipeline::MfgUnlocker::from_token(&value(MfgUnlocker)).unwrap_or_default(),
+            sm86_fg: flag(Sm86Fg),
+            sm86_fg_engine: crate::pipeline::Sm86FgEngine::from_token(&value(Sm86FgEngine)).unwrap_or_default(),
+            sm86_fg_hud: flag(Sm86FgHud),
+            latency_mode: crate::pipeline::LatencyMode::from_token(&value(LatencyMode)).unwrap_or_default(),
             frame_warp_with_fg: flag(FrameWarpWithFg),
             dlss_nr: flag(DlssNr),
-            dlss_nr_build: crate::pipeline::DlssNrBuild::from_token(&value(DlssNrBuild))
-                .unwrap_or_default(),
+            dlss_nr_build: crate::pipeline::DlssNrBuild::from_token(&value(DlssNrBuild)).unwrap_or_default(),
             hdr: flag(Hdr),
             vsync: flag(Vsync),
             frame_rate: value(FrameRate).parse().unwrap_or_default(),
@@ -259,6 +261,9 @@ pub fn resolve_pipeline_intent(
         (Hdr, "LARP_HDR"),
         (Vsync, "LARP_VSYNC"),
         (MfgUnlocker, "LARP_MFG_UNLOCKER"),
+        (Sm86Fg, "LARP_SM86_FG"),
+        (Sm86FgEngine, "LARP_SM86_FG_ENGINE"),
+        (Sm86FgHud, "LARP_SM86_FG_HUD"),
         (FrameWarpWithFg, "LARP_FRAME_WARP_WITH_FG"),
         (DlssNr, "LARP_DLSS_NR"),
         (DlssNrBuild, "LARP_DLSS_NR_BUILD"),
@@ -383,6 +388,7 @@ pub struct SystemCaps {
     pub has_streamline_dll: bool,
     pub has_dlssg_dll: bool,
     pub has_mfg_unlocker_dll: bool,
+    pub has_sm86_fg_dll: bool,
     pub has_xess_fg_dll: bool,
     pub has_dlss5_fp8: bool,
     pub has_dlss5_fp16: bool,
@@ -402,6 +408,7 @@ pub struct InstallDllProbe {
     pub has_streamline_pcl: bool,
     pub has_dlssg_dll: bool,
     pub has_external_mfg_dll: bool,
+    pub has_sm86_fg_dll: bool,
     pub has_xess_fg_dll: bool,
     pub has_dlss5_fp8: bool,
     pub has_dlss5_fp16_or_standard: bool,
@@ -416,29 +423,40 @@ const STREAMLINE_REQUIRED_DLLS: [&str; 5] = [
     "sl.pcl.dll",
 ];
 
+pub const SM86_FG_DLLS: [&str; 4] = [
+    "version.dll",
+    "dlssg_sm86/backend/sm86_backend.dll",
+    "dlssg_sm86/runtime/nvngx_dlssg.dll",
+    "dlssg_sm86/xefg/xefg_kernels.dll",
+];
+
+pub fn sm86_fg_complete(dir: &Path) -> bool {
+    SM86_FG_DLLS.iter().all(|dll| dir.join(dll).is_file())
+}
+
 /// Probes runtime DLL layout under `bin_dir` using the single canonical layout
 /// shared by engine and launcher:
 /// - Streamline (`bin/streamline`, `bin/dlss`, `LARP_DLSS_PATH`, `bin`) requires all 5 DLLs
 ///   including `sl.pcl.dll`. Use [`probe_install_dlls_with_overrides`] to also honor
 ///   `LARP_STREAMLINE_DIR`.
-/// - MFG unlocker checks only `bin/mfg/{winmm,MFGUnlocker}.dll` and `bin/MFGUnlocker.dll`
-///   (never root-level `mfg/`).
+/// - MFG checks `bin/mfg` and `bin` for either DLL, plus `bin/mods` and the
+///   install root's `mods` for `MFGUnlocker.dll`.
 pub fn probe_install_dlls(
     bin_dir: &Path,
     dlss_override_dir: Option<&Path>,
     nr_override_dir: Option<&Path>,
 ) -> InstallDllProbe {
-    probe_install_dlls_with_overrides(bin_dir, None, dlss_override_dir, nr_override_dir)
+    probe_install_dlls_with_overrides(bin_dir, None, dlss_override_dir, nr_override_dir, None)
 }
 
 /// Probes runtime DLL layout under `bin_dir` with explicit `LARP_STREAMLINE_DIR`,
-/// `LARP_DLSS_PATH`, and `LARP_DLSS_NR_{PATH,DIR}` overrides, matching `slfg::dir_in`
-/// and `nvidia::streamline_dir`.
+/// `LARP_DLSS_PATH`, `LARP_DLSS_NR_{PATH,DIR}`, and `LARP_XESS_PATH` overrides.
 pub fn probe_install_dlls_with_overrides(
     bin_dir: &Path,
     streamline_override_dir: Option<&Path>,
     dlss_override_dir: Option<&Path>,
     nr_override_dir: Option<&Path>,
+    xess_override_dir: Option<&Path>,
 ) -> InstallDllProbe {
     let exists = |rel: &[&str]| {
         rel.iter()
@@ -481,16 +499,50 @@ pub fn probe_install_dlls_with_overrides(
         has_dlssg_dll: exists(&["streamline", "nvngx_dlssg.dll"])
             || exists(&["dlss", "nvngx_dlssg.dll"])
             || exists(&["nvngx_dlssg.dll"])
+            || has_sl("nvngx_dlssg.dll")
             || dlss_dir.is_some_and(|dir| dir.join("nvngx_dlssg.dll").is_file()),
         has_external_mfg_dll: exists(&["mfg", "winmm.dll"])
             || exists(&["mfg", "MFGUnlocker.dll"])
+            || exists(&["bin", "mfg", "winmm.dll"])
+            || exists(&["bin", "mfg", "MFGUnlocker.dll"])
+            || exists(&["mods", "MFGUnlocker.dll"])
+            || bin_dir
+                .parent()
+                .is_some_and(|root| root.join("mods").join("MFGUnlocker.dll").is_file())
+            || exists(&["winmm.dll"])
             || exists(&["MFGUnlocker.dll"]),
-        has_xess_fg_dll: exists(&["xess", "libxess_fg.dll"]) || exists(&["libxess_fg.dll"]),
+        has_sm86_fg_dll: sm86_fg_complete(&bin_dir.join("sm86"))
+            || sm86_fg_complete(&bin_dir.join("bin").join("sm86")),
+        has_xess_fg_dll: resolve_xess_dir(bin_dir, xess_override_dir, &XESS_FG_DLLS).is_some(),
         has_dlss5_fp8: exists(&["dlssnr", "fp8", "nvngx_dlssnr.dll"]),
         has_dlss5_fp16_or_standard: exists(&["dlssnr", "fp16", "nvngx_dlssnr.dll"])
             || exists(&["dlssnr", "standard", "nvngx_dlssnr.dll"]),
         has_external_dlss5_override_dir: nr_override,
     }
+}
+
+/// The two libraries required by XeSS frame generation.
+pub const XESS_FG_DLLS: [&str; 2] = ["libxess_fg.dll", "libxell.dll"];
+
+/// Finds a XeSS directory containing all the required libraries. An explicit
+/// override takes precedence, even if its libraries are missing.
+pub fn resolve_xess_dir(exe_dir: &Path, override_dir: Option<&Path>, required: &[&str]) -> Option<std::path::PathBuf> {
+    let complete = |dir: &Path| required.iter().all(|dll| dir.join(dll).is_file());
+    let override_dir = override_dir.map(|dir| dir.to_str().map_or(dir, |text| Path::new(text.trim())));
+    if let Some(dir) = override_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        return complete(dir).then(|| dir.to_path_buf());
+    }
+    let hosted = exe_dir.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case("bin"));
+    let hosted_root = exe_dir.parent().filter(|_| hosted);
+    [
+        Some(exe_dir.join("xess")),
+        Some(exe_dir.join("bin").join("xess")),
+        Some(exe_dir.to_path_buf()),
+        hosted_root.map(|root| root.join("xess")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|dir| complete(dir))
 }
 
 /// Canonical raw hardware + OS + DLL probe shared by engine and launcher.
@@ -518,7 +570,7 @@ pub struct RawHardwareProbe {
 /// 2. Fails open to `(GpuVendor::Nvidia, NvidiaArch::Blackwell50)` when `vendor_id` is `None`.
 /// 3. Zeroes `nvidia_arch` to `NvidiaArch::None` on non-NVIDIA vendors.
 /// 4. Requires all 5 Streamline DLLs (including `sl.pcl.dll`) for `has_streamline_dll`.
-/// 5. Uses `bin/mfg/`-only `has_external_mfg_dll` plus built-in Ada40 MFG support.
+/// 5. Uses the install probe plus built-in Ada40 MFG support.
 pub fn normalize_caps(probe: &RawHardwareProbe) -> SystemCaps {
     let (gpu_vendor, nvidia_arch) = match probe.vendor_id {
         Some(0x10DE) => (
@@ -547,6 +599,7 @@ pub fn normalize_caps(probe: &RawHardwareProbe) -> SystemCaps {
         has_dlssg_dll: d.has_dlssg_dll,
         has_mfg_unlocker_dll: d.has_external_mfg_dll
             || (gpu_vendor == GpuVendor::Nvidia && nvidia_arch == NvidiaArch::Ada40),
+        has_sm86_fg_dll: d.has_sm86_fg_dll,
         has_xess_fg_dll: d.has_xess_fg_dll,
         has_dlss5_fp8: d.has_dlss5_fp8 || d.has_external_dlss5_override_dir,
         has_dlss5_fp16: d.has_dlss5_fp16_or_standard || d.has_external_dlss5_override_dir,
@@ -569,6 +622,7 @@ pub struct RawSystemFacts {
     pub has_streamline_dlssg: bool,
     pub has_dlssg_dll: bool,
     pub has_external_mfg_dll: bool,
+    pub has_sm86_fg_dll: bool,
     pub has_xess_fg_dll: bool,
     pub has_dlss5_fp8: bool,
     pub has_dlss5_fp16_or_standard: bool,
@@ -590,6 +644,7 @@ pub fn caps_from_facts(facts: &RawSystemFacts) -> SystemCaps {
         has_streamline_dll: facts.has_streamline_interposer && facts.has_streamline_dlssg,
         has_dlssg_dll: facts.has_dlssg_dll,
         has_mfg_unlocker_dll: facts.has_external_mfg_dll || facts.nvidia_arch == NvidiaArch::Ada40,
+        has_sm86_fg_dll: facts.has_sm86_fg_dll,
         has_xess_fg_dll: facts.has_xess_fg_dll,
         has_dlss5_fp8: facts.has_dlss5_fp8 || facts.has_external_dlss5_override_dir,
         has_dlss5_fp16: facts.has_dlss5_fp16_or_standard || facts.has_external_dlss5_override_dir,
@@ -627,6 +682,7 @@ pub enum FixPatch {
     SetFgBackend(FgBackend),
     SetFgMultiplier(FgMultiplier),
     SetMfgUnlocker(MfgUnlocker),
+    SetSm86Fg(bool),
     SetLatencyMode(LatencyMode),
     SetDlssNr(bool),
     SetHdr(bool),
@@ -639,6 +695,7 @@ pub fn apply_fix(intent: &mut PipelineIntent, fix: &FixPatch) {
         FixPatch::SetFgBackend(value) => intent.fg_backend = value,
         FixPatch::SetFgMultiplier(value) => intent.fg_multiplier = value,
         FixPatch::SetMfgUnlocker(value) => intent.mfg_unlocker = value,
+        FixPatch::SetSm86Fg(value) => intent.sm86_fg = value,
         FixPatch::SetLatencyMode(value) => intent.latency_mode = value,
         FixPatch::SetDlssNr(value) => intent.dlss_nr = value,
         FixPatch::SetHdr(value) => intent.hdr = value,
@@ -702,6 +759,7 @@ pub struct EffectivePipeline {
     pub ray_reconstruction: FeatureTruth,
     pub frame_gen: FeatureTruth,
     pub mfg_unlocker: FeatureTruth,
+    pub sm86_fg: FeatureTruth,
     pub dlss5_nr: FeatureTruth,
     pub latency: FeatureTruth,
     pub frame_warp: FeatureTruth,
@@ -722,7 +780,10 @@ impl EffectivePipeline {
             ("Latency", &self.latency),
             ("Frame Warp", &self.frame_warp),
             ("HDR", &self.hdr),
-        ] {
+        ]
+        .into_iter()
+        .chain((self.sm86_fg.requested != "off").then_some(("SM86 frame generation", &self.sm86_fg)))
+        {
             let _ = write!(
                 receipt,
                 "{name}: {} -> {}",
@@ -761,6 +822,7 @@ const FG_MULT: &[(&str, &str)] = &[
     ("frame_generation", "LARP_FRAME_GENERATION"),
 ];
 const MFG: &[(&str, &str)] = &[("mfg_unlocker", "LARP_MFG_UNLOCKER")];
+const SM86: &[(&str, &str)] = &[("sm86_fg", "LARP_SM86_FG")];
 const LATENCY: &[(&str, &str)] = &[
     ("latency_mode", "LARP_REFLEX"),
     ("frame_warp", "LARP_FRAME_WARP"),
@@ -815,7 +877,7 @@ fn fg_requirements(backend: FgBackend, caps: &SystemCaps) -> Option<&'static str
             Some("Select a different backend. Native NGX frame generation requires RTX 40 or 50")
         }
         FgBackend::Xess if !caps.has_xess_fg_dll => {
-            Some("Install libxess_fg.dll in bin/xess or turn off frame generation")
+            Some("Install libxess_fg.dll and libxell.dll in bin/xess or turn off frame generation")
         }
         _ => None,
     }
@@ -827,13 +889,35 @@ fn legacy_mfg_available(intent: &PipelineIntent, caps: &SystemCaps) -> bool {
         && intent.latency_mode != LatencyMode::FrameWarp
 }
 
+fn sm86_blocker(intent: &PipelineIntent, caps: &SystemCaps) -> Option<&'static str> {
+    if !caps.rtx() {
+        return Some("SM86 frame generation requires an NVIDIA RTX GPU");
+    }
+    if !caps.has_sm86_fg_dll {
+        return Some("Install SM86 frame generation in bin/sm86 or turn it off");
+    }
+    if !caps.has_streamline_dll {
+        return Some("Both SM86 engines need the Streamline DLLs in bin/streamline");
+    }
+    if intent.latency_mode == LatencyMode::FrameWarp && !intent.frame_warp_with_fg {
+        return Some("Turn off Frame Warp or allow Frame Warp with FG to use SM86 frame generation");
+    }
+    fg_requirements(FgBackend::DlssStreamline, caps)
+}
+
+fn sm86_ready(intent: &PipelineIntent, caps: &SystemCaps) -> bool {
+    intent.sm86_fg && sm86_blocker(intent, caps).is_none()
+}
+
 fn auto_backend(intent: &PipelineIntent, caps: &SystemCaps) -> FgBackend {
     if intent.upscaler == Upscaler::Xess && caps.has_xess_fg_dll {
         return FgBackend::Xess;
     }
     if intent.upscaler == Upscaler::Dlss {
         if fg_requirements(FgBackend::DlssStreamline, caps).is_none()
-            && (caps.native_fg() || legacy_mfg_available(intent, caps))
+            && (caps.native_fg()
+                || sm86_ready(intent, caps)
+                || (intent.mfg_unlocker == MfgUnlocker::On && legacy_mfg_available(intent, caps)))
         {
             return FgBackend::DlssStreamline;
         }
@@ -849,6 +933,7 @@ struct FrameGeneration {
     multiplier: FgMultiplier,
     truth: FeatureTruth,
     unlocker: bool,
+    sm86: bool,
 }
 
 fn frame_generation(intent: &PipelineIntent, caps: &SystemCaps) -> FrameGeneration {
@@ -863,6 +948,7 @@ fn frame_generation(intent: &PipelineIntent, caps: &SystemCaps) -> FrameGenerati
         multiplier: FgMultiplier::Off,
         truth,
         unlocker: false,
+        sm86: false,
     };
     if requested == FgMultiplier::Off {
         return make_off(FeatureTruth::resolved("off", "off", None));
@@ -892,7 +978,9 @@ fn frame_generation(intent: &PipelineIntent, caps: &SystemCaps) -> FrameGenerati
         return make_off(FeatureTruth::blocked(&requested_text, reason, disable()));
     }
 
+    let sm86 = backend == FgBackend::DlssStreamline && sm86_ready(intent, caps);
     let unlocker_floor = match (backend, caps.nvidia_arch) {
+        _ if sm86 => u8::MAX,
         (FgBackend::DlssStreamline, NvidiaArch::Ampere30 | NvidiaArch::Turing20) => 2,
         (FgBackend::DlssStreamline, NvidiaArch::Ada40) => 3,
         _ => u8::MAX,
@@ -937,17 +1025,26 @@ fn frame_generation(intent: &PipelineIntent, caps: &SystemCaps) -> FrameGenerati
         match backend {
             FgBackend::DlssStreamline if mfg_needs_unlocker && !has_legacy_mfg => (
                 FgMultiplier::X2,
-                Some("3x and higher need the MFG Unlocker enabled and Frame Warp off on RTX 40"),
+                Some(
+                    "3x and higher need the MFG Unlocker enabled and Frame Warp off on RTX 40",
+                ),
             ),
+            FgBackend::DlssStreamline
+                if sm86 && intent.sm86_fg_engine == Sm86FgEngine::Xess && requested.factor() > 4 =>
+            {
+                (FgMultiplier::X4, Some("The SM86 XeSS engine supports up to 4x"))
+            }
             FgBackend::DlssNgx | FgBackend::Fsr => {
                 (FgMultiplier::X2, Some("This backend supports up to 2x"))
             }
-            FgBackend::Xess if caps.gpu_vendor != GpuVendor::Intel => {
-                (FgMultiplier::X2, Some("XeSS 3x and 4x require Intel Arc"))
-            }
+            // libxess reports the supported multiplier at runtime, including on non-Intel GPUs.
             FgBackend::Xess if requested.factor() > 4 => (
                 FgMultiplier::X4,
-                Some("XeSS supports up to 4x on Intel Arc"),
+                Some("XeSS supports up to 4x"),
+            ),
+            FgBackend::Xess if caps.gpu_vendor != GpuVendor::Intel => (
+                requested,
+                Some("XeSS will check 3x and 4x support at runtime on this GPU"),
             ),
             _ => (requested, None),
         }
@@ -959,6 +1056,7 @@ fn frame_generation(intent: &PipelineIntent, caps: &SystemCaps) -> FrameGenerati
         multiplier,
         truth: FeatureTruth::resolved(&requested_text, &effective, reason),
         unlocker,
+        sm86,
     }
 }
 
@@ -1056,10 +1154,17 @@ pub fn resolve_pipeline(intent: &PipelineIntent, caps: &SystemCaps) -> Effective
         multiplier,
         truth: mut frame_gen,
         unlocker,
+        sm86,
     } = frame_generation(intent, caps);
     let wants_warp = intent.latency_mode == LatencyMode::FrameWarp;
     let mut mfg_unlocker = if unlocker {
         FeatureTruth::resolved(intent.mfg_unlocker.as_str(), "on", None)
+    } else if sm86 && intent.mfg_unlocker == MfgUnlocker::On {
+        FeatureTruth::blocked(
+            "on",
+            "SM86 frame generation and the MFG Unlocker cannot run together. Turn one of them off",
+            intent.fix(MFG, FixPatch::SetMfgUnlocker(MfgUnlocker::Off)),
+        )
     } else if intent.mfg_unlocker == MfgUnlocker::On {
         FeatureTruth::blocked(
             "on",
@@ -1068,6 +1173,16 @@ pub fn resolve_pipeline(intent: &PipelineIntent, caps: &SystemCaps) -> Effective
         )
     } else {
         FeatureTruth::resolved("off", "off", None)
+    };
+    let mut sm86_fg = if sm86 || !intent.sm86_fg {
+        FeatureTruth::resolved(token(intent.sm86_fg), token(sm86), None)
+    } else {
+        FeatureTruth::blocked(
+            "on",
+            sm86_blocker(intent, caps)
+                .unwrap_or("Use the Streamline frame generation backend at 2x or higher with SM86"),
+            intent.fix(SM86, FixPatch::SetSm86Fg(false)),
+        )
     };
     let mut frame_warp = if wants_warp && !caps.rtx() {
         FeatureTruth::blocked(
@@ -1132,6 +1247,7 @@ pub fn resolve_pipeline(intent: &PipelineIntent, caps: &SystemCaps) -> Effective
     intent.mark_override(&mut frame_gen, FG_BACKEND);
     intent.mark_override(&mut frame_gen, FG_MULT);
     intent.mark_override(&mut mfg_unlocker, MFG);
+    intent.mark_override(&mut sm86_fg, SM86);
     intent.mark_override(&mut latency, LATENCY);
     intent.mark_override(&mut frame_warp, LATENCY);
     intent.mark_override(&mut frame_warp, WARP_WITH_FG);
@@ -1144,6 +1260,7 @@ pub fn resolve_pipeline(intent: &PipelineIntent, caps: &SystemCaps) -> Effective
         ray_reconstruction,
         frame_gen,
         mfg_unlocker,
+        sm86_fg,
         dlss5_nr,
         latency,
         frame_warp,
@@ -1168,6 +1285,81 @@ mod tests {
         facts.is_windows_11_or_newer = false;
         facts.hags_registry_value = Some(true);
         assert!(caps_from_facts(&facts).hags_enabled);
+    }
+
+    #[test]
+    fn mfg_probe_sees_mod_and_exe_proxy_independently() {
+        let root = std::env::temp_dir().join(format!("larp-mfg-probe-{}", std::process::id()));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(bin.join("mods")).unwrap();
+        std::fs::create_dir(root.join("mods")).unwrap();
+        std::fs::create_dir(root.join("mfg")).unwrap();
+        std::fs::write(root.join("mfg/winmm.dll"), []).unwrap();
+        for path in ["mods/MFGUnlocker.dll", "bin/mods/MFGUnlocker.dll", "bin/winmm.dll"] {
+            assert!(!probe_install_dlls(&bin, None, None).has_external_mfg_dll);
+            std::fs::write(root.join(path), []).unwrap();
+            assert!(probe_install_dlls(&bin, None, None).has_external_mfg_dll);
+            std::fs::remove_file(root.join(path)).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn xess_probe_and_loader_agree_for_rooted_hosted_and_override_layouts() {
+        let root = std::env::temp_dir().join(format!("larp-xess-probe-{}", std::process::id()));
+        let bin = root.join("bin");
+        let packaged = bin.join("xess");
+        let custom = root.join("Custom XeSS");
+        for dir in [&packaged, &custom] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("libxess.dll"), []).unwrap();
+            std::fs::write(dir.join(XESS_FG_DLLS[0]), []).unwrap();
+        }
+        for (exe_dir, override_dir, dir) in [
+            (root.as_path(), None, packaged.as_path()),
+            (bin.as_path(), None, packaged.as_path()),
+            (root.as_path(), Some(custom.as_path()), custom.as_path()),
+        ] {
+            let probe = || probe_install_dlls_with_overrides(exe_dir, None, None, None, override_dir);
+            assert!(!probe().has_xess_fg_dll);
+            assert_eq!(resolve_xess_dir(exe_dir, override_dir, &["libxess.dll"]).as_deref(), Some(dir));
+            std::fs::write(dir.join(XESS_FG_DLLS[1]), []).unwrap();
+            assert!(probe().has_xess_fg_dll);
+            assert_eq!(resolve_xess_dir(exe_dir, override_dir, &XESS_FG_DLLS).as_deref(), Some(dir));
+            std::fs::remove_file(dir.join(XESS_FG_DLLS[1])).unwrap();
+        }
+        std::fs::write(packaged.join(XESS_FG_DLLS[1]), []).unwrap();
+        assert!(!probe_install_dlls_with_overrides(&root, None, None, None, Some(&custom)).has_xess_fg_dll);
+        assert_eq!(resolve_xess_dir(&root, Some(Path::new(" \t ")), &XESS_FG_DLLS).as_deref(), Some(packaged.as_path()));
+        let padded = format!("  {}  ", custom.display());
+        assert_eq!(resolve_xess_dir(&root, Some(Path::new(&padded)), &["libxess.dll"]).as_deref(), Some(custom.as_path()));
+
+        let root_xess = root.join("xess");
+        std::fs::rename(&packaged, &root_xess).unwrap();
+        assert_eq!(resolve_xess_dir(&bin, None, &XESS_FG_DLLS).as_deref(), Some(root_xess.as_path()));
+        let nested_install = root.join("standalone");
+        std::fs::create_dir(&nested_install).unwrap();
+        assert_eq!(resolve_xess_dir(&nested_install, None, &XESS_FG_DLLS), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn xess_leaves_3x_and_4x_to_the_runtime_on_all_vendors() {
+        for gpu_vendor in [GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Intel] {
+            let caps = SystemCaps { gpu_vendor, has_xess_fg_dll: true, ..SystemCaps::default() };
+            for factor in [FgMultiplier::X3, FgMultiplier::X4] {
+                let mut intent = PipelineIntent::from_lmb(&LmbDoc::new());
+                intent.upscaler = Upscaler::Xess;
+                intent.fg_backend = FgBackend::Xess;
+                intent.fg_multiplier = factor;
+                let resolved = resolve_pipeline(&intent, &caps);
+                assert_eq!(resolved.fg_multiplier, factor);
+                assert_eq!(
+                    matches!(resolved.frame_gen.status, FeatureStatus::Adjusted { .. }),
+                    gpu_vendor != GpuVendor::Intel
+                );
+            }
+        }
     }
 
     #[test]
@@ -1199,12 +1391,30 @@ mod tests {
         };
         for arch in [NvidiaArch::Ampere30, NvidiaArch::Turing20] {
             facts.nvidia_arch = arch;
-            let effective = resolve_pipeline(&intent, &caps_from_facts(&facts));
-            assert_eq!(effective.fg_backend, FgBackend::DlssStreamline);
-            assert_eq!(effective.fg_multiplier, FgMultiplier::X2);
-            assert_eq!(effective.mfg_unlocker.effective, "on");
+            let caps = caps_from_facts(&facts);
+            for rr in [false, true] {
+                intent.ray_reconstruction = rr;
+                intent.fg_backend = FgBackend::Auto;
+                intent.mfg_unlocker = MfgUnlocker::Auto;
+                let automatic = resolve_pipeline(&intent, &caps);
+                assert_eq!(automatic.fg_backend, FgBackend::Fsr);
+                assert_eq!(automatic.fg_multiplier, FgMultiplier::X2);
+                assert_eq!(automatic.mfg_unlocker.effective, "off");
+
+                intent.mfg_unlocker = MfgUnlocker::On;
+                let opted_in = resolve_pipeline(&intent, &caps);
+                assert_eq!(opted_in.fg_backend, FgBackend::DlssStreamline);
+                assert_eq!(opted_in.mfg_unlocker.effective, "on");
+
+                intent.mfg_unlocker = MfgUnlocker::Auto;
+                intent.fg_backend = FgBackend::DlssStreamline;
+                let explicit_backend = resolve_pipeline(&intent, &caps);
+                assert_eq!(explicit_backend.fg_backend, FgBackend::DlssStreamline);
+                assert_eq!(explicit_backend.mfg_unlocker.effective, "on");
+            }
         }
 
+        intent.fg_backend = FgBackend::Auto;
         facts.has_external_mfg_dll = false;
         facts.nvidia_arch = NvidiaArch::Ampere30;
         let caps = caps_from_facts(&facts);

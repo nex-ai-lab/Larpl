@@ -64,6 +64,7 @@ pub struct PerfStatus {
     pub vram_used_gb: f32,
     pub vram_total_gb: f32,
     pub ram_used_gb: f32,
+    pub commit_gb: f32,
     pub specs: Line<128>,
     pub hud_corner: HudCorner,
 }
@@ -81,6 +82,7 @@ impl Default for PerfStatus {
             vram_used_gb: 0.0,
             vram_total_gb: 0.0,
             ram_used_gb: 0.0,
+            commit_gb: 0.0,
             specs: Line::new(),
             hud_corner: HudCorner::TopRight,
         }

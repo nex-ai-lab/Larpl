@@ -5,6 +5,9 @@ pub(super) fn fixture(root: &Path, source: Option<&Path>, art: PathBuf) -> Resul
     fs::create_dir_all(root.join("bin"))?;
     fs::create_dir_all(root.join("data/1234ABCD"))?;
     fs::write(root.join("title.exe"), [])?;
+    for name in discover::GAME_FILES {
+        fs::write(root.join(name), [])?;
+    }
     fs::write(
         root.join("options.ini"),
         b"; preserved\r\nunknown = intact\r\n",
@@ -57,6 +60,7 @@ pub(super) fn fixture(root: &Path, source: Option<&Path>, art: PathBuf) -> Resul
             cpu_variant: "x86-64-v3".into(),
             version_info: None,
             custom_binary_bypass: false,
+            target: discover::LaunchTarget::Hosted,
         });
         app.banner = None;
         app.load_config();
@@ -90,6 +94,17 @@ pub(super) fn click(a: &mut AppState, id: u32) -> Result<Action> {
     a.input(Input::Move(x, y))?;
     a.input(Input::Down(x, y))?;
     a.input(Input::Up(x, y))
+}
+#[cfg(test)]
+pub(super) fn confirm_click(a: &mut AppState, id: u32) -> Result<Action> {
+    let action = a.destructive_action(id).context("No confirmation needed")?;
+    ensure!(
+        click(a, id)? == Action::None && a.armed(&action),
+        "Not armed"
+    );
+    a.confirm.as_mut().unwrap().armed = Instant::now() - feedback::confirm_dwell();
+    frame(a)?;
+    click(a, id)
 }
 pub(super) fn wait(a: &mut AppState) -> Result<Action> {
     while a.task.as_ref().is_some_and(|t| !t.worker.is_finished()) {
@@ -163,6 +178,7 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     draw(&mut a, "")?;
     click(&mut a, NAV + 1)?;
     draw(&mut a, "03_graphics")?;
+    click(&mut a, ADVANCED_TOGGLE)?;
     a.hw.vendor = Some(0x10de);
     a.hw.gpu_arch = Some("ada".into());
     a.save_now("Experimental latency", |cfg| {
@@ -209,7 +225,7 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     fs::create_dir_all(root.join("bin/plugins"))?;
     fs::create_dir_all(root.join("bin/mods/stream"))?;
     fs::write(root.join("bin/scripts/sprint.luau"), b"print('sprint')\n")?;
-    fs::write(root.join("bin/mods/stream/car.ztd"), b"RAGE9STREAM")?;
+    fs::write(root.join("bin/mods/stream/car.ztd"), b"STREAM_ASSET")?;
     click(&mut a, NAV + 7)?;
     ensure!(a.page == Page::Mods);
     a.until = 0.;
@@ -280,7 +296,11 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     draw(&mut a, "")?;
     click(&mut a, HOME_ACHIEVEMENTS_PILL)?;
     ensure!(a.page == Page::Achievements);
-    a.crash = Some(preflight::decode_crash(0x887A0005_u32 as i32, root));
+    a.crash = Some(preflight::decode_crash(
+        0x887A0005_u32 as i32,
+        root,
+        a.hw.vendor_name(),
+    ));
     a.goto(Page::Crash);
     draw(&mut a, "10_crash")?;
     if dropin {
@@ -612,7 +632,7 @@ fn achievements_page_smoke_1280_and_1024_has_zero_covered_hits() -> Result<()> {
     // Verify scrolled mid-list, revealed secrets, Locked filter, and armed Reset confirm
     a.scroll = 265.;
     a.cfg.achievements.hide_secrets = false;
-    a.ach_reset_arm = Some(Instant::now() + Duration::from_secs(5));
+    a.confirm = Some(PendingConfirm::new(Destructive::ResetAchievements));
     for (w, h) in [(1280, 800), (1024, 680)] {
         verify_hits(&mut a, w, h, None)?;
     }

@@ -369,6 +369,76 @@ pub fn normalized_without_tracing(text: &str) -> Vec<u8> {
     encode_tokens(without_tracing(code_tokens(text)))
 }
 
+const HOOK_SCOPES: [(&str, &str); 4] = [
+    ("reflection ray noise", "emit/by_hash/rr_raw.rs"),
+    ("window shader", "emit/window_rooms.rs"),
+    ("probe light", "emit/by_hash/gi_probes.rs"),
+    ("probe activation", "emit/by_hash/gi_probe_activation.rs"),
+];
+
+fn split_hooks(text: &str) -> (String, [String; HOOK_SCOPES.len()]) {
+    let (mut shared, mut hooks) = (String::new(), std::array::from_fn(|_| String::new()));
+    let mut inside = None;
+    for line in text.lines() {
+        let scope = |edge: &str| {
+            let name = line.trim().strip_prefix(edge)?.strip_suffix(" scope")?;
+            HOOK_SCOPES.iter().position(|(scope, _)| *scope == name)
+        };
+        if let Some(begun) = scope("// BEGIN ") {
+            assert!(inside.is_none(), "nested hook scope");
+            inside = Some(begun);
+        } else if let Some(ended) = scope("// END ") {
+            assert_eq!(inside, Some(ended), "unmatched hook scope");
+            inside = None;
+        } else {
+            let out = inside.map_or(&mut shared, |k: usize| &mut hooks[k]);
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    assert!(inside.is_none(), "unterminated hook scope");
+    (shared, hooks)
+}
+
+pub fn scoped_input<'a>(
+    name: &str, text: &str, core: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<u8> {
+    let shared = split_hooks(text).0;
+    let mut out = digest_input(SCOPED_DOMAIN, [(name, shared.as_str())]);
+    if let Some(k) = HOOK_SCOPES.iter().position(|(_, module)| *module == name) {
+        for (path, source) in core {
+            let hooks = &split_hooks(source).1[k];
+            if !hooks.is_empty() {
+                push(&mut out, path.as_bytes());
+                push(&mut out, &normalized(hooks));
+            }
+        }
+    }
+    out
+}
+
+fn stock_tokens(path: &str, text: &str) -> Vec<String> {
+    let tokens = code_tokens(text);
+    if !matches!(path, "emit/mod.rs" | "emit/by_hash.rs") {
+        return tokens;
+    }
+    let mut stock = Vec::with_capacity(tokens.len());
+    let mut at = 0;
+    while at < tokens.len() {
+        let suffix = &tokens[at..];
+        let starts = |words: &[&str]| suffix.iter().map(String::as_str).take(words.len()).eq(words.iter().copied());
+        if path == "emit/mod.rs" && starts(&["include", "!", "(", "\"distant_shadow.rs\"", ")", ";"]) {
+            at += 6;
+        } else if path == "emit/by_hash.rs" && starts(&["rr_distant_variant", "!", "{"]) {
+            at = item_end(&tokens, at + 2);
+        } else {
+            stock.push(tokens[at].clone());
+            at += 1;
+        }
+    }
+    stock
+}
+
 pub fn digest_input<'a>(
     domain: &[u8],
     files: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -377,7 +447,11 @@ pub fn digest_input<'a>(
     push(&mut out, domain);
     for (path, text) in files {
         push(&mut out, path.as_bytes());
-        push(&mut out, &normalized(text));
+        if domain == TRANSLATOR_DOMAIN {
+            push(&mut out, &encode_tokens(stock_tokens(path, &split_hooks(text).0)));
+        } else {
+            push(&mut out, &normalized(text));
+        }
     }
     out
 }

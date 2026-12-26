@@ -37,6 +37,8 @@
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
+use std::collections::hash_map::Entry;
+
 use crate::det::{HashMap, HashSet};
 pub(crate) use blackwell_reg::{BlackwellRegConfig, BlackwellRegProfile, lookup_cliff_profile};
 pub(crate) use use_recompute::{RecomputeConfig, recompute_config};
@@ -63,9 +65,15 @@ mod trial;
 mod use_recompute;
 mod wavec_barriers;
 mod guarded_facts;
+mod lane_branches;
+#[cfg(test)]
+mod lane_tests;
+mod mask_demand;
+mod meet_barriers;
 mod loop_guard_break;
 mod half_lanes;
 mod phi_forwarders;
+mod roll_twins;
 pub(in crate::emit) mod hot4k;
 mod bitcode_passes;
 mod lds_init;
@@ -131,6 +139,7 @@ const RAW_RUN_LIMIT: u64 = 0x7FFF_FFB0;
 pub(crate) struct OptContext {
     pub is_compute: bool,
     pub is_mesh: bool,
+    pub pc_mode: bool,
     pub threads: Option<[u32; 3]>,
     pub wave_size: Option<u32>,
     pub host_wave: u32,
@@ -175,16 +184,21 @@ pub(crate) struct Usage {
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
-    BufferRead(usize, u32, Vec<V>),
+    BufferRead(usize, u32, Box<[V]>),
     LdsRead(usize, V),
-    MemRead(usize, u32, Vec<V>),
+    MemRead(usize, u32, Box<[V]>),
     Bin(u8, u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
     Select(V, V, V),
     Extract(V, u32),
-    Call(u32, Vec<V>),
-    Gep(Ty, V, Vec<V>),
+    Call1(u32, V),
+    Call2(u32, V, V),
+    Call3(u32, V, V, V),
+    Call4(u32, V, V, V, V),
+    Call(u32, Box<[V]>),
+    Gep2(Ty, V, V, V),
+    Gep(Ty, V, Box<[V]>),
     Load(V),
 }
 
@@ -691,6 +705,7 @@ impl Module {
         use hot4k::Plan;
         let plan = hot4k::plan(crate::emit::by_hash::current_hash());
         let passes = cfg.passes;
+        let lanes = self.lane_plan(ctx);
         let mut p = Pipeline::start(&cfg.instrument, self);
         self.allow_byte_loop = self.exact_mesh_counts && !self.lane_pairs && cfg.byte_loop;
         self.cliff_cap = if cfg.cliff && !ctx.is_mesh && !self.lane_pairs {
@@ -721,9 +736,14 @@ impl Module {
                     changed |= p.run(self, "narrow_guarded_selects", Self::narrow_guarded_selects);
                 }
                 if passes & GUARDED != 0 {
-                    changed |= p.run(self, "simplify_guarded_uses", |m| m.simplify_guarded_uses(plan));
+                    changed |= p.run(self, "simplify_guarded_uses", |m| m.simplify_guarded_uses(plan, &mut tree));
                     if plan == Plan::Branch {
                         changed |= p.run(self, "branch_guards", Self::branch_guards);
+                    }
+                    if let Some(lanes) = lanes {
+                        changed |= p.run(self, "fold_uniform_wave_reads", Self::fold_uniform_wave_reads);
+                        branched |= p.run(self, "branch_on_lanes", |m| m.branch_on_lanes(lanes.first));
+                        branched |= p.run(self, "narrow_masked_demand", Self::narrow_masked_demand);
                     }
                 }
                 if passes & FOLD != 0 {
@@ -808,12 +828,13 @@ impl Module {
             }
             if phase3_changed {
                 for _ in 0..4 {
-                    let mut changed = p.run(self, "merge", |m| m.merge(passes, &mut None));
+                    let mut tree = None;
+                    let mut changed = p.run(self, "merge", |m| m.merge(passes, &mut tree));
                     if passes & FOLD != 0 {
                         changed |= p.run(self, "retype_float_phis", Self::retype_float_phis);
                     }
                     if passes & GUARDED != 0 {
-                        changed |= p.run(self, "simplify_guarded_uses", |m| m.simplify_guarded_uses(plan));
+                        changed |= p.run(self, "simplify_guarded_uses", |m| m.simplify_guarded_uses(plan, &mut tree));
                         if plan == Plan::Branch {
                             changed |= p.run(self, "branch_guards", Self::branch_guards);
                         }
@@ -978,6 +999,20 @@ impl Module {
                 }
             }
         }
+        if let Some(lanes) = lanes {
+            for _ in 0..6 {
+                let mut changed = p.run(self, "branch_on_lanes", |m| m.branch_on_lanes(lanes.last));
+                changed |= p.run(self, "narrow_masked_demand", Self::narrow_masked_demand);
+                changed |= p.run(self, "merge", |m| m.merge(passes, &mut None));
+                changed |= p.run(self, "simplify_select_trees", Self::simplify_select_trees);
+                changed |= p.run(self, "prune", Self::prune);
+                p.run(self, "drop_dead_insts", Self::drop_dead_insts);
+                changed |= p.run(self, "simplify_cfg", Self::simplify_cfg);
+                if !changed {
+                    break;
+                }
+            }
+        }
         if cfg.load_vectorize {
             p.run(self, "optimize_raw_loads_and_alignment", |m| m.optimize_raw_loads_and_alignment(passes));
         }
@@ -1088,6 +1123,9 @@ impl Module {
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
             p.run(self, "optimize_read_paths", |m| m.optimize_read_paths(ctx));
         }
+        if let Some(least) = lanes.and_then(|plan| plan.twins) {
+            p.run(self, "roll_twins", |m| m.roll_twins(least));
+        }
         if let Some(plan) = probe {
             use crate::emit::ProbePlan;
             let min_uses = match plan {
@@ -1111,6 +1149,9 @@ impl Module {
             && let Some(pad) = hot4k::arithmetic_pad(crate::emit::by_hash::current_hash())
         {
             p.run(self, "local_arithmetic", |m| m.local_arithmetic(pad));
+        }
+        if lanes.is_some() {
+            p.run(self, "meet_at_group_barriers", |m| m.meet_at_group_barriers(Scope::of_context(ctx)));
         }
         self.cliff_cap = None;
         self.allow_byte_loop = false;
@@ -1327,7 +1368,7 @@ impl Module {
     }
 
     /// The blocks reached from the entry.
-    pub(super) fn reached(&self) -> Vec<bool> {
+    pub(in crate::emit) fn reached(&self) -> Vec<bool> {
         let mut seen = vec![false; self.blocks.len()];
         if self.blocks.is_empty() {
             return seen;
@@ -2301,8 +2342,7 @@ impl Module {
         }
     }
 
-    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
-        let f16_intrinsic = crate::emit::mesh_f16_intrinsic_sram_enabled();
+    fn simplify(&mut self, i: u32, changed: &mut bool, f16_intrinsic: bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op @ (Bin::Add | Bin::Mul), a, b, _)
@@ -4143,8 +4183,17 @@ impl Module {
             }
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
-            Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
+            Op::Call(f, args) => match args.as_slice() {
+                &[a] => Key::Call1(*f, a),
+                &[a, b] => Key::Call2(*f, a, b),
+                &[a, b, c] => Key::Call3(*f, a, b, c),
+                &[a, b, c, d] => Key::Call4(*f, a, b, c, d),
+                args => Key::Call(*f, args.into()),
+            },
+            Op::Gep(ty, p, idx) => match idx.as_slice() {
+                &[a, b] => Key::Gep2(*ty, *p, a, b),
+                idx => Key::Gep(*ty, *p, idx.into()),
+            },
             Op::Load(p) => Key::Load(*p),
             _ => return None,
         })
@@ -4211,15 +4260,17 @@ impl Module {
             .then_some((*f, args.as_slice(), src))
     }
 
-    /// Whether the program holds a store to a buffer or an atomic in any
-    /// reached block (texture stores change no buffer, and dead blocks cannot store).
+    /// Whether any block holds a store to a buffer or an atomic.
     pub(super) fn has_any_buffer_stores(&self) -> bool {
-        let all: Vec<usize> = (0..self.blocks.len()).collect();
-        self.stores_to_buffers(&all)
+        self.body_stores_to_buffers(self.blocks.iter().flat_map(|b| &b.body))
     }
 
     pub(super) fn stores_to_buffers(&self, order: &[usize]) -> bool {
-        order.iter().flat_map(|&b| &self.blocks[b].body).any(|&i| {
+        self.body_stores_to_buffers(order.iter().flat_map(|&b| &self.blocks[b].body))
+    }
+
+    fn body_stores_to_buffers<'a>(&self, mut body: impl Iterator<Item = &'a u32>) -> bool {
+        body.any(|&i| {
             let Op::Call(f, _) = &self.insts[i as usize].op else {
                 return false;
             };
@@ -4501,7 +4552,7 @@ impl Module {
     fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
         let (f, args, _) = self.raw_srv_load(i)?;
         // Handle, offset, mask and alignment must all match the dominating load.
-        Some(Key::BufferRead(region, f, args.to_vec()))
+        Some(Key::BufferRead(region, f, args.into()))
     }
 
     /// Per instruction: how the handles `createHandleFromHeap` makes with it as their index
@@ -4620,15 +4671,17 @@ impl Module {
         let mut spare_keys: Vec<Vec<(usize, V)>> = Vec::new();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
-            Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Enter(usize, bool),
+            Leave(usize, Learned),
         }
-        let mut steps = vec![Step::Enter(0)];
+        let mut added = Vec::new();
+        let mut steps = vec![Step::Enter(0, false)];
+        let f16_intrinsic = passes & FOLD != 0 && crate::emit::mesh_f16_intrinsic_sram_enabled();
         while let Some(step) = steps.pop() {
-            let b = match step {
-                Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
-                    for k in keys {
+            let (b, rollback) = match step {
+                Step::Enter(b, rollback) => (b, rollback),
+                Step::Leave(checkpoint, learned) => {
+                    for k in added.drain(checkpoint..) {
                         known.remove(&k);
                     }
                     for v in learned.bits {
@@ -4643,7 +4696,7 @@ impl Module {
                     continue;
                 }
             };
-            let mut added = Vec::new();
+            let checkpoint = added.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             let mut learned = Learned::default();
@@ -4695,11 +4748,12 @@ impl Module {
                     }
                 }
             }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = 0;
             let mut barriers = BarrierState::default();
             let mut dropped_kept = false;
-            for i in body {
+            for pos in 0..body.len() {
+                let i = body[pos];
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
                     let bit = known_bit(&facts, v);
@@ -4714,7 +4768,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0 {
-                    if let Some(v) = self.simplify(i, &mut changed) {
+                    if let Some(v) = self.simplify(i, &mut changed, f16_intrinsic) {
                         repl[i as usize] = Some(v);
                         changed = true;
                         continue;
@@ -4750,7 +4804,7 @@ impl Module {
                     } else if self.is_explicit_resource_read(i)
                         && let Op::Call(f, args) = &self.insts[i as usize].op
                     {
-                        Some(Key::MemRead(region, *f, args.clone()))
+                        Some(Key::MemRead(region, *f, args.as_slice().into()))
                     } else {
                         None
                     }
@@ -4758,18 +4812,24 @@ impl Module {
                     None
                 };
                 if let Some(key) = across {
-                    if let Some(&first) = known.get(&key) {
-                        if !kinds_apart(&index_kinds, i, first) {
-                            if let V::Inst(f) = first {
-                                index_kinds[f as usize] |= index_kinds[i as usize];
+                    match known.entry(key) {
+                        Entry::Occupied(entry) => {
+                            let first = *entry.get();
+                            if !kinds_apart(&index_kinds, i, first) {
+                                if let V::Inst(f) = first {
+                                    index_kinds[f as usize] |= index_kinds[i as usize];
+                                }
+                                repl[i as usize] = Some(first);
+                                changed = true;
+                                continue;
                             }
-                            repl[i as usize] = Some(first);
-                            changed = true;
-                            continue;
                         }
-                    } else {
-                        known.insert(key.clone(), V::Inst(i));
-                        added.push(key);
+                        Entry::Vacant(entry) => {
+                            if rollback {
+                                added.push(entry.key().clone());
+                            }
+                            entry.insert(V::Inst(i));
+                        }
                     }
                 }
                 // Reads of memory, and wave operations (the same lanes run
@@ -4778,17 +4838,21 @@ impl Module {
                     && matches!(class, Effect::Reads | Effect::Lanes)
                     && let Some(key) = self.key(i)
                 {
-                    if let Some(&first) = read.get(&key) {
-                        if !kinds_apart(&index_kinds, i, first) {
-                            if let V::Inst(f) = first {
-                                index_kinds[f as usize] |= index_kinds[i as usize];
+                    match read.entry(key) {
+                        Entry::Occupied(entry) => {
+                            let first = *entry.get();
+                            if !kinds_apart(&index_kinds, i, first) {
+                                if let V::Inst(f) = first {
+                                    index_kinds[f as usize] |= index_kinds[i as usize];
+                                }
+                                repl[i as usize] = Some(first);
+                                changed = true;
+                                continue;
                             }
-                            repl[i as usize] = Some(first);
-                            changed = true;
-                            continue;
                         }
-                    } else {
-                        read.insert(key, V::Inst(i));
+                        Entry::Vacant(entry) => {
+                            entry.insert(V::Inst(i));
+                        }
                     }
                 }
                 if class == Effect::Writes {
@@ -4831,7 +4895,7 @@ impl Module {
                                             continue;
                                         }
                                         if let Some(m) = mode {
-                                            let next_pos = kept.len();
+                                            let next_pos = kept;
                                             barriers.rar = match barriers.rar {
                                                 RarState::AfterAnchor {
                                                     anchor_mode,
@@ -4851,7 +4915,7 @@ impl Module {
                                                     saw_lds_load: true,
                                                 } => {
                                                     if (m & 9) == 9 && (m & mid_mode) == mid_mode {
-                                                        kept[mid_pos] = u32::MAX;
+                                                        body[mid_pos] = u32::MAX;
                                                         dropped_kept = true;
                                                         changed = true;
                                                         if (anchor_mode & m) == m {
@@ -4916,7 +4980,8 @@ impl Module {
                         _ => {}
                     }
                 }
-                kept.push(i);
+                body[kept] = i;
+                kept += 1;
             }
             if passes & BARRIERS != 0 && matches!(self.blocks[b].term, Some(Term::Ret)) {
                 match barriers.rar {
@@ -4926,29 +4991,33 @@ impl Module {
                         saw_lds_load: true,
                         ..
                     } if (mid_mode & 1) != 0 && mid_mode & !(1 | 8) == 0 => {
-                        kept[mid_pos] = u32::MAX;
+                        body[mid_pos] = u32::MAX;
                         dropped_kept = true;
                         changed = true;
                     }
                     RarState::TailBeforeRet { mid_pos } => {
-                        kept[mid_pos] = u32::MAX;
+                        body[mid_pos] = u32::MAX;
                         dropped_kept = true;
                         changed = true;
                     }
                     _ => {}
                 }
             }
+            body.truncate(kept);
             if dropped_kept {
-                kept.retain(|&id| id != u32::MAX);
+                body.retain(|&id| id != u32::MAX);
             }
-            self.blocks[b].body = kept;
+            self.blocks[b].body = body;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
-            for &c in tree.children[b].iter().rev() {
-                steps.push(Step::Enter(c));
+            // The last subtree can keep its entries through the end of the walk.
+            if rollback {
+                steps.push(Step::Leave(checkpoint, learned));
+            }
+            for (i, &c) in tree.children[b].iter().rev().enumerate() {
+                steps.push(Step::Enter(c, rollback || i != 0));
             }
         }
         if !changed {
@@ -15397,14 +15466,14 @@ mod tests {
             &[zero, lane],
         );
         let V::Inst(i) = read else { unreachable!() };
-        assert_eq!(s.m.simplify(i, &mut false), Some(zero));
+        assert_eq!(s.m.simplify(i, &mut false, false), Some(zero));
         for bits in [0x8000_0000, 0xbf80_0000, 0x7f80_0000, 0x7fc0_1234, 1] {
             let other = s.m.f32(bits);
             for op in [Bin::Mul, Bin::Add] {
                 let V::Inst(i) = s.m.bin(b, op, other, zero) else {
                     unreachable!()
                 };
-                assert_eq!(s.m.simplify(i, &mut false), None);
+                assert_eq!(s.m.simplify(i, &mut false, false), None);
             }
         }
     }
@@ -15427,7 +15496,7 @@ mod tests {
             &[zero, dir],
         );
         let V::Inst(i) = x else { unreachable!() };
-        assert_eq!(s.m.simplify(i, &mut false), None);
+        assert_eq!(s.m.simplify(i, &mut false, false), None);
     }
 
     #[test]
@@ -15542,7 +15611,7 @@ mod tests {
             for pixel in [false, true] {
                 s.m.set_pixel(pixel);
                 assert_eq!(
-                    s.m.simplify(i, &mut false),
+                    s.m.simplify(i, &mut false, false),
                     (pixel && folds).then_some(value)
                 );
             }

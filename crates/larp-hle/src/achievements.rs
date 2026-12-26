@@ -116,7 +116,7 @@ pub struct UpdateOutcome {
     pub chime_tier: Option<AchievementTier>,
 }
 
-/// Fast URL gate for Xbox Live achievements update URLs (`achievements/<scid>/update`).
+/// Fast URL gate for `https://achievements.xboxlive.com/users/<user>/achievements/<scid>/update`.
 ///
 /// Accepts case-insensitive scheme and host plus optional `:443`, and rejects
 /// query strings, fragments, empty segments, or unexpected paths.
@@ -1490,29 +1490,29 @@ mod tests {
     #[test]
     fn url_gate_accepts_valid_and_rejects_malformed_urls() {
         assert!(is_achievements_update_url(
-            concat!("https://achievements.xboxlive.com/us", "ers/xuid(2533274790395905)/achievements/00000000-0000-0000-0000-00007952987a/update")
+            "https://achievements.xboxlive.com/users/xuid(2533274790395905)/achievements/00000000-0000-0000-0000-00007952987a/update"
         ));
         assert!(is_achievements_update_url(
-            concat!("HTTPS://ACHIEVEMENTS.XBOXLIVE.COM:443/us", "ers/1234/achievements/scid-1/update")
+            "HTTPS://ACHIEVEMENTS.XBOXLIVE.COM:443/users/1234/achievements/scid-1/update"
         ));
         // Reject HTTP, wrong host, query, fragment, wrong path, traversal.
         assert!(!is_achievements_update_url(
-            concat!("http://achievements.xboxlive.com/us", "ers/1234/achievements/scid-1/update")
+            "http://achievements.xboxlive.com/users/1234/achievements/scid-1/update"
         ));
         assert!(!is_achievements_update_url(
-            concat!("https://achievements.xboxlive.com:8443/us", "ers/1234/achievements/scid-1/update")
+            "https://achievements.xboxlive.com:8443/users/1234/achievements/scid-1/update"
         ));
         assert!(!is_achievements_update_url(
-            concat!("https://achievements.xboxlive.com/us", "ers/1234/achievements/scid-1/update?foo=1")
+            "https://achievements.xboxlive.com/users/1234/achievements/scid-1/update?foo=1"
         ));
         assert!(!is_achievements_update_url(
-            concat!("https://achievements.xboxlive.com/us", "ers/1234/achievements/scid-1/update#frag")
+            "https://achievements.xboxlive.com/users/1234/achievements/scid-1/update#frag"
         ));
         assert!(!is_achievements_update_url(
-            concat!("https://achievements.xboxlive.com/us", "ers//achievements/scid-1/update")
+            "https://achievements.xboxlive.com/users//achievements/scid-1/update"
         ));
         assert!(!is_achievements_update_url(
-            concat!("https://evil.example.com/us", "ers/1234/achievements/scid-1/update")
+            "https://evil.example.com/users/1234/achievements/scid-1/update"
         ));
     }
 
@@ -1657,7 +1657,7 @@ mod tests {
         // "€€€" is 9 bytes (3 bytes/char), so byte index 8 ("https://".len()) is NOT a char boundary.
         assert_eq!(strip_ascii_prefix("€€€", "https://"), None);
         assert_eq!(strip_ascii_prefix("€€€", "€"), Some("€€"));
-        assert!(!is_achievements_update_url(concat!("€€€/us", "ers/1/achievements/scid/update")));
+        assert!(!is_achievements_update_url("€€€/users/1/achievements/scid/update"));
         assert_eq!(strip_ascii_prefix("HTTPS://example", "https://"), Some("example"));
     }
 
@@ -1787,7 +1787,7 @@ mod tests {
             HAS_TOAST.store(false, Ordering::Release);
         }
         set_config(disabled);
-        let url = concat!("https://achievements.xboxlive.com/us", "ers/xuid(123)/achievements/scid/update");
+        let url = "https://achievements.xboxlive.com/users/xuid(123)/achievements/scid/update";
         let body = br#"{"action":"progressUpdate","achievements":[{"id":"1","percentComplete":100}]}"#;
         on_token_request("POST", url, body);
         assert!(state().lock().unwrap_or_else(|e| e.into_inner()).store.entries.is_empty());

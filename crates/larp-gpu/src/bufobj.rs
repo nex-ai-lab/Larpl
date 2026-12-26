@@ -133,6 +133,38 @@ const LEAVE_WORDS: [&str; LEAVES] = [
     "a write of the layer's",
 ];
 
+/// Raw creation data, before the rec64 exception in wcheap::class_bind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
+pub(crate) struct Origin {
+    pub bind: u16,
+    pub mem_flags: u16,
+    pub wc: bool,
+    pub ring: bool,
+    pub initial_data: bool,
+    pub by_api: bool,
+    pub borrowed: bool,
+}
+
+impl Origin {
+    pub(crate) fn small_srv(self, len: usize) -> bool {
+        !self.ring && self.small_wc_srv(len)
+    }
+
+    /// Staged ring storage only. The direct first-fill rule above excludes every ring.
+    pub(crate) fn small_ring_srv(self, len: usize) -> bool {
+        self.ring && self.small_wc_srv(len)
+    }
+
+    fn small_wc_srv(self, len: usize) -> bool {
+        let format = (self.mem_flags >> 7) & 63;
+        (1..=crate::directslab::MAX_SLICE as usize).contains(&len)
+            && self.wc && !self.borrowed
+            && matches!(self.bind, 0x8 | 0x9)
+            && self.mem_flags & 3 == 1 && self.mem_flags & 0x10 == 0
+            && !matches!(format, 19 | 44)
+    }
+}
+
 /// A buffer object of the class (or one that left it).
 pub(crate) struct Object {
     pub(crate) start: usize,
@@ -150,6 +182,8 @@ pub(crate) struct Object {
     open: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
     events: AtomicU64,
+    /// Bit per observed publication kind, only touched when the census is on.
+    pub(crate) census_events: AtomicU8,
     /// Registered by the API's creation inside the title's call.
     by_api: bool,
     /// Its memory is the caller's (the creation's memory field), not
@@ -193,6 +227,7 @@ impl Object {
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
             events: AtomicU64::new(0),
+            census_events: AtomicU8::new(0),
             by_api,
             borrowed,
             ring,
@@ -205,21 +240,15 @@ impl Object {
         })
     }
 
-    pub(crate) fn rebar_candidate(&self) -> bool {
-        let initialized_kind_zero = self.mem_flags & 3 == 0 && self.initial_data;
-        self.small_srv(self.mem_flags | u16::from(initialized_kind_zero)) && self.in_class() && !self.lock_open()
+    pub(crate) fn origin(&self) -> Origin {
+        Origin {
+            bind: self.bind, mem_flags: self.mem_flags, wc: self.heap == Heap::WcHeap,
+            ring: self.ring, initial_data: self.initial_data, by_api: self.by_api, borrowed: self.borrowed,
+        }
     }
 
-    fn small_srv(&self, mem_flags: u16) -> bool {
-        let format = (mem_flags >> 7) & 63;
-        (1..=crate::directslab::MAX_SLICE as usize).contains(&self.len)
-            && self.heap == Heap::WcHeap
-            && !self.ring
-            && !self.borrowed
-            && matches!(self.bind, 0x8 | 0x9)
-            && mem_flags & 3 == 1
-            && mem_flags & 0x10 == 0
-            && !matches!(format, 19 | 44)
+    pub(crate) fn rebar_candidate(&self) -> bool {
+        self.origin().small_srv(self.len) && self.in_class() && !self.lock_open()
     }
 
     /// Whether it is in the class still.
@@ -240,6 +269,7 @@ impl Object {
         if self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_err() {
             return;
         }
+        crate::shadow::census::class_exit(self);
         add(LEFT + why as usize - 1, 1);
         crate::descriptor::stage::changed(self.start as u64, (self.start + self.len) as u64);
         #[cfg(feature = "diagnostics")]
@@ -593,6 +623,7 @@ pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
     let _ = object;
 }
 
+/// A direct WC first fill must never read back the mapping.
 pub(crate) fn count_sent(why: Sent, len: u64) {
     let (n, b) = match why {
         Sent::First => (FIRST_USES, FIRST_BYTES),
@@ -919,6 +950,7 @@ pub(crate) mod check {
     /// `object`'s title bytes changed with no event: counted, said once
     /// per creation chain.
     fn changed(object: &Object) {
+        crate::shadow::census::unobserved(object);
         add(CHANGED, 1);
         static SAID: Mutex<Vec<[u64; crate::writers::DEPTH]>> = Mutex::new(Vec::new());
         let first = {

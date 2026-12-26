@@ -7,7 +7,7 @@ static LISTINGS: AtomicU64 = AtomicU64::new(0);
 fn corpus(h: u64) -> Option<Vec<u8>> {
     let dir = std::env::var_os("LARP_CORPUS_DXBC_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("./shader-corpus"));
+        .unwrap_or_else(|| PathBuf::from("./fixtures/shader-db/corpus-full-26k"));
     if !dir.is_dir() {
         assert!(
             std::env::var("LARP_RR_RAW_REQUIRE").as_deref() != Ok("1")
@@ -124,7 +124,7 @@ fn rr_raw_water_table_feeds_only_the_ray_pair() {
         let native =
             larp_shader::native_programs(c.part(larp_shader::FourCC::DXIL).unwrap().data).unwrap();
         let p = &native[0];
-        let ir = ir::build(&p.patched_code(), p.wave64, p.vgprs).unwrap();
+        let ir = ir::build(&larp_shader::spill::patched_code(p), p.wave64, p.vgprs).unwrap();
         let insts = || ir.blocks.iter().flat_map(|b| &b.insts);
         let at = |pc| insts().find(|i| i.machine.offset == pc).unwrap();
         let input = |pc| {
@@ -156,6 +156,120 @@ fn rr_raw_water_table_feeds_only_the_ray_pair() {
 }
 
 #[test]
+fn rr_raw_opaque_ssr_and_alpha_ray_pair_sites() {
+    use larp_shader::gfx10::Fields;
+    use larp_shader::ir::{self, Reg};
+
+    struct Sites {
+        hash: u64,
+        constants: usize,
+        frame: (usize, u8, usize, &'static str),
+        lobe_bias: usize,
+        table_descriptor: usize,
+        table_fetch: usize,
+        attempt: (usize, u8),
+        byte_pair: [usize; 2],
+    }
+
+    let cases = [
+        Sites {
+            hash: 0x7168_dd78_1ca7_efb9,
+            constants: 0x1928,
+            frame: (0x0370, 64, 0x1a3c, "s_buffer_load_dwordx4"),
+            lobe_bias: 0x19bc,
+            table_descriptor: 0x19f0,
+            table_fetch: 0x1ae8,
+            attempt: (0x1ac8, 29),
+            byte_pair: [0x1af8, 0x1af4],
+        },
+        Sites {
+            hash: 0xd2b1_69b8_2f67_ec5b,
+            constants: 0x0038,
+            frame: (0x0890, 8, 0x0944, "s_buffer_load_dword"),
+            lobe_bias: 0x0898,
+            table_descriptor: 0x08b8,
+            table_fetch: 0x09e4,
+            attempt: (0x09c8, 61),
+            byte_pair: [0x09f0, 0x09f4],
+        },
+    ];
+
+    for sites in cases {
+        let Some(bytes) = corpus(sites.hash) else { return };
+        let container = larp_shader::Container::parse(&bytes).unwrap();
+        let native = larp_shader::native_programs(container.part(larp_shader::FourCC::DXIL).unwrap().data).unwrap();
+        let program = &native[0];
+        let ir = ir::build(&larp_shader::spill::patched_code(program), program.wave64, program.vgprs).unwrap();
+        let insts = || ir.blocks.iter().flat_map(|block| &block.insts);
+        let at = |pc| insts().find(|inst| inst.machine.offset == pc).unwrap();
+        let check_load = |pc, opcode, byte| {
+            let inst = at(pc);
+            assert_eq!(inst.name(), opcode, "{:016x} +{pc:#x}", sites.hash);
+            assert!(matches!(inst.fields, Fields::Smem { offset, .. } if offset == byte));
+        };
+        let (frame_load, frame_reg, frame_use, frame_opcode) = sites.frame;
+        check_load(frame_load, frame_opcode, 0x180);
+        let frame = Reg::S(frame_reg);
+        assert_eq!(at(frame_load).write(frame).unwrap(), at(frame_use).read(frame).unwrap());
+
+        check_load(sites.constants, "s_load_dwordx4", 0x1020);
+        check_load(sites.lobe_bias, "s_buffer_load_dword", 0x1f0);
+        check_load(sites.table_descriptor, "s_load_dwordx4", 0x5a0);
+        let table = at(sites.table_fetch);
+        assert_eq!(table.name(), "buffer_load_format_x");
+        let (attempt_use, attempt_reg) = sites.attempt;
+        assert_eq!(at(attempt_use).name(), "v_subrev_nc_u32");
+        assert!(at(attempt_use).read(Reg::S(attempt_reg)).is_some());
+
+        let mut conversions = insts()
+            .filter(|inst| matches!(inst.name(), "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1"))
+            .filter(|inst| inst.reads.iter().any(|arg| table.writes.contains(arg)))
+            .map(|inst| (inst.name(), inst.machine.offset))
+            .collect::<Vec<_>>();
+        conversions.sort_unstable();
+        assert_eq!(conversions, [
+            ("v_cvt_f32_ubyte0", sites.byte_pair[0]),
+            ("v_cvt_f32_ubyte1", sites.byte_pair[1]),
+        ]);
+    }
+}
+
+#[test]
+fn rr_hashed_native_pc_variants_keep_the_title_path_behind_the_rr_word() {
+    use larp_shader::RootType;
+    use larp_shader_abi::emit::rr::{
+        RR_GLASS_GATE_SLOT, RR_RAW_ALPHA, RR_RAW_MATERIAL, RR_RAW_OPAQUE, RR_RAW_OPAQUE_SSR,
+        RR_RAW_WATER, RR_RAW_WATER_SSR, RR_REFLECTION_GATE_SLOT, RR_WATER_GATE_SLOT,
+    };
+    use larp_shader_abi::emit::sites::sun_shadows_abi::{USER_SUN_RR, USER_SUN_SEED};
+
+    setup();
+    for (hash, gate_slot, ray) in [
+        (RR_RAW_OPAQUE_SSR, RR_REFLECTION_GATE_SLOT, true),
+        (RR_RAW_OPAQUE, RR_REFLECTION_GATE_SLOT, true),
+        (RR_RAW_ALPHA, RR_GLASS_GATE_SLOT, true),
+        (RR_RAW_WATER, RR_WATER_GATE_SLOT, true),
+        (RR_RAW_WATER_SSR, RR_WATER_GATE_SLOT, true),
+        (RR_RAW_MATERIAL, RR_REFLECTION_GATE_SLOT, false),
+    ] {
+        let Some(bytes) = corpus(hash) else { return };
+        let stock = translate_pc(&bytes).unwrap();
+        let hashed = translate_pc_rr_raw(&bytes, RrRaw::HASHED, None).unwrap();
+        verify_pc_dxil_bindings(&hashed.dxil).unwrap();
+        assert_eq!(stock.root_blob_sha256, hashed.root_blob_sha256);
+        assert_eq!(stock.source_bindings, hashed.source_bindings);
+        let gate = |plan: &PcTranslatePlan, root, slot| plan.pass_cbv_words.iter()
+            .filter(|word| word.root == RootType::Other(root) && word.slot == slot).count();
+        for slot in [RR_REFLECTION_GATE_SLOT, RR_GLASS_GATE_SLOT, RR_WATER_GATE_SLOT] {
+            assert_eq!(gate(&stock, USER_SUN_RR, slot), 0);
+            assert_eq!(gate(&hashed, USER_SUN_RR, slot), usize::from(slot == gate_slot));
+        }
+        assert_eq!(gate(&hashed, USER_SUN_SEED, 0), usize::from(ray));
+        assert_ne!(stock.dxil, hashed.dxil);
+    }
+}
+
+#[test]
 fn rr_raw_resolve_stays_stock_and_new_word_fails_abi() {
     setup();
     let Some(bytes) = corpus(RESOLVE) else { return };
@@ -176,11 +290,15 @@ fn rr_raw_resolve_stays_stock_and_new_word_fails_abi() {
 }
 
 fn disassemble(out: &HostShader, h: u64) -> Option<String> {
+    disassemble_dxil(&out.dxil, h)
+}
+
+fn disassemble_dxil(dxil: &[u8], h: u64) -> Option<String> {
     let dxc = std::env::var_os("DXC").unwrap_or_else(|| "dxc".into());
     let unique = LISTINGS.fetch_add(1, Ordering::Relaxed);
     let file =
         std::env::temp_dir().join(format!("raw-{}-{h:016x}-{unique}.dxil", std::process::id()));
-    std::fs::write(&file, &out.dxil).unwrap();
+    std::fs::write(&file, dxil).unwrap();
     let result = std::process::Command::new(dxc)
         .arg("-dumpbin")
         .arg(&file)
@@ -540,7 +658,7 @@ fn rr_raw_packed_words_reach_stores_bitwise() {
             let native =
                 larp_shader::native_programs(c.part(larp_shader::FourCC::DXIL).unwrap().data)
                     .unwrap();
-            let stores: Vec<_> = larp_shader::gfx10::decode(&native[0].patched_code())
+            let stores: Vec<_> = larp_shader::gfx10::decode(&larp_shader::spill::patched_code(&native[0]))
                 .unwrap()
                 .into_iter()
                 .filter(|i| i.text(true).starts_with("image_store "))
@@ -565,4 +683,32 @@ fn rr_raw_packed_words_reach_stores_bitwise() {
             }
         }
     });
+}
+
+
+#[test]
+fn distant_current_bypasses_history_and_keeps_the_stock_packing() {
+    setup();
+    for h in [0xa1b2_0bc4_7e3c_9597, 0xe8c9_6235_8d86_2e3f] {
+        let Some(bytes) = corpus(h) else { return };
+        let stock = translate_pc(&bytes).unwrap();
+        let extracted = extract_pc_program(&bytes, 0x0003_0000).unwrap();
+        let unpatched = link_pc_pass(extracted.family, 0x0003_0000, &[&extracted]).unwrap();
+        let layout = distant_shadow::layout(&bytes, 0x0003_0000).unwrap();
+        let ids = |layout: &larp_shader_abi::pc::PcPassLayout| -> std::collections::BTreeSet<u32> {
+            layout.bindings.iter().map(|binding| binding.key.semantic_id).collect()
+        };
+        assert!(ids(&layout).is_subset(&ids(&unpatched)), "{h:016x}");
+        assert!(ids(&layout).len() < ids(&unpatched).len(), "{h:016x}");
+        let current = distant_shadow::translate(&bytes, &layout).unwrap();
+        assert_ne!(current.dxil, stock.dxil, "{h:016x}");
+        assert_eq!(current.store_provenance, stock.store_provenance, "{h:016x}");
+        assert_eq!(stock.dxil, translate_pc(&bytes).unwrap().dxil, "{h:016x}");
+        let Some(before) = disassemble_dxil(&stock.dxil, h) else { continue };
+        let after = disassemble_dxil(&current.dxil, h).unwrap();
+        let gather = |listing: &str| listing.lines().filter(|l| l.contains("call") && l.contains("textureGather")).count();
+        assert!(gather(&before) >= 2, "{h:016x}");
+        assert_eq!(gather(&after), gather(&before) - 2, "{h:016x}");
+        assert!(after.lines().any(|line| line.contains("Sqrt(value)")), "{h:016x}");
+    }
 }

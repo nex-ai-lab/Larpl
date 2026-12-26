@@ -9,7 +9,7 @@ impl QueueGate {
     pub(crate) fn new(host: &Host, queue: usize, timeout: Duration) -> Self {
         let fence: ID3D12Fence =
             unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
-        unsafe { host.queues[queue].Wait(&fence, 1) }.unwrap();
+        host.with_queue(queue, |q| unsafe { q.Wait(&fence, 1) }).unwrap();
         let (cancel, stopped) = channel();
         let watchdog_fence = fence.clone();
         // Keep a synchronous submission from hanging the suite if it
@@ -93,6 +93,11 @@ fn test_flight(queue: usize, fence: u64) -> Late {
         queue,
         fence,
         t4_fence: 0,
+        direct_pre_fence: 0,
+        direct_pre_small: None,
+        direct_bracket_fence: 0,
+        direct_bracket_smalls: Vec::new(),
+        direct_bracket_planes: Vec::new(),
         lists: Vec::new(),
         order: Vec::new(),
         card: None,
@@ -105,6 +110,38 @@ fn test_flight(queue: usize, fence: u64) -> Late {
     }))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum LineStep {
+    Flight(usize, u64),
+    Store(usize),
+}
+
+pub(crate) fn signal_after_steps(
+    fence: crate::object::This,
+    landing: bool,
+    steps: &[LineStep],
+    marks: [u64; 2],
+) -> (Option<[u64; 2]>, Option<FenceFallback>) {
+    let mut line = Line::default();
+    let mut sent = [0; 2];
+    for &step in steps {
+        line.line.push(match step {
+            LineStep::Flight(queue, mark) => {
+                sent[queue] = mark;
+                test_flight(queue, mark)
+            }
+            LineStep::Store(address) => Late::Write(address, crate::queue::Written::Value(3), 8, 0, None),
+        });
+    }
+    if landing {
+        line.take_for_landing(steps.len());
+    }
+    line.line.push(Late::Signal(crate::fence::FenceRef::retain(fence), 5, marks));
+    let mut fallback = None;
+    let ready = fence_marks(&mut line, fence, 5, sent, &mut fallback);
+    (ready, fallback)
+}
+
 /// The second flight cannot precede a mark on the first queue, but the
 /// consumer might inherit a dependency on the second queue as well.
 pub(crate) fn signal_after_foreign_store(
@@ -113,17 +150,8 @@ pub(crate) fn signal_after_foreign_store(
     store_address: usize,
     marks: [u64; 2],
 ) -> (Option<[u64; 2]>, Option<FenceFallback>) {
-    let mut line = Line::default();
-    line.line.push(test_flight(1, 9));
-    line.line.push(test_flight(0, 7));
-    line.line.push(Late::Write(store_address, crate::queue::Written::Value(3), 8, 7, None));
-    if landing {
-        line.take_for_landing(3);
-    }
-    line.line.push(Late::Signal(crate::fence::FenceRef::retain(fence), 5, marks));
-    let mut fallback = None;
-    let ready = fence_marks(&mut line, fence, 5, [7, 9], &mut fallback);
-    (ready, fallback)
+    let steps = [LineStep::Flight(1, 9), LineStep::Flight(0, 7), LineStep::Store(store_address)];
+    signal_after_steps(fence, landing, &steps, marks)
 }
 
 pub(crate) fn adapter_name(host: &Host) -> String {

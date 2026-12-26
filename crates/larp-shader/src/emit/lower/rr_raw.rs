@@ -1,5 +1,55 @@
 use super::*;
 use crate::emit::by_hash::raw_sites::*;
+use larp_shader_abi::emit::rr::reflection_noise_slot;
+use larp_shader_abi::emit::sites::sun_shadows_abi::{RR_ON, USER_SUN_RR, USER_SUN_SEED};
+
+use crate::emit::sites::sun_shadows::{WordOp, Words};
+
+struct RayWords<'l, 'a>(&'l mut Lower<'a>);
+
+impl Words for RayWords<'_, '_> {
+    type W = V;
+
+    fn word(&mut self, value: u32) -> V {
+        self.0.s.m.i32(value)
+    }
+
+    fn op(&mut self, op: WordOp, a: V, b: V) -> V {
+        let op = match op {
+            WordOp::Add => Bin::Add,
+            WordOp::Mul => Bin::Mul,
+            WordOp::Shl => Bin::Shl,
+            WordOp::LShr => Bin::LShr,
+            WordOp::Or => Bin::Or,
+            WordOp::Xor => Bin::Xor,
+            WordOp::And => Bin::And,
+        };
+        self.0.s.m.bin(self.0.cur, op, a, b)
+    }
+}
+
+fn ray_noise<T: Words>(words: &mut T, x: T::W, y: T::W, frame: T::W, render: T::W) -> [T::W; 2] {
+    use WordOp::*;
+    let frame = words.with(Shl, frame, 16);
+    let z = words.op(Xor, render, frame);
+    let mut v = [x, y, z].map(|axis| {
+        let axis = words.with(Mul, axis, 1_664_525);
+        words.with(Add, axis, 1_013_904_223)
+    });
+    for round in 0..2 {
+        for (i, j, k) in [(0, 1, 2), (1, 2, 0), (2, 0, 1)] {
+            let product = words.op(Mul, v[j], v[k]);
+            v[i] = words.op(Add, v[i], product);
+        }
+        if round == 0 {
+            v = v.map(|axis| {
+                let high = words.with(LShr, axis, 16);
+                words.op(Xor, axis, high)
+            });
+        }
+    }
+    [v[0], v[1]].map(|axis| words.with(LShr, axis, 8))
+}
 
 #[derive(Default, Debug, Eq, PartialEq)]
 pub(super) struct Sites {
@@ -31,6 +81,10 @@ impl Sites {
         self.hash != 0
     }
 
+    fn hashed(&self) -> bool {
+        self.keep == RrRaw::HASHED.keep
+    }
+
     pub(super) fn verify(&self) -> Result<(), Stop> {
         #[cfg(test)]
         if !RESTORE.get().is_empty() && self.seen == 0 {
@@ -38,8 +92,8 @@ impl Sites {
         }
         let expected = match self.hash {
             MATERIAL => 0xff,
-            OPAQUE => 7,
-            WATER | WATER_SSR | CULL => 3,
+            OPAQUE if !self.hashed() => 7,
+            OPAQUE | OPAQUE_SSR | ALPHA | WATER | WATER_SSR | CULL => 3,
             _ => 0,
         };
         if self.seen != expected {
@@ -93,7 +147,8 @@ impl Lower<'_> {
         if !self.raw.applies(inst) {
             return Ok(r);
         }
-        if self.raw.hash != OPAQUE || inst.machine.offset != 0x1930 || inst.name() != "v_and_or_b32"
+        if self.raw.hashed() || self.raw.hash != OPAQUE
+            || inst.machine.offset != 0x1930 || inst.name() != "v_and_or_b32"
         {
             return Ok(r);
         }
@@ -164,59 +219,77 @@ impl Lower<'_> {
         if !self.raw.applies(inst) {
             return Ok(r);
         }
-        let Some(pass) = prepass(self.raw.hash) else {
+        let title = prepass(self.raw.hash);
+        let hashed = self.raw.hashed().then(|| hashed_prepass(self.raw.hash)).flatten();
+        let Some(cvt) = hashed.map(|p| p.cvt).or_else(|| title.map(|p| p.cvt)) else {
             return Ok(r);
         };
-        let Some(channel) = pass.cvt.iter().position(|&at| at == inst.machine.offset) else {
+        let Some(channel) = cvt.iter().position(|&at| at == inst.machine.offset) else {
             return Ok(r);
         };
         if inst.name() != ["v_cvt_f32_ubyte0", "v_cvt_f32_ubyte1"][channel] {
             return Err("raw reflection byte conversion");
         }
-        let (x, y) = if self.raw.hash == OPAQUE {
-            let x = self.raw_read(0x328, Reg::V(10))?;
-            let y = self.raw_read(0x328, Reg::V(11))?;
-            let attempt = self.raw_read(0x1a90, Reg::S(15))?;
-            let c = self.cur;
-            let sixteen = self.s.m.i32(16);
-            let attempt = self.s.m.bin(c, Bin::Shl, attempt, sixteen);
-            (self.s.m.bin(c, Bin::Xor, x, attempt), y)
+        let (x, y, frame) = if let Some(pass) = hashed {
+            let table = self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|i| {
+                i.machine.offset == pass.table && i.name() == "buffer_load_format_x"
+            }).ok_or("raw reflection ray table")?;
+            if !inst.reads.iter().any(|read| table.writes.contains(read)) {
+                return Err("raw reflection ray pair");
+            }
+            let [(px, rx), (py, ry)] = pass.pixels;
+            let x = self.raw_read(px, Reg::V(rx))?;
+            let y = self.raw_read(py, Reg::V(ry))?;
+            let attempt = self.raw_read(pass.attempt.0, Reg::S(pass.attempt.1))?;
+            let frame = self.raw_read(pass.frame.0, Reg::S(pass.frame.1))?;
+            (self.raw_attempt(x, attempt), y, frame)
         } else {
-            self.raw_water_xy(inst, pass.table)?
+            let pass = title.ok_or("raw reflection prepass")?;
+            let (x, y) = if self.raw.hash == OPAQUE {
+                let x = self.raw_read(0x328, Reg::V(10))?;
+                let y = self.raw_read(0x328, Reg::V(11))?;
+                let attempt = self.raw_read(0x1a90, Reg::S(15))?;
+                (self.raw_attempt(x, attempt), y)
+            } else {
+                self.raw_water_xy(inst, pass.table)?
+            };
+            let frame = self.raw_read(pass.frame.0, Reg::S(pass.frame.1))?;
+            (x, y, frame)
         };
-        let frame = self.raw_read(pass.frame.0, Reg::S(pass.frame.1))?;
-        let render = self.raw_constant(pass.constants, 0x308)?;
-        let c = self.cur;
+        let render = if self.raw.hashed() {
+            self.host_word(RootType::Other(USER_SUN_SEED), 0, 0)
+        } else {
+            self.raw_constant(title.ok_or("raw reflection constants")?.constants, 0x308)?
+        };
+        let bits = ray_noise(&mut RayWords(self), x, y, frame, render)[channel];
         self.raw.seen |= 1 << channel;
+        let c = self.cur;
         let f32t = self.s.t.f32;
         let m = &mut self.s.m;
-        let sixteen = m.i32(16);
-        let frame = m.bin(c, Bin::Shl, frame, sixteen);
-        let z = m.bin(c, Bin::Xor, render, frame);
-        let (mul, add) = (m.i32(1_664_525), m.i32(1_013_904_223));
-        let mut v = [x, y, z].map(|a| {
-            let a = m.bin(c, Bin::Mul, a, mul);
-            m.bin(c, Bin::Add, a, add)
-        });
-        for round in 0..2 {
-            for (i, j, k) in [(0, 1, 2), (1, 2, 0), (2, 0, 1)] {
-                let p = m.bin(c, Bin::Mul, v[j], v[k]);
-                v[i] = m.bin(c, Bin::Add, v[i], p);
-            }
-            if round == 0 {
-                v = v.map(|a| {
-                    let s = m.bin(c, Bin::LShr, a, sixteen);
-                    m.bin(c, Bin::Xor, a, s)
-                });
-            }
-        }
-        let eight = m.i32(8);
-        let bits = m.bin(c, Bin::LShr, v[channel], eight);
         let u = m.cast(c, Cast::UiToFp, bits, f32t);
         let scale = m.f32((256.0f32 / 16_777_216.0).to_bits());
         let half = m.f32((-0.5f32).to_bits());
         let u = m.bin(c, Bin::Mul, u, scale);
-        Ok(m.bin(c, Bin::Add, u, half))
+        let noise = m.bin(c, Bin::Add, u, half);
+        Ok(self.rr_reflection_word(noise, r))
+    }
+
+    fn raw_attempt(&mut self, x: V, attempt: V) -> V {
+        let c = self.cur;
+        let sixteen = self.s.m.i32(16);
+        let attempt = self.s.m.bin(c, Bin::Shl, attempt, sixteen);
+        self.s.m.bin(c, Bin::Xor, x, attempt)
+    }
+
+    fn rr_reflection_word(&mut self, selected: V, title: V) -> V {
+        if !self.raw.hashed() {
+            return selected;
+        }
+        let slot = reflection_noise_slot(self.raw.hash).expect("hashed reflection program");
+        let word = self.host_word(RootType::Other(USER_SUN_RR), slot, 0);
+        let on = self.s.m.i32(RR_ON);
+        let enabled = self.s.m.cmp(self.cur, pred::EQ, word, on);
+        self.s.m.select(self.cur, enabled, selected, title)
     }
 
     pub(super) fn raw_compare(&mut self, inst: &Inst, r: V) -> Result<V, Why> {
@@ -233,7 +306,8 @@ impl Lower<'_> {
             let term = self.fsrc(inst, 0)?;
             let one = self.s.m.f32(1.0f32.to_bits());
             self.raw.seen |= 1 << site;
-            return Ok(self.s.m.cmp(self.cur, pred::OGE, term, one));
+            let selected = self.s.m.cmp(self.cur, pred::OGE, term, one);
+            return Ok(self.rr_reflection_word(selected, r));
         }
         Ok(r)
     }
@@ -432,6 +506,69 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rr_hashed_noise_is_uniform_and_breaks_the_eight_frame_repeat() {
+        struct Cpu;
+        impl Words for Cpu {
+            type W = u32;
+            fn word(&mut self, value: u32) -> u32 { value }
+            fn op(&mut self, op: WordOp, a: u32, b: u32) -> u32 {
+                match op {
+                    WordOp::Add => a.wrapping_add(b),
+                    WordOp::Mul => a.wrapping_mul(b),
+                    WordOp::Shl => a << b,
+                    WordOp::LShr => a >> b,
+                    WordOp::Or => a | b,
+                    WordOp::Xor => a ^ b,
+                    WordOp::And => a & b,
+                }
+            }
+        }
+
+        let mut bins = [[0usize; 64]; 2];
+        let mut covariance = [[0.0f64; 64]; 2];
+        let mut pairs = 0usize;
+        let mut old_lag_eight = 0usize;
+        for pixel in 0..8192u32 {
+            let attempt = pixel & 3;
+            let x = (pixel % 256) ^ (attempt << 16);
+            let y = pixel / 256;
+            let draws = std::array::from_fn::<_, 128, _>(|render| {
+                let frame = render as u32;
+                ray_noise(&mut Cpu, x, y, frame, frame)
+            });
+            for draw in draws {
+                for (column, bits) in bins.iter_mut().zip(draw) {
+                    assert!(bits < 1 << 24);
+                    column[(bits >> 18) as usize] += 1;
+                }
+            }
+            for render in 0..64 {
+                let stock = |f: u32| f.wrapping_sub(attempt) & 7;
+                old_lag_eight += usize::from(stock(render as u32) == stock(render as u32 + 8));
+                pairs += 1;
+                for lag in 1..=64 {
+                    assert_ne!(draws[render], draws[render + lag]);
+                    for (channel, values) in covariance.iter_mut().enumerate() {
+                        let unit = |w: u32| f64::from(w) / f64::from(1 << 24) - 0.5;
+                        values[lag - 1] += unit(draws[render][channel]) * unit(draws[render + lag][channel]);
+                    }
+                }
+            }
+        }
+        assert_eq!(old_lag_eight, pairs, "the stock index repeats at lag 8");
+        for channel in 0..2 {
+            let expected = (8192 * 128 / 64) as f64;
+            let chi_squared = bins[channel].iter()
+                .map(|&observed| (observed as f64 - expected).powi(2) / expected).sum::<f64>();
+            assert!(chi_squared < 120.0, "channel {channel}: chi-squared {chi_squared}");
+            for (lag, value) in covariance[channel].into_iter().enumerate() {
+                let correlation = value * 12.0 / pairs as f64;
+                assert!(correlation.abs() < 0.015, "channel {channel}: lag {} correlation {correlation}", lag + 1);
+            }
+        }
+    }
+
     use super::*;
     use crate::emit::{translate, translate_rr_raw, with_static_view_promo};
 
@@ -449,7 +586,7 @@ mod tests {
     fn rr_raw_restoring_only_the_named_sites_reproduces_stock() {
         let dir = std::env::var_os("LARP_CORPUS_DXBC_DIR")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| "./shader-corpus".into());
+            .unwrap_or_else(|| "./fixtures/shader-db/corpus-full-26k".into());
         if !dir.is_dir() {
             assert!(
                 std::env::var("LARP_RR_RAW_REQUIRE").as_deref() != Ok("1")

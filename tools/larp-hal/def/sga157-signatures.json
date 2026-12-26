@@ -1,0 +1,2950 @@
+[
+  {
+    "name": "nvi_sga_close_gfx_list_7270",
+    "rva": "0x7270",
+    "module": "sga_step3",
+    "entry": "close_gfx_list",
+    "args": [
+      [
+        "buffer",
+        "*mut u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_flush_gfx_barriers_320e0",
+    "rva": "0x320e0",
+    "module": "sga_step3",
+    "entry": "flush_gfx_barriers",
+    "args": [
+      [
+        "buffer",
+        "*mut u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_flush_gfx_root_args_32130",
+    "rva": "0x32130",
+    "module": "sga_record",
+    "entry": "flush_gfx_root_args",
+    "args": [
+      [
+        "_ctx",
+        "*mut u8"
+      ],
+      [
+        "dirty",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_flush_gfx_state_32520",
+    "rva": "0x32520",
+    "module": "sga_record",
+    "entry": "flush_gfx_state_entry",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "dirty",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_dispatch_gfx_list_56a20",
+    "rva": "0x56a20",
+    "module": "sga_record",
+    "entry": "dispatch_gfx_list",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "x",
+        "u32"
+      ],
+      [
+        "y",
+        "u32"
+      ],
+      [
+        "z",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_reapply_cached_state_575f0",
+    "rva": "0x575f0",
+    "module": "sga_record",
+    "entry": "reapply_cached_state",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_rtas_prepare_prebuild_inputs_75480",
+    "rva": "0x75480",
+    "module": "sga_step5_b6",
+    "entry": "rtas_prepare_prebuild_inputs",
+    "args": [
+      [
+        "req",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_indirect_dispatch_cmp_item_94360",
+    "rva": "0x94360",
+    "module": "sga_record",
+    "entry": "indirect_dispatch_compute_item",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "item",
+        "*const u8"
+      ],
+      [
+        "extra",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_draw_bfa70",
+    "rva": "0xbfa70",
+    "module": "sga_record",
+    "entry": "draw",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "count",
+        "u32"
+      ],
+      [
+        "instance_count",
+        "u32"
+      ],
+      [
+        "start",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_slab_bitmap_alloc_f9f00",
+    "rva": "0xf9f00",
+    "module": "sga_step5_b2",
+    "entry": "slab_bitmap_alloc",
+    "args": [
+      [
+        "out",
+        "u64"
+      ],
+      [
+        "bytes",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_close_cmp_list_10e0b0",
+    "rva": "0x10e0b0",
+    "module": "sga_step3",
+    "entry": "close_compute_list",
+    "args": [
+      [
+        "buffer",
+        "*mut u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_dispatch_cmp_list_13e340",
+    "rva": "0x13e340",
+    "module": "sga_record",
+    "entry": "dispatch_compute_list",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "x",
+        "u32"
+      ],
+      [
+        "y",
+        "u32"
+      ],
+      [
+        "z",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_desc_create_srv_164ee0",
+    "rva": "0x164ee0",
+    "module": "sga_step4b",
+    "entry": "srv_create",
+    "args": [
+      [
+        "resource",
+        "u64"
+      ],
+      [
+        "desc",
+        "u64"
+      ],
+      [
+        "handle",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_ensure_gfx_list_188430",
+    "rva": "0x188430",
+    "module": "sga_step4",
+    "entry": "ensure_gfx_list",
+    "args": [
+      [
+        "buffer",
+        "*mut u8"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_draw_indexed_single_274750",
+    "rva": "0x274750",
+    "module": "sga_record",
+    "entry": "draw_indexed_single",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "index_count",
+        "u32"
+      ],
+      [
+        "start_index",
+        "u32"
+      ],
+      [
+        "base_vertex",
+        "i32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_tex_alloc_info_343e80",
+    "rva": "0x343e80",
+    "module": "sga_step5_b2",
+    "entry": "tex_alloc_info",
+    "args": [
+      [
+        "out",
+        "u64"
+      ],
+      [
+        "desc",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_tex_build_subresource_tile_info_3441f0",
+    "rva": "0x3441f0",
+    "module": "sga_step5_b4",
+    "entry": "tex_build_subresource_tile_info",
+    "args": [
+      [
+        "tex_desc",
+        "u64"
+      ],
+      [
+        "out_info",
+        "u64"
+      ]
+    ],
+    "ret": "u32"
+  },
+  {
+    "name": "nvi_sga_tex_create_or_reuse_34beb0",
+    "rva": "0x34beb0",
+    "module": "sga_step5_b2",
+    "entry": "tex_create_or_reuse",
+    "args": [
+      [
+        "name",
+        "u64"
+      ],
+      [
+        "desc",
+        "u64"
+      ],
+      [
+        "usage",
+        "u32"
+      ],
+      [
+        "slot",
+        "u32"
+      ],
+      [
+        "init_data",
+        "u64"
+      ],
+      [
+        "flags",
+        "u32"
+      ],
+      [
+        "extra_byte",
+        "u8"
+      ],
+      [
+        "aux_ptr",
+        "u64"
+      ],
+      [
+        "tag_ptr",
+        "u64"
+      ],
+      [
+        "reuse",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_copy_texture_regions_4f4210",
+    "rva": "0x4f4210",
+    "module": "sga_step5_b5",
+    "entry": "copy_texture_regions",
+    "args": [
+      [
+        "cmdbuf",
+        "u64"
+      ],
+      [
+        "dst",
+        "u64"
+      ],
+      [
+        "src",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gfx_write_fence64_6c6630",
+    "rva": "0x6c6630",
+    "module": "sga_step5",
+    "entry": "gfx_write_fence64",
+    "args": [
+      [
+        "cmdbuf",
+        "u64"
+      ],
+      [
+        "fence_obj",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gbuf_new_rw_6ebaa0",
+    "rva": "0x6ebaa0",
+    "module": "sga_step5",
+    "entry": "buffer_new_rw",
+    "args": [
+      [
+        "count",
+        "u32"
+      ],
+      [
+        "stride",
+        "u32"
+      ],
+      [
+        "format",
+        "u32"
+      ],
+      [
+        "init_info",
+        "u64"
+      ],
+      [
+        "flags",
+        "u32"
+      ],
+      [
+        "a6",
+        "u8"
+      ],
+      [
+        "a7",
+        "u8"
+      ],
+      [
+        "a8",
+        "u8"
+      ],
+      [
+        "old_buf",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_cmp_write_fence64_7d2150",
+    "rva": "0x7d2150",
+    "module": "sga_step5",
+    "entry": "cmp_write_fence64",
+    "args": [
+      [
+        "cmdbuf",
+        "u64"
+      ],
+      [
+        "fence_obj",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_tex_init_xg_layout_979c40",
+    "rva": "0x979c40",
+    "module": "sga_step5_b3",
+    "entry": "tex_init_xg_layout",
+    "args": [
+      [
+        "out",
+        "u64"
+      ],
+      [
+        "tex_desc",
+        "u64"
+      ],
+      [
+        "extra",
+        "u64"
+      ],
+      [
+        "mip",
+        "u32"
+      ],
+      [
+        "array_slice",
+        "u32"
+      ]
+    ],
+    "ret": "u8"
+  },
+  {
+    "name": "nvi_sga_gfx_uav_slot_buffer_at_address_a71de0",
+    "rva": "0xa71de0",
+    "module": "sga_step4b",
+    "entry": "gfx_uav_slot_buffer_at",
+    "args": [
+      [
+        "buffer",
+        "u64"
+      ],
+      [
+        "code",
+        "u64"
+      ],
+      [
+        "address",
+        "u64"
+      ],
+      [
+        "size",
+        "u64"
+      ],
+      [
+        "stride",
+        "u64"
+      ],
+      [
+        "format",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_xmem_unmap_scatter_batch_b18dc0",
+    "rva": "0xb18dc0",
+    "module": "sga_step5_b2",
+    "entry": "xmem_unmap_scatter_batch",
+    "args": [],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gbuf_staged_lock_wrapper_b96f50",
+    "rva": "0xb96f50",
+    "module": "sga_step5",
+    "entry": "staged_lock_wrapper",
+    "args": [
+      [
+        "wrapper",
+        "u64"
+      ],
+      [
+        "ctx",
+        "u64"
+      ],
+      [
+        "lock",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_cmp_bvh_copy_batch_uav_barrier_bd96a0",
+    "rva": "0xbd96a0",
+    "module": "sga_step5_b3",
+    "entry": "cmp_bvh_copy_batch_uav_barrier",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ],
+      [
+        "dsts",
+        "*const u64"
+      ],
+      [
+        "srcs",
+        "*const u64"
+      ],
+      [
+        "count",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_heap0_free_bfae70",
+    "rva": "0xbfae70",
+    "module": "sga_step5_b2",
+    "entry": "heap0_free",
+    "args": [
+      [
+        "ptr",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_build_tex_res_desc1_c4b030",
+    "rva": "0xc4b030",
+    "module": "sga_step5_b2",
+    "entry": "build_tex_res_desc1",
+    "args": [
+      [
+        "out",
+        "u64"
+      ],
+      [
+        "desc",
+        "u64"
+      ],
+      [
+        "flag_r8",
+        "u8"
+      ],
+      [
+        "flags",
+        "u32"
+      ],
+      [
+        "extra",
+        "u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_rtv_create_cc2960",
+    "rva": "0xcc2960",
+    "module": "sga_step4b",
+    "entry": "rtv_create",
+    "args": [
+      [
+        "view",
+        "u64"
+      ],
+      [
+        "params",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_rtas_rehydrate_batched_a_ea6c60",
+    "rva": "0xea6c60",
+    "module": "sga_step5_b4",
+    "entry": "rtas_rehydrate_batched_a",
+    "args": [
+      [
+        "cmdbuf",
+        "u64"
+      ],
+      [
+        "src_vas",
+        "u64"
+      ],
+      [
+        "dst_vas",
+        "u64"
+      ],
+      [
+        "descs",
+        "u64"
+      ],
+      [
+        "count",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_pager_commit_scatter_and_tiles_f2c470",
+    "rva": "0xf2c470",
+    "module": "sga_step5_b5",
+    "entry": "pager_commit_scatter_and_tiles",
+    "args": [
+      [
+        "batch",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_root_sig_create_from_dxbc_cached_fa09f0",
+    "rva": "0xfa09f0",
+    "module": "sga_step5_b6",
+    "entry": "root_sig_create_from_dxbc_cached",
+    "args": [
+      [
+        "node_mask",
+        "u32"
+      ],
+      [
+        "dxbc",
+        "u64"
+      ],
+      [
+        "out_rs",
+        "u64"
+      ]
+    ],
+    "ret": "i32"
+  },
+  {
+    "name": "nvi_sga_rtas_build_batched_fe4e50",
+    "rva": "0xfe4e50",
+    "module": "sga_step5_b4",
+    "entry": "rtas_build_batched",
+    "args": [
+      [
+        "cmdbuf",
+        "u64"
+      ],
+      [
+        "descs",
+        "u64"
+      ],
+      [
+        "dst_vas",
+        "u64"
+      ],
+      [
+        "is_update",
+        "u64"
+      ],
+      [
+        "count",
+        "u32"
+      ],
+      [
+        "scratch_base",
+        "u64"
+      ],
+      [
+        "scratch_cap",
+        "u64"
+      ],
+      [
+        "mode_flag",
+        "u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_desc_create_sampler_12b9800",
+    "rva": "0x12b9800",
+    "module": "sga_step4b",
+    "entry": "sampler_create",
+    "args": [
+      [
+        "desc",
+        "u64"
+      ],
+      [
+        "handle",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_dsv_create_14a6940",
+    "rva": "0x14a6940",
+    "module": "sga_step4b",
+    "entry": "dsv_create",
+    "args": [
+      [
+        "view",
+        "u64"
+      ],
+      [
+        "params",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_pipeline_sync_1560960",
+    "rva": "0x1560960",
+    "module": "sga_step4",
+    "entry": "pipeline_sync",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_allocator_create_161d080",
+    "rva": "0x161d080",
+    "module": "sga_step4",
+    "entry": "allocator_create",
+    "args": [
+      [
+        "entry",
+        "*mut u8"
+      ],
+      [
+        "device",
+        "*mut c_void"
+      ],
+      [
+        "kind",
+        "u32"
+      ]
+    ],
+    "ret": "*mut c_void"
+  },
+  {
+    "name": "nvi_sga_desc_create_uav_16475f0",
+    "rva": "0x16475f0",
+    "module": "sga_step4b",
+    "entry": "uav_create",
+    "args": [
+      [
+        "resource",
+        "u64"
+      ],
+      [
+        "desc",
+        "u64"
+      ],
+      [
+        "handle",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_xg_copy_subresources_16f7100",
+    "rva": "0x16f7100",
+    "module": "sga_step5_b2",
+    "entry": "xg_copy_subresources",
+    "args": [
+      [
+        "dst",
+        "u64"
+      ],
+      [
+        "src",
+        "u64"
+      ],
+      [
+        "tex_desc",
+        "u64"
+      ],
+      [
+        "xg_desc",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_tex_create_d3d_resource_193de10",
+    "rva": "0x193de10",
+    "module": "sga_step5_b6",
+    "entry": "tex_create_d3d_resource",
+    "args": [
+      [
+        "tex",
+        "u64"
+      ],
+      [
+        "placement",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_buffer_get_alloc_info_1a0dc40",
+    "rva": "0x1a0dc40",
+    "module": "sga_step5_b3",
+    "entry": "buffer_get_alloc_info",
+    "args": [
+      [
+        "count",
+        "u32"
+      ],
+      [
+        "stride",
+        "u32"
+      ],
+      [
+        "flags",
+        "u32"
+      ],
+      [
+        "fmt",
+        "u32"
+      ],
+      [
+        "out_size",
+        "*mut u32"
+      ],
+      [
+        "out_align",
+        "*mut u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_desc_table_aligned_slot_count_1a0e040",
+    "rva": "0x1a0e040",
+    "module": "sga_step5",
+    "entry": "desc_table_aligned_slot_count",
+    "args": [
+      [
+        "ids",
+        "u64"
+      ]
+    ],
+    "ret": "u32"
+  },
+  {
+    "name": "nvi_sga_gfx_ctx_begin_frame_1b4d9f0",
+    "rva": "0x1b4d9f0",
+    "module": "sga_step5_b2",
+    "entry": "gfx_ctx_begin_frame",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ],
+      [
+        "flags",
+        "u32"
+      ]
+    ],
+    "ret": "u8"
+  },
+  {
+    "name": "nvi_sga_gfx_buffer_init_1c744f0",
+    "rva": "0x1c744f0",
+    "module": "sga_step4",
+    "entry": "gfx_buffer_init",
+    "args": [
+      [
+        "buffer",
+        "*mut u8"
+      ]
+    ],
+    "ret": "u32"
+  },
+  {
+    "name": "nvi_sga_heap_wrapper_create_1cf3280",
+    "rva": "0x1cf3280",
+    "module": "sga_step4",
+    "entry": "heap_wrapper_create",
+    "args": [
+      [
+        "wrapper",
+        "*mut u8"
+      ],
+      [
+        "kind",
+        "u32"
+      ],
+      [
+        "expected",
+        "u64"
+      ],
+      [
+        "count",
+        "u64"
+      ],
+      [
+        "flags",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_fence_create_1d0b2b0",
+    "rva": "0x1d0b2b0",
+    "module": "sga_step4",
+    "entry": "fence_create",
+    "args": [],
+    "ret": "*mut c_void"
+  },
+  {
+    "name": "nvi_sga_xmem_page_pair_pool_init_1d6bdf0",
+    "rva": "0x1d6bdf0",
+    "module": "sga_step5_b4",
+    "entry": "xmem_page_pair_pool_init",
+    "args": [
+      [
+        "pool",
+        "u64"
+      ]
+    ],
+    "ret": "u32"
+  },
+  {
+    "name": "nvi_sga_xmem_alloc_primary_and_opt_secondary_1d6e620",
+    "rva": "0x1d6e620",
+    "module": "sga_step5_b3",
+    "entry": "xmem_alloc_primary_and_opt_secondary",
+    "args": [
+      [
+        "primary_size",
+        "u64"
+      ],
+      [
+        "alloc_secondary",
+        "u8"
+      ],
+      [
+        "secondary_size",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_cmp_buffer_init_1f75f60",
+    "rva": "0x1f75f60",
+    "module": "sga_step4",
+    "entry": "compute_buffer_init",
+    "args": [
+      [
+        "buffer",
+        "*mut u8"
+      ],
+      [
+        "tag",
+        "u8"
+      ]
+    ],
+    "ret": "u32"
+  },
+  {
+    "name": "nvi_sga_xmem_trim_working_set_2215fd0",
+    "rva": "0x2215fd0",
+    "module": "sga_step5_b2",
+    "entry": "xmem_trim_working_set",
+    "args": [],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_xmem_reserve_gpu_2m_2216390",
+    "rva": "0x2216390",
+    "module": "sga_step5_b2",
+    "entry": "xmem_reserve_gpu_2m",
+    "args": [
+      [
+        "size",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_phys_page_pool_init_22163d0",
+    "rva": "0x22163d0",
+    "module": "sga_step5_b4",
+    "entry": "phys_page_pool_init",
+    "args": [
+      [
+        "byte_size",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_xmem_map_paged_pool_slot_2216940",
+    "rva": "0x2216940",
+    "module": "sga_step5_b2",
+    "entry": "xmem_map_paged_pool_slot",
+    "args": [
+      [
+        "va",
+        "u64"
+      ]
+    ],
+    "ret": "u8"
+  },
+  {
+    "name": "nvi_sga_heap2_alloc_221ad20",
+    "rva": "0x221ad20",
+    "module": "sga_step5_b2",
+    "entry": "heap2_alloc",
+    "args": [
+      [
+        "size",
+        "u64"
+      ],
+      [
+        "align",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_ring_check_and_release_ptr_2472e80",
+    "rva": "0x2472e80",
+    "module": "sga_step5_b3",
+    "entry": "ring_check_and_release_ptr",
+    "args": [
+      [
+        "ptr",
+        "u64"
+      ]
+    ],
+    "ret": "u8"
+  },
+  {
+    "name": "nvi_sga_heap2_free_2472ef0",
+    "rva": "0x2472ef0",
+    "module": "sga_step5_b2",
+    "entry": "heap2_free",
+    "args": [
+      [
+        "ptr",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_low4g_unmap_regions_2473090",
+    "rva": "0x2473090",
+    "module": "sga_step5_b2",
+    "entry": "low4g_unmap_regions",
+    "args": [],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_ring_buffer_release_resources_24731c0",
+    "rva": "0x24731c0",
+    "module": "sga_step5_b3",
+    "entry": "ring_buffer_release_resources",
+    "args": [],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_device_oom_dump_2474500",
+    "rva": "0x2474500",
+    "module": "sga_step5_b2",
+    "entry": "device_oom_dump",
+    "args": [],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_xmem_map_single_page_2474660",
+    "rva": "0x2474660",
+    "module": "sga_step5_b3",
+    "entry": "xmem_map_single_page",
+    "args": [
+      [
+        "addr",
+        "u64"
+      ],
+      [
+        "page",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_heap0_alloc_24746d0",
+    "rva": "0x24746d0",
+    "module": "sga_step5_b2",
+    "entry": "heap0_alloc",
+    "args": [
+      [
+        "size",
+        "u64"
+      ],
+      [
+        "align",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_ensure_cmp_list_2474a90",
+    "rva": "0x2474a90",
+    "module": "sga_step4",
+    "entry": "ensure_compute_list",
+    "args": [
+      [
+        "buffer",
+        "*mut u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_list_pool_pop_2474be0",
+    "rva": "0x2474be0",
+    "module": "sga_step4",
+    "entry": "list_pool_pop",
+    "args": [
+      [
+        "pool",
+        "*mut u8"
+      ],
+      [
+        "allocator",
+        "*mut u8"
+      ]
+    ],
+    "ret": "*mut u8"
+  },
+  {
+    "name": "nvi_sga_list_ring_take_2474c50",
+    "rva": "0x2474c50",
+    "module": "sga_step4",
+    "entry": "list_ring_take",
+    "args": [
+      [
+        "ring",
+        "*mut u8"
+      ],
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "allocator",
+        "*mut u8"
+      ]
+    ],
+    "ret": "*mut u8"
+  },
+  {
+    "name": "nvi_sga_reset_list_2474cc0",
+    "rva": "0x2474cc0",
+    "module": "sga_step3",
+    "entry": "reset_list",
+    "args": [
+      [
+        "list",
+        "*mut u8"
+      ],
+      [
+        "allocator",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gfx_ctx_teardown_reset_2475030",
+    "rva": "0x2475030",
+    "module": "sga_step5_b3",
+    "entry": "gfx_ctx_teardown_reset",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_cmp_ctx_teardown_reset_24753f0",
+    "rva": "0x24753f0",
+    "module": "sga_step5_b3",
+    "entry": "cmp_ctx_teardown_reset",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_pso_batch_compile_job_24774c0",
+    "rva": "0x24774c0",
+    "module": "sga_step5_b5",
+    "entry": "pso_batch_compile_job",
+    "args": [
+      [
+        "job",
+        "u64"
+      ]
+    ],
+    "ret": "u8"
+  },
+  {
+    "name": "nvi_sga_pso_cache_lookup_or_clone_2479f40",
+    "rva": "0x2479f40",
+    "module": "sga_step5_b4",
+    "entry": "pso_cache_lookup_or_clone",
+    "args": [
+      [
+        "cache",
+        "u64"
+      ],
+      [
+        "state_hash",
+        "u64"
+      ],
+      [
+        "key",
+        "u64"
+      ],
+      [
+        "state_indices",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_frame_interval_configure_247ab10",
+    "rva": "0x247ab10",
+    "module": "sga_step5_b2",
+    "entry": "frame_interval_configure",
+    "args": [
+      [
+        "cfg",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_ring_page_table_init_247ac20",
+    "rva": "0x247ac20",
+    "module": "sga_step5_b3",
+    "entry": "ring_page_table_init",
+    "args": [
+      [
+        "base_addr",
+        "u64"
+      ],
+      [
+        "page_count",
+        "u32"
+      ],
+      [
+        "page_size",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_create_empty_root_sig_247fc40",
+    "rva": "0x247fc40",
+    "module": "sga_step5_b2",
+    "entry": "create_empty_root_sig",
+    "args": [
+      [
+        "desc",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_pso_create_compute_cached_247fd30",
+    "rva": "0x247fd30",
+    "module": "sga_step5_b6",
+    "entry": "pso_create_compute_cached",
+    "args": [
+      [
+        "pso_obj",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_pipeline_library_load_218_2480050",
+    "rva": "0x2480050",
+    "module": "sga_step5_b3",
+    "entry": "pipeline_library_load_218",
+    "args": [
+      [
+        "lib",
+        "u64"
+      ],
+      [
+        "key",
+        "u64"
+      ],
+      [
+        "payload",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_query_create_2481aa0",
+    "rva": "0x2481aa0",
+    "module": "sga_step4",
+    "entry": "query_create",
+    "args": [
+      [
+        "object",
+        "*mut u8"
+      ]
+    ],
+    "ret": "u8"
+  },
+  {
+    "name": "nvi_sga_ring_and_region_shutdown_reset_2481c30",
+    "rva": "0x2481c30",
+    "module": "sga_step5_b3",
+    "entry": "ring_and_region_shutdown_reset",
+    "args": [],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_display_query_120hz_support_2481ca0",
+    "rva": "0x2481ca0",
+    "module": "sga_step5_b4",
+    "entry": "display_query_120hz_support",
+    "args": [],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_submit_present_worker_2481e90",
+    "rva": "0x2481e90",
+    "module": "sga_step5_b5",
+    "entry": "submit_present_worker",
+    "args": [
+      [
+        "worker",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_frame_statistics_poll_24826a0",
+    "rva": "0x24826a0",
+    "module": "sga_step5_b2",
+    "entry": "frame_statistics_poll",
+    "args": [
+      [
+        "token",
+        "u64"
+      ],
+      [
+        "frame_id",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gfx_end_query_2482ae0",
+    "rva": "0x2482ae0",
+    "module": "sga_step5",
+    "entry": "gfx_end_query",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ],
+      [
+        "query",
+        "u64"
+      ],
+      [
+        "index",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_frame_begin_freq_and_markers_2484180",
+    "rva": "0x2484180",
+    "module": "sga_step5_b2",
+    "entry": "frame_begin_freq_and_markers",
+    "args": [],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gfx_resolve_query_data_2484330",
+    "rva": "0x2484330",
+    "module": "sga_step5",
+    "entry": "gfx_resolve_query_data",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ],
+      [
+        "query",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_frame_wait_event_sync_24845b0",
+    "rva": "0x24845b0",
+    "module": "sga_step5_b3",
+    "entry": "frame_wait_event_sync",
+    "args": [
+      [
+        "idx",
+        "u32"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_gfx_table_alloc_2484aa0",
+    "rva": "0x2484aa0",
+    "module": "sga_step4",
+    "entry": "gfx_table_alloc",
+    "args": [
+      [
+        "buffer",
+        "*mut u8"
+      ],
+      [
+        "out",
+        "*mut u8"
+      ],
+      [
+        "count",
+        "u32"
+      ]
+    ],
+    "ret": "*mut u8"
+  },
+  {
+    "name": "nvi_sga_gfx_wait_value64_2484ad0",
+    "rva": "0x2484ad0",
+    "module": "sga_step5",
+    "entry": "gfx_wait_value64",
+    "args": [
+      [
+        "cmdbuf",
+        "u64"
+      ],
+      [
+        "addr",
+        "u64"
+      ],
+      [
+        "value",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_set_cached_resource_248c140",
+    "rva": "0x248c140",
+    "module": "sga_record",
+    "entry": "set_cached_resource",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "object",
+        "usize"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_set_packed_state_248c1b0",
+    "rva": "0x248c1b0",
+    "module": "sga_step4",
+    "entry": "set_packed_state",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "value",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_copy_whole_resource_248c230",
+    "rva": "0x248c230",
+    "module": "sga_step3",
+    "entry": "copy_whole_resource",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "object",
+        "*const u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_flush_cmp_state_gfx_list_248c2a0",
+    "rva": "0x248c2a0",
+    "module": "sga_record",
+    "entry": "flush_compute_state_gfx_list",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_flush_cmp_state_cmp_list_248c6b0",
+    "rva": "0x248c6b0",
+    "module": "sga_record",
+    "entry": "flush_compute_state_compute_list",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_cmp_table_alloc_248ca60",
+    "rva": "0x248ca60",
+    "module": "sga_step4",
+    "entry": "compute_table_alloc",
+    "args": [
+      [
+        "buffer",
+        "*mut u8"
+      ],
+      [
+        "out",
+        "*mut u8"
+      ],
+      [
+        "count",
+        "u32"
+      ]
+    ],
+    "ret": "*mut u8"
+  },
+  {
+    "name": "nvi_sga_indirect_dispatch_item_248ca90",
+    "rva": "0x248ca90",
+    "module": "sga_record",
+    "entry": "indirect_dispatch_item",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "item",
+        "*const u8"
+      ],
+      [
+        "extra",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_indirect_dispatch_heap_248cbe0",
+    "rva": "0x248cbe0",
+    "module": "sga_record",
+    "entry": "indirect_dispatch_heap",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "address",
+        "u64"
+      ],
+      [
+        "offset",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_indirect_dispatch_cmp_heap_248cd20",
+    "rva": "0x248cd20",
+    "module": "sga_record",
+    "entry": "indirect_dispatch_compute_heap",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "address",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_draw_indexed_248ce00",
+    "rva": "0x248ce00",
+    "module": "sga_record",
+    "entry": "draw_indexed",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "index_count",
+        "u32"
+      ],
+      [
+        "instance_count",
+        "u32"
+      ],
+      [
+        "start_index",
+        "u32"
+      ],
+      [
+        "base_vertex",
+        "i32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_indirect_draw_item_248d000",
+    "rva": "0x248d000",
+    "module": "sga_record",
+    "entry": "indirect_draw_item",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "item",
+        "*const u8"
+      ],
+      [
+        "extra",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_indirect_draw_heap_248d1b0",
+    "rva": "0x248d1b0",
+    "module": "sga_record",
+    "entry": "indirect_draw_heap",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "address",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_indirect_draw_indexed_item_248d350",
+    "rva": "0x248d350",
+    "module": "sga_record",
+    "entry": "indirect_draw_indexed_item",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "item",
+        "*const u8"
+      ],
+      [
+        "extra",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_indirect_draw_indexed_heap_248d500",
+    "rva": "0x248d500",
+    "module": "sga_record",
+    "entry": "indirect_draw_indexed_heap",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "address",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_swapchain_hdr_rebuild_if_changed_248d810",
+    "rva": "0x248d810",
+    "module": "sga_step5_b6",
+    "entry": "swapchain_hdr_rebuild_if_changed",
+    "args": [],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_cmp_wait_value64_248ff40",
+    "rva": "0x248ff40",
+    "module": "sga_step5",
+    "entry": "cmp_wait_value64",
+    "args": [
+      [
+        "cmdbuf",
+        "u64"
+      ],
+      [
+        "addr",
+        "u64"
+      ],
+      [
+        "value",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_cmp_write_value32_248ffd0",
+    "rva": "0x248ffd0",
+    "module": "sga_step5",
+    "entry": "cmp_write_value32",
+    "args": [
+      [
+        "cmdbuf",
+        "u64"
+      ],
+      [
+        "value",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gfx_device_flush_and_suspend_2490080",
+    "rva": "0x2490080",
+    "module": "sga_step5_b4",
+    "entry": "gfx_device_flush_and_suspend",
+    "args": [],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_rtas_build_batched_gfx_2490110",
+    "rva": "0x2490110",
+    "module": "sga_step5_b5",
+    "entry": "rtas_build_batched_gfx",
+    "args": [
+      [
+        "cmdbuf",
+        "u64"
+      ],
+      [
+        "descs",
+        "u64"
+      ],
+      [
+        "dst_vas",
+        "u64"
+      ],
+      [
+        "is_update",
+        "u64"
+      ],
+      [
+        "count",
+        "u32"
+      ],
+      [
+        "scratch_base",
+        "u64"
+      ],
+      [
+        "scratch_cap",
+        "u64"
+      ],
+      [
+        "mode_flag",
+        "u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gfx_bvh_copy_batch_uav_barrier_24908f0",
+    "rva": "0x24908f0",
+    "module": "sga_step5_b3",
+    "entry": "gfx_bvh_copy_batch_uav_barrier",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ],
+      [
+        "dsts",
+        "*const u64"
+      ],
+      [
+        "srcs",
+        "*const u64"
+      ],
+      [
+        "count",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_rtas_rehydrate_batched_b_2490a20",
+    "rva": "0x2490a20",
+    "module": "sga_step5_b4",
+    "entry": "rtas_rehydrate_batched_b",
+    "args": [
+      [
+        "cmdbuf",
+        "u64"
+      ],
+      [
+        "src_vas",
+        "u64"
+      ],
+      [
+        "dst_vas",
+        "u64"
+      ],
+      [
+        "descs",
+        "u64"
+      ],
+      [
+        "count",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_xmem_cache_writeback_gpu_pools_2678250",
+    "rva": "0x2678250",
+    "module": "sga_step5_b4",
+    "entry": "xmem_cache_writeback_gpu_pools",
+    "args": [],
+    "ret": "u8"
+  },
+  {
+    "name": "nvi_sga_fsr_init_context_28ef1d0",
+    "rva": "0x28ef1d0",
+    "module": "sga_step5_b4",
+    "entry": "fsr_init_context",
+    "args": [
+      [
+        "fsr_ctx",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_fsr_destroy_context_28ef470",
+    "rva": "0x28ef470",
+    "module": "sga_step5_b4",
+    "entry": "fsr_destroy_context",
+    "args": [
+      [
+        "fsr_ctx",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_fsr_update_jitter_28ef560",
+    "rva": "0x28ef560",
+    "module": "sga_step5_b4",
+    "entry": "fsr_update_jitter",
+    "args": [
+      [
+        "fsr_ctx",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_fsr_dispatch_28ef700",
+    "rva": "0x28ef700",
+    "module": "sga_step5_b5",
+    "entry": "fsr_dispatch",
+    "args": [
+      [
+        "fsr_ctx",
+        "u64"
+      ],
+      [
+        "out_ret",
+        "u64"
+      ],
+      [
+        "params",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_fsr_query_vram_usage_28f0610",
+    "rva": "0x28f0610",
+    "module": "sga_step5_b4",
+    "entry": "fsr_query_vram_usage",
+    "args": [
+      [
+        "fsr_ctx",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_sga_aux_heap_shutdown_43ae950",
+    "rva": "0x43ae950",
+    "module": "sga_step5_b3",
+    "entry": "sga_aux_heap_shutdown",
+    "args": [
+      [
+        "mgr",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gfx_srv_slot_buffer_at_address_4d9dce0",
+    "rva": "0x4d9dce0",
+    "module": "sga_step4b",
+    "entry": "gfx_srv_slot_buffer_at",
+    "args": [
+      [
+        "buffer",
+        "u64"
+      ],
+      [
+        "code",
+        "u64"
+      ],
+      [
+        "address",
+        "u64"
+      ],
+      [
+        "size",
+        "u64"
+      ],
+      [
+        "stride",
+        "u64"
+      ],
+      [
+        "format",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gfx_srv_slot_from_data_4d9f200",
+    "rva": "0x4d9f200",
+    "module": "sga_step4b",
+    "entry": "gfx_srv_slot_from_data",
+    "args": [
+      [
+        "buffer",
+        "u64"
+      ],
+      [
+        "slot",
+        "u64"
+      ],
+      [
+        "data",
+        "u64"
+      ],
+      [
+        "size",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_gfx_ring_alloc_slow_4d9f450",
+    "rva": "0x4d9f450",
+    "module": "sga_step5_b3",
+    "entry": "gfx_ring_alloc_slow",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ],
+      [
+        "size",
+        "u32"
+      ],
+      [
+        "align",
+        "u32"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_gfx_cbv_slot_from_data_4d9f510",
+    "rva": "0x4d9f510",
+    "module": "sga_step4b",
+    "entry": "gfx_cbv_slot_from_data",
+    "args": [
+      [
+        "buffer",
+        "u64"
+      ],
+      [
+        "slot",
+        "u64"
+      ],
+      [
+        "data",
+        "u64"
+      ],
+      [
+        "size",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_flush_cmp_barriers_4da61b0",
+    "rva": "0x4da61b0",
+    "module": "sga_step3",
+    "entry": "flush_compute_barriers",
+    "args": [
+      [
+        "buffer",
+        "*mut u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gfx_cbv_slot_from_ring_address_4da8e40",
+    "rva": "0x4da8e40",
+    "module": "sga_step4b",
+    "entry": "gfx_cbv_slot_at_ring_address",
+    "args": [
+      [
+        "buffer",
+        "u64"
+      ],
+      [
+        "code",
+        "u64"
+      ],
+      [
+        "address",
+        "u64"
+      ],
+      [
+        "size",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gfx_cbv_slot_from_address_4da8e70",
+    "rva": "0x4da8e70",
+    "module": "sga_step4b",
+    "entry": "gfx_cbv_slot_at",
+    "args": [
+      [
+        "buffer",
+        "u64"
+      ],
+      [
+        "code",
+        "u64"
+      ],
+      [
+        "base",
+        "u64"
+      ],
+      [
+        "offset",
+        "u64"
+      ],
+      [
+        "size",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_table_slot_raw_buffer_at_address_4e31bb0",
+    "rva": "0x4e31bb0",
+    "module": "sga_step5",
+    "entry": "table_slot_raw_buffer",
+    "args": [
+      [
+        "table",
+        "u64"
+      ],
+      [
+        "slot_desc",
+        "u64"
+      ],
+      [
+        "addr",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_cmp_srv_slot_buffer_at_address_4e32500",
+    "rva": "0x4e32500",
+    "module": "sga_step4b",
+    "entry": "compute_srv_slot_buffer_at",
+    "args": [
+      [
+        "buffer",
+        "u64"
+      ],
+      [
+        "code",
+        "u64"
+      ],
+      [
+        "address",
+        "u64"
+      ],
+      [
+        "size",
+        "u64"
+      ],
+      [
+        "stride",
+        "u64"
+      ],
+      [
+        "format",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_indirect_mesh_item_4e33e10",
+    "rva": "0x4e33e10",
+    "module": "sga_record",
+    "entry": "indirect_mesh_item",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "item",
+        "*const u8"
+      ],
+      [
+        "extra",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gfx_set_heaps_4e4ca80",
+    "rva": "0x4e4ca80",
+    "module": "sga_step4",
+    "entry": "gfx_set_heaps",
+    "args": [
+      [
+        "buffer",
+        "*mut u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_cmp_cbv_slot_from_ring_address_4e6cdf0",
+    "rva": "0x4e6cdf0",
+    "module": "sga_step4b",
+    "entry": "compute_cbv_slot_at_ring_address",
+    "args": [
+      [
+        "buffer",
+        "u64"
+      ],
+      [
+        "code",
+        "u64"
+      ],
+      [
+        "address",
+        "u64"
+      ],
+      [
+        "size",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_cmp_cbv_slot_from_address_4e6d0a0",
+    "rva": "0x4e6d0a0",
+    "module": "sga_step4b",
+    "entry": "compute_cbv_slot_at",
+    "args": [
+      [
+        "buffer",
+        "u64"
+      ],
+      [
+        "code",
+        "u64"
+      ],
+      [
+        "base",
+        "u64"
+      ],
+      [
+        "offset",
+        "u64"
+      ],
+      [
+        "size",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_cmp_set_heaps_4e89d80",
+    "rva": "0x4e89d80",
+    "module": "sga_step4",
+    "entry": "compute_set_heaps",
+    "args": [
+      [
+        "buffer",
+        "*mut u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_context_state_reset_4e8aa10",
+    "rva": "0x4e8aa10",
+    "module": "sga_step5",
+    "entry": "context_state_reset",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gfx_ring_acquire_page_4e9b480",
+    "rva": "0x4e9b480",
+    "module": "sga_step5_b3",
+    "entry": "gfx_ring_acquire_page",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ],
+      [
+        "out_base",
+        "*mut u64"
+      ],
+      [
+        "out_avail",
+        "*mut u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_desc_create_placed_srv_4ecc800",
+    "rva": "0x4ecc800",
+    "module": "sga_step4b",
+    "entry": "placed_srv_create",
+    "args": [
+      [
+        "resource",
+        "u64"
+      ],
+      [
+        "view",
+        "u64"
+      ],
+      [
+        "handle",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_desc_publish_record_4ecc830",
+    "rva": "0x4ecc830",
+    "module": "sga_step4b",
+    "entry": "publish_record",
+    "args": [
+      [
+        "handle",
+        "u64"
+      ],
+      [
+        "kind",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_build_tex_res_desc_4ecc940",
+    "rva": "0x4ecc940",
+    "module": "sga_step5_b2",
+    "entry": "build_tex_res_desc",
+    "args": [
+      [
+        "out",
+        "u64"
+      ],
+      [
+        "desc",
+        "u64"
+      ],
+      [
+        "flags",
+        "u32"
+      ],
+      [
+        "extra",
+        "u8"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gfx_write_value32_4ed4670",
+    "rva": "0x4ed4670",
+    "module": "sga_step5",
+    "entry": "gfx_write_value32",
+    "args": [
+      [
+        "cmdbuf",
+        "u64"
+      ],
+      [
+        "value",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_rt_prebuild_info_4ee2a00",
+    "rva": "0x4ee2a00",
+    "module": "sga_step5_b2",
+    "entry": "rt_prebuild_info",
+    "args": [
+      [
+        "geoms",
+        "u64"
+      ],
+      [
+        "count_and_flags",
+        "u32"
+      ],
+      [
+        "out_result",
+        "u64"
+      ],
+      [
+        "out_scratch",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_cmp_srv_slot_from_data_4eecb40",
+    "rva": "0x4eecb40",
+    "module": "sga_step4b",
+    "entry": "compute_srv_slot_from_data",
+    "args": [
+      [
+        "buffer",
+        "u64"
+      ],
+      [
+        "slot",
+        "u64"
+      ],
+      [
+        "data",
+        "u64"
+      ],
+      [
+        "size",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_cmp_cbv_slot_from_data_4eeccb0",
+    "rva": "0x4eeccb0",
+    "module": "sga_step4b",
+    "entry": "compute_cbv_slot_from_data",
+    "args": [
+      [
+        "buffer",
+        "u64"
+      ],
+      [
+        "slot",
+        "u64"
+      ],
+      [
+        "data",
+        "u64"
+      ],
+      [
+        "size",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_gfx_begin_query_4f55040",
+    "rva": "0x4f55040",
+    "module": "sga_step5",
+    "entry": "gfx_begin_query",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ],
+      [
+        "query",
+        "u64"
+      ],
+      [
+        "index",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_deferred_free_enqueue_4fb0200",
+    "rva": "0x4fb0200",
+    "module": "sga_step5_b2",
+    "entry": "deferred_free_enqueue",
+    "args": [
+      [
+        "slot",
+        "u64"
+      ],
+      [
+        "size",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_tex_cpu_address_of_4fd2940",
+    "rva": "0x4fd2940",
+    "module": "sga_step5",
+    "entry": "tex_cpu_address_of",
+    "args": [
+      [
+        "addr",
+        "u64"
+      ],
+      [
+        "res",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_gctx_clear_bound_targets_50a5eb0",
+    "rva": "0x50a5eb0",
+    "module": "sga_step5_b6",
+    "entry": "gctx_clear_bound_targets",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ],
+      [
+        "rtv_mask",
+        "u32"
+      ],
+      [
+        "clear_depth",
+        "u32"
+      ],
+      [
+        "clear_stencil",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_cmp_ring_acquire_page_50b8970",
+    "rva": "0x50b8970",
+    "module": "sga_step5_b3",
+    "entry": "cmp_ring_acquire_page",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ],
+      [
+        "out_base",
+        "*mut u64"
+      ],
+      [
+        "out_avail",
+        "*mut u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_cmp_uav_slot_buffer_at_address_511f160",
+    "rva": "0x511f160",
+    "module": "sga_step4b",
+    "entry": "compute_uav_slot_buffer_at",
+    "args": [
+      [
+        "buffer",
+        "u64"
+      ],
+      [
+        "code",
+        "u64"
+      ],
+      [
+        "address",
+        "u64"
+      ],
+      [
+        "size",
+        "u64"
+      ],
+      [
+        "stride",
+        "u64"
+      ],
+      [
+        "format",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_tex_get_plane_layout_cached_5121980",
+    "rva": "0x5121980",
+    "module": "sga_step5_b6",
+    "entry": "tex_get_plane_layout_cached",
+    "args": [
+      [
+        "out",
+        "u64"
+      ],
+      [
+        "desc",
+        "u64"
+      ],
+      [
+        "bind",
+        "u32"
+      ],
+      [
+        "swizzle",
+        "u32"
+      ],
+      [
+        "plane",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_gfx_transient_vb_alloc_bind_517a290",
+    "rva": "0x517a290",
+    "module": "sga_step5",
+    "entry": "transient_vb_alloc_bind",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ],
+      [
+        "elem_count",
+        "u32"
+      ],
+      [
+        "elem_stride",
+        "u32"
+      ],
+      [
+        "out_base",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_gbuf_ring_lock_read_wrapper_524dab0",
+    "rva": "0x524dab0",
+    "module": "sga_step5",
+    "entry": "ring_lock_read_wrapper",
+    "args": [
+      [
+        "ring",
+        "u64"
+      ],
+      [
+        "lock",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_gfx_alloc_bind_root_srv_100_555e570",
+    "rva": "0x555e570",
+    "module": "sga_step5",
+    "entry": "gfx_alloc_bind_root_srv_100",
+    "args": [
+      [
+        "ctx",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_dispatch_mesh_555e640",
+    "rva": "0x555e640",
+    "module": "sga_record",
+    "entry": "dispatch_mesh",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "count",
+        "u32"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_indirect_mesh_heap_555e800",
+    "rva": "0x555e800",
+    "module": "sga_record",
+    "entry": "indirect_mesh_heap",
+    "args": [
+      [
+        "ctx",
+        "*mut u8"
+      ],
+      [
+        "address",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_desc_texture_srv_set_min_mip_555eb70",
+    "rva": "0x555eb70",
+    "module": "sga_step4b",
+    "entry": "texture_default_view",
+    "args": [
+      [
+        "texture",
+        "u64"
+      ],
+      [
+        "first",
+        "u64"
+      ],
+      [
+        "second",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  },
+  {
+    "name": "nvi_sga_desc_view_pool_alloc_slot_55ac240",
+    "rva": "0x55ac240",
+    "module": "sga_step5",
+    "entry": "view_pool_alloc_slot",
+    "args": [
+      [
+        "out_handle",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_root_sig_unpack_and_serialize_55ac630",
+    "rva": "0x55ac630",
+    "module": "sga_step5_b4",
+    "entry": "root_sig_unpack_and_serialize",
+    "args": [
+      [
+        "data",
+        "*const u8"
+      ],
+      [
+        "data_end",
+        "*const u8"
+      ],
+      [
+        "out_blob",
+        "*mut *mut c_void"
+      ]
+    ],
+    "ret": "i32"
+  },
+  {
+    "name": "nvi_sga_bvh_get_prebuild_info_56ac100",
+    "rva": "0x56ac100",
+    "module": "sga_step5_b3",
+    "entry": "bvh_get_prebuild_info",
+    "args": [
+      [
+        "desc_obj",
+        "u64"
+      ],
+      [
+        "out_result_bytes",
+        "*mut u64"
+      ],
+      [
+        "out_scratch_bytes",
+        "*mut u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_sga_aux_heap_init_5b52510",
+    "rva": "0x5b52510",
+    "module": "sga_step5_b3",
+    "entry": "sga_aux_heap_init",
+    "args": [
+      [
+        "mgr",
+        "u64"
+      ]
+    ],
+    "ret": "u8"
+  },
+  {
+    "name": "nvi_sga_init_sga_scratch_pool_20mb_5ba6c10",
+    "rva": "0x5ba6c10",
+    "module": "sga_step5_b3",
+    "entry": "init_sga_scratch_pool_20mb",
+    "args": [],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_main_heap_create_5cabb00",
+    "rva": "0x5cabb00",
+    "module": "sga_step4",
+    "entry": "main_heap_create",
+    "args": [
+      [
+        "cpu_start",
+        "u64"
+      ],
+      [
+        "byte_len",
+        "u64"
+      ]
+    ],
+    "ret": "()"
+  },
+  {
+    "name": "nvi_sga_xmem_alloc_gpu_va_region_5eb1fa0",
+    "rva": "0x5eb1fa0",
+    "module": "sga_step5_b3",
+    "entry": "xmem_alloc_gpu_va_region",
+    "args": [
+      [
+        "size",
+        "u64"
+      ]
+    ],
+    "ret": "u64"
+  }
+]

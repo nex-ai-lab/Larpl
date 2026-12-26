@@ -15,10 +15,11 @@ larp-settings-core = { path = "crates/larp-settings-core" }
 larp-core = { path = "crates/larp-core" }
 larp-pe = { path = "crates/larp-pe" }
 larp-loader = { path = "crates/larp-loader" }
-larp-hle = { path = "crates/larp-hle" }
-larp-gpu = { path = "crates/larp-gpu" }
+larp-hle = { path = "crates/larp-hle", default-features = false }
+larp-gpu = { path = "crates/larp-gpu", default-features = false }
 larp-shader = { path = "crates/larp-shader" }
-larp-formats = { path = "crates/larp-formats" }
+larp-shader-abi = { path = "crates/larp-shader-abi" }
+larp-formats = { path = "crates/larp-formats", default-features = false }
 larp-deflate = { path = "crates/larp-deflate" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
@@ -34,7 +35,7 @@ anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["smallvec", "fmt", "ansi", "std"] }
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 windows-sys = "0.61.2"
 windows = "0.62.2"

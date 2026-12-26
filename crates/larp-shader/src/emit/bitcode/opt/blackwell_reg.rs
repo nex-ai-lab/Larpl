@@ -354,7 +354,7 @@ impl BlackwellRegConfig {
 
     pub(crate) fn parse(raw: Option<&str>) -> Self {
         let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Self::OFF;
+            return Self::AUTO;
         };
         let lower = val.to_ascii_lowercase();
         match lower.as_str() {
@@ -1021,6 +1021,15 @@ impl Module {
         }
         let ua = self.uniform_analysis(Scope::of_context(ctx));
         if !ua.reducible() { return false; }
+        let pc_gate = if ctx.pc_mode {
+            let pc_ua = self.uniform_analysis(Scope::pc_bindless());
+            let reached = self.reached();
+            let module_has_writes =
+                crate::emit::pc_uniform::module_has_uav_or_memory_writes(self, &reached);
+            Some((pc_ua, module_has_writes))
+        } else {
+            None
+        };
         let is_uniform_v = |v: V| ua.is_wave(v);
 
         // Identify candidate provenance: Extract from rawBufferLoad/bufferLoad/textureLoad,
@@ -1104,6 +1113,17 @@ impl Module {
                 if already_promoted.contains(&id) || !is_uniform_v(V::Inst(id)) {
                     continue;
                 }
+                if let Some((ref pc_ua, module_has_writes)) = pc_gate
+                    && !crate::emit::pc_uniform::is_pc_uniform_value(
+                        self,
+                        pc_ua,
+                        module_has_writes,
+                        b,
+                        V::Inst(id),
+                    )
+                {
+                    continue;
+                }
                 let ty = &self.types[self.insts[id as usize].ty.0 as usize];
                 let is_f32 = match ty {
                     TypeDef::Int(32) => false,
@@ -1168,6 +1188,9 @@ impl Module {
         for &(_, src_id, def_b, is_phi, is_f32) in &cands {
             let (func_v, ret_ty) = if is_f32 {
                 let f = *rlf_f32_fn.get_or_insert_with(|| {
+                    if ctx.pc_mode {
+                        self.ptr(rlf_f32_ty);
+                    }
                     self.function(
                         "dx.op.waveReadLaneFirst.f32",
                         rlf_f32_ty,
@@ -1178,6 +1201,9 @@ impl Module {
                 (f, f32_ty)
             } else {
                 let f = *rlf_i32_fn.get_or_insert_with(|| {
+                    if ctx.pc_mode {
+                        self.ptr(rlf_i32_ty);
+                    }
                     self.function(
                         "dx.op.waveReadLaneFirst.i32",
                         rlf_i32_ty,
@@ -1257,9 +1283,11 @@ mod tests {
 
     #[test]
     fn parse_profiles_and_auto_resolution() {
+        assert!(BlackwellRegConfig::parse(None).auto_table);
         assert!(!BlackwellRegConfig::parse(None).any());
-        assert!(!BlackwellRegConfig::parse(None).auto_table);
+        assert!(BlackwellRegConfig::parse(Some("")).auto_table);
         assert!(!BlackwellRegConfig::parse(Some("0")).any());
+        assert!(!BlackwellRegConfig::parse(Some("0")).auto_table);
         assert!(!BlackwellRegConfig::parse(Some("off")).any());
         assert!(!BlackwellRegConfig::parse(Some("stock")).any());
 

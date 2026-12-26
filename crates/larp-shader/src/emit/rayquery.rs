@@ -235,9 +235,9 @@ impl<'a> Lower<'a> {
         if extended {
             let geometry;
             (committed, geometry) = self.query_fields(at, rq, true);
-            let view = self.view_index(s, site)?.0;
+            let view = self.view_index(s, site)?;
             let triangle = [committed[2], geometry, committed[4]];
-            committed.extend(self.matrix_and_corners(site, rq, hit, view, triangle));
+            committed.extend(self.matrix_and_corners(site, rq, hit, view, triangle)?);
         }
         // (the corners' reads end in a block of their own)
         let end = self.cur;
@@ -296,7 +296,14 @@ impl<'a> Lower<'a> {
     /// dwords from block `self.cur`: the object-to-world matrix (`CommittedObjectToWorld3x4`,
     /// row by row) and the triangle's corners ([`Self::committed_corners`]). Ends in a block
     /// of its own.
-    fn matrix_and_corners(&mut self, site: &sites::Site, rq: V, hit: V, view: u32, triangle: [V; 3]) -> Vec<V> {
+    fn matrix_and_corners(
+        &mut self,
+        site: &sites::Site,
+        rq: V,
+        hit: V,
+        view: (u32, u8, u32),
+        triangle: [V; 3],
+    ) -> Result<Vec<V>, Why> {
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let c = self.cur;
         let mut floats = Vec::with_capacity(21);
@@ -307,13 +314,13 @@ impl<'a> Lower<'a> {
             }
         }
         let corners = if site.needs_triangle_vertices() {
-            self.committed_corners(rq, hit, view, triangle)
+            self.committed_corners(rq, hit, view, triangle)?
         } else {
             [self.s.m.f32(0); 9]
         };
         floats.extend(corners);
         let j = self.cur;
-        floats.into_iter().map(|v| self.s.m.cast(j, Cast::Bitcast, v, i32t)).collect()
+        Ok(floats.into_iter().map(|v| self.s.m.cast(j, Cast::Bitcast, v, i32t)).collect())
     }
 
     /// The committed triangle's corners in the bottom level's space, as nine floats in the
@@ -329,12 +336,22 @@ impl<'a> Lower<'a> {
     /// triangle past the copy's counts), the stand-in corners ([`PoolQuery::synthetic_triangle`]).
     /// Nothing is read unless the counts before it say it is in the copy. Ends in a block of
     /// its own (`self.cur`).
-    fn committed_corners(&mut self, rq: V, hit: V, view: u32, triangle: [V; 3]) -> [V; 9] {
+    fn committed_corners(
+        &mut self,
+        rq: V,
+        hit: V,
+        view: (u32, u8, u32),
+        triangle: [V; 3],
+    ) -> Result<[V; 9], Why> {
+        let (k, table_slot, table_dword) = view;
         if sites::triangle_positions_6_10() || sites::nvapi_op98() {
             let c = self.cur;
             let (fetch, join) = (self.s.m.new_block(), self.s.m.new_block());
             self.s.m.terminate(c, Term::CondBr(hit, fetch, join));
             let corners = if sites::nvapi_op98() {
+                if let Some(pc) = self.pc.as_mut() {
+                    pc.note_access(larp_shader_abi::pc::PcAccessFlags::USES_NVAPI_OP98);
+                }
                 nvapi_op98_triangle_positions(&mut self.s, fetch, rq)
             } else {
                 native_triangle_positions(&mut self.s, fetch, rq)
@@ -342,16 +359,35 @@ impl<'a> Lower<'a> {
             self.s.m.terminate(fetch, Term::Br(join));
             self.cur = join;
             let zero = self.s.m.f32(0);
-            return corners.map(|v| {
+            return Ok(corners.map(|v| {
                 let phi = self.s.m.phi(join, self.s.t.f32);
                 self.s.m.set_phi(phi, vec![(v, fetch), (zero, c)]);
                 phi
-            });
+            }));
         }
+        let (array, pool) = if self.pc.is_some() {
+            let array = self.pc_raw_heap_handle_for_source(
+                super::super::pc_layout::PcSourceKey::RtasInstances {
+                    table_slot,
+                    table_dword,
+                },
+                false,
+            )?;
+            let pool = self.pc_raw_heap_handle_for_source(
+                super::super::pc_layout::PcSourceKey::RtasPositionPool,
+                false,
+            )?;
+            (array, pool)
+        } else {
+            (
+                self.s.root_uav_handle(sites::SLOT_INSTANCES + k as u8),
+                self.s.root_uav_handle(sites::SLOT_POOL),
+            )
+        };
         let mut query = PoolQuery { s: &mut self.s, cur: self.cur };
-        let corners = query.pool_triangle_positions(rq, hit, view, triangle);
+        let corners = query.pool_triangle_positions(rq, hit, array, pool, triangle);
         self.cur = query.cur;
-        corners
+        Ok(corners)
     }
 }
 
@@ -362,11 +398,9 @@ struct PoolQuery<'a> {
 
 impl PoolQuery<'_> {
 
-    fn pool_triangle_positions(&mut self, rq: V, hit: V, view: u32, [index, geometry, primitive]: [V; 3]) -> [V; 9] {
+    fn pool_triangle_positions(&mut self, rq: V, hit: V, array: V, pool: V, [index, geometry, primitive]: [V; 3]) -> [V; 9] {
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let c = self.cur;
-        let array = self.s.root_uav_handle(sites::SLOT_INSTANCES + view as u8);
-        let pool = self.s.root_uav_handle(sites::SLOT_POOL);
         let (undef, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         let mut load = |l: &mut Self, block: usize, handle: V, byte: V, n: u8| -> Vec<V> {
             let mask = l.s.m.i8((1u8 << n) - 1);
@@ -532,6 +566,8 @@ impl<'a> Lower<'a> {
     fn site_ray(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site) -> Result<Ray, Why> {
         let (target, in_heap) = if site.heap_view() {
             self.rtas_heap(site)?
+        } else if self.pc.is_some() {
+            self.pc_rtas_slot(s, site)?
         } else {
             (RayTarget::Root(self.rtas_slot(s, site)?), None)
         };
@@ -571,6 +607,40 @@ impl<'a> Lower<'a> {
         Ok(self.s.rtas_handle(SLOT_RTAS + k as u8))
     }
 
+    /// Phase 2 Native PC SM 6.6 typed RTAS view lookup (`b4`/`b5` direct ID +
+    /// no-trace validity guard, zero `t248..251 space1`).
+    fn pc_rtas_slot(&mut self, s: Synthetic, site: &sites::Site) -> Result<(RayTarget, Option<V>), Why> {
+        use larp_shader_abi::pc::{
+            PcAccessFlags, PcResourceShape, PcTypedDefaultRole, PcTypedView, PcViewKind,
+            typed_default_slot,
+        };
+        let (_k, table_slot, table_dword) = self.view_index(s, site)?;
+        let (loc, meta) = {
+            let pc = self.pc.as_mut().ok_or("PC lowering inactive")?;
+            pc.note_access(PcAccessFlags::USES_RTAS.union(PcAccessFlags::READS_RAYQUERY));
+            pc.resolve_static(super::super::pc_layout::PcSourceKey::RtasView {
+                table_slot,
+                table_dword,
+            })?
+        };
+        let id = self.pc_load_location(loc);
+        let c = self.cur;
+        let null_rtas = typed_default_slot(
+            PcTypedView::new(PcViewKind::Rtas, PcResourceShape::AccelerationStructure),
+            PcTypedDefaultRole::Null,
+        )
+        .unwrap_or(999_762);
+        let null_v = self.s.m.i32(null_rtas);
+        let mut valid = self.s.m.cmp(c, pred::NE, id, null_v);
+        if let Some(val_addr) = meta.validity_word {
+            let vword = self.pc_load_b5_addr(val_addr);
+            let zero = self.s.m.i32(0);
+            let flag_ok = self.s.m.cmp(self.cur, pred::NE, vword, zero);
+            valid = self.s.m.bin(self.cur, Bin::And, valid, flag_ok);
+        }
+        Ok((RayTarget::Heap(id), Some(valid)))
+    }
+
     /// The structure of a site whose view comes from the view heap ([`sites::Site::heap_view`]),
     /// in `self.cur`: the one the heap shows at the slot the view load reads (its descriptor's
     /// index, as a descriptor the program picks there is indexed: clamped to the end of the
@@ -580,7 +650,17 @@ impl<'a> Lower<'a> {
         let at = self.inst_site(site.view_load()).ok_or("a ray-query site's structure view load is gone")?;
         let index = self.heap_index(at, 0, false)?;
         let c = self.cur;
-        let limit = crate::emit::view_title_limit();
+        let limit = if let Some(pc) = self.pc.as_mut() {
+            pc.note_access(
+                larp_shader_abi::pc::PcAccessFlags::USES_RTAS
+                    .union(larp_shader_abi::pc::PcAccessFlags::READS_RAYQUERY)
+                    .union(larp_shader_abi::pc::PcAccessFlags::USES_LEGACY_MIRROR)
+                    .union(larp_shader_abi::pc::PcAccessFlags::USES_SIDE_SHIFT),
+            );
+            larp_shader_abi::pc::PC_SLOT_LEGACY_TITLE_CLAMP_NULL
+        } else {
+            crate::emit::view_title_limit()
+        };
         let marker = self.shift_at(index);
         // The offline translator has no configured null slot. Keep its metadata read bounded.
         let limit = if limit == 0 { crate::emit::SLOT_STRIDES_COUNT } else { limit };
@@ -874,10 +954,10 @@ impl<'a> Lower<'a> {
         let (mut fields, geometry) = self.query_fields(at, rq, true);
         // (a site that gives extended fields: the matrix and the corners after the five)
         let at = if site.extended_fields() {
-            let view = self.view_index(s, site)?.0;
+            let view = self.view_index(s, site)?;
             self.cur = at;
             let triangle = [fields[2], geometry, fields[4]];
-            fields.extend(self.matrix_and_corners(site, rq, hit, view, triangle));
+            fields.extend(self.matrix_and_corners(site, rq, hit, view, triangle)?);
             self.cur
         } else {
             at
@@ -968,7 +1048,19 @@ impl<'a> Lower<'a> {
     /// Adds 1 to cell `cell` of site `s`'s counts, in block `block`.
     fn body_count(&mut self, block: usize, s: Synthetic, cell: u32) {
         let i32t = self.s.t.i32;
-        let h = self.s.root_uav_handle(SLOT_RT_COUNTS);
+        let h = if self.pc.is_some() {
+            let prev = std::mem::replace(&mut self.cur, block);
+            let h = self
+                .pc_raw_heap_handle_for_source(
+                    super::super::pc_layout::PcSourceKey::RtasDiagCounts,
+                    true,
+                )
+                .unwrap_or_else(|_| self.s.pc_global_raw_handle(block, larp_shader_abi::pc::PC_SLOT_INVALID_NULL_SRV, true));
+            self.cur = prev;
+            h
+        } else {
+            self.s.root_uav_handle(SLOT_RT_COUNTS)
+        };
         let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
         let byte = self.s.m.i32((s.site * 4 + cell) * 4);
         let iu = self.s.m.undef(i32t);
@@ -984,7 +1076,19 @@ impl<'a> Lower<'a> {
         let area = SAMPLES_AT + s.site * SITE_SAMPLES;
         let (take, store, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(hit, take, join));
-        let h = self.s.root_uav_handle(SLOT_RT_COUNTS);
+        let h = if self.pc.is_some() {
+            let prev = std::mem::replace(&mut self.cur, take);
+            let h = self
+                .pc_raw_heap_handle_for_source(
+                    super::super::pc_layout::PcSourceKey::RtasDiagCounts,
+                    true,
+                )
+                .unwrap_or_else(|_| self.s.pc_global_raw_handle(take, larp_shader_abi::pc::PC_SLOT_INVALID_NULL_SRV, true));
+            self.cur = prev;
+            h
+        } else {
+            self.s.root_uav_handle(SLOT_RT_COUNTS)
+        };
         let (iu, zero, one, four) = (self.s.m.undef(i32t), self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(4));
         let counter = self.s.m.i32(area * 4);
         let n = self.s.op(take, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, counter, iu, iu, one]);
@@ -1299,8 +1403,10 @@ mod ray_valid_tests {
             (nvapi_op98_triangle_positions(&mut s, hit, rq), hit)
         } else {
             let indices = [207, 209, 210].map(|op| s.op(hit, "rayQuery_StateScalar.i32", Attr::NoUnwind, s.t.i32, op, &[rq]));
+            let array = s.root_uav_handle(sites::SLOT_INSTANCES);
+            let pool = s.root_uav_handle(sites::SLOT_POOL);
             let mut q = PoolQuery { s: &mut s, cur: hit };
-            (q.pool_triangle_positions(rq, committed, 0, indices), q.cur)
+            (q.pool_triangle_positions(rq, committed, array, pool, indices), q.cur)
         };
         let yes = s.m.i32(0x8000_0000);
         let undef = s.m.undef(s.t.i32);

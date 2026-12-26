@@ -102,7 +102,7 @@ During Round 4–5 benchmarking and bisection (`8ab2847`, `ec42b8f`, `3b8f883`),
 
 ### From `external-fork` Audit (`v0.4.14` → `v0.5.2` @ `9ce1d88`, audited 2026-12-10)
 - **Unverified `+27.1%` CPU Sprint Claims (`v0.5.0` `perf/city-cpu-sprint2`, Waves 1–8 `8d16ed3`..`9ac7af7`):**
-  - External fork committed **zero** raw benchmark logs, CSVs, profiles, or benchmark scripts to its repository, and every CPU sprint commit (`Wave 1`–`Wave 8`, `Stage 1`–`Stage 4`) has an empty commit body with no per-wave A/B attribution.
+  - External fork committed **zero** raw benchmark logs, CSVs, profiles, or benchmark scripts to its repository, and every CPU sprint commit (`Wave 1`–`Wave 8`, `Phase 1`–`Phase 4`) has an empty commit body with no per-wave A/B attribution.
   - The release-note `+27.1%` figure was measured end-to-end on a **6C/12T** CPU against an older baseline (`v0.4.15`) missing optimizations `larp-v1.2.0-rea` already ships, and within hours required `v0.5.1` (`f57e5a4`) and `v0.5.2` (`9ce1d88`) hotfixes for audio crackling, `SPIN_MARGIN` (`250 µs`) frame-pacing stutter, `1 ms` `WaitOnAddress` wakeup storms, Streamline 4-buffer pacing sawtooth, and `thin.rs` COM UAF crashes (`0xC0000005` in `nvwgf2umx.dll`).
 - **Do NOT Port from `external-fork`:**
   - `list/thin.rs` deferred MT command lists, `sendprep`, `WaitOnAddress` fence replacement, `TableCache`, `EverySlotCache` / `byte_views` / `own_table_cache` (bloats hot `draw.rs::State`, violates §3), Zero-GS `TOPO(19)` rect shaders (`tiled_light_rect.hlsli` + 5 rect VS shaders — proven **−1.9 to −2.2 FPS** regression in §3), and Fat LTO (`x86-64-v3`, proven **`+3.0 ms`** regression on 5700X3D).

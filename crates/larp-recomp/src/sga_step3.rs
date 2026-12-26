@@ -656,6 +656,12 @@ pub unsafe fn apply_asked(base: usize, size: usize, bridge: Option<Step3Bridge>)
     unsafe { apply(SgaStep3Mode::from_env(), base, size, bridge) }
 }
 
+#[cfg(windows)]
+pub(crate) unsafe fn init_baked_state(base: usize, bridge: Step3Bridge) -> Result<(), &'static str> {
+    RUNTIME.set(Step3Runtime { title: unsafe { Step3Title::from_image(base) }, bridge })
+        .map_err(|_| "step3 runtime already initialized")
+}
+
 /// `Off` touches nothing. `Check` verifies every prologue and wraps each of the six entries in the
 /// live per-call comparison of `sga_live`, which always runs the title's own body. `Native` detours
 /// the six entries onto the bridge, and refuses all of them when one is not the code it was cut from.
@@ -722,7 +728,7 @@ pub unsafe fn apply(mode: SgaStep3Mode, base: usize, size: usize, bridge: Option
         tracing::warn!("sga step 3: native refused, no stub memory near the image");
         return report;
     };
-    if RUNTIME.set(Step3Runtime { title: unsafe { Step3Title::from_image(base) }, bridge }).is_err() {
+    if unsafe { init_baked_state(base, bridge) }.is_err() {
         tracing::warn!("sga step 3: native refused, already applied");
         return report;
     }

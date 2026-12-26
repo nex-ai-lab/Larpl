@@ -49,8 +49,11 @@ pub(crate) fn streamline_dir(root: &Path, cfg: &LmbConfig) -> Option<PathBuf> {
 }
 
 pub(crate) fn find_dlssg(root: &Path, cfg: &LmbConfig) -> Result<Option<PathBuf>> {
-    if let Some(path) = override_path(root, cfg, "LARP_DLSS_PATH").map(|dir| dir.join(DLSSG_DLL))
-        && path.is_file()
+    if let Some(path) = ["LARP_DLSS_PATH", "LARP_STREAMLINE_DIR"]
+        .into_iter()
+        .filter_map(|key| override_path(root, cfg, key))
+        .map(|dir| dir.join(DLSSG_DLL))
+        .find(|path| path.is_file())
     {
         return Ok(Some(path));
     }
@@ -80,11 +83,54 @@ pub(crate) fn find_dlss_nr(root: &Path, build: &str) -> Result<Option<PathBuf>> 
     find_in_dirs(root, dirs, DLSSNR_DLL)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckV07Outcome {
+    pub disable_dlss5_nr: bool,
+    pub warnings: Vec<String>,
+}
+
+fn dlss_nr_verify_disabled(cfg: &LmbConfig) -> bool {
+    if let Some((_, val)) = cfg
+        .overrides
+        .iter()
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("LARP_DLSS_NR_VERIFY"))
+        .last()
+    {
+        return val.trim() == "0";
+    }
+    std::env::var("LARP_DLSS_NR_VERIFY").is_ok_and(|v| v.trim() == "0")
+}
+
+fn default_signer(p: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return signer(p);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        Ok(())
+    }
+}
+
 /// Verify the binaries selected by the shared pipeline before the engine loads them.
-pub fn check_v07(root: &Path, cfg: &LmbConfig, hw: &discover::Hardware) -> Result<()> {
+/// Unsigned or tampered DLSS 5 (`nvngx_dlssnr.dll`) builds downgrade to a warning and
+/// disable DLSS 5 for the run unless `LARP_DLSS_NR_VERIFY=0` is set.
+pub fn check_v07(root: &Path, cfg: &LmbConfig, hw: &discover::Hardware) -> Result<CheckV07Outcome> {
+    check_v07_with(root, cfg, hw, dlss_nr_verify_disabled(cfg), default_signer)
+}
+
+fn check_v07_with(
+    root: &Path,
+    cfg: &LmbConfig,
+    hw: &discover::Hardware,
+    skip_nr_verify: bool,
+    check_signer: impl Fn(&Path) -> Result<()>,
+) -> Result<CheckV07Outcome> {
     use larp_settings_core::pipeline::FgBackend;
     let active = frontier::effective_pipeline(root, cfg, hw);
     let dirs = ["bin/dlss", "bin/streamline"];
+    let mut outcome = CheckV07Outcome::default();
     if active.fg_backend == FgBackend::DlssStreamline {
         let dir = streamline_dir(root, cfg).context("Missing sl.interposer.dll")?;
         for leaf in STREAMLINE_DLLS {
@@ -93,7 +139,7 @@ pub fn check_v07(root: &Path, cfg: &LmbConfig, hw: &discover::Hardware) -> Resul
                 Ok(relative) => inside(root, relative)?,
                 Err(_) => path,
             };
-            verify(&path, false).with_context(|| format!("invalid {leaf}"))?;
+            verify_with(&path, false, &check_signer).with_context(|| format!("invalid {leaf}"))?;
         }
     }
     if matches!(
@@ -101,27 +147,42 @@ pub fn check_v07(root: &Path, cfg: &LmbConfig, hw: &discover::Hardware) -> Resul
         FgBackend::DlssNgx | FgBackend::DlssStreamline
     ) {
         let dlssg = find_dlssg(root, cfg)?.context("Missing nvngx_dlssg.dll")?;
-        verify(&dlssg, true).context("invalid nvngx_dlssg.dll")?;
+        verify_with(&dlssg, true, &check_signer).context("invalid nvngx_dlssg.dll")?;
     }
     if active.upscaler.effective == "dlss" {
         let dlss =
             find_in_dirs(root, &dirs, "nvngx_dlss.dll")?.context("Missing nvngx_dlss.dll")?;
-        verify(&dlss, true).context("invalid nvngx_dlss.dll")?;
+        verify_with(&dlss, true, &check_signer).context("invalid nvngx_dlss.dll")?;
     }
     if active.ray_reconstruction.effective == "on" {
         let dlssd =
             find_in_dirs(root, &dirs, "nvngx_dlssd.dll")?.context("Missing nvngx_dlssd.dll")?;
-        verify(&dlssd, true).context("invalid nvngx_dlssd.dll")?;
+        verify_with(&dlssd, true, &check_signer).context("invalid nvngx_dlssd.dll")?;
     }
     if matches!(active.dlss5_nr.effective.as_str(), "fp8" | "fp16") {
         let nr = match dlss_nr_override(root, cfg) {
-            Some(path) => path,
-            None => find_dlss_nr(root, &active.dlss5_nr.effective)?
-                .context("Missing nvngx_dlssnr.dll")?,
+            Some(path) => Some(path),
+            None => find_dlss_nr(root, &active.dlss5_nr.effective)?,
         };
-        verify(&nr, true).context("invalid nvngx_dlssnr.dll")?;
+        match nr {
+            None => {
+                outcome.disable_dlss5_nr = true;
+                outcome
+                    .warnings
+                    .push("nvngx_dlssnr.dll is missing; DLSS 5 disabled for this run".into());
+            }
+            Some(nr) => {
+                if let Err(err) = verify_with(&nr, !skip_nr_verify, &check_signer) {
+                    let display = nr.strip_prefix(root).unwrap_or(&nr).display();
+                    outcome.disable_dlss5_nr = true;
+                    outcome.warnings.push(format!(
+                        "{display} is unsigned or modified ({err}); DLSS 5 disabled for this run (set LARP_DLSS_NR_VERIFY=0 to bypass)"
+                    ));
+                }
+            }
+        }
     }
-    Ok(())
+    Ok(outcome)
 }
 
 /// Legacy v0.6 verification path, now gated on NVIDIA FG / DLSS actually being enabled
@@ -188,24 +249,39 @@ pub fn check(
     Ok(())
 }
 
+const NOT_A_DLL: &str = "the file is not a 64-bit Windows DLL";
+
 fn verify(p: &Path, nvidia: bool) -> Result<()> {
+    verify_with(p, nvidia, default_signer)
+}
+
+fn verify_with(p: &Path, nvidia: bool, check_signer: impl Fn(&Path) -> Result<()>) -> Result<()> {
     use std::io::{Seek, SeekFrom};
     let mut f = fs::File::open(p)?;
     let mut header = [0u8; 64];
-    f.read_exact(&mut header)?;
-    ensure!(&header[..2] == b"MZ");
+    f.read_exact(&mut header).context(NOT_A_DLL)?;
+    ensure!(&header[..2] == b"MZ", NOT_A_DLL);
     let offset = u32::from_le_bytes(header[60..64].try_into()?) as u64;
-    ensure!(offset >= 64);
+    ensure!(offset >= 64, NOT_A_DLL);
     f.seek(SeekFrom::Start(offset))?;
     let mut nt = [0u8; 176];
-    f.read_exact(&mut nt)?;
-    ensure!(&nt[..6] == b"PE\0\0\x64\x86" && nt[23] & 0x20 != 0 && nt[24..26] == [11, 2]);
+    f.read_exact(&mut nt).context(NOT_A_DLL)?;
+    ensure!(
+        &nt[..6] == b"PE\0\0\x64\x86" && nt[23] & 0x20 != 0 && nt[24..26] == [11, 2],
+        NOT_A_DLL
+    );
     if nvidia {
         let offset = u32::from_le_bytes(nt[168..172].try_into()?) as u64;
         let size = u32::from_le_bytes(nt[172..176].try_into()?) as u64;
-        ensure!(offset > 0 && size >= 8 && offset + size <= f.metadata()?.len());
-        #[cfg(windows)]
-        signer(p)?;
+        ensure!(
+            offset > 0 && size >= 8,
+            "the file has no signature. Use the original file signed by NVIDIA"
+        );
+        ensure!(
+            offset + size <= f.metadata()?.len(),
+            "the file is cut short. Copy or download it again"
+        );
+        check_signer(p)?;
     }
     Ok(())
 }
@@ -307,31 +383,139 @@ mod tests {
             gpu: Some("AMD Radeon RX 7900 XTX".into()),
             ..Default::default()
         };
-        check_v07(d.path(), &cfg, &amd)?;
+        assert!(!check_v07(d.path(), &cfg, &amd)?.disable_dlss5_nr);
         let nv = discover::Hardware {
             vendor: Some(0x10de),
             gpu: Some("NVIDIA GeForce RTX 4090".into()),
             ..Default::default()
         };
-        check_v07(d.path(), &cfg, &nv)?;
+        assert!(!check_v07(d.path(), &cfg, &nv)?.disable_dlss5_nr);
 
         // Native (NGX) backend ("off" or "ngx") skips Streamline DLL check even with DLSS FG on.
         cfg.graphics.frame_generation = "2x".into();
         cfg.graphics.frame_generator = "dlss".into();
         for mode in ["off", "ngx"] {
             cfg.graphics.streamline = mode.into();
-            check_v07(d.path(), &cfg, &nv)?;
+            assert!(!check_v07(d.path(), &cfg, &nv)?.disable_dlss5_nr);
         }
         // A blocked Skodar request stays in the resolver receipt without loading a DLL.
         cfg.graphics.frame_generator = "skodar".into();
         cfg.graphics.streamline = "auto".into();
-        check_v07(d.path(), &cfg, &nv)?;
+        assert!(!check_v07(d.path(), &cfg, &nv)?.disable_dlss5_nr);
         assert!(matches!(
             frontier::effective_pipeline(d.path(), &cfg, &nv)
                 .frame_gen
                 .status,
             larp_settings_core::pipeline::FeatureStatus::Blocked { .. }
         ));
+        Ok(())
+    }
+
+    fn synthetic_pe64_dll(with_security_dir: bool) -> Vec<u8> {
+        let mut pe = crate::mods::pe::synthetic_pe(0x8664, true, &[0; 160]);
+        let nt = 0x80;
+        pe[nt + 24..nt + 26].copy_from_slice(&0x020bu16.to_le_bytes());
+        if with_security_dir {
+            pe[nt + 168..nt + 172].copy_from_slice(&((nt + 176) as u32).to_le_bytes());
+            pe[nt + 172..nt + 176].copy_from_slice(&8u32.to_le_bytes());
+        }
+        pe
+    }
+
+    #[test]
+    fn a_refused_file_says_why() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("nvngx_dlssnr.dll");
+        let why = |bytes: &[u8], nvidia| {
+            fs::write(&f, bytes).unwrap();
+            verify(&f, nvidia).map_err(|e| e.to_string())
+        };
+        let unsigned = synthetic_pe64_dll(false);
+        assert_eq!(why(&unsigned, false), Ok(()));
+        assert!(why(&unsigned, true).unwrap_err().contains("has no signature"));
+        let mut truncated = synthetic_pe64_dll(true);
+        truncated.pop();
+        assert!(why(&truncated, true).unwrap_err().contains("cut short"));
+        assert_eq!(why(b"MZ", true).unwrap_err(), NOT_A_DLL);
+        assert_eq!(why(&[0u8; 240], true).unwrap_err(), NOT_A_DLL);
+        let mut x86 = unsigned;
+        x86[0x84..0x86].copy_from_slice(&0x014cu16.to_le_bytes());
+        assert_eq!(why(&x86, true).unwrap_err(), NOT_A_DLL);
+    }
+
+    #[test]
+    fn dlss_nr_unsigned_tampered_bypass_and_valid() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let dlss_dir = root.join("bin/dlss");
+        let nr_dir = root.join("bin/dlssnr/fp16");
+        fs::create_dir_all(&dlss_dir)?;
+        fs::create_dir_all(&nr_dir)?;
+        fs::write(dlss_dir.join("nvngx_dlss.dll"), synthetic_pe64_dll(true))?;
+        let nr_path = nr_dir.join("nvngx_dlssnr.dll");
+
+        let nv = discover::Hardware {
+            vendor: Some(0x10de),
+            gpu: Some("NVIDIA GeForce RTX 4090".into()),
+            dedicated_mib: Some(24 * 1024),
+            ..Default::default()
+        };
+        let mut cfg = LmbConfig::default();
+        cfg.graphics.upscaler = "dlss".into();
+        cfg.graphics.frame_generation = "off".into();
+        cfg.graphics.dlss_nr = true;
+        cfg.graphics.dlss_nr_build = "fp16".into();
+
+        // 1. Unsigned PE32+ DLL (Security dir 0) -> soft-fail warning + NR disabled.
+        fs::write(&nr_path, synthetic_pe64_dll(false))?;
+        let unsigned = check_v07_with(root, &cfg, &nv, false, |_| Ok(()))?;
+        assert!(unsigned.disable_dlss5_nr);
+        assert_eq!(unsigned.warnings.len(), 1);
+        assert!(unsigned.warnings[0].contains("unsigned or modified"));
+        assert!(unsigned.warnings[0].contains("LARP_DLSS_NR_VERIFY=0"));
+
+        // 2. Signed-but-tampered DLL (signer fails) -> soft-fail warning + NR disabled.
+        fs::write(&nr_path, synthetic_pe64_dll(true))?;
+        let tampered = check_v07_with(root, &cfg, &nv, false, |p| {
+            if p.file_name().is_some_and(|n| n == DLSSNR_DLL) {
+                bail!("Authenticode verification failed");
+            }
+            Ok(())
+        })?;
+        assert!(tampered.disable_dlss5_nr);
+        assert_eq!(tampered.warnings.len(), 1);
+        assert!(tampered.warnings[0].contains("Authenticode verification failed"));
+
+        // 3. LARP_DLSS_NR_VERIFY=0 bypasses signature check on unsigned/tampered DLL.
+        fs::write(&nr_path, synthetic_pe64_dll(false))?;
+        let bypassed = check_v07_with(root, &cfg, &nv, true, |p| {
+            if p.file_name().is_some_and(|n| n == DLSSNR_DLL) {
+                bail!("must not run signer for NR");
+            }
+            Ok(())
+        })?;
+        assert!(!bypassed.disable_dlss5_nr);
+        assert!(bypassed.warnings.is_empty());
+        let mut cfg_override = cfg.clone();
+        cfg_override
+            .overrides
+            .insert("larp_dlss_nr_verify".into(), "0".into());
+        assert!(dlss_nr_verify_disabled(&cfg_override));
+        let bypassed_cfg = check_v07_with(
+            root,
+            &cfg_override,
+            &nv,
+            dlss_nr_verify_disabled(&cfg_override),
+            |_| Ok(()),
+        )?;
+        assert!(!bypassed_cfg.disable_dlss5_nr);
+        assert!(bypassed_cfg.warnings.is_empty());
+
+        // 4. Valid signed PE32+ DLL -> NR stays on with no warnings.
+        fs::write(&nr_path, synthetic_pe64_dll(true))?;
+        let valid = check_v07_with(root, &cfg, &nv, false, |_| Ok(()))?;
+        assert!(!valid.disable_dlss5_nr);
+        assert!(valid.warnings.is_empty());
         Ok(())
     }
 

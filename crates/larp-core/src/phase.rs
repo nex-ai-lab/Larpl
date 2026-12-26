@@ -265,6 +265,43 @@ pub fn frame_posted() {
     }
 }
 
+thread_local! {
+    static RENDERING: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Marks the calling thread as the title's render thread until dropped.
+pub struct RenderThread(std::marker::PhantomData<*const ()>);
+
+impl RenderThread {
+    pub fn enter() -> Self {
+        RENDERING.set(RENDERING.get() + 1);
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl Drop for RenderThread {
+    fn drop(&mut self) {
+        RENDERING.set(RENDERING.get() - 1);
+    }
+}
+
+/// Whether the calling thread is inside a [`RenderThread`] scope.
+#[inline]
+pub fn on_render_thread() -> bool {
+    RENDERING.get() != 0
+}
+
+#[test]
+fn only_the_marked_thread_is_the_render_thread_and_only_inside_its_outermost_scope() {
+    assert!(!on_render_thread());
+    let outer = RenderThread::enter();
+    drop(RenderThread::enter());
+    assert!(on_render_thread());
+    assert!(!std::thread::spawn(on_render_thread).join().unwrap());
+    drop(outer);
+    assert!(!on_render_thread());
+}
+
 pub fn run_phases_enter() {
     let became_active = TRACK_RUN_PHASES.load(Ordering::Relaxed)
         && LOCAL_RUN_PHASES_DEPTH.with(|d| {

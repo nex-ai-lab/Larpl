@@ -157,7 +157,16 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let bits = self.s.m.i32(SLOT_BITS);
         let slot = self.s.m.bin(c, Bin::And, word, bits);
-        match super::super::shader::view_title_limit() {
+        let limit = if let Some(pc) = self.pc.as_mut() {
+            pc.note_access(
+                larp_shader_abi::pc::PcAccessFlags::USES_LEGACY_MIRROR
+                    .union(larp_shader_abi::pc::PcAccessFlags::USES_SIDE_SHIFT),
+            );
+            larp_shader_abi::pc::PC_SLOT_LEGACY_TITLE_CLAMP_NULL
+        } else {
+            super::super::shader::view_title_limit()
+        };
+        match limit {
             0 => (slot, false),
             limit => {
                 let end = self.s.m.i32(limit);

@@ -87,12 +87,12 @@ const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 
-static BASE: AtomicUsize = AtomicUsize::new(0);
-static KNOWN_BUILD: AtomicBool = AtomicBool::new(false);
-static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
-static AC_HOOKED: AtomicBool = AtomicBool::new(false);
-static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
-static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
+pub static BASE: AtomicUsize = AtomicUsize::new(0);
+pub static KNOWN_BUILD: AtomicBool = AtomicBool::new(false);
+pub static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
+pub static AC_HOOKED: AtomicBool = AtomicBool::new(false);
+pub static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
+pub static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
 static LAST_MOUSE_MOVE_US: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -176,7 +176,7 @@ pub enum Seat {
     Passenger,
 }
 
-fn ptr_ok(at: u64) -> bool {
+pub(crate) fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
@@ -192,6 +192,13 @@ pub fn keyboard_driving() -> bool {
 /// Turns keyboard driving on or off live (used by `F10 -> Controls`).
 pub fn set_keyboard_driving(on: bool) {
     KEYBOARD_DRIVING.store(on, Ordering::Relaxed);
+    if let Some(reason) = keyboard_driving_warning(on, KNOWN_BUILD.load(Ordering::Acquire)) {
+        tracing::warn!("vehicle controls: {reason}");
+    }
+}
+
+fn keyboard_driving_warning(on: bool, known: bool) -> Option<&'static str> {
+    (on && !known).then_some("keyboard driving is unavailable on this game build")
 }
 
 /// Turns on what `controls.ini` / the environment ask for, if the image is
@@ -215,6 +222,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
     BASE.store(base, Ordering::Release);
     KNOWN_BUILD.store(true, Ordering::Release);
+    unsafe { crate::modules::gameinput::prompted::install(base) };
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     KEYBOARD_DRIVING.store(driving, Ordering::Relaxed);
     if driving {
@@ -264,7 +272,7 @@ unsafe fn install_auto_center(base: usize, mode: AutoCenterMode) {
 /// Before the auto-center update `(rcx = auto_center, dl = flag)`: when it is
 /// to be bypassed, the heading / pitch it follows now are kept and its
 /// return taken, so [`ac_returned`] can put them back.
-unsafe extern "C" fn ac_entered(regs: *mut Regs) {
+pub unsafe extern "C" fn ac_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
     let Ok(Some((h, p))) = std::panic::catch_unwind(|| auto_center_state(regs.rcx, regs.rdx))
@@ -275,7 +283,7 @@ unsafe extern "C" fn ac_entered(regs: *mut Regs) {
     regs.ret = AC_AFTER.load(Ordering::Relaxed) as u64;
 }
 
-unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
+pub unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, ac, h, p)) = AC_CALLS.with(|c| c.borrow_mut().pop()) else {
         std::process::abort();
     };
@@ -710,6 +718,13 @@ mod tests {
 
     fn write_u32(buf: &mut [u8], off: usize, val: u32) {
         buf[off..off + 4].copy_from_slice(&val.to_ne_bytes());
+    }
+
+    #[test]
+    fn keyboard_driving_warns_only_when_enabled_on_an_unknown_build() {
+        assert!(keyboard_driving_warning(true, false).unwrap().contains("unavailable"));
+        assert_eq!(keyboard_driving_warning(false, false), None);
+        assert_eq!(keyboard_driving_warning(true, true), None);
     }
 
     #[test]

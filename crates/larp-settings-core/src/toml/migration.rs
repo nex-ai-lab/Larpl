@@ -1,5 +1,8 @@
-use super::{LmbDoc, LmbValue, parse_tolerant_bool};
-use crate::registry::{Backend, BlockKind, Kind, RAW_BLOCK_REGISTRY, REGISTRY, SettingDef};
+use super::{Entry, LmbDoc, LmbValue, parse_tolerant_bool};
+use crate::registry::{
+    Backend, BlockKind, Kind, RAW_BLOCK_REGISTRY, REGISTRY, SettingDef, SettingId, setting,
+};
+use crate::{FNV1A_64_OFFSET_BASIS, fnv1a_64_update};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MigrationReport {
@@ -29,6 +32,7 @@ impl MigrationReport {
 
 const GRAPHICS: &str = "graphics";
 const LEGACY_GAME: &str = "graphics.game";
+const RETIRED_GRAPHICS: [&str; 3] = ["rr_raw", "rr_rt_blend", "pt_gi_only"];
 const RAW_BLOCK: &str = "raw_block";
 
 const ALIASES: &[(&str, &str, &str, &str)] = &[
@@ -61,6 +65,52 @@ const ALIASES: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+pub fn is_retired_ownership_override(key: &str) -> bool {
+    key.trim().split_once('_').is_some_and(|(prefix, name)| {
+        prefix.eq_ignore_ascii_case("LARP") && name.eq_ignore_ascii_case("OWNED")
+    })
+}
+
+pub fn is_retired_ownership_setting(section: &str, key: &str) -> bool {
+    if section.eq_ignore_ascii_case("addons") || is_retired_ownership_override(key) {
+        return true;
+    }
+    let key = key.to_ascii_lowercase();
+    key.starts_with("dlc_")
+        || (["", GRAPHICS, LEGACY_GAME, "launcher"]
+            .iter()
+            .any(|name| section.eq_ignore_ascii_case(name))
+            && (matches!(
+                key.as_str(),
+                "ultimate_edition" | "addon_content_pack" | "extra_ids" | "owned_addons"
+            ) || is_former_content_pack_key(&key)))
+}
+
+fn is_former_content_pack_key(key: &str) -> bool {
+    key.len() == 14
+        && fnv1a_64_update(FNV1A_64_OFFSET_BASIS, key.as_bytes()) == 0x8395_06fa_76ed_f6a6
+}
+
+fn discard_retired_ownership(doc: &mut LmbDoc) {
+    doc.root.retain(|key, _| {
+        !key.eq_ignore_ascii_case("addons") && !is_retired_ownership_setting("", key)
+    });
+    for (name, entry) in &mut doc.root {
+        if let Entry::Table(table) = entry {
+            table.retain(|key, _| !is_retired_ownership_setting(name, key));
+            if name.eq_ignore_ascii_case(GRAPHICS) {
+                for (section, entry) in table.iter_mut() {
+                    if section.eq_ignore_ascii_case("game")
+                        && let Entry::Table(game) = entry
+                    {
+                        game.retain(|key, _| !is_retired_ownership_setting(LEGACY_GAME, key));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn text(doc: &LmbDoc, section: &str, key: &str) -> Option<String> {
     doc.get(section, key)?
         .scalar_text()
@@ -68,6 +118,7 @@ fn text(doc: &LmbDoc, section: &str, key: &str) -> Option<String> {
 }
 
 pub fn migrate_in_place(doc: &mut LmbDoc) -> MigrationReport {
+    discard_retired_ownership(doc);
     let mut report = MigrationReport::default();
     let legacy_graphics = [
         "frame_generator",
@@ -92,12 +143,25 @@ pub fn migrate_in_place(doc: &mut LmbDoc) -> MigrationReport {
         .iter()
         .any(|key| doc.get(GRAPHICS, key).is_some());
 
+    let overlay_style = setting(SettingId::OverlayStyle);
     for section in ["ui", LEGACY_GAME] {
-        if doc.remove(section, "overlay_style").is_some() {
+        let unknown = doc
+            .get(section, overlay_style.key)
+            .is_some_and(|value| canonical_value(overlay_style, value).is_none());
+        if unknown {
+            doc.remove(section, overlay_style.key);
             report
                 .removed_retired
-                .push(format!("{section}.overlay_style"));
+                .push(format!("{section}.{}", overlay_style.key));
             doc.remove_empty_section(section);
+        }
+    }
+
+    for section in [GRAPHICS, LEGACY_GAME] {
+        for key in RETIRED_GRAPHICS {
+            if doc.remove(section, key).is_some() {
+                report.removed_retired.push(format!("{section}.{key}"));
+            }
         }
     }
 
@@ -330,6 +394,8 @@ pub(crate) fn canonical_value(def: &SettingDef, value: &LmbValue) -> Option<LmbV
         ("graphics", "fg_backend", "ngx" | "native") => "dlss_ngx",
         ("graphics", "mfg_unlocker", "on" | "true" | "1" | "yes") => "auto",
         ("graphics", "mfg_unlocker", "false" | "0" | "no") => "off",
+        ("graphics", "sm86_fg", "true" | "1" | "yes") => "on",
+        ("graphics", "sm86_fg", "false" | "0" | "no") => "off",
         ("graphics", "upscaler_mode" | "rr_mode", "performance") => "perf",
         ("graphics", "upscaler_mode" | "rr_mode", "ultra performance" | "ultra-performance") => {
             "ultra-perf"
@@ -337,10 +403,10 @@ pub(crate) fn canonical_value(def: &SettingDef, value: &LmbValue) -> Option<LmbV
         ("graphics", "upscaler_mode", "ultra quality") => "ultra-quality",
         ("graphics", "rr_mode" | "dlss_preset", "auto" | "0") => "default",
         ("graphics", "sharpening", "off") => "0",
-        ("graphics", "rr_rt_blend", _) => "off",
+        ("graphics", "fg_camera", "synced" | "gpu" | "auto" | "default") => "real",
         ("graphics", "ui_half", "half" | "on" | "1") => "default",
         ("graphics", "ui_half", "0") => "off",
-        ("graphics", "vram_limit", value) => value.trim_end_matches('%'),
+        ("graphics", "vram_limit" | "sun_shadow_sharpness", value) => value.trim_end_matches('%'),
         ("graphics", "dlss_nr_build", "standard") => "fp16",
         ("graphics", "fg_multiplier", value) => multiplier(value)?,
         ("display", "resolution", "default" | "monitor") => "match_monitor",
@@ -351,6 +417,8 @@ pub(crate) fn canonical_value(def: &SettingDef, value: &LmbValue) -> Option<LmbV
         ("controls", "first_person_fov", "default" | "59") => "0",
         ("ui", "perf_overlay", "0" | "false") => "off",
         ("ui", "perf_overlay", "1" | "true") => "medium",
+        ("ui", "overlay_style", "quick" | "default" | "new" | "v0.8") => "modern",
+        ("ui", "overlay_style", "legacy" | "og" | "v0.6.3" | "full") => "classic",
         (_, _, value) => value,
     };
     if !def.accepts(token) {

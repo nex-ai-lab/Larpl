@@ -21,8 +21,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    ID3D12Resource,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+    D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+    D3D12_RTV_DIMENSION_TEXTURE2D,
+    ID3D12DescriptorHeap, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
 };
 use windows::core::Interface;
 
@@ -73,56 +80,163 @@ pub(crate) fn update_wanted() {
         crate::framewarp::wanted(),
         crate::mv_flicker::enabled(),
     );
-    WANTED.store(needed, Ordering::Relaxed);
+    if WANTED.swap(needed, Ordering::Relaxed) != needed {
+        settle_hud();
+    }
 }
 
-/// Opt-in gate for direct `BUFFER_UI_COLOR_AND_ALPHA (23)` / `DLSSG.UI` tagging
-/// (`LARP_FG_UI_ALPHA`, default `false` / opt-in `=1`).
-///
-/// Verified contract audit of `INTERFACE_COMPOSITE` (`0602c2384acbb3b2` / `a78d088fa55aa495`):
-/// 1. Alpha convention: as `crate::planes` documents (`SrcBlend = ONE`,
-///    `DestBlend = INV_SRC_ALPHA`, `flags & 2` un-premultiply path), the title
-///    renders interface elements into a cleared UI target with **premultiplied
-///    alpha** (`rgb_premult = rgb_straight * a`). NVIDIA Streamline
-///    `eUIColorAndAlpha` (`23`) + `enableUserInterfaceRecomposition = eTrue`
-///    and native NGX `DLSSG.UI` composite straight-alpha UI (`lerp(hudless,
-///    ui.rgb, ui.a)`), so tagging unconverted premultiplied RGBA darkens
-///    semi-transparent HUD edges unless un-premultiplied first.
-/// 2. Color-space & extent mismatch: under HDR10 PQ / scRGB output or non-4K
-///    targets (`draw::State::native_frontend_viewport`), the title's UI surface
-///    remains 8-bit sRGB and/or `3840x2160` while the backbuffer is 10-bit PQ /
-///    16-bit float at window resolution; furthermore, `draw::State` is
-///    exclusively borrowed under `RecorderGate` at `before_target_draw` time
-///    before `State::prepare` binds graphics descriptor tables.
-/// 3. Consequently, `LARP_FG_UI_ALPHA` defaults to `false` (opt-in `=1`), and
-///    when opted in, only tags verified matching-extent SDR RGBA UI planes.
-pub(crate) fn parse_ui_alpha_enabled(raw: Option<&str>) -> bool {
+fn ui_alpha_named(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+fn ui_alpha_opted_out(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+static UI_ALPHA: AtomicBool = AtomicBool::new(false);
+static UI_ALPHA_NAMED: AtomicBool = AtomicBool::new(false);
+static INTERFACE_HELD: AtomicBool = AtomicBool::new(false);
+static INTERFACE_USED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn read_ui_alpha_option() {
+    let raw = std::env::var("LARP_FG_UI_ALPHA").ok();
+    let on = !ui_alpha_opted_out(raw.as_deref());
+    UI_ALPHA.store(on, Ordering::Relaxed);
+    UI_ALPHA_NAMED.store(ui_alpha_named(raw.as_deref()), Ordering::Relaxed);
+    let state = if on { "requested" } else { "off" };
+    tracing::info!("hudless: LARP_FG_UI_ALPHA={}, interface tagging {state}", u8::from(on));
+}
+
+#[inline]
+pub(crate) fn native_ui_alpha_enabled() -> bool {
+    UI_ALPHA_NAMED.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn interface_wanted() -> bool {
+    ui_alpha_enabled() && wanted() && crate::slfg::live() && crate::dlssfg::asked_count() != 0
+}
+
+#[inline]
+pub(crate) fn interface_used() -> bool {
+    INTERFACE_USED.load(Ordering::Relaxed)
+}
+
+fn release_interface() {
+    *lock(&PREPARED) = None;
+    *lock(&UI_TEXTURES) = None;
+    *lock(&UI_PRESENTED) = None;
+    lock(&HUD_SUBMITTED).iter_mut().for_each(|copied| copied.hud = Hud::Unknown);
+    crate::ui_coverage::release();
 }
 
 #[inline]
 pub(crate) fn ui_alpha_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_ui_alpha_enabled(std::env::var("LARP_FG_UI_ALPHA").ok().as_deref());
-        if on {
-            tracing::info!("hudless: LARP_FG_UI_ALPHA=1, opt-in BUFFER_UI_COLOR_AND_ALPHA (23) / DLSSG.UI recomposition enabled for verified SDR UI planes");
-        }
-        on
-    })
+    UI_ALPHA.load(Ordering::Relaxed)
 }
 
-/// Returns a verified straight-alpha SDR UI texture matching `shown` (`[w, h]`)
-/// for `BUFFER_UI_COLOR_AND_ALPHA (23)` tagging when `LARP_FG_UI_ALPHA=1`.
-/// On the single-plane `INTERFACE_COMPOSITE` path, the bound SRV is premultiplied-alpha
-/// sRGB under `RecorderGate`, so this returns `None` until an un-premultiplied copy is
-/// submitted; multi-plane `over` UI planes are validated directly in `dlssfg`.
-#[inline]
-pub(crate) fn presented_ui(_shown: &ID3D12Resource, _size: [u32; 2]) -> Option<(Arc<ID3D12Resource>, u32, i32)> {
-    if !ui_alpha_enabled() || crate::hdr::hdr_active() {
+struct PremultipliedUi {
+    target: usize,
+    texture: Arc<ID3D12Resource>,
+    size: [u32; 2],
+    format: i32,
+}
+
+static UI_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+static UI_PRESENTED: Mutex<Option<PremultipliedUi>> = Mutex::new(None);
+static UI_NEXT: AtomicUsize = AtomicUsize::new(0);
+const UI_TEXTURE_COUNT: usize = 3;
+
+fn is_premultiplied_ui(hdr: bool, planes: usize, plane: [u32; 2], picture: [u32; 2], viewed: DXGI_FORMAT) -> bool {
+    !hdr && planes == 1 && plane == picture && matches!(viewed, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM)
+}
+
+pub(crate) const COPY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
+
+fn written_at_rest(texture: &ID3D12Resource) -> [crate::barriers::Texture; 2] {
+    use crate::barriers::{ACCESS_COPY_DEST, LAYOUT_COMMON, WHOLE, around};
+    around(texture, WHOLE, LAYOUT_COMMON, ACCESS_COPY_DEST)
+}
+
+fn ui_texture(desc: D3D12_RESOURCE_DESC, viewed: DXGI_FORMAT) -> Option<Arc<ID3D12Resource>> {
+    let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1;
+    if !plain {
         return None;
     }
-    None
+    let size = [desc.Width as u32, desc.Height];
+    let mut slot = lock(&UI_TEXTURES);
+    if slot.as_ref().is_none_or(|t| t.size != size || t.format != viewed.0) {
+        let mut ours = desc;
+        ours.Format = viewed;
+        ours.Flags = D3D12_RESOURCE_FLAG_NONE;
+        ours.Alignment = 0;
+        let textures = (0..UI_TEXTURE_COUNT)
+            .map(|_| crate::dlssfg::texture(&ours, COPY_REST).map(Arc::new))
+            .collect::<Option<Vec<_>>>()?;
+        *slot = Some(HudlessTextures { size, format: viewed.0, textures });
+    }
+    let textures = &slot.as_ref()?.textures;
+    let from = UI_NEXT.fetch_add(1, Ordering::Relaxed);
+    (0..textures.len())
+        .map(|i| &textures[(from + i) % textures.len()])
+        .find(|texture| Arc::strong_count(texture) == 1)
+        .cloned()
+}
+
+pub(crate) fn copy_presented_ui(
+    list: &HostList,
+    shown: &ID3D12Resource,
+    over: &[(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)],
+    picture: [u32; 2],
+) {
+    if !interface_wanted() {
+        if INTERFACE_HELD.swap(false, Ordering::Relaxed) {
+            release_interface();
+        }
+        return;
+    }
+    INTERFACE_HELD.store(true, Ordering::Relaxed);
+    let copied = copied_ui(list, shown, over, picture);
+    *lock(&UI_PRESENTED) = copied;
+}
+
+fn copied_ui(
+    list: &HostList,
+    shown: &ID3D12Resource,
+    over: &[(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)],
+    picture: [u32; 2],
+) -> Option<PremultipliedUi> {
+    let (plane, viewed, ..) = over.first()?;
+    let desc = *plane.desc();
+    let size = [desc.Width as u32, desc.Height];
+    if !is_premultiplied_ui(crate::hdr::hdr_active(), over.len(), size, picture, *viewed) {
+        return None;
+    }
+    let texture = ui_texture(desc, *viewed)?;
+    let (mut to, mut from) = crate::barriers::bracket_on_queue(plane, crate::barriers::ACCESS_COPY_SOURCE, list.is_compute());
+    let [written, rested] = written_at_rest(&texture);
+    to.push(written);
+    from.push(rested);
+    crate::barriers::record_textures_q(list.list(), &to, list.is_compute());
+    unsafe { list.list().CopyResource(texture.as_ref(), &plane.texture) };
+    crate::barriers::record_textures_q(list.list(), &from, list.is_compute());
+    list.hold(Box::new(texture.clone()));
+    Some(PremultipliedUi { target: shown.as_raw() as usize, texture, size, format: viewed.0 })
+}
+
+#[inline]
+pub(crate) fn presented_ui(shown: &ID3D12Resource, size: [u32; 2]) -> Option<(Arc<ID3D12Resource>, u32, i32)> {
+    if !ui_alpha_enabled() {
+        return None;
+    }
+    let copied = lock(&UI_PRESENTED).take()?;
+    if copied.target != shown.as_raw() as usize || crate::hdr::hdr_active() {
+        return None;
+    }
+    (copied.size == size).then_some((copied.texture, COPY_REST.0 as u32, copied.format))
 }
 
 /// Estimated VRAM bytes currently committed in `HUD_TEXTURES` (for 1 Hz `fg_state` telemetry).
@@ -136,7 +250,13 @@ pub(crate) fn estimated_vram_bytes() -> u64 {
     let scratch = lock(&SCRATCH).as_ref().map_or(0, |s| {
         u64::from(s.size[0]) * u64::from(s.size[1]) * texel_bytes(s.format) * 2 * (s.sets.len() as u64)
     });
-    u64::from(t.size[0]) * u64::from(t.size[1]) * bpp * (t.textures.len() as u64) + scratch
+    let interface = lock(&PREPARED).as_ref().map_or(0, |p| {
+        u64::from(p.size[0]) * u64::from(p.size[1]) * texel_bytes(DXGI_FORMAT_R8G8B8A8_UNORM.0) * (p.targets.len() as u64)
+    });
+    u64::from(t.size[0]) * u64::from(t.size[1]) * bpp * (t.textures.len() as u64)
+        + scratch
+        + interface
+        + crate::ui_coverage::vram_bytes()
 }
 
 fn texel_bytes(format: i32) -> u64 {
@@ -153,19 +273,24 @@ fn texel_bytes(format: i32) -> u64 {
 static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
-/// A copy of a presented texture taken in front of the interface composite.
-struct Copied {
-    id: u64,
-    /// The host texture copied (its address).
-    target: usize,
-    texture: Arc<ID3D12Resource>,
+#[derive(Clone)]
+pub(crate) enum Hud {
+    Absent,
+    Unknown,
+    Drawn(Arc<ID3D12Resource>),
 }
 
-/// The copies recorded in lists not submitted yet, and those submitted and
-/// not presented yet, in submission order.
-static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+/// A copy of a presented texture taken in front of the interface composite.
+pub(crate) struct Copied {
+    /// The host texture copied (its address).
+    target: usize,
+    texture: Option<Arc<ID3D12Resource>>,
+    hud: Hud,
+}
+
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
+const MOST_SUBMITTED: usize = 8;
 
 /// The textures the copies go to in turn (a present reads one while later
 /// lists may already be recorded), with their size and format.
@@ -176,6 +301,287 @@ struct HudlessTextures {
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+const LEAST_HUD_TARGETS: usize = 3;
+const MOST_HUD_TARGETS: usize = 6;
+
+struct TargetView {
+    _heap: ID3D12DescriptorHeap,
+    handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+impl TargetView {
+    fn of(texture: &ID3D12Resource) -> Option<TargetView> {
+        let host = crate::host::host()?;
+        let heap = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() };
+        let view = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&heap).ok()?;
+            let handle = heap.GetCPUDescriptorHandleForHeapStart();
+            host.device.CreateRenderTargetView(texture, Some(&view), handle);
+            Some(TargetView { _heap: heap, handle })
+        }
+    }
+}
+
+struct ShownTarget {
+    texture: ID3D12Resource,
+    view: TargetView,
+}
+
+struct ReplayTarget {
+    texture: Arc<ID3D12Resource>,
+    view: TargetView,
+    leasing: AtomicBool,
+}
+
+impl ReplayTarget {
+    fn make(like: &D3D12_RESOURCE_DESC) -> Option<Arc<ReplayTarget>> {
+        let mut ours = *like;
+        ours.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        ours.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        ours.Alignment = 0;
+        let texture = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)?;
+        let view = TargetView::of(&texture)?;
+        Some(Arc::new(ReplayTarget { texture: Arc::new(texture), view, leasing: AtomicBool::new(false) }))
+    }
+
+    fn free(&self) -> bool {
+        Arc::strong_count(&self.texture) == 1
+    }
+
+    fn lease(&self) -> Option<Arc<ID3D12Resource>> {
+        self.leasing.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
+        let leased = self.free().then(|| self.texture.clone());
+        self.leasing.store(false, Ordering::Release);
+        leased
+    }
+}
+
+pub(crate) struct Prepared {
+    size: [u32; 2],
+    shown: Vec<Arc<ShownTarget>>,
+    targets: Vec<Arc<ReplayTarget>>,
+}
+
+static PREPARED: Mutex<Option<Arc<Prepared>>> = Mutex::new(None);
+
+impl Prepared {
+    fn replay(&self, shown: usize) -> Option<HudReplay> {
+        let shown = self.shown.iter().find(|s| s.texture.as_raw() as usize == shown)?.view.handle;
+        self.targets
+            .iter()
+            .find_map(|target| Some(HudReplay { texture: target.lease()?, view: target.view.handle, shown }))
+    }
+}
+
+fn prepare(shown: &ID3D12Resource) {
+    let desc = unsafe { shown.GetDesc() };
+    let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1
+        && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        && matches!(desc.Format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_TYPELESS);
+    if !plain {
+        return;
+    }
+    INTERFACE_USED.store(true, Ordering::Relaxed);
+    INTERFACE_HELD.store(true, Ordering::Relaxed);
+    let size = [desc.Width as u32, desc.Height];
+    let mut slot = lock(&PREPARED);
+    let (mut views, mut targets) =
+        slot.as_ref().filter(|p| p.size == size).map(|p| (p.shown.clone(), p.targets.clone())).unwrap_or_default();
+    let known = views.iter().any(|s| s.texture == *shown);
+    let short = targets.len() < LEAST_HUD_TARGETS
+        || (targets.len() < MOST_HUD_TARGETS && targets.iter().filter(|t| t.free()).count() < 2);
+    if known && !short {
+        return;
+    }
+    if !known && let Some(view) = TargetView::of(shown) {
+        if views.len() >= SHOWN.len() {
+            views.remove(0);
+        }
+        views.push(Arc::new(ShownTarget { texture: shown.clone(), view }));
+    }
+    if short {
+        let missing = LEAST_HUD_TARGETS.saturating_sub(targets.len()).max(1);
+        targets.extend((0..missing).map_while(|_| ReplayTarget::make(&desc)));
+    }
+    *slot = Some(Arc::new(Prepared { size, shown: views, targets }));
+}
+
+const SETTLING_PRESENTS: u32 = 4;
+static HUD_SETTLING: AtomicU32 = AtomicU32::new(SETTLING_PRESENTS);
+
+fn settle_hud() {
+    HUD_SETTLING.store(SETTLING_PRESENTS, Ordering::Relaxed);
+}
+
+fn hud_settled() -> bool {
+    HUD_SETTLING.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_err()
+}
+
+#[derive(Default)]
+pub(crate) struct OnList {
+    recorded: AtomicBool,
+    over: AtomicUsize,
+}
+
+impl OnList {
+    #[inline]
+    pub(crate) fn recorded(&self) -> bool {
+        self.recorded.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn captured(&self) -> usize {
+        self.over.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn written(&self, target: usize) {
+        if self.captured() == target {
+            self.spoil();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn spoil(&self) {
+        self.over.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn forget(&self) {
+        self.recorded.store(false, Ordering::Relaxed);
+        self.spoil();
+    }
+}
+
+struct Kept {
+    _copy: Arc<ID3D12Resource>,
+    _shown: Arc<crate::resource::HostTexture>,
+    _interface: Option<Arc<ID3D12Resource>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Recording {
+    prepared: Option<Arc<Prepared>>,
+    copied: Option<Copied>,
+    kept: Option<Kept>,
+}
+
+impl Recording {
+    pub(crate) fn opened() -> Self {
+        let prepared = if interface_wanted() { lock(&PREPARED).clone() } else { None };
+        Recording { prepared, ..Default::default() }
+    }
+}
+
+fn note_copied(list: &HostList, copied: Copied) {
+    list.with_hudless(|recording| recording.copied = Some(copied));
+    list.hudless().recorded.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn taken(list: &HostList) -> Option<Copied> {
+    let on_list = list.hudless();
+    if !on_list.recorded() {
+        return None;
+    }
+    let whole = on_list.captured() != 0;
+    on_list.forget();
+    let mut copied = list.with_hudless(|recording| recording.copied.take())?;
+    if !whole {
+        copied.hud = Hud::Unknown;
+    }
+    Some(copied)
+}
+
+pub(crate) enum Replay {
+    Pq(PqReplay),
+    Hud(HudReplay),
+}
+
+pub(crate) struct HudReplay {
+    texture: Arc<ID3D12Resource>,
+    view: D3D12_CPU_DESCRIPTOR_HANDLE,
+    shown: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+impl Replay {
+    pub(crate) fn finish(self, list: &HostList, drawn: bool, redraw: impl FnOnce()) -> bool {
+        match self {
+            Replay::Pq(replay) => {
+                replay.finish(list, drawn, redraw);
+                false
+            }
+            Replay::Hud(replay) => replay.finish(list, drawn, redraw),
+        }
+    }
+}
+
+impl HudReplay {
+    fn finish(self, list: &HostList, drawn: bool, redraw: impl FnOnce()) -> bool {
+        if !drawn {
+            list.hudless().spoil();
+            return false;
+        }
+        crate::cardzones::own(list, CARD_COPY);
+        crate::barriers::flush(list);
+        list.mark_work();
+        let turn = |from, to| unsafe {
+            list.list().ResourceBarrier(&[crate::host::transition(&self.texture, from, to)]);
+        };
+        turn(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        unsafe {
+            list.list().ClearRenderTargetView(self.view, &[0.0; 4], None);
+            list.list().OMSetRenderTargets(1, Some(&self.view), false, None);
+        }
+        redraw();
+        turn(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        unsafe { list.list().OMSetRenderTargets(1, Some(&self.shown), false, None) };
+        true
+    }
+}
+
+fn lose_hud(list: &HostList, shown: usize) {
+    if !ui_alpha_enabled() {
+        return;
+    }
+    if !list.hudless().recorded() {
+        note_copied(list, Copied { target: shown, texture: None, hud: Hud::Unknown });
+    } else if list.with_hudless(|recording| recording.copied.as_ref().is_some_and(|c| c.target == shown)) {
+        list.hudless().spoil();
+    } else {
+        settle_hud();
+    }
+}
+
+pub(crate) fn hud_of(shown: &ID3D12Resource) -> Hud {
+    if !ui_alpha_enabled() {
+        return Hud::Unknown;
+    }
+    let target = shown.as_raw() as usize;
+    if !interface_wanted() || crate::hdr::hdr_active() || !is_shown(target) {
+        settle_hud();
+        return Hud::Unknown;
+    }
+    prepare(shown);
+    let submitted = lock(&HUD_SUBMITTED);
+    let mut own = submitted.iter().filter(|c| c.target == target);
+    let hud = match (own.next(), own.next()) {
+        (None, _) => Hud::Absent,
+        (Some(copied), None) => copied.hud.clone(),
+        _ => Hud::Unknown,
+    };
+    if matches!(hud, Hud::Unknown) || !hud_settled() { Hud::Unknown } else { hud }
+}
+
+fn is_shown(target: usize) -> bool {
+    SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == target)
+}
 
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
@@ -215,23 +621,26 @@ pub(crate) fn before_target_draw(
     target: This,
     pipeline: &HostPipeline,
     triangle: bool,
-) -> Option<PqReplay> {
+) -> Option<Replay> {
     let texture = crate::resource::host_resource(target)?;
     let shown = texture.as_raw() as usize;
     let hashes = || pipeline.stages.iter().map(|s| s.shader.hash.as_str());
-    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
-        if triangle && crate::hdr::hdr_active() && names_all(hashes(), &INTERFACE_COMPOSITE) && list.hudless() == 0 {
+    if !is_shown(shown) {
+        if triangle && crate::hdr::hdr_active() && names_all(hashes(), &INTERFACE_COMPOSITE) && !list.hudless().recorded() {
             capture_before_interface(list, target);
         }
         return None;
     }
     let composite = triangle && names_all(hashes(), &INTERFACE_COMPOSITE);
     if !composite {
-        if crate::hdr::hdr_active() && list.hudless() == 0 && names_any(hashes(), &PQ_OUTPUT) {
+        if crate::hdr::hdr_active() && !list.hudless().recorded() && names_any(hashes(), &PQ_OUTPUT) {
             let replay = replay_pq_output(list, target, shown);
             if replay.is_some() {
-                return replay;
+                return replay.map(Replay::Pq);
             }
+        }
+        if ui_alpha_enabled() && names_all(hashes(), &INTERFACE_COMPOSITE) {
+            lose_hud(list, shown);
         }
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
         static SEEN_FULL: AtomicBool = AtomicBool::new(false);
@@ -248,7 +657,7 @@ pub(crate) fn before_target_draw(
                         state = %pipeline.state,
                         triangle,
                         hashes = ?hashes,
-                        after_the_copy_in_its_list = list.hudless() != 0,
+                        after_the_copy_in_its_list = list.hudless().recorded(),
                         "frame generation: this pipeline draws into the texture the title presents (the scene's \
                          composite does; an interface drawn here before the interface composite would be in the \
                          colour without the interface)"
@@ -264,14 +673,18 @@ pub(crate) fn before_target_draw(
         return None;
     }
     HUD_COUNTS[HUD_COMPOSITES].fetch_add(1, Ordering::Relaxed);
-    if list.hudless() != 0 {
+    if list.hudless().recorded() {
         HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed);
+        lose_hud(list, shown);
         return None;
     }
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
     // The target's host copy and the layout it is in at this point of the
     // list's recording: the copy's barriers bracket from and back to it.
-    let host_texture = crate::resource::host_copy(target)?;
+    let Some(host_texture) = crate::resource::host_copy(target) else {
+        lose_hud(list, shown);
+        return None;
+    };
     let Some(layout) = flush_before_layout(|| crate::barriers::flush(list), || list.layout_now(&host_texture)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -280,29 +693,29 @@ pub(crate) fn before_target_draw(
                  the interface is copied for it (said once)"
             );
         }
+        lose_hud(list, shown);
         return None;
     };
-    let copy = hudless_texture(texture, id)?;
+    let Some(copy) = hudless_texture(texture, id) else {
+        lose_hud(list, shown);
+        return None;
+    };
+    let replay = if ui_alpha_enabled() && pipeline.premultiplied_over && !crate::hdr::hdr_active() {
+        list.with_hudless(|recording| recording.prepared.as_ref()?.replay(shown))
+    } else {
+        None
+    };
     crate::cardzones::own(list, CARD_COPY);
-    // To a layout that holds the copy's read, the copy, back to the layout
-    // the draw's own preparation finds it in.
-    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     list.mark_work();
-    crate::barriers::record_textures7(&list.list7, std::slice::from_ref(&to));
-    // SAFETY: an open list; the source is in a copy-source layout in it,
-    // ours is a copy's destination; same size, one level, formats of one
-    // family.
-    unsafe { list.list.CopyResource(copy.as_ref(), texture) };
-    crate::barriers::record_textures7(&list.list7, std::slice::from_ref(&back));
-    list.hold(Box::new(copy.clone()));
-    // The host copy outlives the title's release of its resource until the
-    // list has run.
-    list.hold(Box::new(host_texture));
-    let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
-    drop(pending);
-    list.mark_hudless(id);
+    copy_out(list, texture, layout, &copy);
+    let interface = replay.as_ref().map(|replay| replay.texture.clone());
+    if interface.is_some() {
+        list.hudless().over.store(target as usize, Ordering::Relaxed);
+    }
+    let hud = interface.clone().map_or(Hud::Unknown, Hud::Drawn);
+    let kept = Kept { _copy: copy.clone(), _shown: host_texture, _interface: interface };
+    list.with_hudless(|recording| recording.kept = Some(kept));
+    note_copied(list, Copied { target: shown, texture: Some(copy), hud });
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -318,7 +731,7 @@ pub(crate) fn before_target_draw(
              interface composite (first time)"
         );
     }
-    None
+    replay.map(Replay::Hud)
 }
 
 fn names_all<'a>(hashes: impl Iterator<Item = &'a str> + Clone, wanted: &[&str]) -> bool {
@@ -376,7 +789,7 @@ fn scratch(target: &ID3D12Resource) -> Option<Arc<Scratch>> {
     let mut ours = desc;
     ours.Flags = D3D12_RESOURCE_FLAG_NONE;
     ours.Alignment = 0;
-    let make = || crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST);
+    let make = || crate::dlssfg::texture(&ours, COPY_REST);
     let made = Arc::new(Scratch { before: make()?, with: make()? });
     sets.push(made.clone());
     Some(made)
@@ -416,23 +829,23 @@ fn capture_before_interface(list: &HostList, target: This) {
 fn copy_out(list: &HostList, texture: &ID3D12Resource, layout: u32, into: &ID3D12Resource) {
     let [to, back] =
         crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
-    crate::barriers::record_textures7(&list.list7, std::slice::from_ref(&to));
-    unsafe { list.list.CopyResource(into, texture) };
-    crate::barriers::record_textures7(&list.list7, std::slice::from_ref(&back));
+    let [written, rested] = written_at_rest(into);
+    crate::barriers::record_textures7_q(list.list7(), &[to, written], list.is_compute());
+    unsafe { list.list().CopyResource(into, texture) };
+    crate::barriers::record_textures7_q(list.list7(), &[back, rested], list.is_compute());
 }
 
 fn copy_in(list: &HostList, texture: &ID3D12Resource, layout: u32, from: &ID3D12Resource) {
-    use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COPY_DEST, WHOLE, around};
+    use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, WHOLE, around};
     let [to, back] = around(texture, WHOLE, layout, ACCESS_COPY_DEST);
-    let [from_to, from_back] = around(from, WHOLE, LAYOUT_COPY_DEST, ACCESS_COPY_SOURCE);
-    crate::barriers::record_textures7(&list.list7, &[to, from_to]);
-    unsafe { list.list.CopyResource(texture, from) };
-    crate::barriers::record_textures7(&list.list7, &[back, from_back]);
+    let [from_to, from_back] = around(from, WHOLE, LAYOUT_COMMON, ACCESS_COPY_SOURCE);
+    crate::barriers::record_textures7_q(list.list7(), &[to, from_to], list.is_compute());
+    unsafe { list.list().CopyResource(texture, from) };
+    crate::barriers::record_textures7_q(list.list7(), &[back, from_back], list.is_compute());
 }
 
 /// An HDR10 PQ output pass about to draw from its source holding the colour without the interface.
 pub(crate) struct PqReplay {
-    id: u64,
     shown: usize,
     presented: Arc<crate::resource::HostTexture>,
     copy: Arc<ID3D12Resource>,
@@ -474,7 +887,7 @@ fn replay_pq_output(list: &HostList, target: This, shown: usize) -> Option<PqRep
              then again with it (first time)"
         );
     }
-    Some(PqReplay { id, shown, presented, copy, target: captured.target, layout, scratch: captured.scratch })
+    Some(PqReplay { shown, presented, copy, target: captured.target, layout, scratch: captured.scratch })
 }
 
 impl PqReplay {
@@ -487,11 +900,7 @@ impl PqReplay {
             copy_out(list, &self.presented.texture, layout, &self.copy);
             list.hold(Box::new(self.copy.clone()));
             list.hold(Box::new(self.presented.clone()));
-            let mut pending = lock(&HUD_PENDING);
-            pending.retain(|c| self.id.saturating_sub(c.id) < 16);
-            pending.push(Copied { id: self.id, target: self.shown, texture: self.copy });
-            drop(pending);
-            list.mark_hudless(self.id);
+            note_copied(list, Copied { target: self.shown, texture: Some(self.copy), hud: Hud::Unknown });
             HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
         }
         copy_in(list, &self.target.texture, self.layout, &self.scratch.with);
@@ -536,15 +945,9 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resourc
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let count = if crate::framewarp::wanted() {
-            6
-        } else if crate::slfg::ready() {
-            5
-        } else {
-            4
-        };
+        let count = if crate::framewarp::wanted() || crate::slfg::ready() { 6 } else { 4 };
         let textures = (0..count)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST).map(Arc::new))
+            .map(|_| crate::dlssfg::texture(&ours, COPY_REST).map(Arc::new))
             .collect::<Option<Vec<_>>>()?;
         *slot = Some(HudlessTextures { size, format: format.0, textures });
     }
@@ -560,18 +963,17 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resourc
     None
 }
 
-pub(crate) fn copy_presented(list: &HostList, shown: &ID3D12Resource) -> u64 {
+pub(crate) fn copy_presented(list: &HostList, shown: &ID3D12Resource) -> Option<Copied> {
     if !wanted() {
-        return 0;
+        return None;
     }
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
-    let Some(copy) = hudless_texture(shown, id) else { return 0 };
-    unsafe { list.list.CopyResource(copy.as_ref(), shown) };
+    let copy = hudless_texture(shown, id)?;
+    let [written, rested] = written_at_rest(&copy);
+    crate::barriers::record_textures7_q(list.list7(), std::slice::from_ref(&written), list.is_compute());
+    unsafe { list.list().CopyResource(copy.as_ref(), shown) };
+    crate::barriers::record_textures7_q(list.list7(), std::slice::from_ref(&rested), list.is_compute());
     list.hold(Box::new(copy.clone()));
-    let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown.as_raw() as usize, texture: copy });
-    drop(pending);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -580,33 +982,17 @@ pub(crate) fn copy_presented(list: &HostList, shown: &ID3D12Resource) -> u64 {
              present while the interface is a plane of its own (first time)"
         );
     }
-    id
+    Some(Copied { target: shown.as_raw() as usize, texture: Some(copy), hud: Hud::Absent })
 }
 
-pub(crate) fn discarded(id: u64) {
-    if id != 0 {
-        lock(&HUD_PENDING).retain(|copy| copy.id != id);
+pub(crate) fn submitted(copied: Option<Copied>) {
+    let Some(copied) = copied else { return };
+    let mut submitted = lock(&HUD_SUBMITTED);
+    if submitted.len() >= MOST_SUBMITTED {
+        submitted.remove(0);
+        settle_hud();
     }
-}
-
-/// A host list that recorded copy `id` of the colour without the interface
-/// is submitted (in submission order, before the present that follows it).
-pub(crate) fn submitted(id: u64) {
-    if id == 0 {
-        return;
-    }
-    let copied = {
-        let mut pending = lock(&HUD_PENDING);
-        let at = pending.iter().position(|c| c.id == id);
-        at.map(|i| pending.swap_remove(i))
-    };
-    if let Some(copied) = copied {
-        let mut submitted = lock(&HUD_SUBMITTED);
-        if submitted.len() >= 8 {
-            submitted.remove(0);
-        }
-        submitted.push(copied);
-    }
+    submitted.push(copied);
 }
 
 /// At a present of host texture `shown`: it is one the title presents
@@ -620,11 +1006,11 @@ pub(crate) fn peek_presented(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resourc
         return None;
     }
     let shown_addr = shown.as_raw() as usize;
-    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
+    if !is_shown(shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
     let submitted = lock(&HUD_SUBMITTED);
-    submitted.iter().find(|c| c.target == shown_addr).map(|c| c.texture.clone())
+    submitted.iter().find(|c| c.target == shown_addr).and_then(|c| c.texture.clone())
 }
 
 /// frame's present to take.
@@ -633,11 +1019,11 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
         return None;
     }
     let shown_addr = shown.as_raw() as usize;
-    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
+    if !is_shown(shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
     let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+    let first = submitted.iter().position(|c| c.target == shown_addr).and_then(|i| submitted.remove(i).texture);
     submitted.retain(|c| c.target != shown_addr);
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
@@ -666,7 +1052,7 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| c.texture)
+    first
 }
 
 pub(crate) fn watchdog_peeks(streamline: bool) -> bool {
@@ -696,12 +1082,10 @@ fn flush_before_layout(flush: impl FnOnce(), layout_now: impl FnOnce() -> Option
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        HUD_PENDING, INTERFACE_COMPOSITE, PQ_OUTPUT, capture_before_interface, discarded, flush_before_layout,
-        hudless_needed, lock, names_all, names_any, parse_ui_alpha_enabled, replay_pq_output, texel_bytes,
-        watchdog_peeks,
-    };
+pub(crate) mod tests {
+    use super::*;
+    use crate::host::Host;
+    use crate::test_images::{Composite, TitleTarget, assert_close, filled, over, premultiplied_interface, read};
 
     #[test]
     fn mv_flicker_takes_the_hudless_copy_unless_streamline_takes_it_later_in_the_present() {
@@ -809,9 +1193,9 @@ mod tests {
             };
             let [to, back] =
                 crate::barriers::around(texture, crate::barriers::WHOLE, common, crate::barriers::ACCESS_COPY_DEST);
-            crate::barriers::record_textures7(&list.list7, &[to]);
-            unsafe { list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
-            crate::barriers::record_textures7(&list.list7, &[back]);
+            crate::barriers::record_textures7_q(list.list7(), &[to], list.is_compute());
+            unsafe { list.list().CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
+            crate::barriers::record_textures7_q(list.list7(), &[back], list.is_compute());
         };
         let pq_output = || {
             let [source_to, source_back] = crate::barriers::around(
@@ -822,16 +1206,16 @@ mod tests {
             );
             let [shown_to, shown_back] =
                 crate::barriers::around(&shown.1.texture, crate::barriers::WHOLE, common, crate::barriers::ACCESS_COPY_DEST);
-            crate::barriers::record_textures7(&list.list7, &[source_to, shown_to]);
-            unsafe { list.list.CopyResource(&shown.1.texture, &source.1.texture) };
-            crate::barriers::record_textures7(&list.list7, &[source_back, shown_back]);
+            crate::barriers::record_textures7_q(list.list7(), &[source_to, shown_to], list.is_compute());
+            unsafe { list.list().CopyResource(&shown.1.texture, &source.1.texture) };
+            crate::barriers::record_textures7_q(list.list7(), &[source_back, shown_back], list.is_compute());
         };
         let snapshot = |texture: &ID3D12Resource, layout: u32| {
             let [to, back] =
                 crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
-            crate::barriers::record_textures7(&list.list7, &[to]);
-            let snap = crate::capture::read_back(&host.device, &list.list, texture).expect("read back");
-            crate::barriers::record_textures7(&list.list7, &[back]);
+            crate::barriers::record_textures7_q(list.list7(), &[to], list.is_compute());
+            let snap = crate::capture::read_back(&host.device, list.list(), texture).expect("read back");
+            crate::barriers::record_textures7_q(list.list7(), &[back], list.is_compute());
             snap
         };
 
@@ -842,23 +1226,21 @@ mod tests {
         let replay = replay_pq_output(&list, title(&shown), shown.1.texture.as_raw() as usize).expect("a capture in the list");
         pq_output();
         replay.finish(&list, true, pq_output);
-        let id = list.hudless();
-        assert_ne!(id, 0, "the list carries the copy of the colour without the interface");
-        let copy = lock(&HUD_PENDING).iter().find(|c| c.id == id).map(|c| c.texture.clone()).expect("pending copy");
+        let copied = taken(&list).expect("the list carries the copy of the colour without the interface");
+        let copy = copied.texture.expect("the copy");
         let snaps = [
-            snapshot(&copy, crate::barriers::LAYOUT_COPY_DEST),
+            snapshot(&copy, common),
             snapshot(&shown.1.texture, common),
             snapshot(&source.1.texture, common),
         ];
         list.close();
         host.execute(&[&list]);
         unsafe { host.device.GetDeviceRemovedReason() }.expect("device removed");
-        discarded(list.take_hudless());
         let words = snaps.map(|(buffer, footprint)| {
             let mut ptr = null_mut();
             let pitch = footprint.Footprint.RowPitch as usize;
             let rows = footprint.Footprint.Height as usize;
-            let range = D3D12_RANGE { Begin: 0, End: footprint.Offset as usize + pitch * rows };
+            let range = D3D12_RANGE { Begin: 0, End: unsafe { buffer.GetDesc() }.Width as usize };
             unsafe { buffer.Map(0, Some(&range), Some(&mut ptr)) }.expect("map read back");
             let mut words = Vec::new();
             for y in 0..rows {
@@ -895,15 +1277,421 @@ mod tests {
     }
 
     #[test]
-    fn ui_alpha_defaults_off_until_explicitly_opted_in() {
-        assert!(!parse_ui_alpha_enabled(None));
-        assert!(!parse_ui_alpha_enabled(Some("")));
-        assert!(!parse_ui_alpha_enabled(Some("0")));
-        assert!(!parse_ui_alpha_enabled(Some("false")));
-        assert!(!parse_ui_alpha_enabled(Some("auto")));
-        for truthy in ["1", " true ", "ON", "yes"] {
-            assert!(parse_ui_alpha_enabled(Some(truthy)), "{truthy}");
+    fn only_one_sdr_plane_of_the_picture_s_size_is_tagged_as_premultiplied_ui() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let picture = [2560, 1440];
+        let tagged = |hdr, planes, plane, viewed| super::is_premultiplied_ui(hdr, planes, plane, picture, viewed);
+        assert!(tagged(false, 1, picture, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(tagged(false, 1, picture, DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert!(!tagged(true, 1, picture, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!tagged(false, 0, picture, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!tagged(false, 2, picture, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!tagged(false, 1, [3840, 2160], DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!tagged(false, 1, picture, DXGI_FORMAT_R10G10B10A2_UNORM));
+        assert!(!tagged(false, 1, picture, DXGI_FORMAT_R16G16B16A16_FLOAT));
+    }
+
+    #[test]
+    fn a_copied_interface_plane_and_its_back_buffer_gain_no_reference() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let host = crate::host::host().unwrap();
+        let picture = [64, 32];
+        let make = || {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(picture[0]),
+                Height: picture[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COMMON).unwrap()
+        };
+        let shown = make();
+        let plane = crate::resource::HostTexture::new_for_test(make(), crate::barriers::LAYOUT_COMMON);
+        let before = [&shown, &plane.texture].map(crate::host::references);
+        let list = host.new_list().unwrap();
+        let over = [(&plane, DXGI_FORMAT_R8G8B8A8_UNORM, picture[0], picture[1])];
+        let copied = super::copied_ui(&list, &shown, &over, picture).expect("one SDR plane of the picture's size is copied");
+        assert_eq!((copied.target, copied.size), (windows::core::Interface::as_raw(&shown) as usize, picture));
+        list.close();
+        drop(list);
+        assert_eq!([&shown, &plane.texture].map(crate::host::references), before);
+    }
+
+    fn composite_pipeline(hashes: [&str; 2], premultiplied_over: bool) -> HostPipeline {
+        use crate::pipeline::{Shader, host::Plan};
+        let stage = |hash| {
+            HostPipeline::test_indirect_split_compute(Shader::named_for_test("pixel", hash), Plan::empty_for_test(), (0, 0))
+        };
+        let [mut pipeline, mut other] = hashes.map(stage);
+        pipeline.stages.append(&mut other.stages);
+        pipeline.compute = false;
+        pipeline.premultiplied_over = premultiplied_over;
+        pipeline
+    }
+
+    pub(crate) fn interface_composite() -> HostPipeline {
+        composite_pipeline(INTERFACE_COMPOSITE, true)
+    }
+
+    pub(crate) fn shown_target(size: [u32; 2]) -> TitleTarget {
+        crate::slfg::testing::LIVE.set(true);
+        crate::dlssfg::ask(1);
+        WANTED.store(true, Ordering::Relaxed);
+        let shown = TitleTarget::new(size);
+        assert!(presented(&shown.host.texture).is_none());
+        if ui_alpha_enabled() {
+            prepare(&shown.host.texture);
         }
+        shown
+    }
+
+    pub(crate) fn settled_target(size: [u32; 2]) -> TitleTarget {
+        let shown = shown_target(size);
+        HUD_SETTLING.store(0, Ordering::Relaxed);
+        shown
+    }
+
+    fn lease_all() -> Vec<Arc<ID3D12Resource>> {
+        let slot = lock(&PREPARED);
+        slot.as_ref().unwrap().targets.iter().filter_map(|target| target.lease()).collect()
+    }
+
+    fn scene(x: u32, y: u32) -> [u8; 4] {
+        [(x * 4) as u8, (y * 6) as u8, (x * 3 + y) as u8, 255]
+    }
+
+    const PICTURE: [u32; 2] = [48, 40];
+
+    struct Frames {
+        host: &'static Host,
+        shown: TitleTarget,
+        composite: Composite,
+    }
+
+    impl Frames {
+        fn new() -> Self {
+            let host = crate::host::host().unwrap();
+            let shown = shown_target(PICTURE);
+            let list = host.new_list().unwrap();
+            let state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            let none = D3D12_RESOURCE_FLAG_NONE;
+            let colour = filled(host, &list, DXGI_FORMAT_R8G8B8A8_UNORM, PICTURE, none, state, premultiplied_interface);
+            list.close();
+            host.execute(&[&list]);
+            let composite = Composite::of(host, &colour, PICTURE);
+            Frames { host, shown, composite }
+        }
+
+        fn compose(&self, list: &HostList, pipeline: &HostPipeline, triangle: bool, drawn: bool) -> bool {
+            list.hudless().written(self.shown.this() as usize);
+            let replay = before_target_draw(list, self.shown.this(), pipeline, triangle);
+            let replayed = replay.is_some();
+            self.shown.drawn(list, || {
+                self.composite.bind(list);
+                let rtv = self.host.rtv(0, Some(&self.shown.host.texture), None);
+                unsafe { list.list().OMSetRenderTargets(1, Some(&rtv), false, None) };
+                if drawn {
+                    self.composite.draw(list);
+                }
+                if let Some(replay) = replay {
+                    assert_eq!(replay.finish(list, drawn, || self.composite.draw(list)), drawn);
+                }
+            });
+            replayed
+        }
+
+        fn submitted(&self, record: impl FnOnce(&HostList)) {
+            let list = self.host.new_list().unwrap();
+            record(&list);
+            list.close();
+            self.host.execute(&[&list]);
+            unsafe { self.host.device.GetDeviceRemovedReason() }.expect("device removed");
+        }
+
+        fn hud(&self) -> Hud {
+            let hud = hud_of(&self.shown.host.texture);
+            presented(&self.shown.host.texture);
+            hud
+        }
+
+        fn settle(&self) {
+            for _ in 0..=SETTLING_PRESENTS {
+                self.hud();
+            }
+        }
+    }
+
+    fn with_interface_alpha(name: &str, asked: Option<&str>, test: impl FnOnce()) {
+        crate::cardmem::isolated_gpu_test_env(name, None, &[("LARP_FG_UI_ALPHA", asked)], test);
+    }
+
+    #[test]
+    fn the_replayed_interface_over_the_copy_is_the_composited_picture() {
+        let name = concat!(module_path!(), "::the_replayed_interface_over_the_copy_is_the_composited_picture");
+        with_interface_alpha(name, Some("1"), || {
+            let frames = Frames::new();
+            frames.settle();
+            let list = frames.host.new_list().unwrap();
+            frames.shown.fill(frames.host, &list, scene);
+            for used in lease_all() {
+                let turn = |from, to| unsafe { list.list().ResourceBarrier(&[crate::host::transition(&used, from, to)]) };
+                turn(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                unsafe { list.list().ClearRenderTargetView(frames.host.rtv(0, Some(used.as_ref()), None), &[1.0; 4], None) };
+                turn(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            }
+            assert!(frames.compose(&list, &interface_composite(), true, true));
+            let shown = frames.shown.read(frames.host, &list);
+            list.close();
+            frames.host.execute(&[&list]);
+            let Hud::Drawn(interface) = hud_of(&frames.shown.host.texture) else { panic!("no interface was captured") };
+            let without = presented(&frames.shown.host.texture).expect("the colour without the interface");
+            let list = frames.host.new_list().unwrap();
+            let interface = read(frames.host, &list, &interface, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            let without = read(frames.host, &list, &without, COPY_REST);
+            list.close();
+            frames.host.execute(&[&list]);
+            let (interface, without) = (interface.texels::<4>(), without.texels::<4>());
+            assert_close(&interface, |x, y| premultiplied_interface(x, y).map(f32::from), 0.0);
+            assert_close(&without, |x, y| scene(x, y).map(f32::from), 0.0);
+            let recomposed = |x: u32, y: u32| {
+                let at = |image: &[Vec<[u8; 4]>]| image[y as usize][x as usize];
+                over(at(&interface), at(&without).map(f32::from))
+            };
+            assert_close(&shown.texels::<4>(), recomposed, 1.0);
+        });
+    }
+
+    #[test]
+    fn an_interface_that_was_not_captured_whole_is_unknown() {
+        let name = concat!(module_path!(), "::an_interface_that_was_not_captured_whole_is_unknown");
+        with_interface_alpha(name, Some("1"), || {
+            let frames = Frames::new();
+            let ours = interface_composite();
+            let other = composite_pipeline(["1111111111111111", "2222222222222222"], true);
+            let blended_otherwise = composite_pipeline(INTERFACE_COMPOSITE, false);
+            frames.settle();
+            let captured = || {
+                frames.submitted(|list| assert!(frames.compose(list, &ours, true, true)));
+                assert!(matches!(frames.hud(), Hud::Drawn(_)));
+            };
+            let unknown = |why: &str, record: &dyn Fn(&HostList)| {
+                captured();
+                frames.submitted(record);
+                assert!(matches!(frames.hud(), Hud::Unknown), "{why}");
+            };
+            unknown("two composites in a list", &|list| {
+                assert!(frames.compose(list, &ours, true, true));
+                assert!(!frames.compose(list, &ours, true, true));
+            });
+            unknown("the composite was not drawn", &|list| assert!(frames.compose(list, &ours, true, false)));
+            unknown("another blend", &|list| assert!(!frames.compose(list, &blended_otherwise, true, true)));
+            unknown("another shape", &|list| assert!(!frames.compose(list, &ours, false, true)));
+            unknown("something drawn after the composite", &|list| {
+                assert!(frames.compose(list, &ours, true, true));
+                assert!(!frames.compose(list, &other, true, true));
+            });
+            unknown("two submitted composites", &|list| {
+                assert!(frames.compose(list, &ours, true, true));
+                frames.submitted(|earlier| assert!(frames.compose(earlier, &ours, true, true)));
+            });
+            let held = lock(&HUD_TEXTURES).as_ref().unwrap().textures.clone();
+            frames.submitted(|list| assert!(!frames.compose(list, &ours, true, true)));
+            assert!(matches!(frames.hud(), Hud::Unknown), "no free texture for the copy");
+            drop(held);
+            captured();
+            let mut held = Vec::new();
+            for _ in 0..=MOST_HUD_TARGETS {
+                held.extend(lease_all());
+                frames.submitted(|list| assert!(!frames.compose(list, &ours, true, true)));
+                assert!(matches!(frames.hud(), Hud::Unknown), "no free texture for the interface");
+            }
+            assert_eq!(held.len(), MOST_HUD_TARGETS);
+            drop(held);
+            captured();
+        });
+    }
+
+    #[test]
+    fn a_replay_allocates_nothing_and_waits_for_no_shared_lock() {
+        let name = concat!(module_path!(), "::a_replay_allocates_nothing_and_waits_for_no_shared_lock");
+        with_interface_alpha(name, Some("1"), || {
+            let frames = Frames::new();
+            frames.settle();
+            for _ in 0..2 {
+                frames.submitted(|list| {
+                    let shown = &frames.shown;
+                    let replay = before_target_draw(list, shown.this(), &interface_composite(), true).expect("a replay");
+                    shown.drawn(list, || {
+                        frames.composite.bind(list);
+                        let held = (lock(&PREPARED), lock(&HUD_SUBMITTED), lock(&HUD_TEXTURES));
+                        let at = shown.host.texture.as_raw() as usize;
+                        let lease = || list.with_hudless(|recording| recording.prepared.as_ref()?.replay(at));
+                        let (leased, allocated) = crate::pacing::counting::allocations(lease);
+                        assert_eq!((leased.is_some(), allocated), (true, 0));
+                        let draw = || frames.composite.draw(list);
+                        let (moved, allocated) = crate::pacing::counting::allocations(|| replay.finish(list, true, draw));
+                        drop(held);
+                        assert!(moved);
+                        assert_eq!(allocated, 0);
+                    });
+                });
+                assert!(matches!(frames.hud(), Hud::Drawn(_)));
+            }
+        });
+    }
+
+    #[test]
+    fn a_target_the_open_list_was_not_prepared_for_is_not_replayed() {
+        let name = concat!(module_path!(), "::a_target_the_open_list_was_not_prepared_for_is_not_replayed");
+        with_interface_alpha(name, Some("1"), || {
+            let frames = Frames::new();
+            frames.settle();
+            let prepared = lock(&PREPARED).take();
+            frames.submitted(|list| {
+                *lock(&PREPARED) = prepared;
+                assert!(!frames.compose(list, &interface_composite(), true, true));
+            });
+            assert!(matches!(frames.hud(), Hud::Unknown));
+            frames.submitted(|list| assert!(frames.compose(list, &interface_composite(), true, true)));
+            assert!(matches!(frames.hud(), Hud::Drawn(_)));
+        });
+    }
+
+    #[test]
+    fn a_capture_keeps_its_answer_however_many_lists_are_recorded_or_submitted_around_it() {
+        let name =
+            concat!(module_path!(), "::a_capture_keeps_its_answer_however_many_lists_are_recorded_or_submitted_around_it");
+        with_interface_alpha(name, Some("1"), || {
+            let frames = Frames::new();
+            frames.settle();
+            frames.submitted(|list| {
+                assert!(frames.compose(list, &interface_composite(), true, true));
+                HUD_NEXT_ID.fetch_add(100, Ordering::Relaxed);
+            });
+            assert!(matches!(frames.hud(), Hud::Drawn(_)));
+            let copied = |target| Some(Copied { target, texture: None, hud: Hud::Unknown });
+            submitted(copied(frames.shown.host.texture.as_raw() as usize));
+            for other in 1..=MOST_SUBMITTED {
+                submitted(copied(other));
+            }
+            assert!(lock(&HUD_SUBMITTED).iter().all(|c| c.target <= MOST_SUBMITTED), "the lost interface was pushed out");
+            for present in 0..SETTLING_PRESENTS {
+                assert!(matches!(frames.hud(), Hud::Unknown), "present {present}");
+            }
+            assert!(matches!(frames.hud(), Hud::Absent));
+        });
+    }
+
+    #[test]
+    fn an_interface_is_called_absent_only_once_the_capture_has_settled() {
+        let name = concat!(module_path!(), "::an_interface_is_called_absent_only_once_the_capture_has_settled");
+        with_interface_alpha(name, Some("1"), || {
+            let frames = Frames::new();
+            let settles = || {
+                for present in 0..SETTLING_PRESENTS {
+                    assert!(matches!(frames.hud(), Hud::Unknown), "present {present}");
+                }
+                assert!(matches!(frames.hud(), Hud::Absent));
+            };
+            settles();
+            settle_hud();
+            let composed = |list: &HostList| assert!(frames.compose(list, &interface_composite(), true, true));
+            for present in 0..SETTLING_PRESENTS {
+                frames.submitted(composed);
+                assert!(matches!(frames.hud(), Hud::Unknown), "captured at present {present}");
+            }
+            frames.submitted(composed);
+            assert!(matches!(frames.hud(), Hud::Drawn(_)));
+            settle_hud();
+            frames.submitted(|list| {
+                composed(list);
+                list.hudless().spoil();
+            });
+            assert!(matches!(frames.hud(), Hud::Unknown));
+            settles();
+            WANTED.store(false, Ordering::Relaxed);
+            assert!(matches!(frames.hud(), Hud::Unknown));
+            WANTED.store(true, Ordering::Relaxed);
+            settles();
+        });
+    }
+
+    #[test]
+    fn without_the_option_the_composite_is_copied_as_before_and_nothing_is_replayed() {
+        let name =
+            concat!(module_path!(), "::without_the_option_the_composite_is_copied_as_before_and_nothing_is_replayed");
+        with_interface_alpha(name, Some("0"), || {
+            let frames = Frames::new();
+            frames.submitted(|list| assert!(!frames.compose(list, &interface_composite(), true, true)));
+            assert!(matches!(hud_of(&frames.shown.host.texture), Hud::Unknown));
+            assert!(presented(&frames.shown.host.texture).is_some());
+            assert!(lock(&PREPARED).is_none());
+            assert_eq!(crate::ui_coverage::vram_bytes(), 0);
+        });
+    }
+
+    #[test]
+    fn ui_alpha_is_on_until_opted_out_and_the_native_backend_needs_it_named() {
+        for (raw, on, named) in [
+            (None, true, false),
+            (Some(""), true, false),
+            (Some("auto"), true, false),
+            (Some("0"), false, false),
+            (Some(" OFF "), false, false),
+            (Some("false"), false, false),
+            (Some("no"), false, false),
+            (Some("1"), true, true),
+            (Some(" true "), true, true),
+            (Some("ON"), true, true),
+            (Some("yes"), true, true),
+        ] {
+            assert_eq!((!ui_alpha_opted_out(raw), ui_alpha_named(raw)), (on, named), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn with_frame_generation_off_the_interface_is_neither_held_nor_replayed() {
+        let name = concat!(module_path!(), "::with_frame_generation_off_the_interface_is_neither_held_nor_replayed");
+        with_interface_alpha(name, None, || {
+            let frames = Frames::new();
+            let composed = |replayed| {
+                frames.submitted(|list| assert_eq!(frames.compose(list, &interface_composite(), true, true), replayed));
+            };
+            let plane = crate::resource::HostTexture::new_for_test(
+                crate::test_images::texture(
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    PICTURE,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                ),
+                crate::barriers::LAYOUT_COMMON,
+            );
+            let present_plane = || {
+                let over = [(&plane, DXGI_FORMAT_R8G8B8A8_UNORM, PICTURE[0], PICTURE[1])];
+                frames.submitted(|list| copy_presented_ui(list, &frames.shown.host.texture, &over, PICTURE));
+            };
+            let held = || (lock(&PREPARED).is_some(), lock(&UI_TEXTURES).is_some(), lock(&UI_PRESENTED).is_some());
+            frames.settle();
+            composed(true);
+            assert!(matches!(frames.hud(), Hud::Drawn(_)));
+            present_plane();
+            assert_eq!(held(), (true, true, true));
+            crate::dlssfg::ask(0);
+            WANTED.store(true, Ordering::Relaxed);
+            for _ in 0..2 {
+                present_plane();
+                assert_eq!(held(), (false, false, false));
+                assert_eq!(crate::ui_coverage::vram_bytes(), 0);
+                composed(false);
+                assert!(matches!(frames.hud(), Hud::Unknown));
+            }
+        });
     }
 
     #[test]

@@ -28,10 +28,13 @@ use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGI
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{GUID, Interface};
 
+use crate::dlssfg::CameraSource;
+
 type Handle = *mut c_void;
 type LogFn = unsafe extern "C" fn(*const c_char, u32, *mut c_void);
 
 const SUCCESS: i32 = 0;
+const MISSING_PRESENT_STATUS: i32 = 5;
 // xefg_swapchain.h, xefg_swapchain_d3d12.h, xell.h (XeSS SDK 3.0).
 const INIT_INVERTED_DEPTH: u32 = 1 << 0;
 const INIT_HIGH_RES_MV: u32 = 1 << 2;
@@ -230,7 +233,7 @@ pub(crate) fn requested_generated() -> u32 {
 
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
 pub(crate) fn on() -> bool {
-    asked() > 0 && crate::dlss::wanted()
+    requested_generated() > 0
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
@@ -267,32 +270,11 @@ pub(crate) fn capped() -> Option<(u32, u32)> {
     (cap > 0 && asked() > cap).then(|| (asked(), cap))
 }
 
-fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
-    if let Ok(p) = std::env::var("LARP_XESS_PATH") {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            return Ok(std::path::PathBuf::from(trimmed));
-        }
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        let mut candidates = vec![parent.join("xess"), parent.to_path_buf()];
-        if let Some(root) = parent.parent() {
-            candidates.push(root.join("xess"));
-        }
-        for candidate in candidates {
-            if candidate.join("libxess_fg.dll").is_file() && candidate.join("libxell.dll").is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    Err("LARP_XESS_PATH unset (and libxess_fg.dll/libxell.dll not found beside exe or in xess\\)".to_owned())
-}
-
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    let dir = resolve_xess_dir()?;
+    use larp_settings_core::pipeline::XESS_FG_DLLS;
+
+    let dir = crate::xess::runtime_dir(&XESS_FG_DLLS)?;
     let dir = dir.to_string_lossy();
     let open = |name: &str| -> Result<_, String> {
         let path = format!(r"{}\{name}", dir.trim_end_matches(['\\', '/']));
@@ -383,6 +365,7 @@ struct Running {
     max_interpolated: u32,
     enabled: bool,
     tagged: bool,
+    camera: Option<CameraSource>,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
     /// Bounded queue of pooled `Arc<InputCopies>` kept alive across presents
@@ -424,6 +407,7 @@ struct Meter {
     over_50: u32,
     over_100: u32,
     untagged: u32,
+    no_camera: u32,
     pauses: u32,
     sleep_ms: f64,
     sleep_longest_ms: f32,
@@ -440,6 +424,7 @@ impl Meter {
             over_50: 0,
             over_100: 0,
             untagged: 0,
+            no_camera: 0,
             pauses: 0,
             sleep_ms: 0.0,
             sleep_longest_ms: 0.0,
@@ -460,13 +445,14 @@ impl Meter {
         let secs = now.duration_since(self.start).as_secs_f64();
         if secs >= 5.0 {
             tracing::info!(
-                "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
+                "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} without a camera, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
                 f64::from(self.presents) / secs,
                 self.shown as f64 / secs,
                 self.longest_ms,
                 self.over_50,
                 self.over_100,
                 self.untagged,
+                self.no_camera,
                 self.pauses,
                 self.sleep_ms / f64::from(self.presents.max(1)),
                 self.sleep_longest_ms,
@@ -709,16 +695,7 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
-    if asked() > 0 && !crate::dlss::wanted() {
-        static SAID_NO_UPSCALER: AtomicBool = AtomicBool::new(false);
-        if !SAID_NO_UPSCALER.swap(true, Relaxed) {
-            tracing::warn!(
-                "XeSS frame generation: disabled because upscaler is Off (the title only exposes motion vectors and depth through DLSS/FSR/XeSS upscaling; Quality mode matches console Off 0.67x render scale)"
-            );
-        }
-        return None;
-    }
-    if !on() {
+    if asked() == 0 {
         return None;
     }
     retire(&RUNNING, &PRESENTS);
@@ -762,6 +739,7 @@ pub(crate) fn swap_chain(
             max_interpolated: supported.max(1),
             enabled: false,
             tagged: false,
+            camera: None,
             slept: None,
             kept: VecDeque::new(),
             meter: Meter::new(),
@@ -791,7 +769,9 @@ fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {
     out
 }
 
-const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+fn starts_history_anew(asked: bool, generating: bool, was: Option<CameraSource>, now: CameraSource) -> bool {
+    asked || !generating || was.is_none_or(|was| was.recorded() != now.recorded())
+}
 
 /// Tags the frame about to be presented, on `list` (the one that copies it into the back buffer): its depth and
 /// motion vectors, `hudless` (the picture before the interface planes, in `hudless_state`, `size`) and constants.
@@ -821,6 +801,7 @@ pub(crate) fn tag(
         }
     }
     r.tagged = false;
+    let earlier_camera = r.camera.take();
     let wanted_mult = live_multiplier();
     if wanted_mult < 2 {
         if let Some(input) = crate::dlssfg::take_for_xefg() {
@@ -844,6 +825,16 @@ pub(crate) fn tag(
         set_enabled(api, r, false);
         return None;
     };
+    let Some(camera) = input.camera else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("XeSS frame generation: neither the title's viewport record nor the upscaler dispatch gave a valid camera; such frames are presented as they are (said once)");
+        }
+        r.meter.no_camera += 1;
+        set_enabled(api, r, false);
+        crate::host::retire(input.keep);
+        return None;
+    };
     let want = (if input.depth_inverted { INIT_INVERTED_DEPTH } else { 0 })
         | (if input.vectors_jittered { INIT_JITTERED_MV } else { 0 })
         | (if input.vectors_at_output { INIT_HIGH_RES_MV } else { 0 });
@@ -865,13 +856,13 @@ pub(crate) fn tag(
         incoming_state: state.0,
     };
     let rest = crate::dlssfg::XEFG_INPUT_STATE;
-    let (view, projection) = input.camera.map_or((IDENTITY, IDENTITY), |(v, p)| (flat(v), flat(p)));
+    crate::dlssfg::note_generated_camera(earlier_camera, camera.source);
     let constants = FrameConstants {
-        view,
-        projection,
+        view: flat(camera.view),
+        projection: flat(camera.projection),
         jitter: input.jitter,
         motion_scale: input.vectors_scale,
-        reset_history: u32::from(input.reset || !r.enabled),
+        reset_history: u32::from(starts_history_anew(input.reset, r.enabled, earlier_camera, camera.source)),
         frame_render_time: 0.0,
     };
     let raw = list.as_raw();
@@ -898,6 +889,7 @@ pub(crate) fn tag(
         return Some(list_hold);
     }
     r.tagged = true;
+    r.camera = Some(camera.source);
     set_enabled(api, r, true);
     Some(list_hold)
 }
@@ -918,7 +910,14 @@ fn sleep(api: &Api, r: &mut Running) {
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
     if r.enabled != on {
         // SAFETY: a live context.
-        unsafe { (api.set_enabled)(r.contexts.fg, u32::from(on)) };
+        let code = unsafe { (api.set_enabled)(r.contexts.fg, u32::from(on)) };
+        if !succeeded(code) {
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if SAID.fetch_add(1, Relaxed) < 20 {
+                tracing::warn!(code, id = r.id, enable = on, "XeSS frame generation: enable state change refused");
+            }
+            return;
+        }
         r.enabled = on;
         if !on {
             r.meter.pauses += 1;
@@ -946,17 +945,29 @@ pub(crate) fn after_present() {
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
+    finish_present(api, r);
+}
+
+fn finish_present(api: &Api, r: &mut Running) {
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
+    let code = unsafe {
         (api.xell_marker)(r.contexts.xell(), r.id, XELL_PRESENT_END);
-        (api.last_status)(r.contexts.fg, &mut status);
+        (api.last_status)(r.contexts.fg, &mut status)
+    };
+    let known = succeeded(code) && code != MISSING_PRESENT_STATUS;
+    let failed = known && !succeeded(status.frame_gen_result);
+    let shown = if known && !failed { status.frames_presented } else { 0 };
+    SHOWN_EACH.store(if shown > 1 { shown } else { 0 }, Relaxed);
+    if r.tagged && shown <= 1 {
+        tracing::debug!(id = r.id, code, result = status.frame_gen_result, enabled = status.is_frame_gen_enabled,
+            queued = status.frames_presented, "XeSS frame generation: tagged present without interpolation");
     }
     r.id = r.id.wrapping_add(1);
-    r.meter.presented(status.frames_presented);
+    r.meter.presented(shown);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
-    if r.enabled && status.frame_gen_result < 0 {
+    if r.enabled && failed {
         // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
         // otherwise say it every other frame.
         static SAID: AtomicU32 = AtomicU32::new(0);
@@ -966,11 +977,8 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
-    if status.frames_presented > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
-        }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
+    if shown > 1 && GENERATED.fetch_add(u64::from(shown - 1), Relaxed) == 0 {
+        tracing::info!(shown, "XeSS frame generation: generating");
     }
 }
 #[cfg(test)]
@@ -1003,6 +1011,7 @@ mod context_tests {
         SleepMode,
         Latency,
         Properties,
+        Enable,
     }
 
     thread_local! {
@@ -1012,6 +1021,7 @@ mod context_tests {
         static REFUSE_DESTROY: Cell<bool> = const { Cell::new(false) };
         static UNDRAINED: Cell<bool> = const { Cell::new(false) };
         static REFUSE_XELL_DESTROY: Cell<bool> = const { Cell::new(false) };
+        static PRESENT_STATUS: Cell<(i32, u32, i32)> = const { Cell::new((SUCCESS, 0, SUCCESS)) };
     }
 
     fn called(what: &'static str, handle: Handle) {
@@ -1122,6 +1132,11 @@ mod context_tests {
         SUCCESS
     }
 
+    unsafe extern "C" fn set_enabled_stub(handle: Handle, on: u32) -> i32 {
+        called(if on != 0 { "enable" } else { "disable" }, handle);
+        if failing(Fails::Enable) { -4 } else { answer() }
+    }
+
     unsafe extern "C" fn two_words(_: Handle, _: u32, _: u32) -> i32 {
         SUCCESS
     }
@@ -1134,8 +1149,10 @@ mod context_tests {
         SUCCESS
     }
 
-    unsafe extern "C" fn last_status(_: Handle, _: *mut PresentStatus) -> i32 {
-        SUCCESS
+    unsafe extern "C" fn last_status(_: Handle, status: *mut PresentStatus) -> i32 {
+        let (code, frames_presented, frame_gen_result) = PRESENT_STATUS.with(Cell::get);
+        unsafe { *status = PresentStatus { frames_presented, frame_gen_result, is_frame_gen_enabled: 1 } };
+        code
     }
 
     unsafe extern "C" fn sleep_mode(_: Handle, _: *const SleepParams) -> i32 {
@@ -1151,7 +1168,7 @@ mod context_tests {
             swap_chain_ptr,
             properties,
             set_interpolated,
-            set_enabled: one_word,
+            set_enabled: set_enabled_stub,
             tag_resource,
             tag_constants,
             set_present_id: one_word,
@@ -1228,7 +1245,7 @@ mod context_tests {
     }
 
     fn running(contexts: Contexts) -> Running {
-        Running { contexts, id: 0, flags: MADE_FLAGS, interpolated: 1, max_interpolated: 1, enabled: false, tagged: false, slept: None, kept: VecDeque::new(), meter: Meter::new() }
+        Running { contexts, id: 0, flags: MADE_FLAGS, interpolated: 1, max_interpolated: 1, enabled: false, tagged: false, camera: None, slept: None, kept: VecDeque::new(), meter: Meter::new() }
     }
 
     fn assert_none_leaked() {
@@ -1454,6 +1471,63 @@ mod context_tests {
             ran.borrow_mut().push(at);
             code
         }
+    }
+
+    #[test]
+    fn a_refused_enable_or_disable_is_retried_on_the_next_request() {
+        let _globals = globals();
+        fresh(Fails::Enable);
+        let api = leaked();
+        let mut running = running(contexts_on(api, FG, XELL));
+        set_enabled(api, &mut running, true);
+        assert!(!running.enabled);
+        FAILS.with(|f| f.set(Fails::Warns));
+        set_enabled(api, &mut running, true);
+        assert!(running.enabled);
+        FAILS.with(|f| f.set(Fails::Enable));
+        set_enabled(api, &mut running, false);
+        assert!(running.enabled);
+        FAILS.with(|f| f.set(Fails::Nothing));
+        set_enabled(api, &mut running, false);
+        assert!(!running.enabled);
+        assert_eq!(calls(), [("enable", FG), ("enable", FG), ("disable", FG), ("disable", FG)]);
+        assert_eq!(running.meter.pauses, 1);
+    }
+
+    #[test]
+    fn a_base_only_or_unreadable_present_clears_the_previous_multiplier() {
+        let _globals = globals();
+        fresh(Fails::Nothing);
+        let api = leaked();
+        let mut running = running(contexts_on(api, FG, XELL));
+        running.enabled = true;
+        for (code, frames, result) in [(SUCCESS, 1, 6), (MISSING_PRESENT_STATUS, 2, SUCCESS), (-4, 2, SUCCESS)] {
+            PRESENT_STATUS.with(|s| s.set((SUCCESS, 2, SUCCESS)));
+            finish_present(api, &mut running);
+            assert_eq!(shown_each(), 2);
+            PRESENT_STATUS.with(|s| s.set((code, frames, result)));
+            finish_present(api, &mut running);
+            assert_eq!(shown_each(), 0);
+            assert!(running.enabled);
+        }
+        assert_eq!(running.meter.presents, 6);
+        assert_eq!(running.meter.shown, 9);
+    }
+
+    #[test]
+    fn history_starts_anew_when_the_camera_moves_between_the_title_and_the_lens() {
+        use CameraSource::{Projection, Real, Synced};
+        for steady in [Projection, Real, Synced] {
+            assert!(!starts_history_anew(false, true, Some(steady), steady), "{steady:?}");
+            assert!(starts_history_anew(true, true, Some(steady), steady), "{steady:?}: asked");
+            assert!(starts_history_anew(false, false, Some(steady), steady), "{steady:?}: paused");
+            assert!(starts_history_anew(false, true, None, steady), "{steady:?}: after a gap");
+        }
+        for (was, now) in [(Real, Projection), (Projection, Real), (Synced, Projection), (Projection, Synced)] {
+            assert!(starts_history_anew(false, true, Some(was), now), "{was:?} to {now:?}");
+        }
+        assert!(!starts_history_anew(false, true, Some(Real), Synced));
+        assert!(!starts_history_anew(false, true, Some(Synced), Real));
     }
 
     #[test]

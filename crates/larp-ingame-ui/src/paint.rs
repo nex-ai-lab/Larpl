@@ -28,7 +28,7 @@ pub const HUD_COMPACT_H: f32 = 25.0;
 const CLASSIC_HUD_MARGIN: f32 = 28.0;
 const CLASSIC_HUD_COMPACT_H: f32 = 44.0;
 const CLASSIC_HUD_EXPANDED_W: f32 = 420.0;
-const CLASSIC_HUD_EXPANDED_H: f32 = 340.0;
+const CLASSIC_HUD_EXPANDED_H: f32 = 366.0;
 const CLASSIC_SPEC_H: f32 = 24.0;
 const CLASSIC_SPEC_GAP: f32 = 6.0;
 const SPARK_MS_RANGE: f32 = 25.0;
@@ -45,7 +45,7 @@ const BANNER_H: f32 = 76.0;
 const CARD_H: f32 = 100.0;
 const GAP: f32 = 12.0;
 const WHITE: Rgba = Rgba::hex(0xFFFFFF);
-const VISIBLE: f32 = 0.002;
+pub(crate) const VISIBLE: f32 = 0.002;
 const BLURB_H: f32 = 92.0;
 const EXPORT_H: f32 = 34.0;
 pub const EXPORT_LABEL: &str = "Export Preset";
@@ -140,10 +140,11 @@ pub struct View {
     pub locked: IdSet,
     pub lock_reasons: [Option<crate::host::LockReason>; crate::settings::SETTING_COUNT],
     pub clamped: IdSet,
+    pub held: [Option<&'static str>; SETTING_COUNT],
+    pub running_bvh: Option<&'static str>,
     pub display: DisplayInfo,
     pub sheet: f32,
     pub sheet_open: bool,
-    pub native_pause: bool,
     pub exit_confirm: bool,
     pub tab: Tab,
     pub tab_pos: f32,
@@ -251,19 +252,15 @@ pub fn overlay_with_achievements(
             prewarm::paint_banner(p, &w);
         }
         let sheet_w = v.sheet_visible_w(fw);
-        let lane = ToastLane {
-            center: (fw - sheet_w) * 0.5,
-            avoid: hud_footprint(p, v),
-        };
-        let other_top = v.hint > VISIBLE || v.notice > VISIBLE;
+        let mut lane = ToastLane::new((fw - sheet_w) * 0.5, hud_footprint(p, v));
         if v.hint > VISIBLE {
-            hint_toast(p, v, lane);
+            lane.above[0] = Some(hint_toast(p, v, lane));
         }
         if v.notice > VISIBLE {
-            notice_toast(p, v, lane);
+            lane.above[1] = Some(notice_toast(p, v, lane));
         }
         if let Some(notice) = v.ach_toast.filter(|_| v.ach_toast_level > VISIBLE) {
-            achievement_toast(p, v, notice, lane, sheet_w, other_top);
+            achievement_toast(p, v, notice, lane, sheet_w);
         }
     }
     p.set_opacity(1.0);
@@ -429,12 +426,14 @@ fn header(p: &mut Painter, v: &View, x: f32, right: f32) {
         vd::ACCENT_CYAN,
         false,
     );
+    let peek_hint = "Hold Space / Start to peek";
+    let hint_left = right - p.measure(peek_hint, ty::CAPTION, false);
+    p.text(peek_hint, hint_left, 48.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
     let search = (v.searching || !v.query.as_str().is_empty())
         .then(|| Line::<48>::format(format_args!("Search: {}{}", v.query.as_str(), if v.searching { "_" } else { "" })));
     let heading = match &search {
         Some(line) => line.as_str(),
-        None if v.tab == Tab::Achievements => "Achievements",
-        None => "Graphics",
+        None => v.tab.label(),
     };
     p.text(heading, x, 88.0, ty::TITLE_L, vd::TEXT_PRIMARY, false);
     let rate_left = rate_badge(p, v, right, 114.0);
@@ -544,13 +543,7 @@ fn tabs(p: &mut Painter, v: &View, x: f32, right: f32) {
     let y = 132.0;
     let h = 42.0;
     let inner = right - x;
-    let first_tab = usize::from(v.native_pause);
-    let end_tab = if v.achievements_enabled {
-        Tab::ALL.len()
-    } else {
-        Tab::ALL.len() - 1
-    };
-    let tabs = &Tab::ALL[first_tab..end_tab];
+    let tabs = Tab::shown(v.achievements_enabled);
     let count = tabs.len();
     let mut widths = [0.0f32; Tab::ALL.len()];
     for (i, tab) in tabs.iter().enumerate() {
@@ -568,7 +561,7 @@ fn tabs(p: &mut Painter, v: &View, x: f32, right: f32) {
     let bar = Rect::new(x, y, inner, h);
     p.rect(bar, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_PILL);
     let last = count - 1;
-    let pos = (v.tab_pos - first_tab as f32).clamp(0.0, last as f32);
+    let pos = v.tab_pos.clamp(0.0, last as f32);
     let (i0, frac) = (pos.floor() as usize, pos.fract());
     let i1 = (i0 + 1).min(last);
     let ix = lerp(xs[i0], xs[i1], frac);
@@ -614,10 +607,14 @@ fn when_color(w: When) -> Rgba {
 }
 
 fn octagon(p: &mut Painter, x: f32, cy: f32, size: f32) {
+    octagon_tinted(p, x, cy, size, vd::STATUS_DANGER);
+}
+
+fn octagon_tinted(p: &mut Painter, x: f32, cy: f32, size: f32, fill: Rgba) {
     p.shape(
         Rect::new(x, cy - size * 0.5, size, size),
         Shape::Octagon,
-        vd::STATUS_DANGER,
+        fill,
     );
     let bar = (size * 0.11).max(2.0);
     p.rect(
@@ -691,6 +688,8 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32) {
             (vd::TEXT_TERTIARY, v.lock_reasons[id.index()].unwrap_or(crate::host::LockReason::Launch).label())
         } else if let Some(reason) = disabled_reason {
             (vd::TEXT_TERTIARY, reason)
+        } else if let Some(reason) = v.held[id.index()] {
+            (vd::STATUS_WARNING, reason)
         } else if clamped {
             (vd::STATUS_WARNING, "(clamped)")
         } else if when == When::Start {
@@ -707,7 +706,10 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32) {
             (when_color(when), when.badge())
         };
         p.rect(Rect::new(x + 1.0, y + 39.0, 6.0, 6.0), wc, vd::RADIUS_PILL);
-        p.text(badge, x + 13.0, y + 46.0, ty::OVERLINE, wc, false);
+        let bw = p.text(badge, x + 13.0, y + 46.0, ty::OVERLINE, wc, false);
+        if id == SettingId::RawBvhQuality && let Some(running) = v.running_bvh {
+            p.text(running, x + 25.0 + bw, y + 46.0, ty::OVERLINE, vd::TEXT_SECONDARY, false);
+        }
 
         let cy = y + 27.0;
         let value_color = if focused || hovered {
@@ -787,8 +789,7 @@ fn value_label(v: &View, id: SettingId) -> &str {
     let saved = usize::from(v.settings.get(id)).checked_sub(usize::from(value::PRESET_FIRST_SAVED));
     match saved.and_then(|i| v.saved_presets.get(i)).and_then(Option::as_ref) {
         Some(name) if id == SettingId::GraphicsPreset => name.as_str(),
-        _ if !v.settings.is_known(id) => v.custom_labels[id.index()].as_ref().map_or_else(|| v.settings.label(id), Line::as_str),
-        _ => v.settings.label(id),
+        _ => v.custom_labels[id.index()].as_ref().map_or_else(|| v.settings.label(id), Line::as_str),
     }
 }
 
@@ -1203,7 +1204,7 @@ fn timing_line(gpu_ms: Option<f32>, cpu_ms: f32) -> Option<Line<128>> {
     }
 }
 
-fn hud_details(v: &View) -> ([Line<128>; 3], usize) {
+fn hud_details(v: &View) -> ([Line<128>; 4], usize) {
     let status = &v.status;
     let low_line = if let Some((base, out)) = base_and_output_low1_fps(&v.stats, status) {
         Line::format(format_args!("1% low  {base:.0}->{out:.0} FPS"))
@@ -1214,7 +1215,7 @@ fn hud_details(v: &View) -> ([Line<128>; 3], usize) {
     };
     let (fg, _) = fg_line(status);
     let upscaler = if status.upscaler.is_empty() { "Native" } else { status.upscaler };
-    let mut rows = [Line::new(), Line::new(), Line::new()];
+    let mut rows = [Line::new(); 4];
     let mut len = 0;
     rows[len] = low_line;
     len += 1;
@@ -1224,6 +1225,11 @@ fn hud_details(v: &View) -> ([Line<128>; 3], usize) {
     }
     rows[len] = Line::format(format_args!("{upscaler}  |  {}", fg.as_str()));
     len += 1;
+    let commit = status.commit_gb;
+    if commit.is_finite() && commit > 0.0 {
+        rows[len] = Line::format(format_args!("Commit  {commit:.1} GB"));
+        len += 1;
+    }
     (rows, len)
 }
 
@@ -1576,8 +1582,16 @@ fn classic_expanded_hud(p: &mut Painter, v: &View, r: Rect, c: &Chips) {
         vd::RADIUS_PILL,
     );
 
+    if st.commit_gb.is_finite() && st.commit_gb > 0.0 {
+        let memory: Line<64> = if st.ram_used_gb.is_finite() && st.ram_used_gb > 0.0 {
+            Line::format(format_args!("RAM {:.1} GB  |  Commit {:.1} GB", st.ram_used_gb, st.commit_gb))
+        } else {
+            Line::format(format_args!("Commit {:.1} GB", st.commit_gb))
+        };
+        p.text(memory.as_str(), x, r.y + 315.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
+    }
     let (line, warn) = fg_line(st);
-    let fy = r.y + 318.0;
+    let fy = r.y + 344.0;
     let dot = if warn {
         vd::STATUS_WARNING
     } else if st.fg == FgHealth::Off {
@@ -1737,23 +1751,38 @@ pub fn fg_line(st: &PerfStatus) -> (Line<96>, bool) {
 struct ToastLane {
     center: f32,
     avoid: Option<Rect>,
+    above: [Option<Rect>; 2],
 }
 
 const TOAST_TOP: f32 = 36.0;
 const TOAST_H: f32 = 44.0;
 const TOAST_GAP: f32 = 12.0;
-const TOAST_RISE: f32 = 24.0;
+const TOAST_SLIDE: f32 = 24.0;
+
+impl ToastLane {
+    fn new(center: f32, avoid: Option<Rect>) -> Self {
+        Self { center, avoid, above: [None; 2] }
+    }
+
+    fn place(&self, x: f32, w: f32, h: f32, level: f32, motion: f32) -> Rect {
+        let hud = self.avoid.filter(|r| r.y < TOAST_TOP + h + TOAST_GAP);
+        let blocked_to = [hud, self.above[0], self.above[1]]
+            .into_iter()
+            .flatten()
+            .filter(|r| x < r.right() && x + w > r.x)
+            .map(|r| r.bottom() + TOAST_GAP)
+            .reduce(f32::max);
+        let slide = (1.0 - level.clamp(0.0, 1.0)) * TOAST_SLIDE * motion;
+        let y = match blocked_to {
+            Some(clear) => TOAST_TOP.max(clear) + slide,
+            None => TOAST_TOP - slide,
+        };
+        Rect::new(x, y, w, h)
+    }
+}
 
 fn toast_rect(lane: ToastLane, w: f32, level: f32, motion: f32) -> Rect {
-    let x = lane.center - w * 0.5;
-    let hidden = 1.0 - level.clamp(0.0, 1.0);
-    let y = match lane.avoid {
-        Some(h) if x < h.right() && x + w > h.x && h.y < TOAST_TOP + TOAST_H + TOAST_GAP => {
-            TOAST_TOP.max(h.bottom() + TOAST_GAP) + hidden * TOAST_RISE * motion
-        }
-        _ => TOAST_TOP - hidden * (TOAST_TOP + 60.0) * motion,
-    };
-    Rect::new(x, y, w, TOAST_H)
+    lane.place(lane.center - w * 0.5, w, TOAST_H, level, motion)
 }
 
 fn toast_shell(p: &mut Painter, r: Rect, level: f32) {
@@ -1769,7 +1798,7 @@ fn segments_width(p: &mut Painter, segments: &[(&str, Tone)], token: TypeToken) 
         .sum()
 }
 
-fn hint_toast(p: &mut Painter, v: &View, lane: ToastLane) {
+fn hint_toast(p: &mut Painter, v: &View, lane: ToastLane) -> Rect {
     let segments = hint_segments(&v.settings);
     let tw = segments_width(p, &segments, ty::LABEL);
     let r = toast_rect(lane, tw + 64.0, v.hint, v.motion());
@@ -1785,6 +1814,7 @@ fn hint_toast(p: &mut Painter, v: &View, lane: ToastLane) {
         x += p.text(s, x, r.y + 28.0, ty::LABEL, tone.color(), false);
     }
     p.set_opacity(1.0);
+    r
 }
 
 fn notice_message(
@@ -1798,17 +1828,11 @@ fn notice_message(
             Line::format(format_args!("Screenshot saved to {}", path.as_str())),
         (ToastKind::Screenshot(ScreenshotNotice::Failed(error)), _, _) =>
             Line::format(format_args!("Couldn't save screenshot: {}", error.as_str())),
-        (ToastKind::BeerRrEnabled, _, _) => {
-            let quality = SettingId::RtQuality;
-            match settings.known(quality) {
-                Some(mode) if mode != value::RT_STOCK => Line::format(format_args!(
-                    "Beer RR on: DLSS + Ray Reconstruction + RT {} (restart to apply)",
-                    settings.label(quality)
-                )),
-                _ => Line::format(format_args!(
-                    "Beer RR on: DLSS + Ray Reconstruction (restart to apply)"
-                )),
-            }
+        (ToastKind::StorageWarning, _, _) => Line::format(format_args!(
+            "Slow storage. Move the title to an internal NVMe SSD to reduce texture pop-in."
+        )),
+        (ToastKind::FgCameraWarning, _, _) => {
+            Line::format(format_args!("Warning: Projection may blur the road behind cars"))
         }
         (ToastKind::SettingSaved(SettingId::FrameGen, When::Start), _, _) =>
             Line::format(format_args!("Saved — restart the game to start Streamline Frame Generation")),
@@ -1845,7 +1869,7 @@ fn notice_message(
     }
 }
 
-fn notice_toast(p: &mut Painter, v: &View, lane: ToastLane) {
+fn notice_toast(p: &mut Painter, v: &View, lane: ToastLane) -> Rect {
     let msg = notice_message(v.notice_kind, v.fixed.get(0), v.fixed.len(), &v.settings);
     let mw = p.measure(msg.as_str(), ty::LABEL, false);
     let undo = v.undo_live && v.notice_kind == ToastKind::AutoFixed;
@@ -1863,6 +1887,8 @@ fn notice_toast(p: &mut Painter, v: &View, lane: ToastLane) {
     ) || matches!(v.notice_kind, ToastKind::Bundle(n) if !n.is_saved())
     {
         octagon(p, r.x + 17.0, cy, 16.0);
+    } else if matches!(v.notice_kind, ToastKind::FgCameraWarning | ToastKind::StorageWarning) {
+        octagon_tinted(p, r.x + 17.0, cy, 16.0, vd::STATUS_WARNING);
     } else {
         p.check(r.x + 18.0, cy - 7.0, 14.0, vd::ACCENT_CYAN);
     }
@@ -1897,6 +1923,7 @@ fn notice_toast(p: &mut Painter, v: &View, lane: ToastLane) {
         );
     }
     p.set_opacity(1.0);
+    r
 }
 
 const ACH_GOLD: Rgba = Rgba::hex(0xF5C451);
@@ -2021,22 +2048,13 @@ fn achievement_toast_rect(
     pos: AchievementToastPosition,
     level: f32,
     motion: f32,
-    other_top_toast: bool,
 ) -> Rect {
     let hidden = 1.0 - level.clamp(0.0, 1.0);
-    let top_pad = if other_top_toast { TOAST_H + TOAST_GAP } else { 0.0 };
     let margin = 28.0;
     match pos {
         AchievementToastPosition::TopCenter => {
             let x = (lane.center - w * 0.5).clamp(margin, (fw - w - margin).max(margin));
-            let base_y = match lane.avoid {
-                Some(hud) if x < hud.right() && x + w > hud.x && hud.y < TOAST_TOP + h + TOAST_GAP => {
-                    TOAST_TOP.max(hud.bottom() + TOAST_GAP)
-                }
-                _ => TOAST_TOP,
-            } + top_pad;
-            let y = base_y - hidden * (h + 48.0) * motion;
-            Rect::new(x, y, w, h)
+            lane.place(x, w, h, level, motion)
         }
         AchievementToastPosition::BottomCenter => {
             let x = (lane.center - w * 0.5).clamp(margin, (fw - w - margin).max(margin));
@@ -2054,14 +2072,7 @@ fn achievement_toast_rect(
         }
         AchievementToastPosition::TopRight => {
             let x = (fw - sheet_w - margin - w).max(margin);
-            let base_y = match lane.avoid {
-                Some(hud) if x < hud.right() && x + w > hud.x && hud.y < TOAST_TOP + h + TOAST_GAP => {
-                    TOAST_TOP.max(hud.bottom() + TOAST_GAP)
-                }
-                _ => TOAST_TOP,
-            };
-            let y = base_y - hidden * (h + 48.0) * motion;
-            Rect::new(x, y, w, h)
+            lane.place(x, w, h, level, motion)
         }
         AchievementToastPosition::BottomRight => {
             let x = (fw - sheet_w - margin - w).max(margin);
@@ -2086,7 +2097,6 @@ fn achievement_toast(
     notice: AchievementNotice,
     lane: ToastLane,
     sheet_w: f32,
-    other_top_toast: bool,
 ) {
     let badge_text = if notice.tier == AchievementTier::Mythic && notice.gamerscore == 0 {
         Line::<16>::format(format_args!("MYTHIC"))
@@ -2117,7 +2127,6 @@ fn achievement_toast(
         notice.position,
         v.ach_toast_level,
         v.motion(),
-        other_top_toast,
     );
 
     let level = v.ach_toast_level.clamp(0.0, 1.0);
@@ -2838,6 +2847,7 @@ mod tests {
             vram_used_gb: 0.0,
             vram_total_gb: 0.0,
             ram_used_gb: 18.4,
+            commit_gb: 28.6,
             specs: Line::format(format_args!("RTX 5090 | v0.7.0 | 3840x2160")),
             ..PerfStatus::default()
         };
@@ -2847,6 +2857,7 @@ mod tests {
         let (details, len) = hud_details(&v);
         let lines: Vec<&str> = details[..len].iter().map(Line::as_str).collect();
         assert_eq!(lines[0], "1% low  50->200 FPS");
+        assert_eq!(lines.last(), Some(&"Commit  28.6 GB"));
         assert_eq!(lines[1], "CPU  3.4 ms");
         assert!(lines[2].starts_with("DLSS  |  Skodar 4"), "got: {}", lines[2]);
         assert!(lines.iter().all(|l| !l.contains("VRAM")), "no duplicate VRAM in details: {lines:?}");
@@ -2859,7 +2870,7 @@ mod tests {
         let (details_no_fg, len_no_fg) = hud_details(&v);
         assert_eq!(details_no_fg[0].as_str(), "1% low  200 FPS");
         assert_eq!(details_no_fg[1].as_str(), "GPU  6.2 ms  |  CPU  3.4 ms");
-        assert_eq!(len_no_fg, 3);
+        assert_eq!(len_no_fg, 4);
 
         // Compact mode with hud_specs enabled reserves room for the specs strip instead of clipping it.
         let mut packet = FramePacket::with_capacity();
@@ -2892,7 +2903,7 @@ mod tests {
             }
             if corner.is_bottom() {
                 assert!((r.bottom() - (p.full_h() - HUD_MARGIN)).abs() < 0.01, "{corner:?}: {r:?}");
-                let lane = ToastLane { center: r.x + r.w * 0.5, avoid: Some(r) };
+                let lane = ToastLane::new(r.x + r.w * 0.5, Some(r));
                 let toast = toast_rect(lane, 300.0, 1.0, 1.0);
                 assert_eq!(toast.y, TOAST_TOP, "{corner:?}: bottom HUD must not push top toast down");
             } else {
@@ -2937,17 +2948,50 @@ mod tests {
     }
 
     #[test]
-    fn the_beer_rr_toast_reports_the_rt_mode_that_was_saved() {
-        let crisp = Settings::defaults().with(SettingId::RtQuality, value::RT_CRISP);
-        assert_eq!(
-            notice_message(ToastKind::BeerRrEnabled, None, 0, &crisp).as_str(),
-            "Beer RR on: DLSS + Ray Reconstruction + RT Crisp (restart to apply)"
-        );
-        let max = crisp.with(SettingId::RtQuality, value::RT_MAX);
-        assert_eq!(
-            notice_message(ToastKind::BeerRrEnabled, None, 0, &max).as_str(),
-            "Beer RR on: DLSS + Ray Reconstruction + RT Max (restart to apply)"
-        );
+    fn the_fg_camera_warning_toast_names_the_selected_mode_and_fits_720p() {
+        use larp_ui::primitives::{FramePacket, OutputSpec};
+        use larp_ui::text::TextSystem;
+
+        let projection = Settings::defaults().with(SettingId::FgCamera, value::FG_CAMERA_PROJECTION);
+        let message = notice_message(ToastKind::FgCameraWarning, None, 0, &projection);
+        assert_eq!(message.as_str(), "Warning: Projection may blur the road behind cars");
+
+        let mut packet = FramePacket::with_capacity();
+        let mut text = TextSystem::new();
+        packet.reset(OutputSpec::new(1280, 720, 1), 1);
+        let mut p = Painter::new(&mut packet, &mut text);
+        let lane = ToastLane::new(640.0, None);
+        let mw = p.measure(message.as_str(), ty::LABEL, false);
+        let r = toast_rect(lane, 42.0 + mw + 22.0, 1.0, 1.0);
+        assert!(r.x >= 0.0 && r.right() <= 1280.0, "{r:?}");
+    }
+
+    #[test]
+    fn stacked_toasts_keep_their_gap_at_every_pair_of_fade_levels() {
+        let huds = [None, Some(Rect::new(760.0, 4.0, 400.0, 24.0)), Some(Rect::new(700.0, 28.0, 520.0, 190.0))];
+        let levels = || (0..=50).map(|i| i as f32 / 50.0);
+        for hud in huds {
+            for motion in [0.0, 1.0] {
+                for (hint_level, notice_level) in levels().flat_map(|a| levels().map(move |b| (a, b))) {
+                    let mut lane = ToastLane::new(960.0, hud);
+                    let hint = toast_rect(lane, 420.0, hint_level, motion);
+                    lane.above[0] = Some(hint);
+                    let notice = toast_rect(lane, 640.0, notice_level, motion);
+                    lane.above[1] = Some(notice);
+                    let centered = achievement_toast_rect(
+                        lane, 1920.0, 1080.0, 0.0, 400.0, 68.0, AchievementToastPosition::TopCenter, notice_level, motion,
+                    );
+                    let stack = [hint, notice, centered];
+                    for r in stack {
+                        assert!([r.x, r.y, r.w, r.h].iter().all(|n| n.is_finite()) && r.y >= 0.0, "{r:?}");
+                        assert!(hud.is_none_or(|h| r.y >= h.bottom()), "{r:?} over {hud:?}");
+                    }
+                    for pair in stack.windows(2) {
+                        assert!(pair[1].y >= pair[0].bottom() + TOAST_GAP, "{hud:?} {hint_level} {notice_level}: {pair:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2968,7 +3012,10 @@ mod tests {
         let backend = SettingId::StreamlineFg;
         let backend_blurbs = (0..backend.spec().options.len())
             .map(|i| (backend, settings.with(backend, i as u16).blurb(backend)));
-        for (id, lines) in standard.chain(backend_blurbs) {
+        let fg_camera = SettingId::FgCamera;
+        let fg_camera_blurbs = (0..fg_camera.spec().options.len())
+            .map(|i| (fg_camera, settings.with(fg_camera, i as u16).blurb(fg_camera)));
+        for (id, lines) in standard.chain(backend_blurbs).chain(fg_camera_blurbs) {
             for line in lines {
                 assert!(!line.is_empty(), "{id:?}");
                 assert!(!line.contains("LARP_"), "{id:?}: {line}");
@@ -3135,7 +3182,7 @@ mod tests {
         packet.reset(OutputSpec::new(1920, 1080, 1), 2);
         let mut p = Painter::new(&mut packet, &mut text);
         let card = hud_footprint(&mut p, &v).unwrap();
-        assert_eq!((card.w, card.h), (420.0, 340.0));
+        assert_eq!((card.w, card.h), (420.0, 366.0));
         assert!(p.measure(classic_fps(&v).as_str(), ty::TITLE_L, true) < card.w - 150.0);
         p.begin_slot(SLOT_CORNER);
         hud(&mut p, &v);

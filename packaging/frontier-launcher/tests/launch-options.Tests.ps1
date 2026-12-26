@@ -85,27 +85,27 @@ $runtimeOn = @('LARP_RT_OWN_COMPACTION', 'LARP_TABLE_MEMO', 'LARP_BUDGET_ZERO_AT
     'LARP_TEXEVENTS_OURS_ASYNC', 'LARP_MIPS_FAST_EMPTY_DRAIN',
     'LARP_DSTORAGE_FAST_EMPTY_PROBE', 'LARP_DSTORAGE_SKIP_EMPTY_WAKE',
     'LARP_DRAW_BORROW_FED',
-    'LARP_DSTORAGE_LOW_IO_PRIO', 'LARP_PSO_IDLE_HYDRATE',
+    'LARP_DSTORAGE_LOW_IO_PRIO',
     'LARP_HOST_BOUNDED_REAP', 'LARP_REGIONS_SEQLOCK', 'LARP_WCDEMAND_FAST',
     'LARP_PACKFILE_CACHE', 'LARP_DEFERRED_DRAIN', 'LARP_XMEM_LAZY_COMMIT')
 $runtimeOff = @('LARP_DEEP_BARRIERS', 'LARP_CARD_CLOCK', 'LARP_COPY_MEMO', 'LARP_SENDPREP',
-    'LARP_FIX_BOUND_SPLIT_RENDER_RES', 'LARP_READONLY_EXTENT_CACHE', 'LARP_GPU_UNTILE_SW4KB',
+    'LARP_FIX_BOUND_SPLIT_RENDER_RES', 'LARP_GPU_UNTILE_SW4KB',
     'LARP_NATIVE_FENCE_WAIT', 'LARP_FILL_AT_CLOSE',
     'LARP_HOST_OFFLOCK_PREP', 'LARP_SUBMIT_PHASE_CLOCKS', 'LARP_RECOMP_TUPDATE_OPT', 'LARP_TUPDATE_JOB_TRACE')
 $runtimeNull = [ordered]@{
-    LARP_DESC_WAIT_ON_ADDR = '0'
     LARP_SLOW_SUBMIT_MS = '25'
     LARP_CS_SPIN_FLOOR = '400'
     LARP_SUBRENDER_WORKERS = '5'
     LARP_RECORDER_WORKERS = '6'
     LARP_SUBRENDER_CAP = '4'
     LARP_LIGHTING_SPLIT_4WAY = '1'
+    LARP_PSO_IDLE_HYDRATE = '1'
 }
 $runtimeKeys = $runtimeOn + $runtimeOff + @($runtimeNull.Keys) + @('LARP_DISCARD_ZERO', 'LARP_PREWARM_TIER', 'LARP_SHADER_TUNE_JSON', 'LARP_SMT_POLICY',
     'LARP_GUEST_LARGE_PAGES', 'LARP_INFLATE_CACHE_MB', 'LARP_ASYNC_RESIDENT', 'LARP_RAM_TRIM', 'LARP_STACKS_AT_KILL', 'LARP_TITLE_WATCHDOG',
-    'LARP_FIXUP_MISS_REPORT', 'LARP_SHED_DXIL', 'LARP_TEX_UPLOAD_BOUND_MB', 'LARP_COPY_SLABS_MB', 'LARP_WC_KEEP')
+    'LARP_FIXUP_MISS_REPORT', 'LARP_SHED_DXIL', 'LARP_TEX_UPLOAD_BOUND_MB', 'LARP_WC_KEEP')
 $memoryModeKeys = @('LARP_PREWARM_TIER', 'LARP_KEEP_DRAWN_PIPELINES', 'LARP_KEEP_LASTING_PIPELINES', 'LARP_SHED_DXIL',
-    'LARP_INFLATE_CACHE_MB', 'LARP_TEX_UPLOAD_BOUND_MB', 'LARP_COPY_SLABS_MB', 'LARP_WC_KEEP', 'MIMALLOC_PURGE_DELAY')
+    'LARP_INFLATE_CACHE_MB', 'LARP_TEX_UPLOAD_BOUND_MB', 'LARP_WC_KEEP', 'MIMALLOC_PURGE_DELAY')
 $audioInputKeys = @('LARP_AUDIO_LOGICAL_CAP', 'LARP_AUDIO_MIXER_DEMOTE', 'LARP_AUDIO_PACER_HIRES',
     'LARP_AUDIO_PRIO', 'LARP_AUDIO_SPATIAL_PCM', 'LARP_AUDIO_TIMING', 'LARP_AUDIO_TELEMETRY', 'LARP_PAD_PARTIAL_TRIGGER')
 $envNames = @(
@@ -123,18 +123,20 @@ $envNames = @(
     'LARP_RECOMP', 'LARP_TTAS_SPINFIX', 'LARP_TTAS_SPIN_CAP', 'LARP_TEXTURE_BIAS', 'LARP_HDR_SHOTS', 'LARP_FRAME_GENERATOR', 'LARP_XESS_FG', 'LARP_MFG_UNLOCKER_DLL',
     'LARP_HDR', 'LARP_HDR_AUTO', 'LARP_HDR_PAPER_WHITE', 'LARP_HDR_MAX_NITS', 'LARP_HDR_TONEMAP',
     'LARP_STREAMLINE_DIR', 'LARP_DLSS_PATH',
-    'LARP_RR_DENOISER', 'LARP_DLSS_JITTER_32', 'LARP_SECONDARY_MIP_BIAS', 'LARP_ALLOW_TREE_TESSELLATION',
+    'LARP_RR_DENOISER', 'LARP_RR_FULL_RATE', 'LARP_DLSS_JITTER_32', 'LARP_DLSS_JITTER_SEQ', 'LARP_STREAM_OUTPUT_MIPS', 'LARP_SECONDARY_MIP_BIAS', 'LARP_ALLOW_TREE_TESSELLATION',
     'LARP_BIND_PLAN', 'LARP_FRAME_RING_PAGES', 'LARP_FRAME_RING_PAGE_KB', 'LARP_DSP_SILENCE_SKIP',
     'LARP_DSP_FAST', 'LARP_SAFECOPY_VEX128',
     'LARP_DESC_BATCH_32', 'LARP_CONST_RAW_SRV_CACHE', 'LARP_PLACED_WORDS_FAST', 'LARP_DSTORAGE_ZLIB_PERSIST',
     'LARP_ASYNC_PRELUDE_SPLIT', 'LARP_DSTORAGE_ZLIB_CAP_MB', 'LARP_KEEP_MIN_FREE_MB', 'LARP_DESC_WAIT_ON_ADDR',
     'LARP_RT_NVAPI_NATIVE', 'LARP_RT_NVAPI_ELIDE_COPIES',
-    'LARP_DXCACHE_PROBE', 'LARP_OWNED_SLAB', 'LARP_BATCH_REMAKE', 'LARP_PLACED_BUFFER_FAST',
+    'LARP_DXCACHE_PROBE', 'LARP_REUSABLE_SLAB', 'LARP_BATCH_REMAKE', 'LARP_PLACED_BUFFER_FAST',
+    'LARP_XBOX_RIP', 'LARP_SUBRENDER_A2_FIRST', 'LARP_PIPELINE_READY_FAST',
+    'LARP_WCDEMAND_LAZY_TAKEN', 'LARP_WRITEBACK_INLINE',
     'LARP_STORE_PROVENANCE', 'LARP_TUPDATE_HLE', 'LARP_SYSDEP_WAIT_MODE', 'LARP_SYSDEP_SPIN_ITERS', 'LARP_ACHIEVEMENTS', 'LARP_OPT_FENCE_WAIT',
     'LARP_DSTORAGE_STAGING_MB', 'LARP_TABLE_REUSE_V3', 'LARP_ASYNC_GAMESAVE',
-    'LARP_CARD_SUBHEAPS', 'LARP_OWNED_SLAB_BUDGET', 'LARP_TEXEVENT_THREADS', 'LARP_REBAR_UPLOADED',
+    'LARP_CARD_SUBHEAPS', 'LARP_REUSABLE_SLAB_BUDGET', 'LARP_TEXEVENT_THREADS', 'LARP_REBAR_UPLOADED',
     'LARP_BIND_SPARE_TRIM',
-    'LARP_RR_HIT_FILTER', 'LARP_RR_HIT_SOURCE', 'LARP_DLSS_RR_MASK', 'LARP_RR_SANITIZE_COLOR',
+    'LARP_RR_HIT_FILTER', 'LARP_RR_HIT_SOURCE', 'LARP_DLSS_RR_MASK', 'LARP_DLSS_RR_EXPOSURE', 'LARP_FG_UI_ALPHA', 'LARP_RR_SANITIZE_COLOR',
     'LARP_RR_PRESET', 'LARP_DLSS_RR_PRESET', 'LARP_RR_CAMERA_RH', 'LARP_PIPELINE_CACHE_DIR', 'LARP_SHADER_CERT'
 ) + $runtimeKeys + $audioInputKeys
 function Read-TestRuntime(
@@ -864,10 +866,8 @@ try {
         $highEnd = Read-PresetSnapshot (Join-Path $LauncherRoot 'bin/presets/launcher/High End PC.ini')
         foreach ($expected in @(
             'launcher.dlss_preset = default',
-            'launcher.rr_raw = on',
             'launcher.rt_ultra = crisp',
             'launcher.rt_experimental = off',
-            'launcher.rr_rt_blend = off',
             'rr_mode = default',
             'rr_preset = default',
             'world_height_shadow_quality = default',
@@ -884,10 +884,8 @@ try {
             'launcher.resolution = monitor',
             'launcher.streamline = on',
             'launcher.dlss_preset = default',
-            'launcher.rr_raw = on',
             'launcher.rt_ultra = crisp',
             'launcher.rt_experimental = off',
-            'launcher.rr_rt_blend = off',
             'launcher.weather_fix = on',
             'launcher.hair_tile_shadows = on',
             'launcher.aniso_16 = on',
@@ -1337,7 +1335,7 @@ try {
         }
     }
 
-    Test-Case 'PS5 Pro enables Beer RR and Crisp with its explicit ray-tracing rows' {
+    Test-Case 'PS5 Pro enables Crisp with its explicit ray-tracing rows' {
         foreach ($name in 'Apply-LaunchProfileOptions', 'Read-PresetSnapshot', 'Resolve-PresetFile') {
             . (Get-TestFunction $launch $name)
         }
@@ -1352,27 +1350,7 @@ try {
         . (Get-TestStatement $launch '^if \(\$Profile\)')
         $rows = Read-GameSettings $gameIniPath
         Assert-Equal 'crisp' $opt['rt_ultra']
-        Assert-Equal 'on' $opt['rr_raw']
         Assert-Equal 'off' $opt['rt_experimental']
-        Assert-Equal 'off' $opt['rr_rt_blend']
-        $setBeerRr = Get-TestStatement $launch '^if \(\$opt\[''rr_raw''\] -eq ''on''\)'
-        $priorRaw = $env:LARP_RR_RAW
-        $priorTitle = $env:LARP_RR_RAW_TITLE
-        try {
-            $env:LARP_RR_RAW = $null
-            $env:LARP_RR_RAW_TITLE = $null
-            $curUpscaler = Get-GameSettingValue $rows 'upscaler'
-            Assert-Equal 'dlss-rr' $curUpscaler
-            . $setBeerRr
-            Assert-Equal '1' $env:LARP_RR_RAW
-            Assert-Equal 'beer' $env:LARP_RR_RAW_TITLE
-            $env:LARP_RR_RAW_TITLE = 'hooks'
-            . $setBeerRr
-            Assert-Equal 'hooks' $env:LARP_RR_RAW_TITLE
-        } finally {
-            [Environment]::SetEnvironmentVariable('LARP_RR_RAW', $priorRaw)
-            [Environment]::SetEnvironmentVariable('LARP_RR_RAW_TITLE', $priorTitle)
-        }
         Assert-Equal 'ultra' (Get-GameSettingValue $rows 'bvh_quality')
         Assert-Equal 'high' (Get-GameSettingValue $rows 'global_illumination_quality')
         Assert-Equal 'high' (Get-GameSettingValue $rows 'reflection_quality')
@@ -1601,9 +1579,6 @@ try {
         foreach ($name in $runtimeOff) { Assert-Equal '0' ([Environment]::GetEnvironmentVariable($name)) }
         foreach ($name in $runtimeNull.Keys) { Assert-Equal '1' ([Environment]::GetEnvironmentVariable($name)) }
 
-        [IO.File]::WriteAllText($envIni, 'LARP_READONLY_EXTENT_CACHE = 1')
-        Set-EnvIni $envIni
-        Assert-Equal '1' $env:LARP_READONLY_EXTENT_CACHE
     }
 
     Test-Case 'lighting split defers to the engine default-off and accepts inherited or env.ini opt-ins' {
@@ -1616,6 +1591,20 @@ try {
         Assert-Equal '1' $shell.LARP_LIGHTING_SPLIT_4WAY
         $ini = Read-TestRuntime 65536 -Inherited @{ LARP_LIGHTING_SPLIT_4WAY = '1' } -EnvLines 'LARP_LIGHTING_SPLIT_4WAY = 0'
         Assert-Equal '0' $ini.LARP_LIGHTING_SPLIT_4WAY
+    }
+
+    Test-Case 'the FG camera is left to the engine default and passes only an explicit projection choice' {
+        $export = Get-TestStatement $launch '^if \(-not \$env:LARP_FG_CAMERA '
+        foreach ($case in @(@('', $null, $null), @('real', $null, $null), @('projection', $null, 'projection'), @('projection', 'real', 'real'))) {
+            $saved, $inherited, $expected = $case
+            [IO.File]::WriteAllLines($optsIni, @(if ($saved) { "fg_camera = $saved" }))
+            $opt = (Read-TestOptions $optsIni).Values
+            if (-not $saved) { Assert-Equal 'real' $opt['fg_camera'] }
+            [Environment]::SetEnvironmentVariable('LARP_FG_CAMERA', $inherited)
+            . $export
+            Assert-Equal $expected $env:LARP_FG_CAMERA
+        }
+        [Environment]::SetEnvironmentVariable('LARP_FG_CAMERA', $null)
     }
 
     Test-Case 'RAM probe uses Windows visible memory in MiB and honors the launch override' {
@@ -1699,7 +1688,7 @@ try {
         $lowRam = @{
             LARP_PREWARM_TIER = 'essential'; LARP_KEEP_DRAWN_PIPELINES = '1'; LARP_KEEP_LASTING_PIPELINES = '0'
             LARP_SHED_DXIL = '1'; LARP_INFLATE_CACHE_MB = '0'; LARP_TEX_UPLOAD_BOUND_MB = '64'
-            LARP_COPY_SLABS_MB = '64'; LARP_WC_KEEP = '16'; MIMALLOC_PURGE_DELAY = '10'
+            LARP_WC_KEEP = '16'; MIMALLOC_PURGE_DELAY = '10'
         }
         foreach ($ramMb in 0, 15359, 16384, 32768, 65536) {
             foreach ($lines in @(@('low_memory = on'), @('low_memory = ON', 'pipeline_hold = all'), @('low_memory = on', 'pipeline_hold = drawn'))) {
@@ -1735,12 +1724,12 @@ try {
         $shell = @{
             LARP_PREWARM_TIER = 'full'; LARP_KEEP_DRAWN_PIPELINES = '0'; LARP_KEEP_LASTING_PIPELINES = '1'
             LARP_SHED_DXIL = '0'; LARP_INFLATE_CACHE_MB = '256'; LARP_TEX_UPLOAD_BOUND_MB = '512'
-            LARP_COPY_SLABS_MB = '128'; LARP_WC_KEEP = 'off'; MIMALLOC_PURGE_DELAY = '50'
+            LARP_WC_KEEP = 'off'; MIMALLOC_PURGE_DELAY = '50'
         }
         $ini = @{
             LARP_PREWARM_TIER = 'essential'; LARP_KEEP_DRAWN_PIPELINES = '1'; LARP_KEEP_LASTING_PIPELINES = '0'
             LARP_SHED_DXIL = 'on'; LARP_INFLATE_CACHE_MB = '384'; LARP_TEX_UPLOAD_BOUND_MB = '96'
-            LARP_COPY_SLABS_MB = '32'; LARP_WC_KEEP = '1'; MIMALLOC_PURGE_DELAY = '25'
+            LARP_WC_KEEP = '1'; MIMALLOC_PURGE_DELAY = '25'
         }
         $iniLines = @($memoryModeKeys | ForEach-Object { "$_ = $($ini[$_])" })
         $blankLines = @($memoryModeKeys | ForEach-Object { "$_ =" })
@@ -1772,12 +1761,12 @@ try {
             foreach ($name in $memoryModeKeys) { [Environment]::SetEnvironmentVariable($name, $low[$name]) }
             Assert-Equal ('memory mode: Low RAM (LARP_PREWARM_TIER=essential, LARP_KEEP_DRAWN_PIPELINES=1, ' +
                 'LARP_KEEP_LASTING_PIPELINES=0, LARP_SHED_DXIL=1, LARP_INFLATE_CACHE_MB=0, LARP_TEX_UPLOAD_BOUND_MB=64, ' +
-                'LARP_COPY_SLABS_MB=64, LARP_WC_KEEP=16, MIMALLOC_PURGE_DELAY=10)') (Get-MemoryModeSummary @{ low_memory = 'on' })
+                'LARP_WC_KEEP=16, MIMALLOC_PURGE_DELAY=10)') (Get-MemoryModeSummary @{ low_memory = 'on' })
             $auto = Read-TestRuntime 65536
             foreach ($name in $memoryModeKeys) { [Environment]::SetEnvironmentVariable($name, $auto[$name]) }
             Assert-Equal ('memory mode: Auto (LARP_PREWARM_TIER=full, LARP_KEEP_DRAWN_PIPELINES=1, ' +
                 'LARP_KEEP_LASTING_PIPELINES=1, LARP_SHED_DXIL=engine default, LARP_INFLATE_CACHE_MB=engine default, ' +
-                'LARP_TEX_UPLOAD_BOUND_MB=engine default, LARP_COPY_SLABS_MB=engine default, LARP_WC_KEEP=engine default, ' +
+                'LARP_TEX_UPLOAD_BOUND_MB=engine default, LARP_WC_KEEP=engine default, ' +
                 'MIMALLOC_PURGE_DELAY=engine default)') (Get-MemoryModeSummary @{ low_memory = 'off' })
         } finally {
             foreach ($name in $memoryModeKeys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }
@@ -1916,7 +1905,7 @@ try {
             LARP_V2_ALLOC_RECYCLE = '1'; LARP_JOINWAKE_5DF640 = '1'; LARP_MAIN_PRIO = '1'
             LARP_SUBRENDER_UNLOCK_WAKE = '1'; LARP_BOOST_CAP = '1'; LARP_PHASE_AWARE_SPIN = '1'
             LARP_SYSDEP_EXACT_WAKE = '1'; LARP_SYSDEP_LINKED_RECHECK = '1'; LARP_FIX_BOUND_SPLIT_RENDER_RES = '0'
-            LARP_READONLY_EXTENT_CACHE = '0'; LARP_SMT_POLICY = 'prio'
+            LARP_SMT_POLICY = 'prio'
         }
         foreach ($key in $expected.Keys) { Assert-Equal $expected[$key] $runtimeDefaults[$key] }
         $names = ($runtimeKeys | ForEach-Object { [regex]::Escape($_) }) -join '|'
@@ -2356,79 +2345,17 @@ try {
         }
     }
 
-    function Get-RrBlendStartup {
-        $statements = @($launch.EndBlock.Statements)
-        $first = @(0..($statements.Count - 1) | Where-Object { $statements[$_].Extent.Text -cmatch '^\$curUpscaler = ''''' })
-        if ($first.Count -ne 1) { throw "Expected one `$curUpscaler start, found $($first.Count)" }
-        $last = $first[0]
-        while (-not $statements[$last].Extent.Text.Contains('LARP_RR_RT_BLEND')) { $last++ }
-        $text = $launch.Extent.Text.Substring($statements[$first[0]].Extent.StartOffset, $statements[$last].Extent.EndOffset - $statements[$first[0]].Extent.StartOffset)
-        [pscustomobject]@{ Text = $text; Block = [scriptblock]::Create($text) }
-    }
-
-    Test-Case 'RR startup exports only off from launcher options' {
-        $rrStartup = (Get-RrBlendStartup).Block
-        $gameIniPath = Join-Path $temp 'rr-rt-blend-settings.ini'
+    Test-Case 'RR startup exports hit distance only for Ray Reconstruction' {
+        $setHitDistance = Get-TestStatement $launch '^if \(\$curUpscaler -eq ''dlss-rr''\) \{ \$env:LARP_RR_HIT_DISTANCE'
         try {
-            foreach ($upscaler in 'dlss-rr', 'dlss') {
-                [IO.File]::WriteAllText($gameIniPath, "upscaler = $upscaler")
-                foreach ($blend in 'auto', 'off', '0', '0.5', 'raw', 'bypass') {
-                    $env:LARP_RR_RT_BLEND = $null
-                    $env:LARP_RR_HIT_DISTANCE = $null
-                    $opt = @{ rr_rt_blend = $blend }
-                    . $rrStartup
-                    Assert-Equal $(if ($upscaler -eq 'dlss-rr') { '1' } else { $null }) $env:LARP_RR_HIT_DISTANCE
-                    Assert-Equal $(if ($blend -eq 'off') { 'off' } else { $null }) $env:LARP_RR_RT_BLEND
-                }
+            foreach ($curUpscaler in 'dlss-rr', 'dlss') {
+                $env:LARP_RR_HIT_DISTANCE = $null
+                . $setHitDistance
+                Assert-Equal $(if ($curUpscaler -eq 'dlss-rr') { '1' } else { $null }) $env:LARP_RR_HIT_DISTANCE
             }
         } finally {
-            $env:LARP_RR_RT_BLEND = $null
             $env:LARP_RR_HIT_DISTANCE = $null
         }
-    }
-
-    Test-Case 'rr_rt_blend: env.ini overrides the exported choice and can take it away' {
-        $rrStartup = Get-RrBlendStartup
-        $envRead = Get-TestStatement $launch '^Set-EnvIni \(Join-Path \$here'
-        Assert-Equal $true ($launch.Extent.Text.IndexOf($rrStartup.Text) -lt $launch.Extent.Text.IndexOf('Set-EnvIni (Join-Path'))
-        $here = Join-Path $temp 'rr-rt-blend-env'
-        $null = New-Item -ItemType Directory -Path $here
-        $envIni = Join-Path $here 'env.ini'
-        $gameIniPath = Join-Path $here 'settings.ini'
-        [IO.File]::WriteAllLines($gameIniPath, @('upscaler = dlss'))
-        $environmentOverrides = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        try {
-            foreach ($case in @(@('off', 'LARP_RR_RT_BLEND = 0.5', '0.5'), @('auto', 'LARP_RR_RT_BLEND = off', 'off'), @('off', 'LARP_RR_RT_BLEND =', $null))) {
-                foreach ($name in 'LARP_RR_RT_BLEND', 'LARP_RR_HIT_DISTANCE') { [Environment]::SetEnvironmentVariable($name, $null) }
-                $opt = @{ rr_rt_blend = $case[0] }
-                . $rrStartup.Block
-                Assert-Equal $(if ($case[0] -eq 'auto') { $null } else { $case[0] }) $env:LARP_RR_RT_BLEND
-                [IO.File]::WriteAllText($envIni, $case[1])
-                . $envRead
-                Assert-Equal $case[2] $env:LARP_RR_RT_BLEND
-                Assert-Equal $true $environmentOverrides.Contains('LARP_RR_RT_BLEND')
-            }
-        } finally {
-            foreach ($name in 'LARP_RR_RT_BLEND', 'LARP_RR_HIT_DISTANCE') { [Environment]::SetEnvironmentVariable($name, $null) }
-        }
-    }
-
-    Test-Case 'RR blend is off in bundled presets and hidden in the launcher' {
-        foreach ($name in 'Apply-LaunchProfileOptions', 'Read-PresetSnapshot', 'Resolve-PresetFile') {
-            . (Get-TestFunction $launch $name)
-        }
-        foreach ($presetName in 'Default', 'High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)') {
-            $preset = Read-PresetSnapshot (Resolve-PresetFile $Bin $LauncherRoot $presetName)
-            Assert-Equal $true ($preset.Lines -ccontains 'launcher.rr_rt_blend = off')
-            Assert-Equal $false ($preset.Lines -ccontains 'launcher.rr_rt_blend = auto')
-        }
-        foreach ($define in $script:schema) { . $define }
-        $optsIni = Join-Path $temp 'rr-rt-blend-options.ini'
-        [IO.File]::WriteAllText($optsIni, 'rr_rt_blend = off')
-        $options = Read-TestOptions $optsIni
-        $null = Apply-LaunchProfileOptions 'Series S' $Bin $LauncherRoot $false 'persisted-auto' $options.Values $spec $options.Explicit $false
-        Assert-Equal 'off' $options.Values['rr_rt_blend']
-        Assert-Equal $false ($launcher.Extent.Text.Contains("Add-Choice 'rr_rt_blend'"))
     }
 
     Test-Case 'Shader cache: the shared cache-v06 folder under LOCALAPPDATA, else this install''s cache-v06; a preset LARP_CACHE_DIR is kept' {
@@ -2491,7 +2418,7 @@ try {
         $tool = $false
         $onLinux = $false
         $exe = 'C:\larp\bin\larp.exe'
-        $presetCacheDir = 'D:\larp\waves\w1\cache'
+        $presetCacheDir = 'D:\fixtures\waves\w1\cache'
         $env:LARP_CACHE_DIR = $presetCacheDir
         . $heapStmt
         Assert-Equal 0 $script:heapEnv.Count
@@ -3907,7 +3834,7 @@ try {
 
         # Exercise the REAL Set-WizardConsole + Set-WizardDisplay + Save-Choices supersession logic!
         $script:nonSupersedingGameKeys = @('borderless', 'language', 'vehicle_camera')
-        $script:profileOwnedLauncherKeys = @('_console', 'resolution', 'stream_budget', 'kept_textures', 'ui_half', 'rt_experimental', 'rr_rt_blend', 'stream_pool_12g')
+        $script:profileOwnedLauncherKeys = @('_console', 'resolution', 'stream_budget', 'kept_textures', 'ui_half', 'rt_experimental', 'stream_pool_12g')
         $script:wzAutoConsole = $true
         $script:wzDisplaySetResolution = $false
         $script:userSupersededPreset = $false
@@ -3919,7 +3846,6 @@ try {
             kept_textures   = 'default'
             ui_half         = 'default'
             rt_experimental = 'off'
-            rr_rt_blend     = 'off'
             stream_pool_12g = 'default'
         }
         $gameChoices = [ordered]@{ borderless = 'default' }
@@ -4364,7 +4290,10 @@ try {
         $filter = Get-TestStatement $launch '^Get-ChildItem env:LARP_\*'
         $kept = [ordered]@{
             LARP_RR_DENOISER = 'stock'
+            LARP_RR_FULL_RATE = 'grid'
             LARP_DLSS_JITTER_32 = '1'
+            LARP_DLSS_JITTER_SEQ = 'r2'
+            LARP_STREAM_OUTPUT_MIPS = '1'
             LARP_SECONDARY_MIP_BIAS = '-0.5'
             LARP_ALLOW_TREE_TESSELLATION = '1'
         }
@@ -4407,9 +4336,13 @@ try {
             LARP_RR_RT_BLEND = '0.5'
             LARP_DESC_WAIT_ON_ADDR = '0'
             LARP_DXCACHE_PROBE = '1'
-            LARP_OWNED_SLAB = '0'
+            LARP_REUSABLE_SLAB = '0'
             LARP_BATCH_REMAKE = '1'
+            LARP_XBOX_RIP = 'false'
             LARP_PLACED_BUFFER_FAST = '0'
+            LARP_SUBRENDER_A2_FIRST = '0'
+            LARP_PIPELINE_READY_FAST = 'false'
+            LARP_FG_UI_ALPHA = '0'
             LARP_STORE_PROVENANCE = '1'
             LARP_TUPDATE_HLE = '1'
             LARP_SYSDEP_WAIT_MODE = 'hybrid'
@@ -4419,7 +4352,7 @@ try {
             LARP_TABLE_REUSE_V3 = '1'
             LARP_ASYNC_GAMESAVE = '0'
             LARP_CARD_SUBHEAPS = '0'
-            LARP_OWNED_SLAB_BUDGET = '1'
+            LARP_REUSABLE_SLAB_BUDGET = '1'
             LARP_TEXEVENT_THREADS = '1'
             LARP_REBAR_UPLOADED = '0'
             LARP_BIND_SPARE_TRIM = '0'
@@ -4842,7 +4775,7 @@ try {
     Test-Case 'visual presets preserve vignette/effects (#76) and launcher.cmd protects on-disk High End PC (#45)' {
         $script:visualPresetLauncherKeys = @(
             'vignette', 'aim_vignette', 'depth_of_field', 'weather_fix', 'rain_fix', 'hair_tile_shadows', 'aniso_16',
-            'rt_ultra', 'rt_experimental', 'rt_q3_probes', 'rr_rt_blend', 'dlss_preset',
+            'rt_ultra', 'rt_experimental', 'rt_q3_probes', 'dlss_preset',
             'stream_pool_12g', 'ui_half', 'lumasharpen', 'vibrance', 'lens_flare', 'letterbox',
             'dark_edges', 'screen_overlay'
         )
@@ -5441,7 +5374,7 @@ try {
             Assert-Equal 'Cancel' $resCancel
 
             # 4. Bench/CI/opt-out env vars bypass interactive prompt cleanly
-            $env:LARP_BENCH_PROFILE = 'bench_mix'
+            $env:LARP_BENCH_PROFILE = 'mixed'
             Assert-Equal $true (Test-ShaderHeapPromptBypass)
             $resBench = Invoke-ShaderHeapMissingGuard -ExePath $exe -HaveMb 0 -WantMb 2048 `
                 -PromptAction { throw 'must not prompt during bench' }

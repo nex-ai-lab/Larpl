@@ -657,6 +657,73 @@ fn find(stop: &dyn Fn() -> bool) -> Option<Vec<(usize, usize)>> {
     Some(views)
 }
 
+/// Reclaimable cache bytes for the pager's startup RAM sample.
+pub(crate) fn startup_ram_credit(total_phys: u64, avail_phys: u64) -> u64 {
+    ram_credit(config().is_some(), total_phys, avail_phys, cache_working_sets)
+}
+
+fn ram_credit(
+    trim_enabled: bool,
+    total_phys: u64,
+    avail_phys: u64,
+    sample: impl FnOnce() -> Option<(u64, u64)>,
+) -> u64 {
+    let used_phys = total_phys.saturating_sub(avail_phys);
+    if !trim_enabled || total_phys <= 16 << 30 || used_phys == 0 {
+        return 0;
+    }
+    sample().map_or(0, |(resident_cache, shared_ws)| resident_cache.min(shared_ws).min(used_phys))
+}
+
+fn cache_working_sets() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let views = find(&|| false)?;
+    if views.is_empty() {
+        return None;
+    }
+
+    // Both EX2 counters measure resident bytes. PrivateUsage is private commit
+    // and includes pages outside the working set.
+    let (working_set, private_working_set) = crate::host::process_working_sets()?;
+    let shared_ws = working_set.saturating_sub(private_working_set);
+    if shared_ws == 0 {
+        return None;
+    }
+
+    // A mapped view can have untouched or trimmed pages. Count only valid,
+    // shareable pages in the cache views so unrelated shared pages cannot
+    // make a nonresident view eligible for credit.
+    const VALID_AND_SHARED: usize = 1 | (1 << 15);
+    let mut pages = vec![PSAPI_WORKING_SET_EX_INFORMATION::default(); 4096];
+    let mut resident_bytes = 0;
+    for (base, len) in views {
+        for offset in (0..len).step_by(pages.len() * PAGE) {
+            let entries = (len - offset).div_ceil(PAGE).min(pages.len());
+            let batch = &mut pages[..entries];
+            for (i, page) in batch.iter_mut().enumerate() {
+                page.VirtualAddress = (base + offset + i * PAGE) as *mut _;
+            }
+            // SAFETY: queries our own process with a sized buffer and does
+            // not read the memory at the queried addresses.
+            if unsafe {
+                K32QueryWorkingSetEx(GetCurrentProcess(), batch.as_mut_ptr().cast(), size_of_val(batch) as u32)
+            } == 0
+            {
+                return None;
+            }
+            let resident = batch.iter().filter(|page| {
+                // SAFETY: the OS returned the PSAPI bitfield in this union.
+                let flags = unsafe { page.VirtualAttributes.Flags };
+                flags & VALID_AND_SHARED == VALID_AND_SHARED
+            }).count();
+            resident_bytes += (resident * PAGE) as u64;
+        }
+    }
+    Some((resident_bytes, shared_ws))
+}
+
 fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     // SAFETY: plain out-buffer filled by VirtualQuery.
@@ -1156,6 +1223,29 @@ mod tests {
             vec![(0x9000_0000, 2 << 30)]
         );
         assert!(fresh(found, &[0x1000_0000, 0x9000_0000]).is_empty());
+    }
+
+    #[test]
+    fn startup_ram_credit_is_bounded_by_shared_working_set_and_used_ram() {
+        const GIB: u64 = 1 << 30;
+        let cache = |shared: u64| move || Some((8 * GIB, shared * GIB));
+        assert_eq!(ram_credit(true, 32 * GIB, 16 * GIB, cache(10)), 8 * GIB);
+        assert_eq!(ram_credit(true, 32 * GIB, 16 * GIB, cache(2)), 2 * GIB);
+        assert_eq!(ram_credit(true, 32 * GIB, 16 * GIB, cache(0)), 0);
+        assert_eq!(ram_credit(true, 32 * GIB, 31 * GIB, cache(2)), GIB);
+        assert_eq!(ram_credit(true, 32 * GIB, 16 * GIB, || None), 0);
+    }
+
+    #[test]
+    fn startup_ram_credit_skips_sampling_without_trim_or_on_low_ram() {
+        const GIB: u64 = 1 << 30;
+        let unexpected = || panic!("cache sample should be skipped");
+        assert_eq!(ram_credit(false, 32 * GIB, 16 * GIB, unexpected), 0);
+        for total in [0, 8 * GIB, 16 * GIB] {
+            assert_eq!(ram_credit(true, total, 4 * GIB, unexpected), 0);
+        }
+        assert_eq!(ram_credit(true, 32 * GIB, 32 * GIB, unexpected), 0);
+        assert_eq!(ram_credit(true, 16 * GIB + 1, 4 * GIB, || Some((GIB, GIB))), GIB);
     }
 
     #[test]

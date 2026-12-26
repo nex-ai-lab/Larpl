@@ -1,5 +1,5 @@
 //! Locks the Wave C `space4` promotion gate (PS 64-SRV + `PS_S2` + CS floor `700` +
-//! zero R2 regressor regressions + `191ecaed` `Rule::LanePairs`) against real GTA VI
+//! zero R2 regressor regressions + `191ecaed` `Rule::LanePairs`) against real title
 //! corpus DXBC containers.
 
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ fn corpus_dir() -> (PathBuf, bool) {
     if let Some(dir) = std::env::var_os("LARP_CORPUS_DXBC_DIR") {
         return (PathBuf::from(dir), true);
     }
-    let default_cq = PathBuf::from("./shader-corpus");
+    let default_cq = PathBuf::from("./fixtures/p0-flm3-diff/shader-db-backtest/corpus");
     if default_cq.is_dir() {
         return (default_cq, false);
     }
@@ -34,7 +34,7 @@ fn corpus_space4_promotes_heavy_winners_and_skips_tiny_or_overflow_regressors() 
         ("117143a278e9a631", 2, 0),
     ];
     let cs_regressors = [
-        "3a79195f06d3ed85", // 274 skinning dispatches per mixed-load frame, despite high view reuse
+        "3a79195f06d3ed85", // 274 skinning dispatches per mixed frame, despite high view reuse
         "e30970f1727063fd", // sub255 tiny CS (274 dispatches)
         "3cf39f4495b908d0", // sub255 low-view CS (63 dispatches)
         "6200a2bc2cf0e9e8", // sub608 tiny CS
@@ -274,10 +274,9 @@ fn corpus_space4_promotes_heavy_winners_and_skips_tiny_or_overflow_regressors() 
         assert!(emit::translate(&bytes).unwrap().static_views.is_empty(), "{h}");
     }
 
-    // Confirm 191ecaed66eea3b1 stays excluded from CS space4 (33 SRVs > 32) and translates cleanly under LanePairs.
     let shadow_bytes = std::fs::read(dir.join(format!("{shadow_191}.dxbc"))).unwrap();
     let shadow_out = larp_shader::emit::translate(&shadow_bytes).unwrap();
-    assert!(!shadow_out.dxil.is_empty(), "191ecaed must translate cleanly under LanePairs");
+    assert!(!shadow_out.dxil.is_empty(), "191ecaed must translate cleanly");
     assert!(
         shadow_out.static_views.is_empty(),
         "191ecaed (33 SRVs) must stay excluded from CS space4 (got {})",
@@ -294,7 +293,7 @@ fn full_2527_corpus_space4_dxv_and_sass_dump() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let (dir, _) = corpus_dir();
-    let dxv = PathBuf::from("dxv");
+    let dxv = PathBuf::from("./fixtures/tools/dxc/bin/dxv");
     assert!(dir.is_dir(), "missing corpus dir {}", dir.display());
     assert!(dxv.is_file(), "missing dxv at {}", dxv.display());
 

@@ -510,7 +510,6 @@ mod tests {
         cfg.meta.game_dir = r"D:\Games\MyTitle".into();
         cfg.meta.cache_dir = r"E:\Cache\v07".into();
         cfg.meta.setup_done = true;
-        cfg.addons.ultimate_edition = true;
         cfg.controls.preset = "vodka".into();
         cfg.launcher.allow_custom_binary = false;
 
@@ -527,7 +526,6 @@ launcher.hair_tile_shadows = on
 launcher.aniso_16 = on
 launcher.hdr_paper_white = 150
 launcher.hdr_tonemap = game
-launcher.owned_addons = 9PN4LLBR8RCH,9PLVSSH8849X
 game.* = default
 upscaler = dlss-rr
 upscaler_mode = quality
@@ -555,8 +553,6 @@ bindings.X = F
         assert_eq!(cfg.meta.game_dir, r"D:\Games\MyTitle");
         assert_eq!(cfg.meta.cache_dir, r"E:\Cache\v07");
         assert!(cfg.meta.setup_done);
-        assert!(cfg.addons.ultimate_edition);
-        assert!(!cfg.addons.vice_city_pack);
         assert_eq!(cfg.controls.preset, "vodka");
         assert_eq!(cfg.graphics.upscaler, "dlss-rr");
         assert_eq!(cfg.graphics.upscaler_mode, "quality");
@@ -622,6 +618,24 @@ bindings.X = F
         assert_eq!(dst.graphics.game["bvh_quality"], "ultra");
         assert!(!dst.overrides.contains_key("LARP_TEXTURE_BIAS"));
         assert!(!dst.overrides.contains_key("LARP_CACHE_DIR"));
+        Ok(())
+    }
+
+    #[test]
+    fn smart_prewarm_offer_is_local_to_the_installation() -> Result<()> {
+        let mut cfg = LmbConfig::default();
+        assert!(!cfg.serialize().contains("smart_prewarm_offered"));
+        cfg.meta.smart_prewarm_offered = true;
+        assert!(!export_preset_toml(&cfg).contains("smart_prewarm_offered"));
+        for local in [true, false] {
+            cfg.meta.smart_prewarm_offered = local;
+            let preset = format!(
+                "[meta]\nname = 'Shared'\nsmart_prewarm_offered = {}\n[graphics]\nupscaler = 'fsr'\n",
+                !local
+            );
+            import_preset_str(&mut cfg, &preset, Some("shared.toml"))?;
+            assert_eq!(cfg.meta.smart_prewarm_offered, local);
+        }
         Ok(())
     }
 

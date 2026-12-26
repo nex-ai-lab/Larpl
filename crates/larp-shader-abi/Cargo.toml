@@ -1,0 +1,24 @@
+[package]
+name = "larp-shader-abi"
+description = "Runtime ABI of translated host shaders: containers, bindings and translation settings, without the translator."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+zlib-rs.workspace = true
+blake3.workspace = true
+larp-tracy.workspace = true
+
+[build-dependencies]
+blake3.workspace = true
+unicode-ident.workspace = true
+
+[features]
+diagnostics = []
+
+[lints]
+workspace = true

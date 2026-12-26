@@ -203,6 +203,11 @@ impl AtClose {
         self.copied.clear();
     }
 
+    #[cfg(all(test, feature = "runtime-shader-compiler"))]
+    pub(crate) fn held(&self) -> usize {
+        self.fills.len()
+    }
+
     /// Whether no fill is held.
     pub(crate) fn is_empty(&self) -> bool {
         self.fills.is_empty()

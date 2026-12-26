@@ -230,6 +230,7 @@ pub fn row_fix(patch: FixPatch, s: &Settings) -> Option<(SettingId, u16)> {
         FixPatch::SetFgBackend(b) => (SettingId::StreamlineFg, b.as_str()),
         FixPatch::SetFgMultiplier(m) => (SettingId::FrameGen, m.as_str()),
         FixPatch::SetMfgUnlocker(m) => (SettingId::MfgUnlocker, m.as_str()),
+        FixPatch::SetSm86Fg(_) => return None,
         FixPatch::SetLatencyMode(l) => (SettingId::Reflex, l.as_str()),
         FixPatch::SetDlssNr(on) => (SettingId::DlssNr, flag(on)),
         FixPatch::SetHdr(on) => (SettingId::Hdr, flag(on)),

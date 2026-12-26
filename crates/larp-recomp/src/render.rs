@@ -121,6 +121,7 @@ pub(crate) const INDIRECT_DRAW_OFFSET_PROLOGUE: &[u8] = &[
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
 use super::check::{Direct, Journal, Mem};
+use super::dynslots::{self, DynSlot};
 
 // ---------------------------------------------------------------------------
 // 1. `vic_BindShaderMaterialParams` (`+0x4da8bd0`).
@@ -159,7 +160,7 @@ unsafe fn write_dynamic_cbv_gfx<M: Mem>(m: &mut M, ctx: usize, reg_code: u16, bu
         if m.rd::<u8>(dev + 0x18) == 0 {
             m.wr::<u64>(desc_dst, gpu_addr.wrapping_add(0x0010_0000_0000_0000));
             m.wr::<u64>(desc_dst + 8, 0x0002_403c_0000_0000u64 | ((size_plus_15 >> 4) as u64));
-        } else if m.runs_calls() {
+        } else if m.runs_calls() && !dynslots::write(desc_dst as u64, DynSlot::constant(gpu_addr, size_plus_15 & !15)) {
             let desc = CbvDesc { gpu_addr, size_bytes: size_plus_15 & !15 };
             let vtable = *(dev as *const *const usize);
             let create_cbv: CreateCbvFn = std::mem::transmute(*vtable.add(0x88 / 8));
@@ -348,6 +349,10 @@ pub extern "win64" fn recomp_bind_shader_material_params(
     let base = IMAGE_BASE.load(Relaxed);
     // SAFETY: `IMAGE_BASE` is set once before detours are installed.
     unsafe { bind_shader_material_params_inner(&mut Direct, mat as usize, ctx as usize, bc as usize, base) };
+}
+
+pub(crate) unsafe fn bind_material_params(mat: usize, ctx: usize, bindings: usize, base: usize) {
+    unsafe { bind_shader_material_params_inner(&mut Direct, mat, ctx, bindings, base) };
 }
 
 pub(crate) unsafe fn check_bind_material(mat: usize, ctx: usize, bc: usize, base: usize, original: usize) -> u64 {
@@ -1501,6 +1506,47 @@ mod tests {
         for i in 0..CLEAR_SLOTS_COUNT {
             assert_eq!(unsafe { base_ptr.add(i).read() }, 0);
         }
+    }
+
+    unsafe extern "win64" fn record_cbv(dev: *mut u8, desc: *const CbvDesc, dst: *mut u8) {
+        unsafe {
+            let CbvDesc { gpu_addr, size_bytes } = *desc;
+            (dev.add(0x20) as *mut u64).write(gpu_addr);
+            (dst as *mut u32).write(size_bytes);
+        }
+    }
+
+    #[test]
+    fn a_dynamic_constant_slot_writes_the_same_record_whether_the_device_or_a_slot_record_views_it() {
+        use crate::dynslots::{DYN_SLOT_TAG, KIND_CONSTANT, KIND_PRESENT, tests::{HEAP, turned_on}};
+        let mut image = vec![0u64; (DEVICE_PTR_RVA - HEAP_BASE_PTR_RVA) / 8 + 1];
+        let mut vtable = [0usize; 0x18];
+        vtable[0x88 / 8] = record_cbv as *const () as usize;
+        let mut device = [0u64; 8];
+        (device[0], device[3]) = (vtable.as_ptr() as u64, 1);
+        image[0] = HEAP;
+        *image.last_mut().unwrap() = device.as_mut_ptr() as u64;
+        let base = (image.as_ptr() as usize).wrapping_sub(HEAP_BASE_PTR_RVA);
+        let mut views = [0u32; 8];
+        let mut ran = |on: bool| {
+            let mut ctx = vec![0u64; 0x8000 / 8];
+            ctx[(0x7440 + (5 << 6) + 0x38) / 8] = views.as_mut_ptr() as u64;
+            ctx[(0x7440 + (5 << 6) + 0x08) / 8] = 0xdead_5fff << 32;
+            let at = ctx.as_mut_ptr() as usize;
+            let _on = on.then(turned_on);
+            unsafe { write_dynamic_cbv_gfx(&mut Direct, at, 0x16, (HEAP + 0x340) as usize, 0x235, base) };
+            assert_eq!(ctx[(0x5540 + 5 * 8) / 8], (at + 0x7440 + (5 << 6)) as u64);
+            ctx[(0x5540 + 5 * 8) / 8] = 0;
+            (ctx, std::mem::take(&mut views))
+        };
+        let (called, viewed) = ran(false);
+        assert_eq!((viewed[0], called[0x20 / 8]), (0x240, 0x4000));
+        assert_eq!(unsafe { device.as_ptr().add(4).read_volatile() }, HEAP + 0x340);
+        unsafe { device.as_mut_ptr().add(4).write_volatile(0) };
+        let (named, record) = ran(true);
+        assert!(named == called);
+        assert_eq!(record, [DYN_SLOT_TAG, KIND_PRESENT | KIND_CONSTANT, 0, 0x340, 0x240, 0, (HEAP + 0x340) as u32, (HEAP >> 32) as u32]);
+        assert_eq!(unsafe { device.as_ptr().add(4).read_volatile() }, 0);
     }
 
     static RELEASED_AVX512: Mutex<Vec<usize>> = Mutex::new(Vec::new());

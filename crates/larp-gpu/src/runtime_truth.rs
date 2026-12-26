@@ -258,7 +258,11 @@ pub(crate) fn build_json(
                 out,
                 "      \"{}\": \"{}\"{comma}",
                 json_escape(id.spec().label),
-                json_escape(&snap.label(*id))
+                json_escape(if *id == SettingId::Upscaler {
+                    crate::dlss::active_upscaler_label()
+                } else {
+                    snap.label(*id)
+                })
             );
         }
         let _ = writeln!(out, "    }}");
@@ -273,10 +277,11 @@ pub(crate) fn build_json(
     let dlssfg_running = crate::dlssfg::running().map(|g| g.name());
     let xefg_status = crate::xefg::status();
     let _ = writeln!(out, "  \"upscaler_and_fg\": {{");
-    let _ = writeln!(out, "    \"dlss\": {{\"wanted\": {}, \"live\": {}, \"effective_upscaler\": {}, \"rr_active\": {}, \"status\": \"{}\"}},",
+    let _ = writeln!(out, "    \"dlss\": {{\"wanted\": {}, \"live\": {}, \"effective_upscaler\": {}, \"requested_upscaler\": {}, \"rr_active\": {}, \"status\": \"{}\"}},",
         crate::dlss::wanted(),
         crate::dlss::live(),
-        crate::dlss::effective_upscaler(),
+        crate::dlss::upscaler_mode(),
+        crate::dlss::requested_upscaler(),
         crate::dlss::rr_active(),
         json_escape(&crate::dlss::status()),
     );
@@ -319,7 +324,9 @@ pub(crate) fn build_json(
     write_json_str_list(&mut out, "    \"loaded\"", &sr.loaded, ",");
     write_json_str_list(&mut out, "    \"refused\"", &sr.refused, ",");
     write_json_str_list(&mut out, "    \"skipped\"", &sr.skipped, ",");
-    write_json_str_list(&mut out, "    \"excluded_nvidia\"", &sr.excluded_nvidia, "");
+    write_json_str_list(&mut out, "    \"excluded_nvidia\"", &sr.excluded_nvidia, ",");
+    write_json_str_list(&mut out, "    \"native_bound\"", &sr.native_bound, ",");
+    write_json_str_list(&mut out, "    \"native_fallback\"", &sr.native_fallback, "");
     let _ = writeln!(out, "  }},");
 
     // 5. GPU driver, nv_heap, HAGS, TDR
@@ -411,13 +418,13 @@ mod tests {
 
     #[test]
     fn module_paths_are_bucketed_and_never_leak_user_dirs() {
-        let root = Path::new(r"C:\Users\Quintessa\Games\ViceCity");
+        let root = Path::new(r"C:\Users\Player\Games\Title");
         assert_eq!(
-            canonicalize_module_path(Path::new(r"C:\Users\Quintessa\Games\ViceCity\bin\larp.exe"), root),
+            canonicalize_module_path(Path::new(r"C:\Users\Player\Games\Title\bin\larp.exe"), root),
             ("<INSTALL>", r"<INSTALL>\bin\larp.exe".to_owned())
         );
         assert_eq!(
-            canonicalize_module_path(Path::new(r"C:\Users\Quintessa\Games\ViceCity\mods\winmm.dll"), root),
+            canonicalize_module_path(Path::new(r"C:\Users\Player\Games\Title\mods\winmm.dll"), root),
             ("<MODS>", r"<MODS>\mods\winmm.dll".to_owned())
         );
         assert_eq!(

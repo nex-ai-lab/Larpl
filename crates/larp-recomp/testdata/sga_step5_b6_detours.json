@@ -1,0 +1,37 @@
+[
+  {
+    "rva": "0x248d810",
+    "expected_prologue_hex": "56574883ec28e8d54ca203488b0596614b08488338000f95",
+    "hal_export_name": "nvi_sga_swapchain_hdr_rebuild_if_changed_248d810"
+  },
+  {
+    "rva": "0x247fd30",
+    "expected_prologue_hex": "41574156565753b880200300e8ff731c034829c4c5f857c0",
+    "hal_export_name": "nvi_sga_pso_create_compute_cached_247fd30"
+  },
+  {
+    "rva": "0xfa09f0",
+    "expected_prologue_hex": "4157415641554154565755534883ec38813a44584243b802",
+    "hal_export_name": "nvi_sga_root_sig_create_from_dxbc_cached_fa09f0"
+  },
+  {
+    "rva": "0x5121980",
+    "expected_prologue_hex": "41574156415456575553b8a01b0000e8ac5752004829c444",
+    "hal_export_name": "nvi_sga_tex_get_plane_layout_cached_5121980"
+  },
+  {
+    "rva": "0x75480",
+    "expected_prologue_hex": "4157415641554154565755534881ecb80000004889ce8b49",
+    "hal_export_name": "nvi_sga_rtas_prepare_prebuild_inputs_75480"
+  },
+  {
+    "rva": "0x193de10",
+    "expected_prologue_hex": "415741564154565755534881ece00000000fb7690e4889d7",
+    "hal_export_name": "nvi_sga_tex_create_d3d_resource_193de10"
+  },
+  {
+    "rva": "0x50a5eb0",
+    "expected_prologue_hex": "4157415641554154565755534881ecf8000000448ba98c26",
+    "hal_export_name": "nvi_sga_gctx_clear_bound_targets_50a5eb0"
+  }
+]

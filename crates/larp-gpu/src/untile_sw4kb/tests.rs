@@ -281,7 +281,7 @@ fn check_debug_messages(device: &ID3D12Device, context: &str) -> (bool, u64) {
 }
 
 fn blackwell_agility_device() -> (ID3D12Device, bool, &'static str) {
-    // SAFETY: loads Agility SDK 1.620.2 (`.\D3D12\D3D12Core.dll` + `d3d12SDKLayers.dll`) via
+    // SAFETY: loads Agility SDK 1.621.0 (`.\D3D12\D3D12Core.dll` + `d3d12SDKLayers.dll`) via
     // `ID3D12SDKConfiguration1::CreateDeviceFactory`, falling back to system D3D12 if needed.
     unsafe {
         let dxgi: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
@@ -304,7 +304,7 @@ fn blackwell_agility_device() -> (ID3D12Device, bool, &'static str) {
                 if D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut config).is_ok()
                     && let Some(config) = config
                     && let Ok(factory) =
-                        config.CreateDeviceFactory::<_, ID3D12DeviceFactory>(620, windows::core::s!(".\\D3D12\\"))
+                        config.CreateDeviceFactory::<_, ID3D12DeviceFactory>(621, windows::core::s!(".\\D3D12\\"))
                 {
                     let debug_on = match factory.GetConfigurationInterface::<ID3D12Debug>(&CLSID_D3D12Debug) {
                         Ok(debug) => {
@@ -319,8 +319,8 @@ fn blackwell_agility_device() -> (ID3D12Device, bool, &'static str) {
                     let mut device: Option<ID3D12Device> = None;
                     factory
                         .CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
-                        .expect("Agility 1.620.2 CreateDevice on GB202");
-                    return (device.unwrap(), debug_on, "agility-1.620.2");
+                        .expect("Agility 1.621.0 CreateDevice on GB202");
+                    return (device.unwrap(), debug_on, "agility-1.621.0");
                 }
                 let mut debug: Option<ID3D12Debug> = None;
                 let debug_on = if D3D12GetDebugInterface(&mut debug).is_ok()
@@ -897,7 +897,7 @@ fn test_device10() -> Option<(ID3D12Device, ID3D12Device10)> {
         if D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut config).is_ok()
             && let Some(config) = config
             && let Ok(factory) =
-                config.CreateDeviceFactory::<_, ID3D12DeviceFactory>(620, windows::core::s!(".\\D3D12\\"))
+                config.CreateDeviceFactory::<_, ID3D12DeviceFactory>(621, windows::core::s!(".\\D3D12\\"))
         {
             let mut device: Option<ID3D12Device> = None;
             if factory.CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok()

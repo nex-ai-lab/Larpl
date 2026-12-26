@@ -224,6 +224,10 @@ pub struct Globals {
     pub jobs_pending: usize,
     pub jobs_reading: usize,
     pub jobs_reading_tail: usize,
+    /// Monotonic render-frame counter (`u32`), compared against `job + 0x88`
+    /// at the top of the pending-jobs drain loop (`0x4fd22d0`) when called
+    /// from the per-frame render tick (`param_1 == 0`).
+    pub render_frame: usize,
     /// `word_14A943AB8`: a texture is tracked (has a resource object of
     /// its own) when its +0x12 minus 1 is below this u16.
     pub tracked: usize,
@@ -430,6 +434,7 @@ const MIPS: &[Mips] = &[Mips {
         jobs_pending: 0x9C3_D808,
         jobs_reading: 0x9C3_D818,
         jobs_reading_tail: 0x9C3_D820,
+        render_frame: 0xA94_37AC,
         tracked: 0xA94_3AB8,
         readback_done: 0x8D4_2B44,
         readback_dict: 0x8D4_2B40,
@@ -450,5 +455,6 @@ const MIPS: &[Mips] = &[Mips {
 
 /// The table of the build with this BLAKE3 hash, if we have one for it.
 pub fn mips(blake3_hex: &str) -> Option<&'static Mips> {
-    MIPS.iter().find(|m| m.blake3.eq_ignore_ascii_case(blake3_hex))
+    let key = crate::canonical_blake3(blake3_hex);
+    MIPS.iter().find(|m| m.blake3.eq_ignore_ascii_case(key))
 }

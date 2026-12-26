@@ -1239,7 +1239,7 @@ pub(crate) fn with_loops_open<R>(on: bool, f: impl FnOnce() -> R) -> R {
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
 /// and every block that reaches one of its back edges without passing it).
-fn loops(blocks: &[Block]) -> Vec<(usize, Vec<bool>)> {
+pub(crate) fn loops(blocks: &[Block]) -> Vec<(usize, Vec<bool>)> {
     let n = blocks.len();
     let order = reverse_postorder(blocks);
     let mut index = vec![usize::MAX; n];

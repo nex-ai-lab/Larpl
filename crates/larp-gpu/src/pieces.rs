@@ -149,6 +149,72 @@ const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
 
+/// Optional draw-probe view of the live pieces' written bits. Writers already
+/// hold STATE. Use one bit per 64 KiB block for whole blocks of a large piece,
+/// and one bit per allocation unit for smaller pieces and unaligned edges.
+struct WrittenProbe {
+    base: u64,
+    units: Box<[AtomicU64]>,
+    blocks: Box<[AtomicU64]>,
+}
+
+const PROBE_BLOCK_UNITS: u64 = (64 << 10) / UNIT;
+static WRITTEN_PROBE: OnceLock<WrittenProbe> = OnceLock::new();
+
+fn probe_mark_written(address: u64, len: u64, written: bool) {
+    let Some(probe) = WRITTEN_PROBE.get() else { return };
+    if probe.base != RANGE[0].load(Relaxed) {
+        return;
+    }
+    let Some(first) = address.checked_sub(probe.base).map(|offset| offset / UNIT) else { return };
+    let end = first + len.max(UNIT).div_ceil(UNIT);
+    if end > probe.units.len() as u64 * 64 {
+        return;
+    }
+    let first_block = first.div_ceil(PROBE_BLOCK_UNITS);
+    let past_block = end / PROBE_BLOCK_UNITS;
+    if first_block < past_block {
+        probe_mark_bits(&probe.units, first, first_block * PROBE_BLOCK_UNITS, written);
+        probe_mark_bits(&probe.units, past_block * PROBE_BLOCK_UNITS, end, written);
+        probe_mark_bits(&probe.blocks, first_block, past_block, written);
+    } else {
+        probe_mark_bits(&probe.units, first, end, written);
+    }
+}
+
+fn probe_mark_bits(words: &[AtomicU64], first: u64, end: u64, written: bool) {
+    if first >= end {
+        return;
+    }
+    for word in first / 64..=(end - 1) / 64 {
+        let low = first.saturating_sub(word * 64) as u32;
+        let high = (end - word * 64).min(64) as u32;
+        let mask = (u64::MAX << low) & (u64::MAX >> (64 - high));
+        if written {
+            words[word as usize].fetch_or(mask, Ordering::Release);
+        } else {
+            words[word as usize].fetch_and(!mask, Ordering::Release);
+        }
+    }
+}
+
+/// Does the piece at this address require card-side reads? No live piece
+/// here is equivalent to readable_unwritten returning title memory itself.
+pub(crate) fn probe_written(address: u64) -> Option<bool> {
+    if !holds(address, 1) {
+        return Some(false);
+    }
+    let probe = WRITTEN_PROBE.get()?;
+    if probe.base != RANGE[0].load(Relaxed) {
+        return None;
+    }
+    let unit = address.checked_sub(probe.base)? / UNIT;
+    let bit = |words: &[AtomicU64], at: u64| {
+        Some(words.get((at / 64) as usize)?.load(Ordering::Acquire) & (1 << (at % 64)) != 0)
+    };
+    Some(bit(&probe.blocks, unit / PROBE_BLOCK_UNITS)? || bit(&probe.units, unit)?)
+}
+
 /// The reserved range: start and length (0 before [`open`]).
 static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -156,6 +222,13 @@ static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// front end, beside the arena, before the title runs).
 pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
+    if crate::perf_flags::pc_native_telemetry() || crate::pc_bindless::native_emit() {
+        WRITTEN_PROBE.get_or_init(|| WrittenProbe {
+            base: base as u64,
+            units: (0..(slots * LARGE / UNIT / 64)).map(|_| AtomicU64::new(0)).collect(),
+            blocks: (0..(slots * LARGE / UNIT / PROBE_BLOCK_UNITS / 64)).map(|_| AtomicU64::new(0)).collect(),
+        });
+    }
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
     let old = SHADOWS.reset(slots as usize);
@@ -205,6 +278,24 @@ enum Kind {
     Other = 2,
 }
 
+impl Kind {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Placed,
+            1 => Self::VertexCopy,
+            _ => Self::Other,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Placed => "placed",
+            Self::VertexCopy => "vertex_copy",
+            Self::Other => "other",
+        }
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 const KINDS: [&str; 3] = ["placed", "vertex copy", "other"];
 
@@ -230,12 +321,12 @@ struct Piece {
     system: usize,
     used: usize,
     object: usize,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     bind: u16,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// Guest CPU interior pages were already handled by `LARP_EVICT_PIECES`.
+    evicted: bool,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
@@ -252,6 +343,7 @@ impl Piece {
 
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
+    bytes: u64,
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
@@ -316,6 +408,7 @@ struct State {
     taken: Vec<bool>,
     /// By address.
     pieces: BTreeMap<u64, Piece>,
+    live_bytes: u64,
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
     /// system ranges may meet each other's).
     by_system: crate::host::FastMap<usize, Vec<u64>>,
@@ -334,6 +427,10 @@ struct State {
     retiring: VecDeque<(u64, u32, u32, SettledDrop)>,
     /// Copies waiting for the next submission.
     copies: Vec<crate::host::CopyUp>,
+    /// Uploaded pieces queued for guest-CPU probe/discard once their GPU copy finishes.
+    evict_queued: Vec<eviction::PendingEvict>,
+    /// In-flight GPU upload batches stamped with their submission number.
+    evict_inflight: VecDeque<(u64, Vec<eviction::PendingEvict>)>,
     /// Bytes in queued copies plus bytes reserved by upload writers.
     bytes: u64,
     /// The part of `bytes` that has yet to become a queued copy.
@@ -364,6 +461,13 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 
 #[derive(Default)]
 pub(crate) struct VramSnapshot {
+    pub(crate) whole_bytes: u64,
+    pub(crate) own_bytes: u64,
+    pub(crate) own_buffers: usize,
+    pub(crate) live_bytes: u64,
+    pub(crate) live_pieces: usize,
+    pub(crate) sparse_reserved_bytes: u64,
+    pub(crate) sparse_mapped_bytes: u64,
     pub(crate) whole_256m_total: usize,
     pub(crate) whole_256m_empty: usize,
     pub(crate) reserved_units: u64,
@@ -375,14 +479,55 @@ pub(crate) fn vram_snapshot() -> VramSnapshot {
     state.vram_snapshot()
 }
 
+const LANES: usize = 8;
+
+#[repr(align(64))]
+pub(crate) struct Lane<T = Shadow> {
+    owner: Arc<T>,
+}
+
+impl<T> Lane<T> {
+    #[inline]
+    pub(crate) fn owner(&self) -> &Arc<T> {
+        &self.owner
+    }
+}
+
+type Lanes<T> = Arc<[Arc<Lane<T>>; LANES]>;
+
+fn lanes_of<T>(owner: Arc<T>) -> Lanes<T> {
+    Arc::new(std::array::from_fn(|_| Arc::new(Lane { owner: Arc::clone(&owner) })))
+}
+
+thread_local! {
+    static LANE: std::cell::Cell<usize> = const { std::cell::Cell::new(LANES) };
+}
+
+#[inline]
+fn thread_lane() -> usize {
+    let lane = LANE.get();
+    if lane < LANES {
+        return lane;
+    }
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let lane = NEXT.fetch_add(1, Relaxed) % LANES;
+    LANE.set(lane);
+    lane
+}
+
 struct ShadowSlot<T = Shadow> {
-    shadow: Arc<T>,
+    lanes: Lanes<T>,
     raw: OnceLock<Arc<RawBacking>>,
-    /// True only for permanent sparse large arenas (`large && sparse.is_some()`),
-    /// which `reclaim_empty` never detaches. Reclaimable whole 256 MiB buffers
-    /// (`sparse.is_none()`) and transient `Own` buffers (`!large`) stay `false`
-    /// so idle threads never pin reclaimable VRAM in TLS.
-    cacheable: bool,
+}
+
+impl<T> ShadowSlot<T> {
+    fn new(lanes: Lanes<T>) -> Self {
+        Self { lanes, raw: OnceLock::new() }
+    }
+
+    fn lane(&self) -> Arc<Lane<T>> {
+        Arc::clone(&self.lanes[thread_lane()])
+    }
 }
 
 #[derive(Default)]
@@ -417,48 +562,44 @@ struct Aligned<T>(T);
 const SHADOW_CACHE_SLOTS: usize = 64;
 
 #[cfg(any(not(feature = "diagnostics"), test))]
-enum CachedShadow<T> {
-    Permanent(std::rc::Rc<Arc<T>>),
-    Transient(std::sync::Weak<T>),
-    Empty,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    arena: u64,
+    revision: u64,
 }
 
 #[cfg(any(not(feature = "diagnostics"), test))]
 struct CachedShadowSlot<T> {
     slot: u32,
-    shadow: CachedShadow<T>,
+    stamp: Stamp,
+    lane: Option<std::sync::Weak<Lane<T>>>,
 }
 
 #[cfg(any(not(feature = "diagnostics"), test))]
 struct PieceShadowCache<T> {
-    epoch: u64,
     slots: [Option<CachedShadowSlot<T>>; SHADOW_CACHE_SLOTS],
+    #[cfg(not(feature = "diagnostics"))]
+    swept_mutation: u64,
 }
 
 #[cfg(any(not(feature = "diagnostics"), test))]
 impl<T> PieceShadowCache<T> {
-    const fn new(epoch: u64) -> Self {
-        Self { epoch, slots: [const { None }; SHADOW_CACHE_SLOTS] }
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; SHADOW_CACHE_SLOTS],
+            #[cfg(not(feature = "diagnostics"))]
+            swept_mutation: 0,
+        }
     }
 }
 
-#[cfg(any(not(feature = "diagnostics"), test))]
-#[derive(Debug)]
-enum ShadowHit<T> {
-    Kept(std::rc::Rc<Arc<T>>),
-    Shared(Arc<T>),
-}
-
-/// Epoch-validated slot table for piece buffer host copies.
-///
-/// Permanent sparse large arenas (`cacheable == true`) are cached per-thread
-/// in TLS as `Rc<Arc<Shadow>>` so the 8 Subrender threads avoid both the
-/// global `RwLock` and shared `Arc` refcount cache-line bouncing on every
-/// `shadow::found()`. Reclaimable whole buffers and transient `Own` buffers
-/// (`cacheable == false`) return `Found::Shared` without pinning in TLS.
+/// Writers hold the slots lock for both the mapping change and its revision
+/// publication. Revision storage is allocated once and never relocated.
 struct PieceShadowTable<T = Shadow> {
     slots: RwLock<Vec<Option<ShadowSlot<T>>>>,
-    epoch: Aligned<AtomicU64>,
+    arena: Aligned<AtomicU64>,
+    mutations: AtomicU64,
+    revisions: OnceLock<Box<[AtomicU64]>>,
 }
 
 impl<T> Default for PieceShadowTable<T> {
@@ -471,16 +612,18 @@ impl<T> PieceShadowTable<T> {
     const fn new() -> Self {
         Self {
             slots: RwLock::new(Vec::new()),
-            epoch: Aligned(AtomicU64::new(1)),
+            arena: Aligned(AtomicU64::new(0)),
+            mutations: AtomicU64::new(0),
+            revisions: OnceLock::new(),
         }
     }
 
     #[cfg(test)]
     fn from_slots(slots: Vec<Option<ShadowSlot<T>>>) -> Self {
-        Self {
-            slots: RwLock::new(slots),
-            epoch: Aligned(AtomicU64::new(1)),
-        }
+        let table = Self::new();
+        drop(table.reset(slots.len()));
+        *table.write() = slots;
+        table
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<Option<ShadowSlot<T>>>> {
@@ -492,10 +635,28 @@ impl<T> PieceShadowTable<T> {
     }
 
     fn reset(&self, count: usize) -> Vec<Option<ShadowSlot<T>>> {
+        static NEXT_ARENA: AtomicU64 = AtomicU64::new(1);
         let mut slots = self.write();
         let old = std::mem::replace(&mut *slots, (0..count).map(|_| None).collect());
-        invalidate_shadow_cache(&self.epoch.0);
+        // Reserve an initial 64 GiB worth of slot metadata. If a later
+        // arena grows beyond this allocation, additional slots use the lock.
+        self.revisions.get_or_init(|| (0..count.max(256)).map(|_| AtomicU64::new(0)).collect());
+        let generation = NEXT_ARENA.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .unwrap_or(u64::MAX);
+        self.arena.0.store(generation, Ordering::Release);
+        self.mutations.fetch_add(1, Ordering::Release);
         old
+    }
+
+    fn revision(&self, slot: u32) -> Option<&AtomicU64> {
+        self.revisions.get()?.get(slot as usize)
+    }
+
+    fn invalidate(&self, slot: u32) {
+        if let Some(rev) = self.revision(slot) {
+            rev.store(rev.load(Ordering::Relaxed).saturating_add(1), Ordering::Release);
+        }
+        self.mutations.fetch_add(1, Ordering::Release);
     }
 
     fn set_range_with(
@@ -503,23 +664,19 @@ impl<T> PieceShadowTable<T> {
         start: u32,
         count: u32,
         value: Arc<T>,
-        cacheable: bool,
         after_write: impl FnOnce(),
     ) -> Vec<ShadowSlot<T>> {
-        let mut displaced = Vec::new();
+        let lanes = lanes_of(value);
+        let mut displaced = Vec::with_capacity(count as usize);
         let mut slots = self.write();
         for s in start..start + count {
-            if let Some(e) = slots.get_mut(s as usize)
-                && let Some(old) = e.replace(ShadowSlot {
-                    shadow: Arc::clone(&value),
-                    raw: OnceLock::new(),
-                    cacheable,
-                })
-            {
-                displaced.push(old);
+            if let Some(e) = slots.get_mut(s as usize) {
+                if let Some(old) = e.replace(ShadowSlot::new(Arc::clone(&lanes))) {
+                    displaced.push(old);
+                }
+                self.invalidate(s);
             }
         }
-        invalidate_shadow_cache(&self.epoch.0);
         after_write();
         displaced
     }
@@ -530,40 +687,52 @@ impl<T> PieceShadowTable<T> {
         slot: u32,
         slots: u32,
     ) -> Vec<ShadowSlot<T>> {
-        detach_shadows(shadows, &self.epoch.0, slot, slots)
+        let detached = (slot..slot + slots).filter_map(|s| {
+            let entry = shadows.get_mut(s as usize)?.take()?;
+            self.invalidate(s);
+            Some(entry)
+        }).collect();
+        let start = slot_address(slot);
+        crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
+        detached
     }
 
-    fn get_shared(&self, slot: u32) -> Option<Arc<T>> {
-        self.read()
-            .get(slot as usize)?
-            .as_ref()
-            .map(|entry| Arc::clone(&entry.shadow))
+    fn get_lane(&self, slot: u32) -> Option<Arc<Lane<T>>> {
+        self.read().get(slot as usize)?.as_ref().map(ShadowSlot::lane)
     }
 
     #[cfg(any(not(feature = "diagnostics"), test))]
     #[inline]
-    fn lookup(&self, slot: u32, tls: &std::cell::RefCell<PieceShadowCache<T>>) -> Option<ShadowHit<T>> {
-        let epoch = self.epoch.0.load(Ordering::Acquire);
+    fn stamp(&self, slot: u32) -> Option<Stamp> {
+        let arena = self.arena.0.load(Ordering::Acquire);
+        let revision = self.revision(slot)?.load(Ordering::Acquire);
+        (arena != 0 && arena != u64::MAX && revision != u64::MAX).then_some(Stamp { arena, revision })
+    }
+
+    #[cfg(any(not(feature = "diagnostics"), test))]
+    #[inline]
+    fn lookup(&self, slot: u32, tls: &std::cell::RefCell<PieceShadowCache<T>>) -> Option<Arc<Lane<T>>> {
+        let Some(stamp) = self.stamp(slot) else { return self.get_lane(slot) };
         let index = slot as usize & (SHADOW_CACHE_SLOTS - 1);
+        if let Ok(cache) = tls.try_borrow()
+            && let Some(entry) = &cache.slots[index]
+            && entry.slot == slot && entry.stamp == stamp
         {
-            let cache = tls.borrow();
-            if epoch != u64::MAX && cache.epoch == epoch
-                && let Some(entry) = &cache.slots[index]
-                && entry.slot == slot
-            {
-                match &entry.shadow {
-                    CachedShadow::Permanent(rc) => return Some(ShadowHit::Kept(std::rc::Rc::clone(rc))),
-                    CachedShadow::Transient(weak) => {
-                        let shadow = weak.upgrade();
-                        drop(cache);
-                        if let Some(shadow) = shadow
-                            && self.epoch.0.load(Ordering::Acquire) == epoch
-                        {
-                            return Some(ShadowHit::Shared(shadow));
-                        }
-                    }
-                    CachedShadow::Empty => return None,
-                }
+            let answer = match &entry.lane {
+                Some(weak) => weak.upgrade().map(Some),
+                None => Some(None),
+            };
+            // Pins held by active lookups are scoped to the answer. A
+            // replacement racing the upgrade must fail this second check.
+            drop(cache);
+            #[cfg(test)]
+            if let Some(replace) = BEFORE_RECHECK.take() {
+                replace();
+            }
+            match answer {
+                Some(answer) if self.stamp(slot) == Some(stamp) => return answer,
+                Some(_) => {}
+                None => ANSWERS.add([(LANE_ENDED, 1)]),
             }
         }
         self.lookup_miss(slot, index, tls)
@@ -577,36 +746,28 @@ impl<T> PieceShadowTable<T> {
         slot: u32,
         index: usize,
         tls: &std::cell::RefCell<PieceShadowCache<T>>,
-    ) -> Option<ShadowHit<T>> {
-        let (entry, read_epoch) = {
+    ) -> Option<Arc<Lane<T>>> {
+        let (lane, stamp) = {
             let slots = self.read();
-            let read_epoch = self.epoch.0.load(Ordering::Acquire);
-            let entry = slots
-                .get(slot as usize)
-                .and_then(|e| e.as_ref())
-                .map(|entry| (Arc::clone(&entry.shadow), entry.cacheable));
-            (entry, read_epoch)
+            let lane = slots.get(slot as usize).and_then(Option::as_ref).map(ShadowSlot::lane);
+            (lane, self.stamp(slot))
         };
-        let (shadow, hit) = match entry {
-            Some((shadow, true)) => {
-                let rc = std::rc::Rc::new(shadow);
-                (CachedShadow::Permanent(std::rc::Rc::clone(&rc)), Some(ShadowHit::Kept(rc)))
-            }
-            Some((shadow, false)) => (CachedShadow::Transient(Arc::downgrade(&shadow)), Some(ShadowHit::Shared(shadow))),
-            None => (CachedShadow::Empty, None),
-        };
-        let (stale, displaced) = {
-            let mut cache = tls.borrow_mut();
-            // Release the previous generation's permanent owners on the first
-            // miss after a mutation, even if their slots are never looked up again.
-            let stale = (cache.epoch != read_epoch)
-                .then(|| std::mem::replace(&mut *cache, PieceShadowCache::new(read_epoch)));
-            let displaced = cache.slots[index].replace(CachedShadowSlot { slot, shadow });
-            (stale, displaced)
-        };
-        drop((stale, displaced));
-        hit
+        let mut displaced = None;
+        if let Some(stamp) = stamp
+            && let Ok(mut cache) = tls.try_borrow_mut()
+        {
+            displaced = cache.slots[index]
+                .replace(CachedShadowSlot { slot, stamp, lane: lane.as_ref().map(Arc::downgrade) })
+                .and_then(|old| old.lane);
+        }
+        drop(displaced);
+        lane
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_RECHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 type ShadowSlots = PieceShadowTable<Shadow>;
@@ -616,7 +777,40 @@ static SHADOWS: ShadowSlots = PieceShadowTable::new();
 #[cfg(not(feature = "diagnostics"))]
 thread_local! {
     static PIECE_CACHE: std::cell::RefCell<PieceShadowCache<Shadow>> =
-        const { std::cell::RefCell::new(PieceShadowCache::new(0)) };
+        const { std::cell::RefCell::new(PieceShadowCache::new()) };
+}
+
+/// Sweep this thread's stale metadata before it parks. Idle cache entries
+/// hold weak references, so revocation never depends on another thread waking.
+pub fn sweep_stale_tls_cache() {
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let current = SHADOWS.mutations.load(Ordering::Acquire);
+        let _ = PIECE_CACHE.try_with(|tls| {
+            if tls.try_borrow().is_ok_and(|cache| cache.swept_mutation == current) {
+                return;
+            }
+            let mut displaced: [Option<std::sync::Weak<Lane>>; SHADOW_CACHE_SLOTS] =
+                [const { None }; SHADOW_CACHE_SLOTS];
+            let mut count = 0usize;
+            if let Ok(mut cache) = tls.try_borrow_mut() {
+                if cache.swept_mutation == current {
+                    return;
+                }
+                cache.swept_mutation = current;
+                for entry in &mut cache.slots {
+                    if entry.as_ref().is_some_and(|e| SHADOWS.stamp(e.slot) != Some(e.stamp)) {
+                        if let Some(weak) = entry.take().and_then(|old| old.lane) {
+                            displaced[count] = Some(weak);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            // Drop displaced `Weak` control blocks outside the `RefCell` borrow.
+            drop(displaced);
+        });
+    }
 }
 
 pub(crate) fn pin_raw(address: u64, shadow: &Arc<Shadow>) -> Option<RawPin> {
@@ -631,7 +825,7 @@ fn pin_raw_slot(shadows: &ShadowSlots, slot: u32, shadow: &Arc<Shadow>) -> Optio
     let entry = shadows.get(slot as usize)?.as_ref()?;
     // The raw directory may have found this copy just before it detached.
     // The read lock prevents detachment between this check and taking a pin.
-    Arc::ptr_eq(&entry.shadow, shadow).then(|| {
+    Arc::ptr_eq(entry.lanes[0].owner(), shadow).then(|| {
         let backing = entry.raw.get_or_init(Arc::default).clone();
         backing.pins.fetch_add(1, Ordering::Release);
         RawPin { backing }
@@ -664,31 +858,25 @@ fn raw_mapped(shadows: &[Option<ShadowSlot>], slot: u32, slots: u32) -> bool {
     })
 }
 
-// Writers hold the slots write lock. At saturation, permanently bypass TLS
-// hits so that even a dormant reader can never match a recycled generation.
-fn invalidate_shadow_cache(epoch: &AtomicU64) {
-    epoch.store(epoch.load(Ordering::Relaxed).saturating_add(1), Ordering::Release);
-}
-
-fn detach_shadows<T>(
-    shadows: &mut [Option<ShadowSlot<T>>],
-    epoch: &AtomicU64,
-    slot: u32,
-    slots: u32,
-) -> Vec<ShadowSlot<T>> {
-    let detached = (slot..slot + slots).filter_map(|s| shadows.get_mut(s as usize)?.take()).collect();
-    invalidate_shadow_cache(epoch);
-    let start = slot_address(slot);
-    crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
-    detached
-}
-
 impl State {
     fn vram_snapshot(&self) -> VramSnapshot {
-        let mut snapshot = VramSnapshot { reserved_units: self.reserved_units, ..VramSnapshot::default() };
-        for buffer in self.buffers.values().filter(|b| b.sparse.is_none() && b.free.is_some()) {
-            snapshot.whole_256m_total += 1;
-            snapshot.whole_256m_empty += usize::from(buffer.is_empty_whole());
+        // Bounded by the slot count, independent of the number of live pieces.
+        let mut snapshot = VramSnapshot {
+            reserved_units: self.reserved_units, live_bytes: self.live_bytes, live_pieces: self.pieces.len(),
+            sparse_mapped_bytes: crate::sparse::geometry_mapped_chunks() * CHUNK,
+            ..VramSnapshot::default()
+        };
+        for buffer in self.buffers.values() {
+            if buffer.sparse.is_some() {
+                snapshot.sparse_reserved_bytes += buffer.bytes;
+            } else if buffer.free.is_none() {
+                snapshot.own_buffers += 1;
+                snapshot.own_bytes += buffer.bytes;
+            } else {
+                snapshot.whole_256m_total += 1;
+                snapshot.whole_256m_empty += usize::from(buffer.is_empty_whole());
+                snapshot.whole_bytes += buffer.bytes;
+            }
         }
         snapshot
     }
@@ -870,6 +1058,17 @@ impl State {
     fn next_rest(&self) -> u64 {
         self.resting.front().map_or(u64::MAX, |r| r.0)
             .min(self.retiring.front().map_or(u64::MAX, |r| r.0))
+            .min(self.evict_inflight.front().map_or(u64::MAX, |r| r.0))
+    }
+
+    fn take_ready_evictions(&mut self, finished: u64) -> Vec<eviction::PendingEvict> {
+        let mut ready = Vec::new();
+        while self.evict_inflight.front().is_some_and(|r| r.0 <= finished) {
+            if let Some((_, mut batch)) = self.evict_inflight.pop_front() {
+                ready.append(&mut batch);
+            }
+        }
+        ready
     }
 
     fn publish_next_rest(&self) {
@@ -929,9 +1128,9 @@ impl State {
         large: bool,
         take_n: u32,
     ) {
-        let cacheable = large && sparse.is_some();
         let start = slot_address(slot);
-        let displaced = SHADOWS.set_range_with(slot, slots, shadow, cacheable, || {
+        let bytes = shadow.span().1;
+        let displaced = SHADOWS.set_range_with(slot, slots, shadow, || {
             for s in slot..slot + slots {
                 self.taken[s as usize] = true;
             }
@@ -947,7 +1146,7 @@ impl State {
             map
         });
         self.buffers.insert(slot, Buffer {
-            resource, slots, free, sparse, reserved_units: 0, live_units: take_n, resting_units: 0, empty_since: None,
+            bytes, resource, slots, free, sparse, reserved_units: 0, live_units: take_n, resting_units: 0, empty_since: None,
         });
         if large {
             self.large_made += 1;
@@ -1000,13 +1199,19 @@ impl State {
     /// submissions started now have finished, and the staged views' entries
     /// of the views the title made of it end
     /// (`crate::descriptor::stage::left`).
-    fn release(&mut self, address: u64) {
-        self.release_at(address, crate::host::started);
+    fn release(&mut self, address: u64) -> Option<(usize, usize)> {
+        let released = self.release_at(address, crate::host::started);
         self.publish_next_rest();
+        released
     }
 
-    fn release_at(&mut self, address: u64, started: impl FnOnce() -> u64) {
-        let Some(p) = self.pieces.remove(&address) else { return };
+    fn release_at(&mut self, address: u64, started: impl FnOnce() -> u64) -> Option<(usize, usize)> {
+        let p = self.pieces.remove(&address)?;
+        self.live_bytes -= p.len;
+        if p.written {
+            probe_mark_written(address, p.len, false);
+        }
+        let sys_range = (p.system, p.used);
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
@@ -1030,6 +1235,7 @@ impl State {
             Rest::Units(p.slot, (p.offset / UNIT) as u32, n, p.span)
         };
         self.resting.push_back((started, rest));
+        Some(sys_range)
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -1175,11 +1381,19 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     if !crate::pager::in_arena(system, len.max(1)) {
         // The object was made before, over memory in the arena, and not
         // ended since: that piece is not its any more.
-        if let Some(s) = state().as_mut()
-            && let Some(old) = s.by_object.get(&object).copied()
-        {
-            s.release(old);
-            add(REMADE, 1);
+        let released_range = {
+            let mut g = state();
+            if let Some(s) = g.as_mut()
+                && let Some(old) = s.by_object.get(&object).copied()
+            {
+                add(REMADE, 1);
+                s.release(old)
+            } else {
+                None
+            }
+        };
+        if let Some((sys, used)) = released_range {
+            eviction::on_range_released(sys, used);
         }
         return None;
     }
@@ -1306,7 +1520,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         }
     };
     let (slot, offset, span, new_buf) = allocated;
-    let (address, id) = {
+    let (address, id, remade_range) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
         if let Some((slots, resource, shadow, sparse, large, n)) = new_buf {
@@ -1317,10 +1531,12 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         }
         // The same object made again with no end between: its piece is
         // not the title's any more.
-        if let Some(&old) = s.by_object.get(&object) {
-            s.release(old);
+        let remade_range = if let Some(&old) = s.by_object.get(&object) {
             add(REMADE, 1);
-        }
+            s.release(old)
+        } else {
+            None
+        };
         let meeting = s.meeting(system, system + len.max(1));
         let over = !meeting.is_empty();
         if over {
@@ -1342,6 +1558,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         let address = slot_address(slot) + offset;
         s.next_id += 1;
         let id = s.next_id;
+        s.live_bytes += plen;
         s.pieces.insert(
             address,
             Piece {
@@ -1355,6 +1572,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
+                evicted: false,
                 span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -1364,12 +1582,15 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.by_system.entry(part).or_default().push(address);
         }
         s.by_object.insert(object, address);
-        (address, id)
+        (address, id, remade_range)
     };
+    if let Some((sys, used)) = remade_range {
+        eviction::on_range_released(sys, used);
+    }
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
+    go_up(address, id, system, len, 0, false);
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
@@ -1379,9 +1600,12 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
 /// The piece made at `address` was not used after all (the title's
 /// creation failed after it): released at once.
 pub fn unmade(address: u64) {
-    let mut g = state();
-    if let Some(s) = g.as_mut() {
-        s.release(address);
+    let released_range = {
+        let mut g = state();
+        g.as_mut().and_then(|s| s.release(address))
+    };
+    if let Some((sys, used)) = released_range {
+        eviction::on_range_released(sys, used);
     }
 }
 
@@ -1393,22 +1617,48 @@ pub fn ended(object: usize, system: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    match s.by_object.get(&object).copied() {
-        Some(address) => {
-            s.release(address);
-            add(ENDED, 1);
+    let released_range = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        match s.by_object.get(&object).copied() {
+            Some(address) => {
+                add(ENDED, 1);
+                s.release(address)
+            }
+            None if crate::pager::in_arena(system, 1) => {
+                add(ENDED_NO_PIECE, 1);
+                None
+            }
+            None => None,
         }
-        None if crate::pager::in_arena(system, 1) => add(ENDED_NO_PIECE, 1),
-        None => {}
+    };
+    if let Some((sys, used)) = released_range {
+        eviction::on_range_released(sys, used);
     }
+}
+
+fn read_with_probe_restore(
+    probe_active: bool,
+    system: usize,
+    into: &mut [u8],
+    tag: eviction::LayerTag,
+    mut read_fn: impl FnMut(*const u8, &mut [u8]) -> bool,
+) -> bool {
+    if !probe_active {
+        return read_fn(system as *const u8, into);
+    }
+    eviction::on_layer_read(system, into.len(), tag);
+    if read_fn(system as *const u8, into) {
+        return true;
+    }
+    eviction::on_layer_read(system, into.len(), tag);
+    read_fn(system as *const u8, into)
 }
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
 /// piece is gone by then.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, from_filled: bool) {
     if len == 0 {
         return;
     }
@@ -1423,17 +1673,30 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    let tag = if from_filled {
+        eviction::LayerTag::Filled
+    } else {
+        eviction::LayerTag::OverlapMake
+    };
+    let read_ok = read_with_probe_restore(eviction::is_probe(), system, into, tag, crate::host::read_title);
+    if !read_ok {
         add(UNREADABLE, 1);
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    else {
+    let Some((to, offset_in, evict_cand)) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| {
+        let to = s.buffers.get(&p.slot)?.resource.clone();
+        let evict_cand = if read_ok && !from_filled {
+            eviction::config()
+                .and_then(|cfg| eviction::plan_candidate(cfg, p.id, address, p.system, p.used, p.kind, p.bind))
+        } else {
+            None
+        };
+        Some((to, p.offset, evict_cand))
+    }) else {
         release_room(g, &DRAINED, bytes);
         return;
     };
-    let (to, offset_in) = to;
     s.queue_upload(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
@@ -1443,6 +1706,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         len: bytes,
         upload_guard: Some(buffer),
     });
+    if let Some(cand) = evict_cand {
+        s.evict_queued.push(cand);
+    }
     HAS_COPIES.store(true, Ordering::Release);
 }
 
@@ -1520,8 +1786,15 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     }
     let mut g = state();
     let Some(s) = g.as_mut() else { return Vec::new() };
+    let ready_evictions = s.take_ready_evictions(crate::host::finished());
     let settled_drop = s.settle(true);
     let copies = s.take_uploads();
+    if !s.evict_queued.is_empty() {
+        let stamp = crate::host::started().max(crate::host::finished().saturating_add(1));
+        let batch = std::mem::take(&mut s.evict_queued);
+        s.evict_inflight.push_back((stamp, batch));
+        s.publish_next_rest();
+    }
     HAS_COPIES.store(false, Ordering::Release);
     drop(g);
     if !copies.is_empty() {
@@ -1529,6 +1802,9 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     }
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
+    }
+    if !ready_evictions.is_empty() {
+        eviction::process_settled(ready_evictions);
     }
     copies
 }
@@ -1538,7 +1814,7 @@ mod whole_reclaim_tests {
     use super::*;
     use std::sync::mpsc::channel;
 
-    fn resource() -> ID3D12Resource {
+    pub(super) fn resource() -> ID3D12Resource {
         // The free lists model 256 MiB buffers. A small real resource is
         // enough to exercise the ownership paths without that commitment.
         crate::host::host()
@@ -1550,6 +1826,7 @@ mod whole_reclaim_tests {
     fn whole_buffers(count: u32) -> State {
         let resource = resource();
         let buffers = (0..count).map(|slot| (slot, Buffer {
+            bytes: LARGE,
             resource: resource.clone(),
             slots: 1,
             free: Some(BTreeMap::from([(0, UNITS)])),
@@ -1568,6 +1845,7 @@ mod whole_reclaim_tests {
         s.publish_units(slot, n);
         let offset = u64::from(first) * UNIT;
         let address = slot_address(slot) + offset;
+        s.live_bytes += u64::from(n) * UNIT;
         s.pieces.insert(address, Piece {
             id: address,
             slot,
@@ -1579,6 +1857,7 @@ mod whole_reclaim_tests {
             bind: 0,
             kind: Kind::Placed,
             written: false,
+            evicted: false,
             span: None,
             #[cfg(feature = "diagnostics")]
             bound: false,
@@ -1589,6 +1868,17 @@ mod whole_reclaim_tests {
     fn snapshot(s: &State) -> (usize, usize, u64) {
         let v = s.vram_snapshot();
         (v.whole_256m_total, v.whole_256m_empty, v.reserved_units)
+    }
+
+    #[test]
+    fn snapshot_distinguishes_live_pieces_from_fenced_space() {
+        let mut s = whole_buffers(2);
+        let address = make_piece(&mut s, 4);
+        let v = s.vram_snapshot();
+        assert_eq!((v.whole_bytes, v.live_pieces, v.live_bytes), (2 * LARGE, 1, 4 * UNIT));
+        s.release_at(address, || 7);
+        let v = s.vram_snapshot();
+        assert_eq!((v.whole_bytes, v.live_pieces, v.live_bytes), (2 * LARGE, 0, 0));
     }
 
     #[test]
@@ -1720,36 +2010,51 @@ mod whole_reclaim_tests {
         let start = slot_address(0);
         let shadow = Arc::new(Shadow::pieces(resource, start, LARGE));
         let weak = Arc::downgrade(&shadow);
-        let shadows = ShadowSlots::from_slots(vec![Some(ShadowSlot { shadow, raw: OnceLock::new(), cacheable: false })]);
+        let shadows = ShadowSlots::from_slots(vec![Some(ShadowSlot::new(lanes_of(shadow)))]);
         let address = make_piece(&mut s, 1);
         s.release_at(address, || 5);
         let mut dropped = Vec::new();
         s.settle_rests(5, &mut dropped);
 
-        let stamp = crate::descriptor::stage::seq();
-        s.reclaim_empty(Instant::now(), Some(Duration::ZERO), &shadows, || 8);
-        assert!(shadows.read()[0].is_none());
-        assert!(crate::descriptor::stage::met_since(stamp, (start + LARGE - 1, start + LARGE)));
-        assert_eq!(snapshot(&s), (0, 0, 0));
-        assert_eq!(s.next_rest(), 8);
-        s.finish_retiring(7, &mut dropped);
-        assert!(dropped.is_empty());
-        assert_eq!(s.free_slots(1), None);
-        assert!(weak.upgrade().is_some());
+        std::thread::scope(|scope| {
+            let (populated, ready) = std::sync::mpsc::channel();
+            let (release, retired) = std::sync::mpsc::channel();
+            let table = &shadows;
+            scope.spawn(move || {
+                let tls = std::cell::RefCell::new(PieceShadowCache::new());
+                drop(table.lookup(0, &tls).expect("live resource"));
+                populated.send(()).unwrap();
+                if retired.recv().is_ok() {
+                    assert!(table.lookup(0, &tls).is_none());
+                }
+            });
+            ready.recv().unwrap();
+            let stamp = crate::descriptor::stage::seq();
+            s.reclaim_empty(Instant::now(), Some(Duration::ZERO), &shadows, || 8);
+            assert!(shadows.read()[0].is_none());
+            assert!(crate::descriptor::stage::met_since(stamp, (start + LARGE - 1, start + LARGE)));
+            assert_eq!(snapshot(&s), (0, 0, 0));
+            assert_eq!(s.next_rest(), 8);
+            s.finish_retiring(7, &mut dropped);
+            assert!(dropped.is_empty());
+            assert_eq!(s.free_slots(1), None);
+            assert!(weak.upgrade().is_some());
 
-        s.finish_retiring(8, &mut dropped);
-        assert_eq!(s.next_rest(), u64::MAX);
-        assert_eq!(s.free_slots(1), Some(0));
-        assert!(weak.upgrade().is_some());
-        drop(dropped);
-        assert!(weak.upgrade().is_none());
+            s.finish_retiring(8, &mut dropped);
+            assert_eq!(s.next_rest(), u64::MAX);
+            assert_eq!(s.free_slots(1), Some(0));
+            assert!(weak.upgrade().is_some());
+            drop(dropped);
+            assert!(weak.upgrade().is_none());
+            release.send(()).unwrap();
+        });
     }
 
     #[test]
     fn raw_mapped_slots_hold_their_backing_until_the_mapping_and_last_reader_leave() {
         let mut s = whole_buffers(2);
         let shadow = Arc::new(Shadow::pieces(s.buffers[&0].resource.clone(), slot_address(0), LARGE));
-        let shadows = ShadowSlots::from_slots(vec![Some(ShadowSlot { shadow: shadow.clone(), raw: OnceLock::new(), cacheable: false }), None]);
+        let shadows = ShadowSlots::from_slots(vec![Some(ShadowSlot::new(lanes_of(shadow.clone()))), None]);
         let pin = pin_raw_slot(&shadows, 0, &shadow).expect("registered raw backing");
         let addresses: Vec<_> = (0..4).map(|_| make_piece(&mut s, UNITS / 2)).collect();
         for address in addresses {
@@ -1785,7 +2090,7 @@ mod whole_reclaim_tests {
         let mut s = whole_buffers(1);
         s.buffers.get_mut(&0).unwrap().free = None;
         let shadow = Arc::new(Shadow::pieces(s.buffers[&0].resource.clone(), slot_address(0), LARGE));
-        let shadows = ShadowSlots::from_slots(vec![Some(ShadowSlot { shadow: shadow.clone(), raw: OnceLock::new(), cacheable: false })]);
+        let shadows = ShadowSlots::from_slots(vec![Some(ShadowSlot::new(lanes_of(shadow.clone())))]);
         let pin = pin_raw_slot(&shadows, 0, &shadow).unwrap();
         s.resting.push_back((4, Rest::Own(0)));
         let mut dropped = Vec::new();
@@ -1965,7 +2270,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
     }
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, at);
+        go_up(address, id, from, n, at, true);
         add(FILLS, 1);
         add(FILL_BYTES, n as u64);
     }
@@ -1977,11 +2282,23 @@ pub(crate) fn released(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    for address in s.take_for_release(system, system + len.max(1)) {
-        s.release(address);
-        add(RELEASED, 1);
+    let released_ranges: Vec<(usize, usize)> = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        let mut ranges = Vec::new();
+        for address in s.take_for_release(system, system + len.max(1)) {
+            if let Some(r) = s.release(address) {
+                ranges.push(r);
+            }
+            add(RELEASED, 1);
+        }
+        ranges
+    };
+    if eviction::on() {
+        eviction::on_range_released(system, len.max(1));
+        for (sys, used) in released_ranges {
+            eviction::on_range_released(sys, used);
+        }
     }
 }
 
@@ -1990,6 +2307,7 @@ mod release_pages_tests {
     use super::*;
 
     fn index(s: &mut State, address: u64, system: usize, used: usize) {
+        s.live_bytes += (used as u64).max(1).next_multiple_of(UNIT);
         s.pieces.insert(address, Piece {
             id: address,
             slot: 0,
@@ -2001,6 +2319,7 @@ mod release_pages_tests {
             bind: 0,
             kind: Kind::Placed,
             written: false,
+            evicted: false,
             span: None,
             #[cfg(feature = "diagnostics")]
             bound: false,
@@ -2052,22 +2371,57 @@ mod release_pages_tests {
     }
 }
 
-/// The host copy object of the buffer that holds `address`, a piece's
-/// address (`crate::shadow` `found`, before anything else); None outside the
-/// range or in a slot with no buffer.
-///
-/// Permanent sparse large arenas return `Found::Kept(Rc<Arc<Shadow>>)` from
-/// TLS without taking `SHADOWS.read()` or bouncing the `Arc` refcount cache
-/// line. Reclaimable whole buffers and transient `Own` buffers return
-/// `Found::Shared` through a cached weak reference, allowing idle-thread reclaim.
+#[derive(Clone, Copy)]
+pub(crate) enum AnswerCaller {
+    Copies,
+    Found,
+    Find,
+}
+
+const OWNER_TAKEN: usize = 3;
+#[cfg(any(not(feature = "diagnostics"), test))]
+const LANE_ENDED: usize = 4;
+const LANE_ANSWERS: usize = 5;
+
+static ANSWERS: larp_core::thread_tally::ThreadTally<{ LANE_ANSWERS + LANES }> = larp_core::thread_tally::ThreadTally::new();
+
+pub fn log_answer_shared_exit_summary() {
+    let [copies, found, find, owners_taken, lanes_ended, lanes @ ..] = ANSWERS.totals();
+    let borrowed = lanes.iter().sum::<u64>().saturating_sub(owners_taken);
+    tracing::info!(
+        "pieces_answer_shared: copies={copies} found={found} find={find} borrowed={borrowed} \
+         owners_taken={owners_taken} lanes_ended={lanes_ended} lanes={lanes:?}"
+    );
+}
+
+pub(crate) fn note_owner_taken() {
+    ANSWERS.add([(OWNER_TAKEN, 1)]);
+}
+
+/// The host copy of the piece at this address. Cache entries only keep weak references.
 #[track_caller]
-pub(crate) fn answer_found(address: u64) -> Option<crate::shadow::Found> {
+pub(crate) fn answer_found(address: u64, caller: AnswerCaller) -> Option<crate::shadow::Found> {
+    answer_lane(address, caller).map(crate::shadow::Found::Lane)
+}
+
+/// Visit the piece under a short-lived owner, without exposing ownership
+/// to the synchronous consumer or holding a table or TLS borrow over it.
+#[track_caller]
+pub(crate) fn answer_found_with<R>(address: u64, visit: impl FnOnce(&Shadow) -> R) -> Option<R> {
+    let lane = answer_lane(address, AnswerCaller::Copies)?;
+    Some(visit(lane.owner()))
+}
+
+#[track_caller]
+fn answer_lane(address: u64, caller: AnswerCaller) -> Option<Arc<Lane>> {
     if !holds(address, 1) {
         return None;
     }
+    ANSWERS.add([(caller as usize, 1)]);
+    let slot = slot_of(address);
     #[cfg(feature = "diagnostics")]
-    {
-        let shadow = SHADOWS.get_shared(slot_of(address))?;
+    let lane = {
+        let lane = SHADOWS.get_lane(slot)?;
         ANSWERED.note(std::panic::Location::caller(), 1);
         if let Some(s) = state().as_mut()
             && let Some(address) = s.at(address).map(|(a, _)| *a)
@@ -2075,18 +2429,13 @@ pub(crate) fn answer_found(address: u64) -> Option<crate::shadow::Found> {
         {
             p.bound = true;
         }
-        Some(crate::shadow::Found::Shared(shadow))
-    }
+        lane
+    };
     #[cfg(not(feature = "diagnostics"))]
-    {
-        let slot = slot_of(address);
-        PIECE_CACHE
-            .try_with(|tls| match SHADOWS.lookup(slot, tls)? {
-                ShadowHit::Kept(shadow) => Some(crate::shadow::Found::Kept(shadow)),
-                ShadowHit::Shared(shadow) => Some(crate::shadow::Found::Shared(shadow)),
-            })
-            .unwrap_or_else(|_| SHADOWS.get_shared(slot).map(crate::shadow::Found::Shared))
-    }
+    let lane = PIECE_CACHE.try_with(|tls| SHADOWS.lookup(slot, tls))
+        .unwrap_or_else(|_| SHADOWS.get_lane(slot))?;
+    ANSWERS.add([(LANE_ANSWERS + thread_lane(), 1)]);
+    Some(lane)
 }
 
 /// Diagnostics: an address of the arena reached the card with no piece
@@ -2107,9 +2456,15 @@ pub fn system(address: u64) -> Option<u64> {
     if !holds(address, 1) {
         return None;
     }
-    let g = state();
-    let (a, p) = g.as_ref()?.at(address)?;
-    Some(p.system as u64 + (address - a))
+    let (sys, piece_sys, piece_used) = {
+        let g = state();
+        let (a, p) = g.as_ref()?.at(address)?;
+        (p.system as u64 + (address - a), p.system, p.used)
+    };
+    if eviction::is_probe() {
+        eviction::on_layer_read(piece_sys, piece_used.max(1), eviction::LayerTag::System);
+    }
+    Some(sys)
 }
 
 /// Who reads at an address it was given ([`readable`]).
@@ -2140,16 +2495,22 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     if !holds(at, len) {
         return at;
     }
-    let g = state();
-    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
-        add(READ_NO_PIECE, 1);
-        return at;
+    let (sys, piece_sys, piece_used) = {
+        let g = state();
+        let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+            add(READ_NO_PIECE, 1);
+            return at;
+        };
+        add(READS + reader as usize, 1);
+        if p.written {
+            add(READS_WRITTEN + reader as usize, 1);
+        }
+        (p.system as u64 + (at - a), p.system, p.used)
     };
-    add(READS + reader as usize, 1);
-    if p.written {
-        add(READS_WRITTEN + reader as usize, 1);
+    if eviction::is_probe() {
+        eviction::on_layer_read(piece_sys, piece_used.max(len as usize), eviction::LayerTag::from_reader(reader));
     }
-    p.system as u64 + (at - a)
+    sys
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
@@ -2159,16 +2520,22 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     if !holds(at, len) {
         return Some(at);
     }
-    let g = state();
-    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
-        add(READ_NO_PIECE, 1);
-        return Some(at);
+    let (sys, piece_sys, piece_used) = {
+        let g = state();
+        let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+            add(READ_NO_PIECE, 1);
+            return Some(at);
+        };
+        if p.written {
+            return None;
+        }
+        add(READS + reader as usize, 1);
+        (p.system as u64 + (at - a), p.system, p.used)
     };
-    if p.written {
-        return None;
+    if eviction::is_probe() {
+        eviction::on_layer_read(piece_sys, piece_used.max(len as usize), eviction::LayerTag::from_reader(reader));
     }
-    add(READS + reader as usize, 1);
-    Some(p.system as u64 + (at - a))
+    Some(sys)
 }
 
 /// Shaders were declared to write `[address, address + len)`, piece
@@ -2176,6 +2543,9 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 /// Counted by asker, kind and bind.
 #[track_caller]
 pub(crate) fn gpu_written(address: u64, len: u64) {
+    if cfg!(not(feature = "diagnostics")) && holds(address, 1) && probe_written(address) == Some(true) {
+        return;
+    }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     let Some(a) = s.at(address).map(|(a, _)| *a) else {
@@ -2183,7 +2553,10 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
         return;
     };
     let Some(p) = s.pieces.get_mut(&a) else { return };
-    p.written = true;
+    if !p.written {
+        probe_mark_written(a, p.len, true);
+        p.written = true;
+    }
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
@@ -2695,157 +3068,154 @@ mod shadow_table_tests {
     use super::*;
     use std::cell::RefCell;
 
+    fn value<T>(table: &PieceShadowTable<T>, slot: u32, tls: &RefCell<PieceShadowCache<T>>) -> Arc<T> {
+        Arc::clone(table.lookup(slot, tls).unwrap().owner())
+    }
+
     #[test]
-    fn sparse_large_slots_hit_tls_while_reclaimable_and_own_slots_never_pin() {
-        let table: PieceShadowTable<u64> = PieceShadowTable::new();
-        let _ = table.reset(4);
-        let tls = RefCell::new(PieceShadowCache::new(0));
+    fn sparse_large_slots_hit_tls_and_unrelated_changes_keep_the_hit() {
+        let table = PieceShadowTable::new();
+        drop(table.reset(4));
+        let tls = RefCell::new(PieceShadowCache::new());
+        let sparse = Arc::new(111);
+        drop(table.set_range_with(0, 1, sparse.clone(), || {}));
+        assert_eq!(*value(&table, 0, &tls), 111);
+        assert_eq!(Arc::strong_count(&sparse), 1 + LANES);
 
-        let sparse_large = Arc::new(111u64);
-        let reclaimable_or_own = Arc::new(222u64);
-        let displaced = table.set_range_with(0, 1, Arc::clone(&sparse_large), true, || {});
-        assert!(displaced.is_empty());
-        let displaced = table.set_range_with(2, 2, Arc::clone(&reclaimable_or_own), false, || {});
-        assert!(displaced.is_empty());
-
-        // First lookup of sparse large slot populates TLS (table + local + TLS = 3 refs).
-        let first = table.lookup(0, &tls).unwrap();
-        assert!(matches!(first, ShadowHit::Kept(_)));
-        assert_eq!(Arc::strong_count(&sparse_large), 3);
-
-        // Subsequent lookups hit TLS without touching RwLock or bumping Arc strong count.
-        {
-            let _hold_write = table.write();
-            let second = table.lookup(0, &tls).unwrap();
-            assert!(matches!(second, ShadowHit::Kept(_)));
-            assert_eq!(Arc::strong_count(&sparse_large), 3);
-        }
-
-        // Transient slots hit without the read lock and hold only a weak reference in TLS.
-        for _ in 0..2 {
-            let got = table.lookup(2, &tls).unwrap();
-            assert!(matches!(got, ShadowHit::Shared(ref shadow) if Arc::ptr_eq(shadow, &reclaimable_or_own)));
-            assert_eq!(Arc::strong_count(&reclaimable_or_own), 4);
-        }
-        {
-            let _hold_write = table.write();
-            assert!(matches!(table.lookup(2, &tls), Some(ShadowHit::Shared(shadow))
-                if Arc::ptr_eq(&shadow, &reclaimable_or_own)));
-        }
-        assert_eq!(Arc::strong_count(&reclaimable_or_own), 3);
-
-        // Detaching returns ShadowSlots to drop outside the write lock; strong count drops to 1 immediately
-        // even without the reader thread ever calling lookup() again.
-        let detached = {
-            let mut guard = table.write();
-            table.detach_locked(&mut guard, 2, 2)
-        };
-        assert_eq!(detached.len(), 2);
-        drop(detached);
-        assert_eq!(Arc::strong_count(&reclaimable_or_own), 1);
-        let reclaimed = Arc::downgrade(&reclaimable_or_own);
-        drop(reclaimable_or_own);
-        assert!(reclaimed.upgrade().is_none());
-
-        // Epoch bump from detach_locked invalidated TLS; next lookup reloads sparse large slot cleanly.
-        drop(first);
-        let reloaded = table.lookup(0, &tls).unwrap();
-        assert!(matches!(reloaded, ShadowHit::Kept(_)));
-        assert_eq!(Arc::strong_count(&sparse_large), 3);
-
-        // Reset invalidates TLS and releases the cached Arc on next lookup.
-        let old = table.reset(4);
-        drop(old);
-        drop(reloaded);
-        assert!(table.lookup(0, &tls).is_none());
-        assert_eq!(Arc::strong_count(&sparse_large), 1);
+        drop(table.set_range_with(2, 1, Arc::new(222), || {}));
+        let _writer = table.write();
+        // A miss would need the lock held above.
+        assert_eq!(*value(&table, 0, &tls), 111);
     }
 
     #[test]
     fn direct_mapped_collisions_check_the_full_slot_tag() {
         let table = PieceShadowTable::new();
         let alias = SHADOW_CACHE_SLOTS as u32;
-        let _ = table.reset(alias as usize + 1);
-        let _ = table.set_range_with(0, 1, Arc::new(10), true, || {});
-        let _ = table.set_range_with(alias, 1, Arc::new(20), false, || {});
-        let tls = RefCell::new(PieceShadowCache::new(0));
-
-        assert!(matches!(table.lookup(0, &tls), Some(ShadowHit::Kept(shadow)) if **shadow == 10));
-        assert!(matches!(table.lookup(alias, &tls), Some(ShadowHit::Shared(shadow)) if *shadow == 20));
-        assert!(matches!(table.lookup(0, &tls), Some(ShadowHit::Kept(shadow)) if **shadow == 10));
+        drop(table.reset(alias as usize + 1));
+        drop(table.set_range_with(0, 1, Arc::new(10), || {}));
+        drop(table.set_range_with(alias, 1, Arc::new(20), || {}));
+        let tls = RefCell::new(PieceShadowCache::new());
+        assert_eq!(*value(&table, 0, &tls), 10);
+        assert_eq!(*value(&table, alias, &tls), 20);
+        assert_eq!(*value(&table, 0, &tls), 10);
 
         let empty_alias = 2 * alias;
         assert!(table.lookup(empty_alias, &tls).is_none());
         {
-            let _hold_write = table.write();
+            let _writer = table.write();
             assert!(table.lookup(empty_alias, &tls).is_none());
         }
-        assert!(matches!(table.lookup(alias, &tls), Some(ShadowHit::Shared(shadow)) if *shadow == 20));
+        assert_eq!(*value(&table, alias, &tls), 20);
     }
 
     #[test]
     fn detached_transient_is_never_used_for_a_recycled_slot() {
         let table = PieceShadowTable::new();
-        let _ = table.reset(1);
+        drop(table.reset(1));
         let old = Arc::new(10);
-        let _ = table.set_range_with(0, 1, Arc::clone(&old), false, || {});
-        let tls = RefCell::new(PieceShadowCache::new(0));
-        assert!(matches!(table.lookup(0, &tls), Some(ShadowHit::Shared(shadow)) if Arc::ptr_eq(&shadow, &old)));
+        drop(table.set_range_with(0, 1, old.clone(), || {}));
+        let tls = RefCell::new(PieceShadowCache::new());
+        assert!(Arc::ptr_eq(&value(&table, 0, &tls), &old));
 
-        let detached = {
-            let mut guard = table.write();
-            table.detach_locked(&mut guard, 0, 1)
-        };
+        let detached = table.detach_locked(&mut table.write(), 0, 1);
         drop(detached);
         assert!(table.lookup(0, &tls).is_none());
-
         let new = Arc::new(20);
-        let _ = table.set_range_with(0, 1, Arc::clone(&new), false, || {});
-        assert!(matches!(table.lookup(0, &tls), Some(ShadowHit::Shared(shadow)) if Arc::ptr_eq(&shadow, &new)));
+        drop(table.set_range_with(0, 1, new.clone(), || {}));
+        assert!(Arc::ptr_eq(&value(&table, 0, &tls), &new));
     }
 
     #[test]
-    fn replacement_invalidates_another_threads_live_weak_and_empty_hits() {
+    fn replacement_does_not_pin_tls_on_a_parked_thread() {
         let table = PieceShadowTable::new();
         drop(table.reset(2));
-        let tls = RefCell::new(PieceShadowCache::new(0));
         let old = Arc::new(11);
-        drop(table.set_range_with(0, 1, old.clone(), false, || {}));
-        drop(table.lookup(0, &tls).unwrap());
-        assert!(table.lookup(1, &tls).is_none());
+        drop(table.set_range_with(0, 1, old.clone(), || {}));
+        let parked = std::sync::Barrier::new(2);
+        let replaced = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
-            scope.spawn(|| drop(table.set_range_with(0, 2, Arc::new(22), false, || {})));
+            scope.spawn(|| {
+                let tls = RefCell::new(PieceShadowCache::new());
+                assert_eq!(*value(&table, 0, &tls), 11);
+                assert!(table.lookup(1, &tls).is_none());
+                parked.wait();
+                replaced.wait();
+                assert_eq!(*value(&table, 0, &tls), 22);
+                assert_eq!(*value(&table, 1, &tls), 22);
+            });
+            parked.wait();
+            let displaced = table.set_range_with(0, 2, Arc::new(22), || {});
+            assert_eq!(Arc::strong_count(&old), 1 + LANES, "local and displaced owners only");
+            drop(displaced);
+            assert_eq!(Arc::strong_count(&old), 1);
+            replaced.wait();
         });
-        for slot in 0..2 {
-            assert!(matches!(table.lookup(slot, &tls), Some(ShadowHit::Shared(s)) if *s == 22));
-        }
+    }
+
+    #[test]
+    fn overlapping_reader_owns_its_answer_until_it_releases_it() {
+        let table = PieceShadowTable::new();
+        drop(table.reset(1));
+        let old = Arc::new(11);
+        drop(table.set_range_with(0, 1, old.clone(), || {}));
+        let obtained = std::sync::Barrier::new(2);
+        let revoked = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let tls = RefCell::new(PieceShadowCache::new());
+                drop(table.lookup(0, &tls));
+                let held = table.lookup(0, &tls).unwrap();
+                obtained.wait();
+                revoked.wait();
+                assert_eq!(**held.owner(), 11);
+                assert_eq!(*value(&table, 0, &tls), 22);
+            });
+            obtained.wait();
+            drop(table.set_range_with(0, 1, Arc::new(22), || {}));
+            assert_eq!(Arc::strong_count(&old), 2);
+            revoked.wait();
+        });
         assert_eq!(Arc::strong_count(&old), 1);
     }
 
     #[test]
-    fn exhausted_generation_cannot_reuse_a_cached_answer() {
+    fn exhausted_revision_cannot_reuse_a_cached_answer() {
         let table = PieceShadowTable::new();
         drop(table.reset(1));
-        let tls = RefCell::new(PieceShadowCache::new(0));
-        table.epoch.0.store(u64::MAX - 1, Ordering::Relaxed);
-        drop(table.set_range_with(0, 1, Arc::new(11), true, || {}));
+        let tls = RefCell::new(PieceShadowCache::new());
+        table.revision(0).unwrap().store(u64::MAX - 2, Ordering::Relaxed);
+        drop(table.set_range_with(0, 1, Arc::new(11), || {}));
         drop(table.lookup(0, &tls).unwrap());
-        drop(table.reset(1));
-        assert_eq!(table.epoch.0.load(Ordering::Acquire), u64::MAX);
-        assert!(table.lookup(0, &tls).is_none());
+        drop(table.set_range_with(0, 1, Arc::new(22), || {}));
+        assert_eq!(table.revision(0).unwrap().load(Ordering::Acquire), u64::MAX);
+        assert_eq!(*value(&table, 0, &tls), 22);
     }
 
     #[test]
     fn expired_weak_cache_hit_falls_back_to_the_table() {
         let table = PieceShadowTable::new();
-        let _ = table.reset(1);
-        let _ = table.set_range_with(0, 1, Arc::new(20), false, || {});
-        let mut cache = PieceShadowCache::new(table.epoch.0.load(Ordering::Acquire));
-        let expired = Arc::downgrade(&Arc::new(10));
-        cache.slots[0] = Some(CachedShadowSlot { slot: 0, shadow: CachedShadow::Transient(expired) });
+        drop(table.reset(1));
+        drop(table.set_range_with(0, 1, Arc::new(20), || {}));
+        let mut cache = PieceShadowCache::new();
+        let expired = Arc::downgrade(&Arc::new(Lane { owner: Arc::new(10) }));
+        cache.slots[0] = Some(CachedShadowSlot { slot: 0, stamp: table.stamp(0).unwrap(), lane: Some(expired) });
         let tls = RefCell::new(cache);
+        assert_eq!(*value(&table, 0, &tls), 20);
+    }
 
-        assert!(matches!(table.lookup(0, &tls), Some(ShadowHit::Shared(shadow)) if *shadow == 20));
+    #[test]
+    fn reset_has_a_new_arena_stamp_and_tls_reentry_uses_the_table() {
+        let table = PieceShadowTable::new();
+        drop(table.reset(1));
+        drop(table.set_range_with(0, 1, Arc::new(20), || {}));
+        let tls = RefCell::new(PieceShadowCache::new());
+        assert_eq!(*value(&table, 0, &tls), 20);
+        drop(table.reset(1));
+        assert!(table.lookup(0, &tls).is_none());
+        drop(table.set_range_with(0, 1, Arc::new(40), || {}));
+        let _held = tls.borrow_mut();
+        assert_eq!(*value(&table, 0, &tls), 40);
     }
 
     #[test]
@@ -2871,7 +3241,7 @@ mod shadow_table_tests {
             table: Arc::clone(&table),
             dropped_unlocked: Arc::clone(&dropped_unlocked),
         });
-        let _ = table.set_range_with(0, 1, item, false, || {});
+        let _ = table.set_range_with(0, 1, item, || {});
 
         let detached = {
             let mut guard = table.write();
@@ -2880,5 +3250,1718 @@ mod shadow_table_tests {
         assert!(!dropped_unlocked.load(Ordering::Acquire));
         drop(detached);
         assert!(dropped_unlocked.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn eight_threads_borrow_one_shadow_through_eight_owners() {
+        let table = PieceShadowTable::new();
+        drop(table.reset(1));
+        let shadow = Arc::new(7);
+        drop(table.set_range_with(0, 1, shadow.clone(), || {}));
+        let together = std::sync::Barrier::new(LANES + 1);
+        let answers = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for at in 0..LANES {
+                let (table, together, answers) = (&table, &together, &answers);
+                scope.spawn(move || {
+                    LANE.set(at);
+                    let tls = RefCell::new(PieceShadowCache::new());
+                    drop(table.lookup(0, &tls));
+                    let held = table.lookup(0, &tls).unwrap();
+                    together.wait();
+                    let counted = Arc::strong_count(&held);
+                    together.wait();
+                    answers.lock().unwrap().push((Arc::as_ptr(&held) as usize, Arc::as_ptr(held.owner()) as usize, counted));
+                });
+            }
+            together.wait();
+            let counted = Arc::strong_count(&shadow);
+            together.wait();
+            assert_eq!(counted, 1 + LANES, "borrowed answers leave the canonical count alone");
+        });
+        let answers = answers.into_inner().unwrap();
+        let outer: std::collections::BTreeSet<_> = answers.iter().map(|(lane, ..)| lane).collect();
+        assert_eq!(outer.len(), LANES);
+        assert!(outer.iter().all(|lane| **lane % 64 == 0));
+        assert!(answers.iter().all(|(_, inner, counted)| (*inner, *counted) == (Arc::as_ptr(&shadow) as usize, 2)));
+    }
+
+    #[test]
+    fn a_thread_keeps_its_lane_and_new_threads_take_turns() {
+        let lanes: Vec<_> = (0..4 * LANES).map(|_| {
+            std::thread::spawn(|| {
+                let (lane, allocations) = crate::pacing::counting::allocations(thread_lane);
+                assert_eq!(allocations, 0);
+                assert!((0..100).all(|_| thread_lane() == lane));
+                lane
+            }).join().unwrap()
+        }).collect();
+        assert!((0..LANES).all(|lane| lanes.contains(&lane)), "{lanes:?}");
+    }
+
+    #[test]
+    fn slots_of_one_buffer_share_its_lanes_and_warm_answers_allocate_nothing() {
+        let table = PieceShadowTable::new();
+        drop(table.reset(4));
+        let shadow = Arc::new(7);
+        drop(table.set_range_with(0, 4, shadow.clone(), || {}));
+        assert_eq!(Arc::strong_count(&shadow), 1 + LANES);
+        let tls = RefCell::new(PieceShadowCache::new());
+        let first = table.lookup(0, &tls).unwrap();
+        for slot in 1..4 {
+            assert!(Arc::ptr_eq(&table.lookup(slot, &tls).unwrap(), &first));
+        }
+        let ((), allocations) = crate::pacing::counting::allocations(|| {
+            for slot in 0..400 {
+                assert_eq!(**table.lookup(slot % 4, &tls).unwrap().owner(), 7);
+            }
+        });
+        assert_eq!(allocations, 0);
+    }
+
+    #[test]
+    fn a_replacement_during_lookups_never_answers_with_the_shadow_it_displaced() {
+        let table = PieceShadowTable::new();
+        drop(table.reset(1));
+        drop(table.set_range_with(0, 1, Arc::new(0u64), || {}));
+        let published = AtomicU64::new(0);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let tls = RefCell::new(PieceShadowCache::new());
+                    while !done.load(Ordering::Acquire) {
+                        let least = published.load(Ordering::Acquire);
+                        let lane = table.lookup(0, &tls).unwrap();
+                        assert!(**lane.owner() >= least);
+                    }
+                });
+            }
+            for next in 1..=20_000 {
+                let displaced = table.set_range_with(0, 1, Arc::new(next), || {});
+                published.store(next, Ordering::Release);
+                drop(displaced);
+            }
+            done.store(true, Ordering::Release);
+        });
+    }
+
+    #[test]
+    fn a_replacement_between_the_upgrade_and_its_recheck_answers_with_the_new_shadow() {
+        let table = Arc::new(PieceShadowTable::new());
+        drop(table.reset(1));
+        drop(table.set_range_with(0, 1, Arc::new(1), || {}));
+        let tls = RefCell::new(PieceShadowCache::new());
+        assert_eq!(*value(&table, 0, &tls), 1);
+        let replaced = Arc::clone(&table);
+        BEFORE_RECHECK.set(Some(Box::new(move || drop(replaced.set_range_with(0, 1, Arc::new(2), || {})))));
+        assert_eq!(*value(&table, 0, &tls), 2);
+        let detached = Arc::clone(&table);
+        BEFORE_RECHECK.set(Some(Box::new(move || drop(detached.detach_locked(&mut detached.write(), 0, 1)))));
+        assert!(table.lookup(0, &tls).is_none());
+    }
+
+    #[test]
+    fn a_displaced_shadow_is_dropped_once_by_its_last_borrower() {
+        struct Dropped<'a>(&'a AtomicUsize);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let drops = AtomicUsize::new(0);
+        let table = PieceShadowTable::new();
+        drop(table.reset(2));
+        drop(table.set_range_with(0, 2, Arc::new(Dropped(&drops)), || {}));
+        let tls = RefCell::new(PieceShadowCache::new());
+        let held = table.lookup(0, &tls).unwrap();
+        let displaced = table.set_range_with(0, 2, Arc::new(Dropped(&drops)), || {
+            assert_eq!(drops.load(Ordering::Acquire), 0);
+        });
+        assert_eq!(displaced.len(), 2);
+        drop(displaced);
+        assert_eq!(drops.load(Ordering::Acquire), 0, "the borrower's lane still owns it");
+        drop(held);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        let reset = table.reset(2);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        drop(reset);
+        assert_eq!(drops.load(Ordering::Acquire), 2);
+        assert!(table.lookup(0, &tls).is_none());
+        drop((table, tls));
+        assert_eq!(drops.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn a_cached_absence_ends_when_the_slot_is_filled() {
+        let table = PieceShadowTable::new();
+        drop(table.reset(1));
+        let tls = RefCell::new(PieceShadowCache::new());
+        assert!(table.lookup(0, &tls).is_none());
+        {
+            let _writer = table.write();
+            assert!(table.lookup(0, &tls).is_none());
+        }
+        drop(table.set_range_with(0, 1, Arc::new(5), || {}));
+        assert_eq!(*value(&table, 0, &tls), 5);
+        drop(table.detach_locked(&mut table.write(), 0, 1));
+        assert!(table.lookup(0, &tls).is_none());
+    }
+
+    #[test]
+    fn an_owner_taken_from_a_borrowed_answer_is_the_canonical_one() {
+        let resource = super::whole_reclaim_tests::resource();
+        let shadow = Arc::new(Shadow::pieces(resource, LARGE, LARGE));
+        let table = ShadowSlots::from_slots(vec![Some(ShadowSlot::new(lanes_of(shadow.clone())))]);
+        let tls = RefCell::new(PieceShadowCache::new());
+        let found = crate::shadow::Found::Lane(table.lookup(0, &tls).unwrap());
+        assert!(Arc::ptr_eq(&found, &shadow));
+        assert_eq!(Arc::strong_count(&shadow), 1 + LANES);
+        let taken = ANSWERS.totals()[OWNER_TAKEN];
+        let owner = found.shared();
+        assert!(ANSWERS.totals()[OWNER_TAKEN] > taken);
+        assert!(Arc::ptr_eq(&owner, &shadow));
+        assert_eq!(Arc::strong_count(&shadow), 2 + LANES);
+    }
+
+    #[test]
+    fn a_lane_that_ended_under_a_live_stamp_is_counted() {
+        let table = PieceShadowTable::new();
+        drop(table.reset(1));
+        drop(table.set_range_with(0, 1, Arc::new(20), || {}));
+        let mut cache = PieceShadowCache::new();
+        let ended = Arc::downgrade(&Arc::new(Lane { owner: Arc::new(10) }));
+        cache.slots[0] = Some(CachedShadowSlot { slot: 0, stamp: table.stamp(0).unwrap(), lane: Some(ended) });
+        let before = ANSWERS.totals()[LANE_ENDED];
+        assert_eq!(*value(&table, 0, &RefCell::new(cache)), 20);
+        assert!(ANSWERS.totals()[LANE_ENDED] > before);
+    }
+}
+
+
+/// Installs the `LARP_EVICT_PIECES=probe` vectored exception handler when probe
+/// mode is enabled, ahead of `larp_loader::report_crashes()`.
+pub fn arm_eviction() {
+    eviction::arm();
+}
+
+/// Logs periodic `LARP_EVICT_PIECES` telemetry and flushes newly captured
+/// distinct probe fault sites (called from `crate::shadow::memory_line`).
+pub(crate) fn report_eviction() {
+    eviction::report();
+}
+
+pub(crate) fn before_kernel_write(at: usize, len: usize) {
+    if eviction::is_probe() {
+        eviction::on_layer_read(at, len, eviction::LayerTag::KernelWrite);
+    }
+}
+
+mod eviction {
+    use std::ffi::c_void;
+    use std::sync::atomic::{
+        AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU64, AtomicUsize,
+        Ordering::{AcqRel, Acquire, Relaxed, Release},
+    };
+    use std::sync::{Mutex, OnceLock};
+
+    use windows_sys::Win32::Foundation::{ERROR_NOT_LOCKED, GetLastError};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READWRITE,
+        VirtualProtect, VirtualQuery, VirtualUnlock,
+    };
+
+    use super::{Kind, Piece, Reader, state};
+    use crate::title_address::{NOT_TITLE, title_offset};
+
+    pub(super) const EVICT_PAGE: usize = 4096;
+    const REGION_SHIFT: usize = 22; // 4 MiB per L2 region (1024 x 4 KiB pages)
+    const REGION_PAGES: usize = 1024;
+    const L1_SLOTS: usize = 4096;
+    const PROBE_FAULT_LOG_CAP: usize = 64;
+
+    const STATE_NONE: u64 = 0;
+    const STATE_ARMED: u64 = 1;
+    const STATE_RESTORED: u64 = 2;
+    const STATE_MASK: u64 = 3;
+    const BIND_TALLY_CAP: usize = 64;
+    const TOP_BINDS: usize = 6;
+
+    const LAYER_TAG_VEH: u8 = LayerTag::Veh as u8;
+
+    macro_rules! layer_tags {
+        ($($reader:ident),+; $($other:ident),+) => {
+            #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+            pub(super) enum LayerTag { Veh, $($reader,)+ $($other,)+ }
+
+            impl LayerTag {
+                pub(super) fn from_reader(r: Reader) -> Self {
+                    match r { $(Reader::$reader => Self::$reader,)+ }
+                }
+
+                fn name_of(tag: u8) -> &'static str {
+                    ["Unknown", $(stringify!($reader),)+ $(stringify!($other),)+]
+                        .get(tag as usize).copied().unwrap_or("Unknown")
+                }
+            }
+        };
+    }
+    layer_tags!(Fill, Constants, Rects, Header, PackedIndices, Map; OverlapMake, Filled, System, KernelWrite);
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum EvictMode {
+        Probe,
+        Trim,
+    }
+
+    impl EvictMode {
+        fn label(self) -> &'static str {
+            match self {
+                Self::Probe => "probe",
+                Self::Trim => "trim",
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) struct KindMask(u8);
+
+    impl KindMask {
+        pub(super) const PLACED: Self = Self(1 << 0);
+        pub(super) const VERTEX: Self = Self(1 << 1);
+        pub(super) const OTHER: Self = Self(1 << 2);
+        pub(super) const ALL: Self = Self(Self::PLACED.0 | Self::VERTEX.0 | Self::OTHER.0);
+
+        pub(super) fn allows(self, kind: Kind) -> bool {
+            let bit = 1u8 << (kind as u8);
+            self.0 & bit != 0
+        }
+
+        fn label(self) -> String {
+            if self == Self::ALL {
+                return "all".to_owned();
+            }
+            let mut parts = Vec::with_capacity(3);
+            for (bit, label) in [(Self::PLACED, "placed"), (Self::VERTEX, "vertex"), (Self::OTHER, "other")] {
+                if self.0 & bit.0 != 0 { parts.push(label); }
+            }
+            parts.join(",")
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) struct EvictConfig {
+        pub(super) mode: EvictMode,
+        pub(super) kinds: KindMask,
+    }
+
+    impl EvictConfig {
+        pub(super) fn allows_kind(self, kind: Kind) -> bool {
+            self.kinds.allows(kind)
+        }
+    }
+
+    pub(super) fn parse_evict_config(raw: Option<&str>) -> Option<EvictConfig> {
+        let lower = raw.unwrap_or("trim:placed,vertex").trim().to_ascii_lowercase();
+        let (mode, filter) = lower.split_once(':').unwrap_or((&lower, ""));
+        let mode = match mode.trim() {
+            "probe" => EvictMode::Probe,
+            "trim" => EvictMode::Trim,
+            _ => return None,
+        };
+        let kinds = if filter.trim().is_empty() {
+            KindMask::ALL
+        } else {
+            let mut mask = 0;
+            for token in filter.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                mask |= match token {
+                    "all" => KindMask::ALL,
+                    "placed" => KindMask::PLACED,
+                    "vertex" | "vertex_copy" | "vertexcopy" => KindMask::VERTEX,
+                    "other" => KindMask::OTHER,
+                    _ => return None,
+                }.0;
+            }
+            if mask == 0 { return None; }
+            KindMask(mask)
+        };
+        Some(EvictConfig { mode, kinds })
+    }
+
+    pub(super) fn config() -> Option<EvictConfig> {
+        static CFG: OnceLock<Option<EvictConfig>> = OnceLock::new();
+        *CFG.get_or_init(|| {
+            let raw = std::env::var("LARP_EVICT_PIECES").ok();
+            let parsed = parse_evict_config(raw.as_deref());
+            if let Some(cfg) = parsed {
+                tracing::info!(
+                    mode = cfg.mode.label(),
+                    kinds = %cfg.kinds.label(),
+                    "pieces: guest CPU page eviction enabled (LARP_EVICT_PIECES)"
+                );
+            } else if let Some(val) = raw.as_deref().map(str::trim).filter(|v| !v.is_empty())
+                && !matches!(val.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            {
+                if val.to_ascii_lowercase().split(':').next().map(str::trim) == Some("discard") {
+                    tracing::warn!(
+                        value = val,
+                        "pieces: LARP_EVICT_PIECES discard is disabled pending page-lifetime ownership (an unsettled \
+                         overlapping VertexCopy or a later placed/other alias can still read the pages); staying off, \
+                         use trim[:kinds] or probe[:kinds]"
+                    );
+                } else {
+                    tracing::warn!(
+                        value = val,
+                        "pieces: unrecognized LARP_EVICT_PIECES value; staying off (expected probe[:kinds] | \
+                         trim[:kinds]; kinds = placed,vertex,other,all)"
+                    );
+                }
+            }
+            parsed
+        })
+    }
+
+    #[inline]
+    pub(super) fn on() -> bool {
+        config().is_some()
+    }
+
+    #[cfg(test)]
+    static TEST_FORCE_PROBE: AtomicUsize = AtomicUsize::new(0);
+
+    #[inline]
+    pub(super) fn is_probe() -> bool {
+        #[cfg(test)]
+        if TEST_FORCE_PROBE.load(Acquire) != 0 {
+            return true;
+        }
+        matches!(config(), Some(EvictConfig { mode: EvictMode::Probe, .. }))
+    }
+
+    /// Returns the strictly interior 4 KiB page-aligned range `[lo, hi)` contained
+    /// wholly inside `[start, start + len)`, or `None` if no full 4 KiB page fits.
+    /// Adjacent objects sharing a partial 4 KiB boundary page are never touched.
+    #[inline]
+    pub(super) fn interior_page_range(start: usize, len: usize) -> Option<(usize, usize)> {
+        if start == 0 || len < EVICT_PAGE {
+            return None;
+        }
+        let end = start.checked_add(len)?;
+        let lo = start.checked_next_multiple_of(EVICT_PAGE)?;
+        let hi = end & !(EVICT_PAGE - 1);
+        (lo < hi).then_some((lo, hi))
+    }
+
+    /// Subtracts `excluded` intervals from `[lo, hi)` and returns the sorted,
+    /// disjoint sub-intervals that remain.
+    pub(super) fn subtract_ranges(lo: usize, hi: usize, excluded: &mut [(usize, usize)]) -> Vec<(usize, usize)> {
+        if lo >= hi {
+            return Vec::new();
+        }
+        if excluded.is_empty() {
+            return vec![(lo, hi)];
+        }
+        excluded.sort_unstable();
+        let mut out = Vec::new();
+        let mut cur = lo;
+        for &(a, b) in excluded.iter() {
+            if b <= cur { continue; }
+            if a >= hi { break; }
+            if a > cur { out.push((cur, a)); }
+            cur = cur.max(b);
+            if cur >= hi { break; }
+        }
+        if cur < hi {
+            out.push((cur, hi));
+        }
+        out
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) struct PendingEvict {
+        pub(super) id: u64,
+        pub(super) address: u64,
+        pub(super) lo: usize,
+        pub(super) hi: usize,
+        pub(super) kind: Kind,
+        pub(super) bind: u16,
+        pub(super) size: usize,
+    }
+
+    pub(super) fn plan_candidate(
+        cfg: EvictConfig,
+        id: u64,
+        address: u64,
+        system: usize,
+        used: usize,
+        kind: Kind,
+        bind: u16,
+    ) -> Option<PendingEvict> {
+        if !cfg.allows_kind(kind) {
+            return None;
+        }
+        PendingEvict::new(id, address, system, used, kind, bind)
+    }
+
+    impl PendingEvict {
+        fn new(id: u64, address: u64, system: usize, size: usize, kind: Kind, bind: u16) -> Option<Self> {
+            let (lo, hi) = interior_page_range(system, size)?;
+            Some(Self { id, address, lo, hi, kind, bind, size })
+        }
+
+        fn from_live(address: u64, p: &Piece) -> Option<Self> {
+            if !p.evicted { return None; }
+            Self::new(p.id, address, p.system, p.used, p.kind, p.bind)
+        }
+    }
+
+    // ---- Lock-free 2-level probe page table (wait-free reads inside VEH) ----
+
+    #[inline]
+    fn pack_entry(state: u64, kind: Kind, bind: u16, chunk_size: u64) -> u64 {
+        let clamped_size = chunk_size.min((1u64 << 44) - 1);
+        (state & STATE_MASK)
+            | (((kind as u64) & 3) << 2)
+            | ((u64::from(bind)) << 4)
+            | (clamped_size << 20)
+    }
+
+    #[inline]
+    fn unpack_entry(entry: u64) -> (u64, Kind, u16, u64) {
+        let st = entry & STATE_MASK;
+        let kind = Kind::from_u8(((entry >> 2) & 3) as u8);
+        let bind = ((entry >> 4) & 0xFFFF) as u16;
+        let size = entry >> 20;
+        (st, kind, bind, size)
+    }
+
+    struct ProbeRegion {
+        tag: usize,
+        pages: [AtomicU64; REGION_PAGES],
+    }
+
+    impl ProbeRegion {
+        fn new(tag: usize) -> Self {
+            Self {
+                tag,
+                pages: [const { AtomicU64::new(0) }; REGION_PAGES],
+            }
+        }
+    }
+
+    struct ProbePageTable {
+        l1: OnceLock<Box<[AtomicPtr<ProbeRegion>; L1_SLOTS]>>,
+    }
+
+    impl ProbePageTable {
+        const fn new() -> Self {
+            Self { l1: OnceLock::new() }
+        }
+
+        #[inline]
+        fn l1_hash(tag: usize) -> usize {
+            tag.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as usize) & (L1_SLOTS - 1)
+        }
+
+        fn ensure_l1(&self) -> &[AtomicPtr<ProbeRegion>; L1_SLOTS] {
+            self.l1.get_or_init(|| {
+                let v: Vec<AtomicPtr<ProbeRegion>> = (0..L1_SLOTS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect();
+                v.into_boxed_slice().try_into().expect("L1_SLOTS length")
+            })
+        }
+
+        // CREATE=false is the wait-free VEH path. Installed regions live forever.
+        #[inline]
+        fn region<const CREATE: bool>(&self, tag: usize) -> Option<&ProbeRegion> {
+            let l1 = if CREATE { self.ensure_l1() } else { self.l1.get()? };
+            let start = Self::l1_hash(tag);
+            for step in 0..L1_SLOTS {
+                let slot = &l1[(start + step) & (L1_SLOTS - 1)];
+                let mut ptr = slot.load(Acquire);
+                if ptr.is_null() {
+                    if !CREATE { return None; }
+                    let raw = Box::into_raw(Box::new(ProbeRegion::new(tag)));
+                    ptr = match slot.compare_exchange(std::ptr::null_mut(), raw, AcqRel, Acquire) {
+                        Ok(_) => raw,
+                        Err(winner) => {
+                            // SAFETY: only the winning pointer was published.
+                            drop(unsafe { Box::from_raw(raw) });
+                            winner
+                        }
+                    };
+                }
+                // SAFETY: slots only transition from null to a permanent region.
+                let region = unsafe { &*ptr };
+                if region.tag == tag { return Some(region); }
+            }
+            None
+        }
+
+        #[inline]
+        fn page_slot(&self, page: usize) -> Option<&AtomicU64> {
+            Some(&self.region::<false>(page >> REGION_SHIFT)?.pages[(page >> 12) & (REGION_PAGES - 1)])
+        }
+
+        // One L1 lookup per contiguous region, skipping untracked regions.
+        fn pages(&self, lo: usize, hi: usize) -> impl Iterator<Item = (usize, &AtomicU64)> {
+            let first = lo >> REGION_SHIFT;
+            let end = hi.div_ceil(1 << REGION_SHIFT);
+            (first..end).filter_map(|tag| self.region::<false>(tag)).flat_map(move |r| {
+                let base = r.tag << REGION_SHIFT;
+                let start = lo.saturating_sub(base) / EVICT_PAGE;
+                let stop = ((hi - base) / EVICT_PAGE).min(REGION_PAGES);
+                (start..stop).map(move |i| (base + i * EVICT_PAGE, &r.pages[i]))
+            })
+        }
+
+        fn set_range(&self, lo: usize, hi: usize, packed: u64) -> bool {
+            for tag in lo >> REGION_SHIFT..hi.div_ceil(1 << REGION_SHIFT) {
+                let Some(region) = self.region::<true>(tag) else {
+                    self.clear_range(lo, tag << REGION_SHIFT);
+                    return false;
+                };
+                let base = tag << REGION_SHIFT;
+                let start = lo.saturating_sub(base) / EVICT_PAGE;
+                let stop = ((hi - base) / EVICT_PAGE).min(REGION_PAGES);
+                for slot in &region.pages[start..stop] { slot.store(packed, Release); }
+            }
+            true
+        }
+
+        fn clear_range(&self, lo: usize, hi: usize) {
+            for (_, slot) in self.pages(lo, hi) { slot.store(STATE_NONE, Release); }
+        }
+    }
+
+    static PROBE_TABLE: ProbePageTable = ProbePageTable::new();
+
+    // ---- Lock-free fault site collector & counters ----
+
+    macro_rules! atomic_record {
+        ($name:ident { $($field:ident: $ty:ty = $init:expr,)+ }) => {
+            struct $name { $($field: $ty,)+ }
+            impl $name {
+                const fn new() -> Self { Self { $($field: $init,)+ } }
+            }
+        };
+    }
+    atomic_record!(FaultSlot {
+        ready: AtomicBool = AtomicBool::new(false),
+        logged: AtomicBool = AtomicBool::new(false),
+        rip: AtomicU64 = AtomicU64::new(0),
+        fault_addr: AtomicU64 = AtomicU64::new(0),
+        chunk_size: AtomicU64 = AtomicU64::new(0),
+        kind: AtomicU8 = AtomicU8::new(0),
+        bind: AtomicU16 = AtomicU16::new(0),
+        write: AtomicBool = AtomicBool::new(false),
+        layer_tag: AtomicU8 = AtomicU8::new(0),
+    });
+
+    atomic_record!(EvictStats {
+        protected_chunks: AtomicU64 = AtomicU64::new(0),
+        protected_bytes: AtomicU64 = AtomicU64::new(0),
+        read_faults: AtomicU64 = AtomicU64::new(0),
+        write_faults: AtomicU64 = AtomicU64::new(0),
+        veh_read_faults: AtomicU64 = AtomicU64::new(0),
+        veh_write_faults: AtomicU64 = AtomicU64::new(0),
+        layer_read_faults: AtomicU64 = AtomicU64::new(0),
+        reads_by_kind: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3],
+        writes_by_kind: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3],
+        distinct_sites: AtomicUsize = AtomicUsize::new(0),
+        overlap_skips: AtomicU64 = AtomicU64::new(0),
+        applied_chunks_by_kind: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3],
+        applied_bytes_by_kind: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3],
+        veh_restored_bytes: AtomicU64 = AtomicU64::new(0),
+        layer_restored_bytes: AtomicU64 = AtomicU64::new(0),
+        restored_bytes_by_kind: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3],
+        trimmed_chunks: AtomicU64 = AtomicU64::new(0),
+        trimmed_bytes: AtomicU64 = AtomicU64::new(0),
+        trim_unlocked_bytes: AtomicU64 = AtomicU64::new(0),
+        trim_refused_bytes: AtomicU64 = AtomicU64::new(0),
+    });
+
+    static EVICT_STATS: EvictStats = EvictStats::new();
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub(super) struct BindCount {
+        pub(super) bind: u16,
+        pub(super) chunks: u64,
+        pub(super) bytes: u64,
+    }
+
+    static BIND_TALLY: Mutex<Vec<BindCount>> = Mutex::new(Vec::new());
+
+    fn mib(bytes: u64) -> f64 {
+        bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    fn kind_index(kind: Kind) -> usize {
+        (kind as usize).min(2)
+    }
+
+    pub(super) fn tally_bind(tally: &mut Vec<BindCount>, bind: u16, chunks: u64, bytes: u64) {
+        if let Some(entry) = tally.iter_mut().find(|e| e.bind == bind) {
+            entry.chunks += chunks;
+            entry.bytes += bytes;
+        } else if tally.len() < BIND_TALLY_CAP {
+            tally.push(BindCount { bind, chunks, bytes });
+        }
+    }
+
+    pub(super) fn format_top_binds(tally: &[BindCount], top: usize) -> String {
+        let mut sorted = tally.to_vec();
+        sorted.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then(a.bind.cmp(&b.bind)));
+        let shown: Vec<String> = sorted
+            .iter()
+            .take(top)
+            .map(|e| format!("{:#x}={}/{:.1}MiB", e.bind, e.chunks, mib(e.bytes)))
+            .collect();
+        if shown.is_empty() { "none".to_owned() } else { shown.join(",") }
+    }
+
+    fn record_applied(kind: Kind, bytes: u64) {
+        let k = kind_index(kind);
+        EVICT_STATS.applied_chunks_by_kind[k].fetch_add(1, Relaxed);
+        EVICT_STATS.applied_bytes_by_kind[k].fetch_add(bytes, Relaxed);
+    }
+
+    fn record_restored(kind: Kind, bytes: u64, from_veh: bool) {
+        EVICT_STATS.restored_bytes_by_kind[kind_index(kind)].fetch_add(bytes, Relaxed);
+        if from_veh {
+            EVICT_STATS.veh_restored_bytes.fetch_add(bytes, Relaxed);
+        } else {
+            EVICT_STATS.layer_restored_bytes.fetch_add(bytes, Relaxed);
+        }
+    }
+    /// Distinct site keys `(rip_or_nonzero, packed_meta)` for lock-free dedup.
+    static SEEN_SITES: [(AtomicU64, AtomicU64); PROBE_FAULT_LOG_CAP] =
+        [const { (AtomicU64::new(0), AtomicU64::new(0)) }; PROBE_FAULT_LOG_CAP];
+    static FAULT_SLOTS: [FaultSlot; PROBE_FAULT_LOG_CAP] = [const { FaultSlot::new() }; PROBE_FAULT_LOG_CAP];
+
+    /// Serializes `VirtualProtect` / `VirtualUnlock` against `pieces::released()`
+    /// and `on_layer_read()`. Strict lock hierarchy: `EVICT_OP_LOCK` -> `STATE`.
+    /// NEVER acquired inside the VEH handler.
+    static EVICT_OP_LOCK: Mutex<()> = Mutex::new(());
+
+    fn record_fault(rip: u64, fault_addr: u64, write: bool, kind: Kind, bind: u16, chunk_size: u64, layer_tag: u8) {
+        let stats = &EVICT_STATS;
+        let (total, by_kind, veh) = if write {
+            (&stats.write_faults, &stats.writes_by_kind, &stats.veh_write_faults)
+        } else {
+            (&stats.read_faults, &stats.reads_by_kind, &stats.veh_read_faults)
+        };
+        total.fetch_add(1, Relaxed);
+        by_kind[kind_index(kind)].fetch_add(1, Relaxed);
+        if layer_tag == LAYER_TAG_VEH {
+            veh.fetch_add(1, Relaxed);
+        } else if !write {
+            stats.layer_read_faults.fetch_add(1, Relaxed);
+        }
+
+        // Lock-free deduplication of up to PROBE_FAULT_LOG_CAP distinct (rip, write, kind, layer_tag) sites.
+        let meta = 1u64
+            | (u64::from(write) << 1)
+            | (((kind as u64) & 3) << 2)
+            | (u64::from(layer_tag) << 4);
+        let key_rip = if rip == 0 { u64::MAX } else { rip };
+        for i in 0..PROBE_FAULT_LOG_CAP {
+            let (slot_rip, slot_meta) = &SEEN_SITES[i];
+            let existing_meta = slot_meta.load(Acquire);
+            if existing_meta == meta && slot_rip.load(Acquire) == key_rip {
+                return;
+            }
+            if existing_meta == 0
+                && slot_meta.compare_exchange(0, meta, AcqRel, Acquire).is_ok()
+            {
+                slot_rip.store(key_rip, Release);
+                let f = &FAULT_SLOTS[i];
+                f.rip.store(rip, Relaxed);
+                f.fault_addr.store(fault_addr, Relaxed);
+                f.chunk_size.store(chunk_size, Relaxed);
+                f.kind.store(kind as u8, Relaxed);
+                f.bind.store(bind, Relaxed);
+                f.write.store(write, Relaxed);
+                f.layer_tag.store(layer_tag, Relaxed);
+                f.ready.store(true, Release);
+                EVICT_STATS.distinct_sites.fetch_add(1, Relaxed);
+                return;
+            }
+        }
+    }
+
+    unsafe extern "system" fn on_probe_fault(
+        info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+    ) -> i32 {
+        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+        };
+
+        const EXECUTE: usize = 8;
+        const WRITE: usize = 1;
+        // SAFETY: Windows passes valid exception and context records to VEH.
+        let r = unsafe { &*(*info).ExceptionRecord };
+        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            || r.NumberParameters < 2
+            || r.ExceptionInformation[0] == EXECUTE
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let at = r.ExceptionInformation[1];
+        let page = at & !(EVICT_PAGE - 1);
+        let Some(slot) = PROBE_TABLE.page_slot(page) else {
+            return EXCEPTION_CONTINUE_SEARCH;
+        };
+        let entry = slot.load(Acquire);
+        let st = entry & STATE_MASK;
+        if st == STATE_ARMED {
+            let mut old = 0u32;
+            // SAFETY: restoring PAGE_READWRITE on a committed page we previously protected.
+            if unsafe { VirtualProtect(page as *const c_void, EVICT_PAGE, PAGE_READWRITE, &mut old) } == 0 {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let old_base = old & 0xFF;
+            if old_base == PAGE_NOACCESS {
+                slot.store((entry & !STATE_MASK) | STATE_RESTORED, Release);
+                // SAFETY: valid ContextRecord from Windows exception dispatch.
+                let rip = unsafe { (*(*info).ContextRecord).Rip };
+                let (_, kind, bind, chunk_size) = unpack_entry(entry);
+                let write = r.ExceptionInformation[0] == WRITE;
+                record_fault(rip, at as u64, write, kind, bind, chunk_size, LAYER_TAG_VEH);
+                record_restored(kind, EVICT_PAGE as u64, true);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if old_base == PAGE_READWRITE {
+                slot.store((entry & !STATE_MASK) | STATE_RESTORED, Release);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let mut _dummy = 0u32;
+            unsafe { VirtualProtect(page as *const c_void, EVICT_PAGE, old, &mut _dummy) };
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if st == STATE_RESTORED || st == STATE_NONE {
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let queried = unsafe {
+                VirtualQuery(page as *const c_void, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>())
+            };
+            if queried != 0 && mbi.State == MEM_COMMIT && (mbi.Protect & 0xFF) == PAGE_READWRITE {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    pub(super) fn install_probe_veh() {
+        use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            AddVectoredExceptionHandler(0, Some(on_probe_fault));
+        });
+    }
+
+    pub(super) fn arm() {
+        if is_probe() {
+            install_probe_veh();
+        }
+    }
+
+    /// Protects strictly interior pages `[lo, hi)` with `PAGE_NOACCESS` under
+    /// the lock-free probe table so any read or write triggers VEH recovery.
+    pub(super) fn probe_protect_span(lo: usize, hi: usize, kind: Kind, bind: u16, chunk_size: u64) -> bool {
+        if lo >= hi || (lo & (EVICT_PAGE - 1)) != 0 || (hi & (EVICT_PAGE - 1)) != 0
+            || larp_core::large_pages::overlaps_guest_slab(lo, hi)
+        {
+            return false;
+        }
+        install_probe_veh();
+        let packed = pack_entry(STATE_ARMED, kind, bind, chunk_size);
+        if !PROBE_TABLE.set_range(lo, hi, packed) {
+            return false;
+        }
+        let mut old = 0u32;
+        // SAFETY: strictly page-aligned interior range of a live committed piece.
+        let ok = unsafe { VirtualProtect(lo as *const c_void, hi - lo, PAGE_NOACCESS, &mut old) } != 0;
+        if !ok {
+            PROBE_TABLE.clear_range(lo, hi);
+            return false;
+        }
+        EVICT_STATS.protected_chunks.fetch_add(1, Relaxed);
+        EVICT_STATS.protected_bytes.fetch_add((hi - lo) as u64, Relaxed);
+        true
+    }
+
+    pub(super) fn trim_span(lo: usize, hi: usize) -> bool {
+        if lo >= hi || (lo & (EVICT_PAGE - 1)) != 0 || (hi & (EVICT_PAGE - 1)) != 0
+            || larp_core::large_pages::overlaps_guest_slab(lo, hi)
+        {
+            return false;
+        }
+        let len = (hi - lo) as u64;
+        let unlocked = unsafe { VirtualUnlock(lo as *const c_void, hi - lo) } != 0;
+        let trimmed = !unlocked && unsafe { GetLastError() } == ERROR_NOT_LOCKED;
+        if unlocked {
+            EVICT_STATS.trim_unlocked_bytes.fetch_add(len, Relaxed);
+        }
+        if unlocked || trimmed {
+            EVICT_STATS.trimmed_chunks.fetch_add(1, Relaxed);
+            EVICT_STATS.trimmed_bytes.fetch_add(len, Relaxed);
+            true
+        } else {
+            EVICT_STATS.trim_refused_bytes.fetch_add(len, Relaxed);
+            false
+        }
+    }
+
+    /// Restores `PAGE_READWRITE` and clears probe table entries for any tracked
+    /// pages intersecting `[start, start + len)` (called outside `STATE` on
+    /// piece release / end / remake / pager release).
+    pub(super) fn on_range_released(start: usize, len: usize) {
+        if !on() || start == 0 || len == 0 {
+            return;
+        }
+        let _op = EVICT_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_probe() {
+            return;
+        }
+        let Some(end) = start.checked_add(len) else { return };
+        let lo = start & !(EVICT_PAGE - 1);
+        let Some(hi) = end.checked_next_multiple_of(EVICT_PAGE) else { return };
+        restore_and_clear_locked(lo, hi);
+    }
+
+    fn restore_and_clear_locked(lo: usize, hi: usize) {
+        for (page, slot) in PROBE_TABLE.pages(lo, hi) {
+            let state = slot.load(Acquire) & STATE_MASK;
+            if state == STATE_ARMED { restore(page); }
+            if state != STATE_NONE { slot.store(STATE_NONE, Release); }
+        }
+    }
+
+    fn restore(page: usize) {
+        // SAFETY: best-effort restore under EVICT_OP_LOCK, harmless if already decommitted.
+        let mut old = 0;
+        unsafe { VirtualProtect(page as *const c_void, EVICT_PAGE, PAGE_READWRITE, &mut old) };
+    }
+
+    /// Proactively restores `PAGE_READWRITE` before a layer read (`ReadProcessMemory`,
+    /// `safecopy`, `readable`, `go_up`) touches any probe-armed pages, preventing
+    /// silent `ReadProcessMemory` failures and recording accurate layer-read telemetry.
+    pub(super) fn on_layer_read(start: usize, len: usize, tag: LayerTag) {
+        if start == 0 || len == 0 {
+            return;
+        }
+        let Some(end) = start.checked_add(len) else { return };
+        let lo = start & !(EVICT_PAGE - 1);
+        let Some(hi) = end.checked_next_multiple_of(EVICT_PAGE) else { return };
+        if !PROBE_TABLE.pages(lo, hi).any(|(_, s)| s.load(Acquire) & STATE_MASK == STATE_ARMED) {
+            return;
+        }
+        let _op = EVICT_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut recorded = false;
+        for (page, slot) in PROBE_TABLE.pages(lo, hi) {
+            let entry = slot.load(Acquire);
+            if entry & STATE_MASK != STATE_ARMED { continue; }
+            restore(page);
+            slot.store((entry & !STATE_MASK) | STATE_RESTORED, Release);
+            let (_, kind, bind, chunk_size) = unpack_entry(entry);
+            record_restored(kind, EVICT_PAGE as u64, false);
+            if !recorded {
+                record_fault(0, page as u64, false, kind, bind, chunk_size, tag as u8);
+                recorded = true;
+            }
+        }
+    }
+
+    /// Processes pieces whose GPU upload submission has completed (`finished >= stamp`).
+    /// Called strictly outside `STATE` so `VirtualProtect` / `VirtualUnlock`
+    /// never hold the main piece table mutex.
+    pub(super) fn process_settled(candidates: Vec<PendingEvict>) {
+        let Some(cfg) = config() else { return };
+        process_settled_with(cfg, candidates);
+    }
+
+    pub(super) fn process_settled_with(cfg: EvictConfig, candidates: Vec<PendingEvict>) {
+        if candidates.is_empty() {
+            return;
+        }
+        let _op = EVICT_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Strict lock order: EVICT_OP_LOCK -> STATE.
+        let live_batch: Vec<(PendingEvict, Vec<(usize, usize)>)> = {
+            let mut g = state();
+            let Some(s) = g.as_mut() else { return };
+            let mut out = Vec::with_capacity(candidates.len());
+            for cand in candidates {
+                let Some(p) = s.pieces.get(&cand.address) else { continue };
+                if p.id != cand.id || p.evicted || !cfg.allows_kind(p.kind) {
+                    continue;
+                }
+                let meeting = s.meeting(cand.lo, cand.hi);
+                let mut blocked = false;
+                let mut already_evicted: Vec<(usize, usize)> = Vec::new();
+                for other_addr in meeting {
+                    if other_addr == cand.address {
+                        continue;
+                    }
+                    let Some(other) = s.pieces.get(&other_addr) else { continue };
+                    if overlap_blocks(cfg, other.kind) {
+                        blocked = true;
+                        break;
+                    }
+                    if other.evicted
+                        && let Some((olo, ohi)) = interior_page_range(other.system, other.used)
+                    {
+                        already_evicted.push((olo, ohi));
+                    }
+                }
+                if blocked {
+                    EVICT_STATS.overlap_skips.fetch_add(1, Relaxed);
+                    continue;
+                }
+                if larp_core::large_pages::overlaps_guest_slab(cand.lo, cand.hi) {
+                    continue;
+                }
+                let ranges = subtract_ranges(cand.lo, cand.hi, &mut already_evicted);
+                if let Some(p) = s.pieces.get_mut(&cand.address) {
+                    p.evicted = true;
+                }
+                if !ranges.is_empty() {
+                    out.push((cand, ranges));
+                }
+            }
+            out
+        };
+        let mut bind_indices = std::collections::HashMap::<u16, usize>::new();
+        let mut batch_binds = Vec::<BindCount>::new();
+        for (cand, ranges) in live_batch {
+            let applied: u64 = ranges
+                .into_iter()
+                .filter(|&(lo, hi)| apply_span(cfg.mode, lo, hi, cand.kind, cand.bind, cand.size as u64))
+                .map(|(lo, hi)| (hi - lo) as u64)
+                .sum();
+            if applied > 0 {
+                record_applied(cand.kind, applied);
+                let index = *bind_indices.entry(cand.bind).or_insert_with(|| {
+                    batch_binds.push(BindCount { bind: cand.bind, ..BindCount::default() });
+                    batch_binds.len() - 1
+                });
+                batch_binds[index].chunks += 1;
+                batch_binds[index].bytes += applied;
+            }
+        }
+        if !batch_binds.is_empty() {
+            // Apply the cap only at merge: a bind late in this batch may
+            // already have a slot in the cumulative tally.
+            let mut tally = BIND_TALLY.lock().unwrap_or_else(|e| e.into_inner());
+            for count in batch_binds {
+                tally_bind(&mut tally, count.bind, count.chunks, count.bytes);
+            }
+        }
+    }
+
+    pub(super) fn overlap_blocks(cfg: EvictConfig, other_kind: Kind) -> bool {
+        !cfg.allows_kind(other_kind)
+    }
+
+    fn apply_span(mode: EvictMode, lo: usize, hi: usize, kind: Kind, bind: u16, chunk_size: u64) -> bool {
+        match mode {
+            EvictMode::Probe => probe_protect_span(lo, hi, kind, bind, chunk_size),
+            EvictMode::Trim => trim_span(lo, hi),
+        }
+    }
+
+    fn format_fault_module(rip: u64, layer_tag: u8) -> String {
+        if layer_tag != LAYER_TAG_VEH {
+            return format!("layer:{}", LayerTag::name_of(layer_tag));
+        }
+        let rva = title_offset(rip as usize);
+        if rva & NOT_TITLE == 0 {
+            return format!("title+{rva:#x}");
+        }
+        crate::title_address::fault_module(rip, "<unknown>")
+    }
+
+    pub(super) fn report() {
+        let Some(cfg) = config() else { return };
+        match cfg.mode {
+            EvictMode::Probe => {
+                for slot in &FAULT_SLOTS {
+                    if slot.ready.load(Acquire) && !slot.logged.swap(true, AcqRel) {
+                        let rip = slot.rip.load(Relaxed);
+                        let fault_addr = slot.fault_addr.load(Relaxed);
+                        let chunk_size = slot.chunk_size.load(Relaxed);
+                        let kind = Kind::from_u8(slot.kind.load(Relaxed));
+                        let bind = slot.bind.load(Relaxed);
+                        let write = slot.write.load(Relaxed);
+                        let layer_tag = slot.layer_tag.load(Relaxed);
+                        tracing::warn!(
+                            rip = format_args!("{rip:#x}"),
+                            module = %format_fault_module(rip, layer_tag),
+                            write,
+                            chunk_kind = kind.name(),
+                            bind = format_args!("{bind:#x}"),
+                            chunk_size,
+                            fault_addr = format_args!("{fault_addr:#x}"),
+                            "pieces_evict probe: CPU touch of uploaded piece page"
+                        );
+                    }
+                }
+                tracing::info!(
+                    mode = "probe",
+                    kinds = %cfg.kinds.label(),
+                    pieces_probe_protected_chunks = EVICT_STATS.protected_chunks.load(Relaxed),
+                    pieces_probe_protected_mib = format_args!(
+                        "{:.1}",
+                        EVICT_STATS.protected_bytes.load(Relaxed) as f64 / (1024.0 * 1024.0)
+                    ),
+                    pieces_probe_overlap_skips = EVICT_STATS.overlap_skips.load(Relaxed),
+                    pieces_probe_read_faults = EVICT_STATS.read_faults.load(Relaxed),
+                    pieces_probe_write_faults = EVICT_STATS.write_faults.load(Relaxed),
+                    pieces_probe_veh_read_faults = EVICT_STATS.veh_read_faults.load(Relaxed),
+                    pieces_probe_veh_write_faults = EVICT_STATS.veh_write_faults.load(Relaxed),
+                    pieces_probe_layer_read_faults = EVICT_STATS.layer_read_faults.load(Relaxed),
+                    pieces_probe_distinct_sites = EVICT_STATS.distinct_sites.load(Relaxed),
+                    pieces_probe_placed_reads = EVICT_STATS.reads_by_kind[0].load(Relaxed),
+                    pieces_probe_vertex_reads = EVICT_STATS.reads_by_kind[1].load(Relaxed),
+                    pieces_probe_other_reads = EVICT_STATS.reads_by_kind[2].load(Relaxed),
+                    pieces_probe_placed_writes = EVICT_STATS.writes_by_kind[0].load(Relaxed),
+                    pieces_probe_vertex_writes = EVICT_STATS.writes_by_kind[1].load(Relaxed),
+                    pieces_probe_other_writes = EVICT_STATS.writes_by_kind[2].load(Relaxed),
+                    "memory: pieces eviction probe (LARP_EVICT_PIECES=probe)"
+                );
+            }
+            EvictMode::Trim => {
+                tracing::info!(
+                    mode = "trim",
+                    kinds = %cfg.kinds.label(),
+                    pieces_trimmed_chunks = EVICT_STATS.trimmed_chunks.load(Relaxed),
+                    pieces_trimmed_mib = format_args!("{:.1}", mib(EVICT_STATS.trimmed_bytes.load(Relaxed))),
+                    pieces_trim_unlocked_mib = format_args!("{:.1}", mib(EVICT_STATS.trim_unlocked_bytes.load(Relaxed))),
+                    pieces_trim_refused_mib = format_args!("{:.1}", mib(EVICT_STATS.trim_refused_bytes.load(Relaxed))),
+                    pieces_trim_overlap_skips = EVICT_STATS.overlap_skips.load(Relaxed),
+                    "memory: pieces eviction trim (LARP_EVICT_PIECES=trim)"
+                );
+            }
+        }
+        report_breakdown(cfg.mode);
+        if cfg.mode != EvictMode::Trim {
+            report_census(cfg.mode, &census());
+        }
+    }
+
+    fn report_breakdown(mode: EvictMode) {
+        let top_binds = format_top_binds(&BIND_TALLY.lock().unwrap_or_else(|e| e.into_inner()), TOP_BINDS);
+        let chunks = |k: usize| EVICT_STATS.applied_chunks_by_kind[k].load(Relaxed);
+        let applied = |k: usize| format!("{:.1}", mib(EVICT_STATS.applied_bytes_by_kind[k].load(Relaxed)));
+        let restored = |k: usize| format!("{:.1}", mib(EVICT_STATS.restored_bytes_by_kind[k].load(Relaxed)));
+        tracing::info!(
+            mode = mode.label(),
+            placed_chunks = chunks(0),
+            placed_mib = %applied(0),
+            vertex_chunks = chunks(1),
+            vertex_mib = %applied(1),
+            other_chunks = chunks(2),
+            other_mib = %applied(2),
+            top_binds = %top_binds,
+            veh_restored_mib = format_args!("{:.1}", mib(EVICT_STATS.veh_restored_bytes.load(Relaxed))),
+            layer_restored_mib = format_args!("{:.1}", mib(EVICT_STATS.layer_restored_bytes.load(Relaxed))),
+            placed_restored_mib = %restored(0),
+            vertex_restored_mib = %restored(1),
+            other_restored_mib = %restored(2),
+            "memory: pieces eviction breakdown by kind and bind (LARP_EVICT_PIECES)"
+        );
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub(super) struct PageStates {
+        pub(super) armed: u64,
+        pub(super) restored: u64,
+    }
+
+    pub(super) fn page_states(lo: usize, hi: usize) -> PageStates {
+        let mut out = PageStates::default();
+        for (_, slot) in PROBE_TABLE.pages(lo, hi) {
+            match slot.load(Acquire) & STATE_MASK {
+                STATE_ARMED => out.armed += 1,
+                STATE_RESTORED => out.restored += 1,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct Census {
+        pub(super) touched_chunks: [u64; 3],
+        pub(super) untouched_chunks: [u64; 3],
+        pub(super) armed_bytes: [u64; 3],
+        pub(super) restored_bytes: [u64; 3],
+        pub(super) touched_binds: Vec<BindCount>,
+        pub(super) untouched_binds: Vec<BindCount>,
+    }
+
+    impl Census {
+        pub(super) fn add(&mut self, kind: Kind, bind: u16, states: PageStates) {
+            let k = kind_index(kind);
+            let page = EVICT_PAGE as u64;
+            self.armed_bytes[k] += states.armed * page;
+            self.restored_bytes[k] += states.restored * page;
+            if states.restored > 0 {
+                self.touched_chunks[k] += 1;
+                tally_bind(&mut self.touched_binds, bind, 1, (states.armed + states.restored) * page);
+            } else if states.armed > 0 {
+                self.untouched_chunks[k] += 1;
+                tally_bind(&mut self.untouched_binds, bind, 1, states.armed * page);
+            }
+        }
+    }
+
+    fn census() -> Census {
+        let mut census = Census::default();
+        let snapshot: Vec<_> = {
+            let g = state();
+            let Some(s) = g.as_ref() else { return census };
+            s.pieces.iter().filter_map(|(&address, p)| PendingEvict::from_live(address, p)).collect()
+        };
+        if snapshot.is_empty() {
+            return census;
+        }
+
+        let mut sampled: Vec<_> = snapshot
+            .into_iter()
+            .map(|p| (p, page_states(p.lo, p.hi)))
+            .collect();
+        {
+            let g = state();
+            let Some(s) = g.as_ref() else { return census };
+            // A piece may have been released and its pages reused during the scan.
+            sampled.retain(|(p, _)| {
+                s.pieces.get(&p.address).and_then(|live| PendingEvict::from_live(p.address, live)) == Some(*p)
+            });
+        }
+        for (p, states) in sampled {
+            census.add(p.kind, p.bind, states);
+        }
+        census
+    }
+
+    fn report_census(mode: EvictMode, c: &Census) {
+        let total = |a: &[u64; 3]| a.iter().sum::<u64>();
+        let in_mib = |b: u64| format!("{:.1}", mib(b));
+        tracing::info!(
+            mode = mode.label(),
+            touched_chunks = total(&c.touched_chunks),
+            untouched_chunks = total(&c.untouched_chunks),
+            placed_touched_chunks = c.touched_chunks[0],
+            placed_untouched_chunks = c.untouched_chunks[0],
+            vertex_touched_chunks = c.touched_chunks[1],
+            vertex_untouched_chunks = c.untouched_chunks[1],
+            other_touched_chunks = c.touched_chunks[2],
+            other_untouched_chunks = c.untouched_chunks[2],
+            placed_still_armed_mib = %in_mib(c.armed_bytes[0]),
+            vertex_still_armed_mib = %in_mib(c.armed_bytes[1]),
+            other_still_armed_mib = %in_mib(c.armed_bytes[2]),
+            restored_live_mib = %in_mib(total(&c.restored_bytes)),
+            touched_top_binds = %format_top_binds(&c.touched_binds, TOP_BINDS),
+            untouched_top_binds = %format_top_binds(&c.untouched_binds, TOP_BINDS),
+            "memory: pieces eviction census of live evicted pieces (LARP_EVICT_PIECES)"
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+
+        struct VirtualPages {
+            ptr: *mut u8,
+            len: usize,
+        }
+
+        impl VirtualPages {
+            fn alloc(pages: usize) -> Self {
+                let len = pages * EVICT_PAGE;
+                let ptr = unsafe {
+                    VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                } as *mut u8;
+                assert!(!ptr.is_null(), "VirtualAlloc failed");
+                Self { ptr, len }
+            }
+
+            fn base(&self) -> usize {
+                self.ptr as usize
+            }
+        }
+
+        impl Drop for VirtualPages {
+            fn drop(&mut self) {
+                let _op = EVICT_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                restore_and_clear_locked(self.base(), self.base() + self.len);
+                unsafe { VirtualFree(self.ptr as *mut c_void, 0, MEM_RELEASE) };
+            }
+        }
+
+        #[test]
+        fn interior_page_range_never_touches_partial_boundary_pages() {
+            assert_eq!(interior_page_range(0, 8192), None);
+            assert_eq!(interior_page_range(0x1000, 0), None);
+            assert_eq!(interior_page_range(0x1000, 4095), None);
+            // Exact single page.
+            assert_eq!(interior_page_range(0x1000, 4096), Some((0x1000, 0x2000)));
+            // Spans 2 partial pages (4096 bytes starting at +1): touches NEITHER!
+            assert_eq!(interior_page_range(0x1001, 4096), None);
+            // Leading partial page [0x1000..0x2000) skipped, exact interior [0x2000..0x3000) kept.
+            assert_eq!(interior_page_range(0x1001, 0x1fff), Some((0x2000, 0x3000)));
+            // Trailing partial page [0x2000..0x3000) skipped, exact interior [0x1000..0x2000) kept.
+            assert_eq!(interior_page_range(0x1000, 0x1fff), Some((0x1000, 0x2000)));
+            // Both partial leading AND trailing pages skipped.
+            assert_eq!(interior_page_range(0x1234, 0x2ccc), Some((0x2000, 0x3000)));
+            assert_eq!(interior_page_range(0x1234, 0x3ccc), Some((0x2000, 0x4000)));
+            // Overflow guard.
+            assert_eq!(interior_page_range(usize::MAX - 16, 8192), None);
+        }
+
+        #[test]
+        fn evict_config_defaults_to_trim_and_parses_probe_and_trim_filters() {
+            let default = parse_evict_config(None).unwrap();
+            assert_eq!(default.mode, EvictMode::Trim);
+            assert!(default.allows_kind(Kind::Placed));
+            assert!(default.allows_kind(Kind::VertexCopy));
+            assert!(!default.allows_kind(Kind::Other));
+            assert_eq!(Some(default), parse_evict_config(Some("trim:placed,vertex")));
+            for raw in ["", "0", " OFF ", "false", "no", "bogus", "trim:bogus", "trim:,,"] {
+                assert_eq!(parse_evict_config(Some(raw)), None, "{raw}");
+            }
+            for (raw, mode, kinds) in [
+                ("probe", EvictMode::Probe, KindMask::ALL),
+                ("PROBE:placed", EvictMode::Probe, KindMask::PLACED),
+                ("TRIM:all", EvictMode::Trim, KindMask::ALL),
+                ("trim:placed", EvictMode::Trim, KindMask::PLACED),
+                ("trim:vertex", EvictMode::Trim, KindMask::VERTEX),
+            ] {
+                assert_eq!(parse_evict_config(Some(raw)), Some(EvictConfig { mode, kinds }));
+            }
+            let trim = parse_evict_config(Some("trim")).unwrap();
+            assert_eq!(trim.mode, EvictMode::Trim);
+            assert!(trim.allows_kind(Kind::Placed));
+            assert!(trim.allows_kind(Kind::VertexCopy));
+            assert!(trim.allows_kind(Kind::Other));
+        }
+
+        #[test]
+        fn discard_stays_off_for_every_kind_selector() {
+            for selector in ["", "vertex", "placed", "other", "all", "vertex,placed", "other,vertex"] {
+                for mode in ["discard", "DISCARD"] {
+                    assert_eq!(parse_evict_config(Some(mode)), None);
+                    assert_eq!(parse_evict_config(Some(&format!("{mode}:{selector}"))), None);
+                }
+            }
+        }
+
+        #[test]
+        fn selector_keeps_srv_bound_pieces_eligible_by_kind_alone() {
+            let probe = parse_evict_config(Some("probe")).unwrap();
+            let trim = parse_evict_config(Some("trim")).unwrap();
+            for (raw, cfg, kind) in [
+                ("probe", probe, Kind::Placed),
+                ("trim", trim, Kind::Placed),
+            ] {
+                for bind in [0x0u16, 0x1, 0x8, 0x9, 0xA, 0x18] {
+                    let cand = plan_candidate(cfg, 1, 0x10_000, 0x20_000, 3 * EVICT_PAGE, kind, bind)
+                        .unwrap_or_else(|| panic!("{raw}: bind {bind:#x} must stay eligible"));
+                    assert_eq!((cand.lo, cand.hi, cand.bind), (0x20_000, 0x23_000, bind));
+                }
+                assert!(!overlap_blocks(cfg, kind));
+            }
+            assert!(!overlap_blocks(trim, Kind::Other));
+
+            let selective = parse_evict_config(Some("trim:placed,vertex")).unwrap();
+            assert!(overlap_blocks(selective, Kind::Other));
+            assert!(!overlap_blocks(selective, Kind::VertexCopy));
+        }
+
+        #[test]
+        fn bind_tally_merges_by_bind_and_lists_top_binds_by_bytes() {
+            let mut tally = Vec::new();
+            tally_bind(&mut tally, 0x9, 1, 3 * EVICT_PAGE as u64);
+            tally_bind(&mut tally, 0x8, 1, EVICT_PAGE as u64);
+            tally_bind(&mut tally, 0x9, 2, 2 * EVICT_PAGE as u64);
+            tally_bind(&mut tally, 0xB, 1, 1024 * 1024);
+            assert_eq!(
+                tally,
+                vec![
+                    BindCount { bind: 0x9, chunks: 3, bytes: 5 * EVICT_PAGE as u64 },
+                    BindCount { bind: 0x8, chunks: 1, bytes: EVICT_PAGE as u64 },
+                    BindCount { bind: 0xB, chunks: 1, bytes: 1024 * 1024 },
+                ]
+            );
+            assert_eq!(format_top_binds(&tally, 2), "0xb=1/1.0MiB,0x9=3/0.0MiB");
+            assert_eq!(format_top_binds(&[], 6), "none");
+            for bind in 0..(BIND_TALLY_CAP as u16 + 8) {
+                tally_bind(&mut tally, 0x100 + bind, 1, 1);
+            }
+            assert_eq!(tally.len(), BIND_TALLY_CAP);
+        }
+
+        #[test]
+        fn census_splits_touched_and_untouched_chunks_by_kind_and_bind() {
+            let mut c = Census::default();
+            c.add(Kind::Placed, 0x9, PageStates { armed: 3, restored: 1 });
+            c.add(Kind::Placed, 0x8, PageStates { armed: 4, restored: 0 });
+            c.add(Kind::VertexCopy, 0x9, PageStates { armed: 2, restored: 0 });
+            c.add(Kind::Other, 0x8, PageStates { armed: 0, restored: 2 });
+            let page = EVICT_PAGE as u64;
+            assert_eq!(c.touched_chunks, [1, 0, 1]);
+            assert_eq!(c.untouched_chunks, [1, 1, 0]);
+            assert_eq!(c.armed_bytes, [7 * page, 2 * page, 0]);
+            assert_eq!(c.restored_bytes, [page, 0, 2 * page]);
+            assert_eq!(
+                c.untouched_binds,
+                vec![BindCount { bind: 0x8, chunks: 1, bytes: 4 * page }, BindCount { bind: 0x9, chunks: 1, bytes: 2 * page }]
+            );
+            assert_eq!(
+                c.touched_binds,
+                vec![BindCount { bind: 0x9, chunks: 1, bytes: 4 * page }, BindCount { bind: 0x8, chunks: 1, bytes: 2 * page }]
+            );
+        }
+
+        #[test]
+        fn probe_page_states_count_restores_after_reads() {
+            let _probe = ForceProbeGuard::new();
+            let buf = VirtualPages::alloc(4);
+            let base = buf.base();
+            unsafe { std::ptr::write_bytes(buf.ptr, 0x4D, 4 * EVICT_PAGE) };
+            let (lo, hi) = (base + EVICT_PAGE, base + 3 * EVICT_PAGE);
+            assert!(probe_protect_span(lo, hi, Kind::Placed, 0x9, (2 * EVICT_PAGE) as u64));
+            assert_eq!(page_states(lo, hi), PageStates { armed: 2, restored: 0 });
+
+            let layer_restored_before = EVICT_STATS.layer_restored_bytes.load(Relaxed);
+            let veh_restored_before = EVICT_STATS.veh_restored_bytes.load(Relaxed);
+            on_layer_read(lo, 16, LayerTag::Header);
+            assert_eq!(page_states(lo, hi), PageStates { armed: 1, restored: 1 });
+            assert!(EVICT_STATS.layer_restored_bytes.load(Relaxed) >= layer_restored_before + EVICT_PAGE as u64);
+
+            assert_eq!(unsafe { buf.ptr.add(2 * EVICT_PAGE + 5).read_volatile() }, 0x4D);
+            assert_eq!(page_states(lo, hi), PageStates { armed: 0, restored: 2 });
+            assert!(EVICT_STATS.veh_restored_bytes.load(Relaxed) >= veh_restored_before + EVICT_PAGE as u64);
+        }
+
+        #[test]
+        fn tracked_guest_slab_skips_probe_and_trim() {
+            use larp_core::large_pages::{release_guest_slab, track_guest_slab};
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
+
+            let len = 4 * EVICT_PAGE;
+            let ptr = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!ptr.is_null());
+            let base = ptr as usize;
+            // Use ordinary pages so even unprivileged Wine detects an
+            // accidental VirtualProtect or VirtualUnlock attempt.
+            unsafe { track_guest_slab(base, len) };
+            let refused = EVICT_STATS.trim_refused_bytes.load(Relaxed);
+            let trimmed = EVICT_STATS.trimmed_bytes.load(Relaxed);
+            let lo = base + EVICT_PAGE;
+            let hi = base + 2 * EVICT_PAGE;
+            assert!(!apply_span(EvictMode::Trim, lo, hi, Kind::Placed, 0x9, len as u64));
+            assert!(!apply_span(EvictMode::Probe, lo, hi, Kind::Placed, 0x9, len as u64));
+            assert_eq!(page_states(lo, hi), PageStates::default());
+            assert_eq!(EVICT_STATS.trim_refused_bytes.load(Relaxed), refused);
+            assert_eq!(EVICT_STATS.trimmed_bytes.load(Relaxed), trimmed);
+            assert!(unsafe { release_guest_slab(base) });
+        }
+
+        #[test]
+        fn trim_keeps_every_byte_and_counts_trimmed_pages() {
+            let buf = VirtualPages::alloc(4);
+            let base = buf.base();
+            for i in 0..4 * EVICT_PAGE {
+                unsafe { buf.ptr.add(i).write(((i * 31 + 7) & 0xFF) as u8) };
+            }
+            let (lo, hi) = (base + EVICT_PAGE, base + 3 * EVICT_PAGE);
+            let trimmed_before = EVICT_STATS.trimmed_bytes.load(Relaxed);
+            let refused_before = EVICT_STATS.trim_refused_bytes.load(Relaxed);
+            assert!(apply_span(EvictMode::Trim, lo, hi, Kind::Placed, 0x9, (2 * EVICT_PAGE) as u64));
+            assert!(!trim_span(lo + 1, hi));
+            assert_eq!(EVICT_STATS.trimmed_bytes.load(Relaxed), trimmed_before + (2 * EVICT_PAGE) as u64);
+            assert_eq!(EVICT_STATS.trim_refused_bytes.load(Relaxed), refused_before);
+            assert_eq!(page_states(lo, hi), PageStates::default());
+            for i in 0..4 * EVICT_PAGE {
+                assert_eq!(unsafe { buf.ptr.add(i).read_volatile() }, ((i * 31 + 7) & 0xFF) as u8, "byte {i}");
+            }
+        }
+
+        #[test]
+        fn subtract_ranges_excludes_already_evicted_overlaps() {
+            let mut ex = vec![(0x2000, 0x3000), (0x5000, 0x7000)];
+            assert_eq!(
+                subtract_ranges(0x1000, 0x6000, &mut ex),
+                vec![(0x1000, 0x2000), (0x3000, 0x5000)]
+            );
+            let mut full = vec![(0x1000, 0x6000)];
+            assert!(subtract_ranges(0x2000, 0x4000, &mut full).is_empty());
+        }
+
+        #[test]
+        fn probe_veh_restores_rw_on_read_and_write_without_losing_data_or_touching_boundaries() {
+            let _probe = ForceProbeGuard::new();
+            let buf = VirtualPages::alloc(4);
+            let base = buf.base();
+            // Fill all 4 pages with distinct deterministic bytes.
+            for page in 0..4usize {
+                for off in 0..EVICT_PAGE {
+                    let val = ((page * 53 + off * 7 + 19) & 0xFF) as u8;
+                    unsafe { buf.ptr.add(page * EVICT_PAGE + off).write(val) };
+                }
+            }
+            // Piece spans [base + 123 .. base + 3*4096 + 456): interior pages are strictly pages 1 and 2.
+            let chunk_start = base + 123;
+            let chunk_len = 3 * EVICT_PAGE + 456 - 123;
+            let (lo, hi) = interior_page_range(chunk_start, chunk_len).expect("interior pages 1..3");
+            assert_eq!(lo, base + EVICT_PAGE);
+            assert_eq!(hi, base + 3 * EVICT_PAGE);
+
+            let read_before = EVICT_STATS.veh_read_faults.load(Relaxed);
+            let write_before = EVICT_STATS.veh_write_faults.load(Relaxed);
+            let placed_reads_before = EVICT_STATS.reads_by_kind[Kind::Placed as usize].load(Relaxed);
+            let placed_writes_before = EVICT_STATS.writes_by_kind[Kind::Placed as usize].load(Relaxed);
+
+            assert!(probe_protect_span(lo, hi, Kind::Placed, 0x11, chunk_len as u64));
+
+            // Boundary pages 0 and 3 MUST remain directly readable & writable with ZERO faults.
+            let b0 = unsafe { buf.ptr.add(10).read_volatile() };
+            assert_eq!(b0, ((10 * 7 + 19) & 0xFF) as u8);
+            unsafe { buf.ptr.add(3 * EVICT_PAGE + 20).write_volatile(0xA5) };
+            assert_eq!(unsafe { buf.ptr.add(3 * EVICT_PAGE + 20).read_volatile() }, 0xA5);
+            assert_eq!(EVICT_STATS.veh_read_faults.load(Relaxed), read_before);
+            assert_eq!(EVICT_STATS.veh_write_faults.load(Relaxed), write_before);
+
+            // Read fault on interior page 1: VEH restores PAGE_READWRITE cleanly with zero data loss!
+            let p1_expected = ((53 + 33 * 7 + 19) & 0xFF) as u8;
+            let p1_val = unsafe { buf.ptr.add(EVICT_PAGE + 33).read_volatile() };
+            assert_eq!(p1_val, p1_expected, "read fault must preserve exact original bytes");
+            assert_eq!(EVICT_STATS.veh_read_faults.load(Relaxed), read_before + 1);
+            assert_eq!(EVICT_STATS.reads_by_kind[Kind::Placed as usize].load(Relaxed), placed_reads_before + 1);
+
+            // Write fault on interior page 2: VEH restores PAGE_READWRITE cleanly and preserves adjacent bytes!
+            let p2_neighbor_expected = ((2 * 53 + 99 * 7 + 19) & 0xFF) as u8;
+            unsafe { buf.ptr.add(2 * EVICT_PAGE + 44).write_volatile(0x5C) };
+            assert_eq!(unsafe { buf.ptr.add(2 * EVICT_PAGE + 44).read_volatile() }, 0x5C);
+            assert_eq!(unsafe { buf.ptr.add(2 * EVICT_PAGE + 99).read_volatile() }, p2_neighbor_expected);
+            assert_eq!(EVICT_STATS.veh_write_faults.load(Relaxed), write_before + 1);
+            assert_eq!(EVICT_STATS.writes_by_kind[Kind::Placed as usize].load(Relaxed), placed_writes_before + 1);
+
+            // Re-arm and simulate piece release/reuse: restore_and_clear_locked restores RW with zero faults!
+            assert!(probe_protect_span(lo, hi, Kind::VertexCopy, 0x01, chunk_len as u64));
+            {
+                let _op = EVICT_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                restore_and_clear_locked(lo, hi);
+            }
+            let writes_after_release = EVICT_STATS.veh_write_faults.load(Relaxed);
+            unsafe { buf.ptr.add(EVICT_PAGE + 12).write_volatile(0x77) };
+            assert_eq!(unsafe { buf.ptr.add(EVICT_PAGE + 12).read_volatile() }, 0x77);
+            assert_eq!(
+                EVICT_STATS.veh_write_faults.load(Relaxed),
+                writes_after_release,
+                "writing to a released/reused page must not fault"
+            );
+        }
+
+        #[test]
+        fn state_eviction_queue_waits_for_gpu_completion_and_respects_release() {
+            let mut st = super::super::State::default();
+            st.evict_inflight.push_back((
+                10,
+                vec![PendingEvict {
+                    id: 1,
+                    address: 0x1000,
+                    lo: 0x2000,
+                    hi: 0x4000,
+                    kind: Kind::Placed,
+                    bind: 1,
+                    size: 0x2000,
+                }],
+            ));
+            assert_eq!(st.next_rest(), 10);
+            // Submission 9 finished: upload 10 still in-flight, nothing ready yet.
+            assert!(st.take_ready_evictions(9).is_empty());
+            assert_eq!(st.next_rest(), 10);
+            // Submission 10 finished: upload is resident in VRAM, ready to evict.
+            let ready = st.take_ready_evictions(10);
+            assert_eq!(ready.len(), 1);
+            assert_eq!(ready[0].id, 1);
+            assert_eq!(st.next_rest(), u64::MAX);
+        }
+
+        #[test]
+        fn probe_layer_read_proactively_restores_rw_without_firing_veh() {
+            let _probe = ForceProbeGuard::new();
+            let buf = VirtualPages::alloc(3);
+            let base = buf.base();
+            unsafe { std::ptr::write_bytes(buf.ptr.add(EVICT_PAGE), 0xE7, EVICT_PAGE) };
+            let (lo, hi) = (base + EVICT_PAGE, base + 2 * EVICT_PAGE);
+            assert!(probe_protect_span(lo, hi, Kind::Placed, 0x05, EVICT_PAGE as u64));
+
+            let veh_before = EVICT_STATS.veh_read_faults.load(Relaxed);
+            let layer_before = EVICT_STATS.layer_read_faults.load(Relaxed);
+
+            on_layer_read(lo, EVICT_PAGE, LayerTag::Header);
+            assert_eq!(EVICT_STATS.layer_read_faults.load(Relaxed), layer_before + 1);
+            assert_eq!(EVICT_STATS.veh_read_faults.load(Relaxed), veh_before);
+
+            // Subsequent direct read sees intact data and does NOT fire VEH.
+            assert_eq!(unsafe { buf.ptr.add(EVICT_PAGE + 7).read_volatile() }, 0xE7);
+            assert_eq!(EVICT_STATS.veh_read_faults.load(Relaxed), veh_before);
+        }
+
+        struct ForceProbeGuard {
+            _lock: std::sync::MutexGuard<'static, ()>,
+        }
+
+        impl ForceProbeGuard {
+            fn new() -> Self {
+                static LOCK: Mutex<()> = Mutex::new(());
+                let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                TEST_FORCE_PROBE.fetch_add(1, AcqRel);
+                Self { _lock: guard }
+            }
+        }
+
+        impl Drop for ForceProbeGuard {
+            fn drop(&mut self) {
+                TEST_FORCE_PROBE.fetch_sub(1, AcqRel);
+            }
+        }
+
+        #[test]
+        fn probe_kernel_write_begins_restores_rw_without_veh() {
+            use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+            let _probe = ForceProbeGuard::new();
+            let buf = VirtualPages::alloc(3);
+            let base = buf.base();
+            unsafe { std::ptr::write_bytes(buf.ptr.add(EVICT_PAGE), 0x5C, EVICT_PAGE) };
+            let (lo, hi) = (base + EVICT_PAGE, base + 2 * EVICT_PAGE);
+            assert!(probe_protect_span(lo, hi, Kind::Placed, 0x07, EVICT_PAGE as u64));
+
+            assert_eq!(LayerTag::name_of(LayerTag::KernelWrite as u8), "KernelWrite");
+            assert_eq!(format_fault_module(0, LayerTag::KernelWrite as u8), "layer:KernelWrite");
+
+            let veh_reads_before = EVICT_STATS.veh_read_faults.load(Relaxed);
+            let veh_writes_before = EVICT_STATS.veh_write_faults.load(Relaxed);
+            let layer_before = EVICT_STATS.layer_read_faults.load(Relaxed);
+
+            crate::watch::kernel_write_begins(lo, EVICT_PAGE);
+
+            assert_eq!(EVICT_STATS.layer_read_faults.load(Relaxed), layer_before + 1);
+            assert_eq!(EVICT_STATS.veh_read_faults.load(Relaxed), veh_reads_before);
+            assert_eq!(EVICT_STATS.veh_write_faults.load(Relaxed), veh_writes_before);
+
+            let payload = [0xD4u8; 32];
+            let mut written = 0usize;
+            // SAFETY: writing into our own committed page restored to PAGE_READWRITE by kernel_write_begins.
+            let ok = unsafe {
+                WriteProcessMemory(
+                    GetCurrentProcess(),
+                    lo as *const c_void,
+                    payload.as_ptr().cast(),
+                    payload.len(),
+                    &mut written,
+                )
+            };
+            assert_ne!(ok, 0, "kernel write into probe page must succeed after kernel_write_begins");
+            assert_eq!(written, payload.len());
+            assert_eq!(unsafe { buf.ptr.add(EVICT_PAGE).read_volatile() }, 0xD4);
+            assert_eq!(EVICT_STATS.veh_read_faults.load(Relaxed), veh_reads_before);
+            assert_eq!(EVICT_STATS.veh_write_faults.load(Relaxed), veh_writes_before);
+        }
+
+        #[test]
+        fn probe_veh_continues_after_concurrent_restore_to_none_and_rejects_foreign_av() {
+            use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+            use windows_sys::Win32::System::Diagnostics::Debug::{
+                CONTEXT, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+                EXCEPTION_RECORD,
+            };
+            use windows_sys::Win32::System::Memory::PAGE_READONLY;
+
+            let buf = VirtualPages::alloc(4);
+            let base = buf.base();
+            let page1 = base + EVICT_PAGE;
+            assert!(probe_protect_span(page1, base + 3 * EVICT_PAGE, Kind::Placed, 0x08, (2 * EVICT_PAGE) as u64));
+
+            {
+                let _op = EVICT_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                restore_and_clear_locked(page1, page1 + EVICT_PAGE);
+            }
+
+            let invoke = |access_kind: usize, addr: usize| -> i32 {
+                let mut rec: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+                rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION as NTSTATUS;
+                rec.NumberParameters = 2;
+                rec.ExceptionInformation[0] = access_kind;
+                rec.ExceptionInformation[1] = addr;
+                let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+                let mut ep = EXCEPTION_POINTERS {
+                    ExceptionRecord: &mut rec,
+                    ContextRecord: &mut ctx,
+                };
+                // SAFETY: synthetic exception record pointing at our test page.
+                unsafe { on_probe_fault(&mut ep) }
+            };
+
+            assert_eq!(invoke(0, page1 + 16), EXCEPTION_CONTINUE_EXECUTION);
+            assert_eq!(invoke(1, page1 + 16), EXCEPTION_CONTINUE_EXECUTION);
+            assert_eq!(invoke(8, page1 + 16), EXCEPTION_CONTINUE_SEARCH);
+
+            let mut old = 0u32;
+            assert_ne!(unsafe { VirtualProtect(page1 as *const c_void, EVICT_PAGE, PAGE_READONLY, &mut old) }, 0);
+            assert_eq!(invoke(1, page1 + 16), EXCEPTION_CONTINUE_SEARCH);
+
+            assert_ne!(unsafe { VirtualProtect(page1 as *const c_void, EVICT_PAGE, PAGE_NOACCESS, &mut old) }, 0);
+            assert_eq!(invoke(0, page1 + 16), EXCEPTION_CONTINUE_SEARCH);
+
+            assert_ne!(unsafe { VirtualProtect(page1 as *const c_void, EVICT_PAGE, PAGE_READWRITE, &mut old) }, 0);
+        }
+
+        #[test]
+        fn probe_go_up_read_restores_and_retries_after_concurrent_rearm() {
+            let _probe = ForceProbeGuard::new();
+            let buf = VirtualPages::alloc(3);
+            let base = buf.base();
+            unsafe { std::ptr::write_bytes(buf.ptr.add(EVICT_PAGE), 0xA5, EVICT_PAGE) };
+            let (lo, hi) = (base + EVICT_PAGE, base + 2 * EVICT_PAGE);
+            assert!(probe_protect_span(lo, hi, Kind::Placed, 0x09, EVICT_PAGE as u64));
+
+            let veh_before = EVICT_STATS.veh_read_faults.load(Relaxed);
+            let layer_before = EVICT_STATS.layer_read_faults.load(Relaxed);
+
+            let mut dst = vec![0x33u8; EVICT_PAGE];
+            let mut attempts = 0usize;
+            let ok = super::super::read_with_probe_restore(true, lo, &mut dst, LayerTag::Filled, |src, out| {
+                attempts += 1;
+                if attempts == 1 {
+                    assert!(probe_protect_span(lo, hi, Kind::Placed, 0x09, EVICT_PAGE as u64));
+                }
+                crate::host::read_title(src, out)
+            });
+
+            assert!(ok, "retry after concurrent re-arm must succeed");
+            assert_eq!(attempts, 2);
+            assert!(dst.iter().all(|&b| b == 0xA5));
+            assert_eq!(EVICT_STATS.layer_read_faults.load(Relaxed), layer_before + 2);
+            assert_eq!(EVICT_STATS.veh_read_faults.load(Relaxed), veh_before);
+
+            assert!(probe_protect_span(lo, hi, Kind::Placed, 0x09, EVICT_PAGE as u64));
+            let layer_before_off = EVICT_STATS.layer_read_faults.load(Relaxed);
+            let mut off_attempts = 0usize;
+            let off_ok = super::super::read_with_probe_restore(false, lo, &mut dst, LayerTag::Filled, |src, out| {
+                off_attempts += 1;
+                crate::host::read_title(src, out)
+            });
+            assert!(!off_ok);
+            assert_eq!(off_attempts, 1);
+            assert_eq!(EVICT_STATS.layer_read_faults.load(Relaxed), layer_before_off);
+        }
     }
 }

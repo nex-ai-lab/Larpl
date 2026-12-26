@@ -150,6 +150,8 @@ pub fn chosen_refresh_hz() -> Option<u32> {
 ///   clamp to the largest inscribed standard 16:9 mode.
 /// - On `series_s`, never leaks ultrawide (`w * 9 > h * 16`): clamps to the largest inscribed
 ///   standard 16:9 mode at or below `2560x1440`.
+/// - Panels a few pixels off 16:9 (`1366x768`, `1360x768`) clamp the same way on either console:
+///   the title has no such mode and draws a smaller picture in the corner (#477).
 pub fn clamp_match_monitor(w: u32, h: u32, series_s: bool) -> (u32, u32) {
     if w == 0 || h == 0 {
         return (w, h);
@@ -165,8 +167,10 @@ pub fn clamp_match_monitor(w: u32, h: u32, series_s: bool) -> (u32, u32) {
         (1280, 720),
     ];
     let is_16_10 = u64::from(w) * 10 == u64::from(h) * 16;
-    let is_uw = u64::from(w) * 9 > u64::from(h) * 16;
-    if is_16_10 || (series_s && is_uw) {
+    let (wide, tall) = (u64::from(w) * 9, u64::from(h) * 16);
+    let is_uw = wide > tall;
+    let nearly_16_9 = wide != tall && wide.abs_diff(tall) * 100 < tall;
+    if is_16_10 || nearly_16_9 || (series_s && is_uw) {
         let cap_w = if series_s && is_uw { w.min(2560) } else { w };
         let cap_h = if series_s && is_uw { h.min(1440) } else { h };
         if let Some(&mode) = STANDARD_16_9.iter().find(|&&(mw, mh)| mw <= cap_w && mh <= cap_h) {
@@ -230,5 +234,12 @@ mod tests {
         assert_eq!(clamp_match_monitor(3440, 1440, true), (2560, 1440));
         assert_eq!(clamp_match_monitor(5120, 1440, true), (2560, 1440));
         assert_eq!(clamp_match_monitor(2560, 1080, true), (1920, 1080));
+        // Panels a few pixels off 16:9 take the 16:9 mode inside them; exact 16:9 stays as it is.
+        for series_s in [false, true] {
+            assert_eq!(clamp_match_monitor(1366, 768, series_s), (1280, 720));
+            assert_eq!(clamp_match_monitor(1360, 768, series_s), (1280, 720));
+            assert_eq!(clamp_match_monitor(1600, 900, series_s), (1600, 900));
+            assert_eq!(clamp_match_monitor(1400, 1050, series_s), (1400, 1050));
+        }
     }
 }

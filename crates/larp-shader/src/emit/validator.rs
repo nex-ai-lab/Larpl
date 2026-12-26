@@ -8,8 +8,33 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
+use larp_shader_abi::pc::{PcPassLayout, PcPipelineFamily};
+
+use super::PcTranslatePlan;
+use crate::ShaderError;
+
 #[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+/// Links and translates a pass as [`super::translate_pc_linked`], with its pixel shader reading
+/// the quad sample mask from `b4 space0`.
+pub fn translate_pc_linked_quad_masked(
+    family: PcPipelineFamily,
+    variant: u32,
+    stage_containers: &[&[u8]],
+) -> Result<(PcPassLayout, Vec<PcTranslatePlan>), ShaderError> {
+    super::lower::with_quad_mask(|| super::translate_pc_linked(family, variant, stage_containers))
+}
+
+/// Links and translates a zero-GS rectangle pass as [`super::translate_pc_linked_rect_list`], with
+/// its pixel shader reading the quad sample mask from `b4 space0`.
+pub fn translate_pc_linked_rect_list_quad_masked(
+    vs_container: &[u8],
+    ps_container: &[u8],
+    mode: super::RectTransform,
+) -> Result<(PcPassLayout, Vec<PcTranslatePlan>), ShaderError> {
+    super::lower::with_quad_mask(|| super::translate_pc_linked_rect_list(vs_container, Some(ps_container), mode))
+}
 
 type Hresult = i32;
 

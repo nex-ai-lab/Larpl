@@ -26,7 +26,7 @@ pub(crate) fn on() -> bool {
                 PROTECTED_SHARE.0,
                 PROTECTED_SHARE.1
             );
-        } else if crate::texheap::compacting_card(dedicated) {
+        } else if crate::texheap::small_card(dedicated) {
             tracing::info!("LARP_KEPT_AGAIN=0: SLRU/2Q kept-mip protection disabled (FIFO/LRU)");
         }
         on
@@ -34,7 +34,7 @@ pub(crate) fn on() -> bool {
 }
 
 fn wanted(var: Option<&str>, dedicated: u64) -> bool {
-    crate::texheap::compacting_card(dedicated) && !var.is_some_and(|v| v.trim() == "0")
+    crate::texheap::small_card(dedicated) && !var.is_some_and(|v| v.trim() == "0")
 }
 
 pub(crate) fn now_ms() -> u64 {

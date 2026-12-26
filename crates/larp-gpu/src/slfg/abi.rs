@@ -51,6 +51,11 @@ pub const FEATURE_REQUIREMENTS: StructType =
 pub const DLSS_OPTIONS: StructType = guid(0x6ac8_26e4, 0x4c61, 0x4101, [0xa9, 0x2d, 0x63, 0x8d, 0x42, 0x10, 0x57, 0xb8]);
 pub const DLSS_OPTIMAL_SETTINGS: StructType =
     guid(0xef1d_0957, 0xfd58, 0x4df7, [0xb5, 0x04, 0x8b, 0x69, 0xd8, 0xaa, 0x6b, 0x76]);
+pub const DLSS_STATE: StructType = guid(0x9366_b056, 0x8c01, 0x463c, [0xbb, 0x91, 0xe6, 0x87, 0x82, 0x63, 0x6c, 0xe9]);
+pub const DLSSD_OPTIONS: StructType = guid(0x0ad8_7504, 0x774e, 0x4bf3, [0x96, 0x33, 0xa4, 0x4d, 0x1f, 0x7f, 0x9c, 0xb8]);
+pub const DLSSD_OPTIMAL_SETTINGS: StructType =
+    guid(0xfbd0_c637, 0xa28f, 0x41f2, [0xbc, 0x91, 0xb4, 0x21, 0xfa, 0xee, 0x8e, 0x1e]);
+pub const DLSSD_STATE: StructType = guid(0x7187_3c14, 0xf8ca, 0x4767, [0x9e, 0xaf, 0x3b, 0x43, 0x93, 0xea, 0x98, 0xfa]);
 pub const DLSSG_OPTIONS: StructType = guid(0xfac5_f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]);
 pub const DLSSG_STATE: StructType = guid(0xcc8a_c8e1, 0xa179, 0x44f5, [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61]);
 pub const REFLEX_OPTIONS: StructType = guid(0xf03a_f81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]);
@@ -62,10 +67,12 @@ pub const REFLEX_STATE: StructType = guid(0xf0bb_5985, 0xdaf9, 0x4728, [0xb2, 0x
 pub const SDK_VERSION: u64 = (2 << 48) | (14 << 32) | (16 << 16) | 0xfedc;
 
 // Features (`sl::Feature`).
+pub const FEATURE_COMMON: u32 = u32::MAX;
 pub const FEATURE_DLSS: u32 = 0;
 pub const FEATURE_REFLEX: u32 = 3;
 pub const FEATURE_PCL: u32 = 4;
 pub const FEATURE_DLSS_G: u32 = 1000;
+pub const FEATURE_DLSS_RR: u32 = 1001;
 
 // Buffer types (`sl::BufferType`).
 pub const BUFFER_DEPTH: u32 = 0;
@@ -73,10 +80,17 @@ pub const BUFFER_MOTION_VECTORS: u32 = 1;
 pub const BUFFER_HUDLESS_COLOR: u32 = 2;
 pub const BUFFER_SCALING_INPUT_COLOR: u32 = 3;
 pub const BUFFER_SCALING_OUTPUT_COLOR: u32 = 4;
+pub const BUFFER_ALBEDO: u32 = 7;
+pub const BUFFER_SPECULAR_ALBEDO: u32 = 8;
+pub const BUFFER_SPECULAR_MOTION_VECTORS: u32 = 10;
 pub const BUFFER_EXPOSURE: u32 = 13;
+pub const BUFFER_NORMAL_ROUGHNESS: u32 = 14;
 pub const BUFFER_UI_COLOR_AND_ALPHA: u32 = 23;
 pub const BUFFER_BIAS_CURRENT_COLOR_HINT: u32 = 29;
+pub const BUFFER_SPECULAR_HIT_DISTANCE: u32 = 42;
 pub const BUFFER_BACKBUFFER: u32 = 53;
+pub const BUFFER_RESPONSIVITY_MASK: u32 = 68;
+pub const BUFFER_UI_ALPHA: u32 = 69;
 
 // `sl::ResourceType` (a char).
 pub const RESOURCE_TEX2D: u8 = 0;
@@ -124,6 +138,20 @@ pub const DLSS_MAX_QUALITY: u32 = 3;
 pub const DLSS_ULTRA_PERFORMANCE: u32 = 4;
 pub const DLSS_ULTRA_QUALITY: u32 = 5;
 pub const DLSS_DLAA: u32 = 6;
+
+pub const DLSSD_NORMAL_ROUGHNESS_UNPACKED: u32 = 0;
+pub const DLSSD_NORMAL_ROUGHNESS_PACKED: u32 = 1;
+
+pub const DLSS_PRESET_DEFAULT: u32 = 0;
+pub const DLSS_PRESET_J: u32 = 10;
+pub const DLSS_PRESET_K: u32 = 11;
+pub const DLSS_PRESET_L: u32 = 12;
+pub const DLSS_PRESET_M: u32 = 13;
+
+pub const DLSSD_PRESET_DEFAULT: u32 = 0;
+pub const DLSSD_PRESET_D: u32 = 4;
+pub const DLSSD_PRESET_E: u32 = 5;
+pub const DLSSD_PRESET_F: u32 = 6;
 
 // `sl::DLSSGMode`, `sl::DLSSGFlags`.
 pub const DLSSG_OFF: u32 = 0;
@@ -289,8 +317,30 @@ impl Resource {
         }
     }
 
-    /// A 2D D3D12 texture in legacy state `state`, with full descriptor metadata
-    /// populated for `ONLY_VALID_NOW` copy tagging.
+    /// A texture by its pointer and state, which is all Direct3D 12 tags need.
+    pub fn named(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> Self {
+        use windows::core::Interface;
+        Resource {
+            base: BaseStructure::new(RESOURCE, 1),
+            kind: RESOURCE_TEX2D,
+            native: texture.as_raw(),
+            memory: std::ptr::null_mut(),
+            view: std::ptr::null_mut(),
+            state,
+            width: 0,
+            height: 0,
+            native_format: 0,
+            mip_levels: 0,
+            array_layers: 0,
+            gpu_virtual_address: 0,
+            flags: 0,
+            usage: 0,
+            internal_flags: 0,
+            reserved: 0,
+        }
+    }
+
+    /// A 2D D3D12 texture in legacy state `state`, with full descriptor metadata.
     pub fn from_d3d12_texture(
         texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
@@ -544,6 +594,142 @@ impl Default for DlssOptimalSettings {
     }
 }
 
+/// `sl::DLSSState` (version 1).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DlssState {
+    pub base: BaseStructure,
+    pub estimated_vram_usage_in_bytes: u64,
+}
+
+impl Default for DlssState {
+    fn default() -> Self {
+        DlssState { base: BaseStructure::new(DLSS_STATE, 1), estimated_vram_usage_in_bytes: 0 }
+    }
+}
+
+/// `sl::DLSSDOptions` (version 3).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DlssdOptions {
+    pub base: BaseStructure,
+    pub mode: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub sharpness: f32,
+    pub pre_exposure: f32,
+    pub exposure_scale: f32,
+    pub color_buffers_hdr: u8,
+    pub indicator_invert_axis_x: u8,
+    pub indicator_invert_axis_y: u8,
+    pub normal_roughness_mode: u32,
+    pub world_to_camera_view: Float4x4,
+    pub camera_view_to_world: Float4x4,
+    pub alpha_upscaling_enabled: u8,
+    pub dlaa_preset: u32,
+    pub quality_preset: u32,
+    pub balanced_preset: u32,
+    pub performance_preset: u32,
+    pub ultra_performance_preset: u32,
+    pub ultra_quality_preset: u32,
+}
+
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<DlssdOptions>() == 224);
+    assert!(offset_of!(DlssdOptions, mode) == 32);
+    assert!(offset_of!(DlssdOptions, output_width) == 36);
+    assert!(offset_of!(DlssdOptions, output_height) == 40);
+    assert!(offset_of!(DlssdOptions, sharpness) == 44);
+    assert!(offset_of!(DlssdOptions, pre_exposure) == 48);
+    assert!(offset_of!(DlssdOptions, exposure_scale) == 52);
+    assert!(offset_of!(DlssdOptions, color_buffers_hdr) == 56);
+    assert!(offset_of!(DlssdOptions, indicator_invert_axis_x) == 57);
+    assert!(offset_of!(DlssdOptions, indicator_invert_axis_y) == 58);
+    assert!(offset_of!(DlssdOptions, normal_roughness_mode) == 60);
+    assert!(offset_of!(DlssdOptions, world_to_camera_view) == 64);
+    assert!(offset_of!(DlssdOptions, camera_view_to_world) == 128);
+    assert!(offset_of!(DlssdOptions, alpha_upscaling_enabled) == 192);
+    assert!(offset_of!(DlssdOptions, dlaa_preset) == 196);
+    assert!(offset_of!(DlssdOptions, quality_preset) == 200);
+    assert!(offset_of!(DlssdOptions, balanced_preset) == 204);
+    assert!(offset_of!(DlssdOptions, performance_preset) == 208);
+    assert!(offset_of!(DlssdOptions, ultra_performance_preset) == 212);
+    assert!(offset_of!(DlssdOptions, ultra_quality_preset) == 216);
+    assert!(size_of::<DlssOptions>() == 88);
+    assert!(size_of::<Constants>() == 456);
+};
+
+impl DlssdOptions {
+    pub fn new(mode: u32, output: [u32; 2], preset: u32, world_to_view: Float4x4, view_to_world: Float4x4) -> Self {
+        DlssdOptions {
+            base: BaseStructure::new(DLSSD_OPTIONS, 3),
+            mode,
+            output_width: output[0],
+            output_height: output[1],
+            sharpness: 0.0,
+            pre_exposure: 1.0,
+            exposure_scale: 1.0,
+            color_buffers_hdr: TRUE,
+            indicator_invert_axis_x: FALSE,
+            indicator_invert_axis_y: FALSE,
+            normal_roughness_mode: DLSSD_NORMAL_ROUGHNESS_PACKED,
+            world_to_camera_view: world_to_view,
+            camera_view_to_world: view_to_world,
+            alpha_upscaling_enabled: FALSE,
+            dlaa_preset: preset,
+            quality_preset: preset,
+            balanced_preset: preset,
+            performance_preset: preset,
+            ultra_performance_preset: preset,
+            ultra_quality_preset: preset,
+        }
+    }
+}
+
+/// `sl::DLSSDOptimalSettings` (version 1).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DlssdOptimalSettings {
+    pub base: BaseStructure,
+    pub optimal_render_width: u32,
+    pub optimal_render_height: u32,
+    pub optimal_sharpness: f32,
+    pub render_width_min: u32,
+    pub render_height_min: u32,
+    pub render_width_max: u32,
+    pub render_height_max: u32,
+}
+
+impl Default for DlssdOptimalSettings {
+    fn default() -> Self {
+        DlssdOptimalSettings {
+            base: BaseStructure::new(DLSSD_OPTIMAL_SETTINGS, 1),
+            optimal_render_width: 0,
+            optimal_render_height: 0,
+            optimal_sharpness: 0.0,
+            render_width_min: 0,
+            render_height_min: 0,
+            render_width_max: 0,
+            render_height_max: 0,
+        }
+    }
+}
+
+/// `sl::DLSSDState` (version 1).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DlssdState {
+    pub base: BaseStructure,
+    pub estimated_vram_usage_in_bytes: u64,
+}
+
+impl Default for DlssdState {
+    fn default() -> Self {
+        DlssdState { base: BaseStructure::new(DLSSD_STATE, 1), estimated_vram_usage_in_bytes: 0 }
+    }
+}
+
 /// `sl::DLSSGOptions` (version 5).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -771,11 +957,17 @@ pub type SlSetD3DDevice = unsafe extern "C" fn(*mut c_void) -> i32;
 // Per-feature functions (`slGetFeatureFunction`).
 pub type SlDlssGetOptimalSettings = unsafe extern "C" fn(*const DlssOptions, *mut DlssOptimalSettings) -> i32;
 pub type SlDlssSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssOptions) -> i32;
+pub type SlDlssGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssState) -> i32;
+pub type SlDlssdGetOptimalSettings = unsafe extern "C" fn(*const DlssdOptions, *mut DlssdOptimalSettings) -> i32;
+pub type SlDlssdSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssdOptions) -> i32;
+pub type SlDlssdGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssdState) -> i32;
 pub type SlDlssgSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssgOptions) -> i32;
 pub type SlDlssgGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssgState, *const DlssgOptions) -> i32;
 pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
 pub type SlReflexSleep = unsafe extern "C" fn(*const FrameToken) -> i32;
 pub type SlReflexGetState = unsafe extern "C" fn(*mut ReflexState) -> i32;
+pub type SlHookPresent = unsafe extern "C" fn(*mut c_void, u32, u32, *mut bool) -> i32;
+pub type SlHookAfterPresent = unsafe extern "C" fn(u32) -> i32;
 pub type SlPclSetMarker = unsafe extern "C" fn(u32, *const FrameToken) -> i32;
 
 // `sl::Result` codes inspected explicitly (`result_name` lists all 40).
@@ -846,11 +1038,14 @@ pub struct FgStateSnapshot<'a> {
     pub vram_est_mib: u64,
     pub tag_drops: u64,
     pub watchdog_rearms: u64,
+    pub ui_recomp: bool,
+    pub ui_tagged: u64,
+    pub ui_missing: u64,
 }
 
 pub fn format_fg_state_line(s: &FgStateSnapshot<'_>) -> String {
     format!(
-        "fg_state backend={} req_mult={} eff_mult={} presented_per_real={:.2} status={} vram_est_mib={} tag_drops={} watchdog_rearms={}",
+        "fg_state backend={} req_mult={} eff_mult={} presented_per_real={:.2} status={} vram_est_mib={} tag_drops={} watchdog_rearms={} ui_recomp={} ui_tagged={} ui_missing={}",
         s.backend,
         s.req_mult,
         s.eff_mult,
@@ -859,6 +1054,9 @@ pub fn format_fg_state_line(s: &FgStateSnapshot<'_>) -> String {
         s.vram_est_mib,
         s.tag_drops,
         s.watchdog_rearms,
+        s.ui_recomp,
+        s.ui_tagged,
+        s.ui_missing,
     )
 }
 
@@ -879,6 +1077,28 @@ mod tests {
         assert_eq!(offset_of!(FeatureVersion, version_ngx), 44);
         assert_eq!(offset_of!(FeatureRequirements, vk_num_optical_flow_queues_required), 176);
         assert_eq!(offset_of!(AdapterInfo, vk_physical_device), 48);
+    }
+
+    #[test]
+    fn ray_reconstruction_options_carry_the_headers_identity_and_layout() {
+        let view = [[1.0, 2.0, 3.0, 4.0]; 4];
+        let world = [[5.0, 6.0, 7.0, 8.0]; 4];
+        let o = DlssdOptions::new(DLSS_MAX_QUALITY, [3840, 2160], DLSSD_PRESET_F, view, world);
+        assert_eq!(size_of::<DlssdOptions>(), 224);
+        assert_eq!(o.base.version, 3);
+        assert_eq!(
+            o.base.kind,
+            StructType { data1: 0x0ad8_7504, data2: 0x774e, data3: 0x4bf3, data4: [0x96, 0x33, 0xa4, 0x4d, 0x1f, 0x7f, 0x9c, 0xb8] }
+        );
+        let bytes = (&raw const o).cast::<u8>();
+        let dword = |at: usize| unsafe { bytes.add(at).cast::<u32>().read_unaligned() };
+        assert_eq!([dword(32), dword(36), dword(40), dword(60)], [3, 3840, 2160, 1]);
+        assert_eq!([dword(44), dword(48), dword(52)], [0, 1.0_f32.to_bits(), 1.0_f32.to_bits()]);
+        assert_eq!([dword(64), dword(76), dword(128), dword(140)].map(f32::from_bits), [1.0, 4.0, 5.0, 8.0]);
+        assert_eq!([196, 200, 204, 208, 212, 216].map(dword), [6; 6]);
+        assert_eq!(size_of::<DlssdOptimalSettings>(), 64);
+        assert_eq!(size_of::<DlssdState>(), 40);
+        assert_eq!(size_of::<DlssState>(), 40);
     }
 
     /// Fields the SDK does not assert, laid out as the headers' C++ would.
@@ -973,10 +1193,13 @@ mod tests {
             vram_est_mib: 312,
             tag_drops: 2,
             watchdog_rearms: 1,
+            ui_recomp: true,
+            ui_tagged: 118,
+            ui_missing: 2,
         });
         assert_eq!(
             line,
-            "fg_state backend=streamline req_mult=4 eff_mult=4 presented_per_real=3.98 status=ok vram_est_mib=312 tag_drops=2 watchdog_rearms=1"
+            "fg_state backend=streamline req_mult=4 eff_mult=4 presented_per_real=3.98 status=ok vram_est_mib=312 tag_drops=2 watchdog_rearms=1 ui_recomp=true ui_tagged=118 ui_missing=2"
         );
     }
 }

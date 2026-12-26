@@ -149,7 +149,20 @@ pub struct VersionManifest {
 }
 
 pub fn read_version_manifest(root: &Path) -> Result<VersionManifest> {
-    let raw = read(&root.join("bin/version.json"), 8192).context("Cannot read bin/version.json")?;
+    let package = root.join(native_setup::RELEASE_MANIFEST);
+    if launch_target(root) == LaunchTarget::NativeDirect && package.is_file() {
+        read_version_at(&package)
+    } else {
+        read_hosted_version_manifest(root)
+    }
+}
+
+pub(crate) fn read_hosted_version_manifest(root: &Path) -> Result<VersionManifest> {
+    read_version_at(&root.join("bin/version.json"))
+}
+
+fn read_version_at(path: &Path) -> Result<VersionManifest> {
+    let raw = read(path, 4 << 20).with_context(|| format!("Cannot read {}", path.display()))?;
     let v: serde_json::Value = parse(&raw)?;
     let version = v["version"]
         .as_str()
@@ -175,6 +188,7 @@ pub fn read_version_manifest(root: &Path) -> Result<VersionManifest> {
             .map(Into::into),
         cache_epoch: v
             .get("cache_epoch")
+            .or_else(|| v.get(native_setup::SHADER_EPOCH_FIELD))
             .and_then(|x| x.as_str())
             .map(Into::into),
         shader_hash: v
@@ -186,7 +200,39 @@ pub fn read_version_manifest(root: &Path) -> Result<VersionManifest> {
 
 fn is_runtime_exe(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.starts_with("larp")
+    lower.starts_with("larp") || lower == LEGACY_NATIVE_IMAGE
+}
+
+pub(crate) const LEGACY_NATIVE_IMAGE: &str = "native-vi.exe";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchTarget {
+    Hosted,
+    NativeDirect,
+}
+
+pub fn has_native_setup_payload(root: &Path) -> bool {
+    let tools = root.join(native_setup::TOOLS_DIR);
+    tools
+        .join(native_setup::NativeNames::of_tools(&tools).converter)
+        .is_file()
+}
+
+pub fn launch_target(root: &Path) -> LaunchTarget {
+    use native_setup::JOURNAL_FILE;
+    let has_native = native_setup::has_native_exe(root);
+    let has_hosted = ["larp.exe", "larp-znver5.exe", "larp-alderlake.exe"]
+        .into_iter()
+        .any(|leaf| root.join("bin").join(leaf).is_file());
+    let can_set_up = has_native_setup_payload(root) || root.join(JOURNAL_FILE).is_file();
+    if has_hosted && crate::migrate::hosted_migration_pending(root) {
+        return LaunchTarget::Hosted;
+    }
+    if has_native || (!has_hosted && can_set_up) {
+        LaunchTarget::NativeDirect
+    } else {
+        LaunchTarget::Hosted
+    }
 }
 
 fn is_target_exe(p: &Path) -> bool {
@@ -376,6 +422,11 @@ fn hints(root: &Path) -> Vec<PathBuf> {
             }
         }
     }
+    if let Some(source) = native_setup::recorded_source(root)
+        && !candidates.contains(&source)
+    {
+        candidates.push(source);
+    }
     candidates
 }
 
@@ -479,12 +530,56 @@ pub fn auto_discover_titles(root: &Path, steam: &[PathBuf], xbox: &[PathBuf]) ->
 pub fn game(root: &Path, steam: &[PathBuf], xbox: &[PathBuf]) -> Option<PathBuf> {
     let mut candidates = hints(root);
     candidates.push(root.into());
-    if let Some(found) = candidates.into_iter().find_map(|p| resolve_executable(&p)) {
-        return Some(found);
+    let mut resolved: Vec<_> = candidates
+        .iter()
+        .filter_map(|p| resolve_executable(p))
+        .collect();
+    if let Some(at) = resolved.iter().position(|exe| is_in_game_folder(exe)) {
+        return Some(resolved.swap_remove(at));
     }
     auto_discover_titles(root, steam, xbox)
         .into_iter()
         .find_map(|dir| resolve_executable(&dir))
+        .or_else(|| resolved.into_iter().next())
+}
+
+/// Whether a folder above `exe` holds any of [`GAME_FILES`]; a folder that cannot be listed counts.
+pub fn is_in_game_folder(exe: &Path) -> bool {
+    exe.ancestors()
+        .skip(1)
+        .take(3)
+        .any(|dir| fs::read_dir(dir).is_err() || game_files(dir).missing.len() < GAME_FILES.len())
+}
+
+/// No usable game folder: `lmb.toml` names none, or one that is not on this PC or has no game in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameFolderMissing {
+    pub configured: bool,
+}
+
+impl std::fmt::Display for GameFolderMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.configured {
+            "The game folder in lmb.toml is not on this PC or has no game in it. Choose your game folder; your other settings are kept."
+        } else {
+            "No game folder is set. Choose your game folder; your other settings are kept."
+        })
+    }
+}
+
+impl std::error::Error for GameFolderMissing {}
+
+/// The executable to start, or [`GameFolderMissing`] when only the player can say where the game is.
+pub fn game_to_launch(
+    root: &Path,
+    steam: &[PathBuf],
+    xbox: &[PathBuf],
+) -> std::result::Result<PathBuf, GameFolderMissing> {
+    game(root, steam, xbox)
+        .filter(|exe| is_in_game_folder(exe))
+        .ok_or_else(|| GameFolderMissing {
+            configured: store::load_lmb(root).is_ok_and(|cfg| !cfg.meta.game_dir.trim().is_empty()),
+        })
 }
 
 pub(crate) const UNSET_TITLE_ID: &str = "00000000";
@@ -596,6 +691,8 @@ pub struct Hardware {
     pub gpu: Option<String>,
     pub vendor: Option<u32>,
     pub dedicated_mib: Option<usize>,
+    #[serde(default)]
+    pub vram_budget_mib: Option<usize>,
     pub monitor: Option<String>,
     pub refresh: Option<u32>,
     pub resolution: Option<String>,
@@ -773,6 +870,18 @@ pub fn parse_wddm_nvidia_driver(raw: &str) -> Option<String> {
     None
 }
 
+/// The user-facing NVIDIA version of a DXGI user-mode driver version (`a.b.c.d`, 16 bits each).
+/// `None` for what no NVIDIA driver reports, such as the all-ones placeholder of a DXGI that
+/// has no version to give.
+#[cfg(any(windows, test))]
+fn nvidia_driver_from_umd(umd: u64) -> Option<String> {
+    let [a, b, c, d] = [48, 32, 16, 0].map(|shift| (umd >> shift) & 0xffff);
+    if d > 9999 {
+        return None;
+    }
+    parse_wddm_nvidia_driver(&format!("{a}.{b}.{c}.{d}"))
+}
+
 /// Parse a dotted driver version like `"621.01"` or `"572.42"` (or raw WDDM `"32.0.15.7242"`)
 /// into `(major, minor)` for threshold comparisons.
 pub fn parse_driver_version(s: &str) -> Option<(u32, u32)> {
@@ -815,8 +924,10 @@ fn pagefile_mib() -> Option<u64> {
     }
 }
 
+/// The driver version of the first NVIDIA entry in the display class key. Entries outlive the
+/// card or driver they were made for, so this may not be the one in use: ask the adapter first.
 #[cfg(windows)]
-fn query_nvidia_driver_version() -> Option<String> {
+fn registry_nvidia_driver_version() -> Option<String> {
     use windows::{Win32::System::Registry::*, core::HSTRING};
     const CLASS_KEY: &str =
         "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
@@ -1107,8 +1218,22 @@ pub fn hardware() -> Hardware {
                 let gpu_name = name(&d.Description);
                 hw.vendor = Some(d.VendorId);
                 hw.dedicated_mib = Some(d.DedicatedVideoMemory >> 20);
+                hw.vram_budget_mib = a.cast::<IDXGIAdapter3>().ok().and_then(|a3| {
+                    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                    a3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                        .ok()
+                        .map(|()| (info.Budget >> 20) as usize)
+                        .filter(|&mib| mib > 0)
+                });
                 hw.gpu_arch = detect_gpu_arch(Some(d.VendorId), Some(&gpu_name)).map(Into::into);
                 hw.gpu = Some(gpu_name);
+                if hw.vendor == Some(0x10de) {
+                    // The version the adapter itself runs, as the engine reads it.
+                    hw.driver_version = a
+                        .CheckInterfaceSupport(&IDXGIDevice::IID)
+                        .ok()
+                        .and_then(|umd| nvidia_driver_from_umd(umd as u64));
+                }
             }
             for i in 0..16 {
                 let Ok(a) = f.EnumAdapters1(i) else { break };
@@ -1131,8 +1256,8 @@ pub fn hardware() -> Hardware {
             }
         }
     }
-    if hw.vendor == Some(0x10de) {
-        hw.driver_version = query_nvidia_driver_version();
+    if hw.vendor == Some(0x10de) && hw.driver_version.is_none() {
+        hw.driver_version = registry_nvidia_driver_version();
     }
 
     // Enumerate ALL monitors via EnumDisplayMonitors + EnumDisplaySettingsW
@@ -1353,6 +1478,12 @@ pub struct Release {
     pub cpu_variant: String,
     pub version_info: Option<VersionManifest>,
     pub custom_binary_bypass: bool,
+    pub target: LaunchTarget,
+}
+impl Release {
+    pub fn launch_target(&self) -> LaunchTarget {
+        self.target
+    }
 }
 pub enum Inventory {
     Verified(Box<Release>),
@@ -1459,46 +1590,27 @@ fn cpu_variant_override(root: &Path) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-/// Pure CPUID check matching `cpu_guard.rs`: requires `AuthenticAMD`, Family >= 0x1A (Zen 5+),
-/// and full AVX-512 feature + OS ZMM state support so Intel CPUs can never match `zen()`.
-pub fn is_amd_zen5_signature(vendor: &[u8; 12], leaf1_eax: u32, avx512_supported: bool) -> bool {
-    if vendor != b"AuthenticAMD" || !avx512_supported {
-        return false;
+pub(crate) fn amd_display_family(vendor: &[u8; 12], signature: u32) -> Option<u32> {
+    if vendor != b"AuthenticAMD" {
+        return None;
     }
-    let base = (leaf1_eax >> 8) & 0xF;
-    let family = if base == 0xF {
-        base + ((leaf1_eax >> 20) & 0xFF)
+    let base = (signature >> 8) & 0xf;
+    Some(if base == 0xf {
+        base + ((signature >> 20) & 0xff)
     } else {
         base
-    };
-    family >= 0x1A
+    })
 }
 
-/// Host CPUID Zen 5 check guarded by `AuthenticAMD` (matches `apps/larp/src/cpu_guard.rs`).
+/// Pure CPUID check for the hosted Zen 5 or newer binary fallback.
+pub fn is_amd_zen5_signature(vendor: &[u8; 12], leaf1_eax: u32, avx512_supported: bool) -> bool {
+    avx512_supported && amd_display_family(vendor, leaf1_eax).is_some_and(|family| family >= 0x1a)
+}
+
 #[cfg(target_arch = "x86_64")]
 pub fn zen() -> bool {
-    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
-    let leaf0 = __cpuid(0);
-    let mut vendor = [0u8; 12];
-    vendor[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
-    vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
-    vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
-    if &vendor != b"AuthenticAMD" || leaf0.eax < 7 {
-        return false;
-    }
-    let leaf1 = __cpuid(1);
-    let osxsave = (leaf1.ecx & (1 << 27)) != 0;
-    if !osxsave {
-        return false;
-    }
-    // SAFETY: OSXSAVE (CPUID.1:ECX[27]) is set above.
-    let xcr0 = unsafe { _xgetbv(0) };
-    let zmm_os = (xcr0 & 0xE6) == 0xE6;
-    let leaf7 = __cpuid_count(7, 0);
-    // AVX512F (16), AVX512DQ (17), AVX512BW (30), AVX512VL (31)
-    let avx512_hw = (leaf7.ebx & ((1 << 16) | (1 << 17) | (1 << 30) | (1 << 31)))
-        == ((1 << 16) | (1 << 17) | (1 << 30) | (1 << 31));
-    is_amd_zen5_signature(&vendor, leaf1.eax, zmm_os && avx512_hw)
+    let cpu = crate::cpu_features::CpuFeatures::detect();
+    cpu.amd_family().is_some_and(|family| family >= 0x1a) && cpu.runs_znver5_code()
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -1600,6 +1712,9 @@ pub(crate) fn verify_for_launch_with_options(root: &Path, force_v3: bool) -> Res
     let base = resolved_root(root)?;
     let root = base.as_path();
     inside(root, Path::new("bin"))?;
+    if launch_target(root) == LaunchTarget::NativeDirect {
+        return verify_native(root);
+    }
     let allow_custom = allow_custom_binary(root);
     let mut custom_binary_bypass = false;
     let manifest = root.join("launcher-manifest.json");
@@ -1636,7 +1751,7 @@ pub(crate) fn verify_for_launch_with_options(root: &Path, force_v3: bool) -> Res
     };
     let compat = legacy::check_engine_version(&version_info.version);
     let is_v07 = match compat {
-        EngineCompat::V08(_) | EngineCompat::V07(_) => true,
+        EngineCompat::V09(_) | EngineCompat::V08(_) | EngineCompat::V07(_) => true,
         EngineCompat::V06Legacy(_) => false,
         EngineCompat::Unsupported(_) if allow_custom => {
             custom_binary_bypass = true;
@@ -1683,6 +1798,74 @@ pub(crate) fn verify_for_launch_with_options(root: &Path, force_v3: bool) -> Res
         cpu_variant: variant.into(),
         version_info: Some(version_info),
         custom_binary_bypass,
+        target: LaunchTarget::Hosted,
+    })
+}
+
+fn verify_native(root: &Path) -> Result<Release> {
+    use native_setup::{GENERATIONS, JOURNAL_FILE, NativeNames, TOOLS_DIR};
+    let names = NativeNames::of_install(root);
+    let exe = root.join(names.exe);
+    ensure!(
+        exe.is_file(),
+        "The game has not been set up yet. Open the launcher and run setup"
+    );
+    let version_info = if root.join(native_setup::RELEASE_MANIFEST).try_exists()?
+        || root.join("bin/version.json").try_exists()?
+    {
+        read_version_manifest(root)?
+    } else {
+        VersionManifest {
+            version: concat!("v", env!("CARGO_PKG_VERSION")).into(),
+            ..Default::default()
+        }
+    };
+    ensure!(
+        legacy::check_engine_version(&version_info.version).is_native(),
+        "{}",
+        legacy::REQUIREMENT
+    );
+    let staged: Vec<String> = GENERATIONS
+        .into_iter()
+        .flat_map(|names| [names.hal, names.runtime, names.znver5_runtime])
+        .map(|name| format!("{TOOLS_DIR}/{name}"))
+        .collect();
+    let mut watched = vec![
+        names.exe,
+        names.hal,
+        names.runtime,
+        names.manifest,
+        names.manifest_sha,
+        JOURNAL_FILE,
+        native_setup::RELEASE_MANIFEST,
+        "bin/version.json",
+        "lmb.toml",
+        "env.ini",
+    ];
+    watched.extend(staged.iter().map(String::as_str));
+    let stamp = InstallStamp::capture(root, &Map::new(), &watched)?;
+    native_setup::check_ready(root)?;
+    let (image, hash) =
+        open_read_guard(&exe).with_context(|| format!("Cannot verify {}", names.exe))?;
+    let l = legacy::load_for(&version_info.version)?;
+    ensure!(stamp.unchanged()?, "Build changed during verification");
+    Ok(Release {
+        stamp,
+        image: Some(image),
+        profile_image: None,
+        exe,
+        hash,
+        version: version_info.version.clone(),
+        catalog: l.catalog,
+        rules: l.rules,
+        paths: l.plan.paths,
+        console: "series-x".into(),
+        legacy: true,
+        is_v07: true,
+        cpu_variant: "native".into(),
+        version_info: Some(version_info),
+        custom_binary_bypass: false,
+        target: LaunchTarget::NativeDirect,
     })
 }
 
@@ -1694,7 +1877,7 @@ pub fn verify_signed(root: &Path, pin: &[u8; 32]) -> Result<Release> {
         &["run-v1"],
     )?;
     let is_v07 = match legacy::check_engine_version(&m.release) {
-        EngineCompat::V08(_) | EngineCompat::V07(_) => true,
+        EngineCompat::V09(_) | EngineCompat::V08(_) | EngineCompat::V07(_) => true,
         EngineCompat::V06Legacy(_) => false,
         EngineCompat::Unsupported(_) => bail!("{}", legacy::REQUIREMENT),
     };
@@ -1755,6 +1938,7 @@ pub fn verify_signed(root: &Path, pin: &[u8; 32]) -> Result<Release> {
         cpu_variant: variant.into(),
         version_info: None,
         custom_binary_bypass: false,
+        target: LaunchTarget::Hosted,
     })
 }
 
@@ -1929,6 +2113,61 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_or_foreign_game_dir_asks_for_the_folder_or_uses_the_real_game() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("launcher");
+        fs::create_dir(&root)?;
+        fs::write(root.join("larp-launcher.exe"), [])?;
+        fs::write(root.join("unins000.exe"), [])?;
+        let unrelated = d.path().join("unrelated");
+        fs::create_dir(&unrelated)?;
+        fs::write(unrelated.join("tool.exe"), [])?;
+        let absent = d.path().join("not on this pc");
+        let configs = [
+            (None, false),
+            (Some(""), false),
+            (absent.to_str(), true),
+            (unrelated.to_str(), true),
+        ];
+        let write = |game_dir: Option<&str>| -> Result<()> {
+            let line = game_dir.map_or(String::new(), |dir| format!("game_dir = '{dir}'\n"));
+            Ok(fs::write(
+                root.join("lmb.toml"),
+                format!("[meta]\nsetup_done = true\n{line}"),
+            )?)
+        };
+        for (game_dir, configured) in configs {
+            write(game_dir)?;
+            assert_eq!(
+                game_to_launch(&root, &[], &[]),
+                Err(GameFolderMissing { configured }),
+                "{game_dir:?}"
+            );
+        }
+
+        let xbox = d.path().join("drive/XboxGames");
+        let content = xbox.join("Title/Content");
+        fs::create_dir_all(&content)?;
+        let exe = content.join("title.exe");
+        fs::write(&exe, [])?;
+        fs::write(
+            content.join("MicrosoftGame.config"),
+            r#"<Game><ExecutableList><Executable Name="title.exe"/></ExecutableList></Game>"#,
+        )?;
+        for (game_dir, _) in configs {
+            write(game_dir)?;
+            assert_eq!(
+                game_to_launch(&root, &[], std::slice::from_ref(&xbox)),
+                Ok(exe.clone()),
+                "{game_dir:?}"
+            );
+        }
+        write(content.to_str())?;
+        assert_eq!(game_to_launch(&root, &[], &[]), Ok(exe));
+        Ok(())
+    }
+
+    #[test]
     fn auto_discovers_sibling_xbox_and_steam_gdk_titles() -> Result<()> {
         let d = tempfile::tempdir()?;
         let launcher_root = d.path().join("lmb-v070");
@@ -2025,8 +2264,8 @@ mod tests {
     }
 
     #[test]
-    fn v08_runtimes_verify_natively_and_future_series_are_refused() -> Result<()> {
-        for version in ["v0.8.0", "v0.8.1"] {
+    fn v09_and_v08_runtimes_verify_natively_and_future_series_are_refused() -> Result<()> {
+        for version in ["v0.8.0", "v0.8.1", "v0.9.0"] {
             let d = tempfile::tempdir()?;
             fs::create_dir(d.path().join("bin"))?;
             let manifest = serde_json::json!({
@@ -2058,7 +2297,7 @@ mod tests {
             );
             assert!(verify_for_launch_with_options(d.path(), false)?.is_v07);
         }
-        for version in ["v0.9.0", "v1.0.0", "v0.5.0"] {
+        for version in ["v0.10.0", "v1.0.0", "v0.5.0"] {
             let d = tempfile::tempdir()?;
             fs::create_dir(d.path().join("bin"))?;
             fs::write(
@@ -2070,7 +2309,7 @@ mod tests {
                 panic!("{version} runtime accepted")
             };
             assert!(reason.contains(legacy::REQUIREMENT), "{version}: {reason}");
-            assert!(reason.contains("v0.8.x"), "{reason}");
+            assert!(reason.contains("v0.9.x"), "{reason}");
         }
         Ok(())
     }
@@ -2145,6 +2384,19 @@ mod tests {
             Some("larp.exe")
         );
         Ok(())
+    }
+
+    /// #478: the version comes from the adapter in use, packed 16 bits a part.
+    #[test]
+    fn adapter_driver_versions_read_as_nvidia_versions() {
+        let umd = |a: u64, b: u64, c: u64, d: u64| a << 48 | b << 32 | c << 16 | d;
+        let read = |v| nvidia_driver_from_umd(v);
+        assert_eq!(read(umd(32, 0, 16, 2147)).as_deref(), Some("621.47"));
+        assert_eq!(read(umd(32, 0, 16, 2101)).as_deref(), Some("621.01"));
+        assert_eq!(read(umd(32, 0, 15, 6636)).as_deref(), Some("566.36"));
+        // No version: the caller falls back to the registry.
+        assert_eq!(read(0), None);
+        assert_eq!(read(u64::MAX), None);
     }
 
     #[test]
@@ -2253,4 +2505,115 @@ fn cpu_precedence() {
     assert!(!prefer_zen(&ini, Some("x86-64-v3".into()), true));
     ini.insert("LARP_CPU_VARIANT".into(), "znver5".into());
     assert!(prefer_zen(&ini, Some("x86-64-v3".into()), false));
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    use native_setup::{
+        CONVERTER, GENERATIONS, HAL_DLL, LEGACY, MANIFEST_FILE, NATIVE_EXE, TOOLS_DIR,
+        testing::{Install, put, settled},
+    };
+
+    #[test]
+    fn the_launch_target_follows_the_installed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(launch_target(root), LaunchTarget::Hosted);
+        put(&root.join(TOOLS_DIR).join(CONVERTER), "tool");
+        assert_eq!(launch_target(root), LaunchTarget::NativeDirect);
+        put(&root.join("bin/larp.exe"), "engine");
+        assert_eq!(launch_target(root), LaunchTarget::Hosted);
+        put(&root.join(NATIVE_EXE), "another hosted engine");
+        assert_eq!(launch_target(root), LaunchTarget::Hosted);
+        put(&root.join(MANIFEST_FILE), "{}");
+        assert_eq!(launch_target(root), LaunchTarget::NativeDirect);
+        fs::remove_file(root.join(NATIVE_EXE)).unwrap();
+        fs::remove_file(root.join(MANIFEST_FILE)).unwrap();
+        assert_eq!(launch_target(root), LaunchTarget::Hosted);
+        put(&root.join(LEGACY.exe), "game converted by an older release");
+        assert_eq!(launch_target(root), LaunchTarget::NativeDirect);
+    }
+
+    #[test]
+    fn a_game_converted_under_either_name_is_verified() {
+        for names in GENERATIONS {
+            let install = Install::named(names);
+            let root = &install.root;
+            install.set_up();
+            put(&root.join("bin/larp.exe"), "engine");
+            put(&root.join("bin/version.json"), r#"{"version":"v0.9.0"}"#);
+            let release = verify(root).unwrap();
+            assert_eq!(release.launch_target(), LaunchTarget::NativeDirect);
+            assert_eq!(release.exe, root.join(names.exe));
+            assert!(release.stamp.unchanged().unwrap());
+            drop(release);
+            put(&root.join(names.runtime), "replaced");
+            let message = format!("{:#}", verify(root).err().unwrap());
+            assert!(message.contains(names.runtime), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_converted_game_is_verified_against_its_manifest() {
+        let install = Install::new();
+        let root = &install.root;
+        assert!(
+            verify(root)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("run setup")
+        );
+        install.set_up();
+        put(&root.join("bin/larp.exe"), "engine");
+        put(&root.join("bin/version.json"), r#"{"version":"v0.8.3"}"#);
+        let release = verify(root).unwrap();
+        assert_eq!(release.launch_target(), LaunchTarget::NativeDirect);
+        assert_eq!(release.exe, root.join(NATIVE_EXE));
+        assert_eq!(release.hash, sha(&release.exe).unwrap());
+        assert_eq!(release.version, "v0.8.3");
+        assert!(release.stamp.unchanged().unwrap() && !release.custom_binary_bypass);
+        drop(release);
+
+        put(&root.join(HAL_DLL), "replaced");
+        let message = format!("{:#}", verify(root).err().unwrap());
+        assert!(message.contains(HAL_DLL), "{message}");
+        let mut cfg = larp_settings::lmb_config::LmbConfig::default();
+        cfg.launcher.allow_custom_binary = true;
+        settled(|| store::save_lmb(root, &cfg, "test")).unwrap();
+        assert!(allow_custom_binary(root));
+        let message = format!("{:#}", verify(root).err().unwrap());
+        assert!(message.contains(HAL_DLL), "{message}");
+        fs::remove_file(root.join(HAL_DLL)).unwrap();
+        assert!(verify(root).is_err());
+    }
+
+    #[test]
+    fn a_carried_over_hosted_bypass_never_relaxes_a_native_launch() {
+        for changed in [NATIVE_EXE, HAL_DLL, native_setup::RUNTIME_DLL] {
+            let install = Install::new();
+            let root = &install.root;
+            install.set_up();
+            put(&root.join("bin/version.json"), r#"{"version":"v0.8.3"}"#);
+            let mut cfg = larp_settings::lmb_config::LmbConfig::default();
+            cfg.launcher.allow_custom_binary = true;
+            settled(|| store::save_lmb(root, &cfg, "test")).unwrap();
+            assert!(!verify_for_launch(root).unwrap().custom_binary_bypass);
+
+            put(&root.join(changed), "tampered");
+            let message = format!("{:#}", verify_for_launch(root).err().unwrap());
+            assert!(message.contains(changed), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_converted_image_is_never_taken_for_the_source_game() {
+        let install = Install::new();
+        install.set_up();
+        assert!(!is_target_exe(&install.root.join(NATIVE_EXE)));
+        let source_exe = install.source.join(native_setup::SOURCE_EXE);
+        assert!(is_target_exe(&source_exe));
+        assert!(hints(&install.root).contains(&install.source));
+    }
 }

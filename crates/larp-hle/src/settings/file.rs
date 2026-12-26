@@ -112,8 +112,29 @@ impl File {
         }
     }
 
+    pub(super) fn generator(&self) -> Option<&str> {
+        let def = SETTINGS.iter().find(|s| s.key == "frame_generator")?;
+        self.entries()
+            .filter(|e| e.key == def.key && super::parse(def, e.value).is_some())
+            .map(|e| e.value)
+            .last()
+    }
+
     pub(super) fn text(&self) -> String {
-        let mut text = self.lines.join("\n");
+        let mut saved = File { lines: self.lines.clone() };
+        let streamline = self.generator().is_some_and(super::legacy_skodar);
+        for line in &mut saved.lines {
+            if entry(line).is_some_and(|(k, v)| k == "frame_generator" && super::legacy_skodar(v)) {
+                *line = match inline_comment(line) {
+                    Some(comment) => format!("frame_generator = dlss {comment}"),
+                    None => "frame_generator = dlss".to_owned(),
+                };
+            }
+        }
+        if streamline {
+            saved.set("streamline", "on", Page::Picture);
+        }
+        let mut text = saved.lines.join("\n");
         text.push('\n');
         text
     }
@@ -153,6 +174,25 @@ pub(super) fn when(when: When) -> String {
         When::Reset => "Takes effect at once: the title makes its renderer's resources again.".into(),
         When::Start(why) => format!("Takes effect at the next start ({why})."),
     }
+}
+
+/// Localised version of [`when`] for the F10 overlay menu.
+pub(super) fn when_localized(when: When) -> String {
+    match when {
+        When::Now => larp_core::i18n::text("menu.effect.now").to_owned(),
+        When::Reset => larp_core::i18n::text("menu.effect.reset").to_owned(),
+        When::Start(why) => larp_core::i18n::format("menu.effect.start", &[&localize_start_reason(why)]),
+    }
+}
+
+fn localize_start_reason(why: &str) -> &str {
+    let key = match why {
+        "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
+        "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
+        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
+        _ => return why,
+    };
+    larp_core::i18n::text(key)
 }
 
 /// The file as it is written when there is none: every option at its
@@ -224,6 +264,16 @@ mod tests {
 
         let commented = File::parse("\u{FEFF}; The settings\n[picture]\n");
         assert_eq!(commented.strays().count(), 0);
+    }
+
+    #[test]
+    fn legacy_generator_round_trips_as_dlss_and_streamline() {
+        for alias in ["skodar", "SKODAR", "5"] {
+            let file = File::parse(&format!("[picture]\nframe_generator = {alias} ; keep\nstreamline = off\n"));
+            let text = file.text();
+            assert_eq!(text, "[picture]\nframe_generator = dlss ; keep\nstreamline = on\n");
+            assert_eq!(File::parse(&text).text(), text);
+        }
     }
 
     #[test]

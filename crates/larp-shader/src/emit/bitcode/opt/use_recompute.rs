@@ -721,6 +721,24 @@ mod tests {
     }
 
     #[test]
+    fn keeps_pc_pass_and_material_rows_at_entry() {
+        for register in [5, 6] {
+            let mut s = Shader::new_pc(false);
+            let entry = s.entry;
+            let far = s.m.new_block();
+            let word = s.pc_id_dword(register, 2, 16);
+            s.m.terminate(entry, Term::Br(far));
+            output(&mut s, far, word);
+            s.m.terminate(far, Term::Ret);
+
+            assert!(!s.m.split_recomputable(EVERYWHERE));
+            let load = "dx.op.cbufferLoadLegacy.i32";
+            assert_eq!((calls(&s.m, entry, load), calls(&s.m, far, load)), (1, 0));
+            assert!(s.m.well_formed().is_ok());
+        }
+    }
+
+    #[test]
     fn keeps_a_chain_out_of_a_loop_its_definition_is_not_in() {
         let mut s = Shader::new(false);
         let entry = s.entry;

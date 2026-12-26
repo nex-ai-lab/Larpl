@@ -10,7 +10,13 @@ pub(super) const GAP: Duration = Duration::from_millis(8);
 const RETRY: Duration = Duration::from_millis(500);
 
 fn enabled(ram: Option<u64>, setting: Option<&str>) -> bool {
-    ram.is_some_and(|gib| gib > 32) && parse_keep_drawn_pipelines(setting)
+    ram.is_some_and(|gib| gib > 32) && asked_for(setting)
+}
+
+fn asked_for(setting: Option<&str>) -> bool {
+    setting.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "gameplay")
+    })
 }
 
 pub(super) fn idle() -> bool {
@@ -39,7 +45,7 @@ fn eligible(p: &Pending) -> bool {
 pub(super) struct Pass {
     pending: Option<Vec<Arc<Pending>>>,
     next: Instant,
-    remaining: usize,
+    budget: blobs::IdleBudget,
     kept: usize,
 }
 
@@ -58,13 +64,20 @@ impl Pass {
         Some(Self {
             pending: None,
             next: Instant::now() + RETRY,
-            remaining: BLOB_BYTES,
+            budget: blobs::IdleBudget::new(BLOB_BYTES),
             kept: 0,
         })
     }
 
     pub(super) fn exhausted(&self) -> bool {
-        self.remaining == 0 || self.pending.as_ref().is_some_and(Vec::is_empty)
+        self.budget.spent() || self.pending.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    fn end_if_stalled(&mut self) {
+        if self.budget.stalled {
+            let left = self.pending.replace(Vec::new()).map_or(0, |pending| pending.len());
+            tracing::warn!(kept = self.kept, left, "pipelines: idle cached graphics pass ended by a slow driver call");
+        }
     }
 
     pub(super) fn delay(&self) -> Duration {
@@ -118,8 +131,13 @@ impl Pass {
     }
 
     pub(super) fn make(&mut self, p: &Pending) {
-        let made = blobs::cached_only(&mut self.remaining, hydrate_can_read, || {
-            HostPipeline::new(&p.shaders, p.graphics.as_deref(), false)
+        self.hydrate(p);
+        self.end_if_stalled();
+    }
+
+    fn hydrate(&mut self, p: &Pending) {
+        let made = blobs::cached_only(&mut self.budget, hydrate_can_read, || {
+            HostPipeline::named(p.name, &p.shaders, p.graphics.as_deref(), false)
         });
         if let Some(made) = made {
             let prev = KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
@@ -130,7 +148,7 @@ impl Pass {
             p.maker.store(0, Ordering::Release);
             self.kept += 1;
             if self.kept.is_power_of_two() {
-                tracing::info!(kept = self.kept, blob_bytes = BLOB_BYTES - self.remaining, "pipelines: hydrated cached graphics");
+                tracing::info!(kept = self.kept, blob_bytes = BLOB_BYTES - self.budget.bytes, "pipelines: hydrated cached graphics");
             }
         } else {
             {
@@ -157,15 +175,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idle_hydration_respects_switch_and_memory_floor() {
-        assert!(enabled(Some(63), None));
-        assert!(!enabled(Some(63), Some("0")));
-        assert!(!enabled(Some(63), Some(" OFF ")));
+    fn idle_hydration_is_opt_in_and_respects_the_memory_floor() {
+        for off in [None, Some(""), Some("0"), Some(" OFF "), Some("false"), Some("no"), Some("loading")] {
+            assert!(!enabled(Some(63), off), "{off:?}");
+        }
+        for on in ["1", " ON ", "true", "yes", "gameplay", "Gameplay"] {
+            assert!(enabled(Some(63), Some(on)), "{on}");
+        }
         assert!(!enabled(Some(32), Some("1")));
         assert!(!enabled(None, Some("1")));
         let roomy = Headroom { commit: Some(8 << 30), phys: 4 << 30 };
         assert!(enough_room(roomy, Some(1 << 30)));
         assert!(!enough_room(roomy, None));
         assert!(!enough_room(Headroom { phys: u64::MAX, ..roomy }, Some(1 << 30)));
+    }
+
+    #[test]
+    fn a_slow_driver_call_ends_the_pass_with_candidates_and_bytes_left() {
+        let pass = |stalled| {
+            let pending = (0..3).map(|_| Arc::new(Pending::new(vec![], None))).collect();
+            let budget = blobs::IdleBudget { bytes: BLOB_BYTES, stalled };
+            Pass { pending: Some(pending), next: Instant::now(), budget, kept: 1 }
+        };
+        let mut quick = pass(false);
+        quick.end_if_stalled();
+        assert!(!quick.exhausted());
+        assert_eq!(quick.pending.as_ref().map(Vec::len), Some(3));
+
+        let mut slow = pass(true);
+        assert!(slow.exhausted());
+        slow.end_if_stalled();
+        assert!(slow.exhausted());
+        assert_eq!(slow.pending.as_ref().map(Vec::len), Some(0));
+        assert_eq!(slow.budget.bytes, BLOB_BYTES);
     }
 }

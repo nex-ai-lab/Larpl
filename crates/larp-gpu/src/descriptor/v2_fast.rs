@@ -92,6 +92,7 @@ pub(crate) struct AtomicSlotPool {
     bits: Box<[AtomicU64]>,
     kept_mask: Box<[AtomicU64]>,
     cursor: CachePaddedCursor,
+    run_cursor: CachePaddedCursor,
     free: AtomicU32,
 }
 
@@ -118,13 +119,13 @@ impl AtomicSlotPool {
                 .collect(),
             kept_mask: (0..words).map(|_| AtomicU64::new(0)).collect(),
             cursor: CachePaddedCursor(AtomicU32::new(0)),
+            run_cursor: CachePaddedCursor(AtomicU32::new(0)),
             free: AtomicU32::new(total),
         }
     }
 
     /// Includes in-flight allocations and releases until their accounting is
     /// complete. Callers use the bitmap itself to decide slot ownership.
-    #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn free(&self) -> u32 {
         let free = self.free.load(Relaxed);
         // A taker can debit a slot before its releaser credits it.
@@ -160,18 +161,6 @@ impl AtomicSlotPool {
                         return Some(w as u32 * 64);
                     }
                 }
-                _ if n < 64 => {
-                    while let Some(bit) = zero_run(bits, n) {
-                        let claimed = bits | (low_bits(n) << bit);
-                        match word.compare_exchange_weak(bits, claimed, Acquire, Relaxed) {
-                            Ok(_) => {
-                                self.claimed(n, w, claimed == u64::MAX);
-                                return Some(w as u32 * 64 + bit);
-                            }
-                            Err(current) => bits = current,
-                        }
-                    }
-                }
                 _ => break,
             }
         }
@@ -179,8 +168,11 @@ impl AtomicSlotPool {
             return None;
         }
 
-        // Search from the physical start so a run through the cursor is seen.
-        let mut from = 0;
+        let hint = self.run_cursor.0.load(Relaxed);
+        self.claim_run(hint, n).or_else(|| (hint != 0).then(|| self.claim_run(0, n)).flatten())
+    }
+
+    fn claim_run(&self, mut from: u32, n: u32) -> Option<u32> {
         while let Some(start) = self.find_run(from, n) {
             let end = start + n;
             let first = (start / 64) as usize;
@@ -195,7 +187,8 @@ impl AtomicSlotPool {
                 w += 1;
             }
             if w > last {
-                self.claimed(n, last, self.bits[last].load(Relaxed) == u64::MAX);
+                self.free.fetch_sub(n, Relaxed);
+                self.run_cursor.0.store(end % self.total, Relaxed);
                 return Some(start);
             }
             for claimed in first..w {
@@ -284,24 +277,6 @@ impl AtomicSlotPool {
         }
         freed
     }
-}
-
-fn zero_run(mut bits: u64, n: u32) -> Option<u32> {
-    let mut offset = 0;
-    while offset <= 64 - n {
-        let clear = bits.trailing_zeros().min(64 - offset);
-        if clear >= n {
-            return Some(offset);
-        }
-        bits >>= clear;
-        let taken = bits.trailing_ones();
-        offset += clear + taken;
-        if taken == 64 {
-            break;
-        }
-        bits >>= taken;
-    }
-    None
 }
 
 const CHANGE_RING_CAP: usize = 4096;
@@ -409,6 +384,39 @@ mod tests {
     use std::sync::{Barrier, atomic::{AtomicBool, Ordering::AcqRel}};
 
     #[test]
+    fn atomic_slot_pool_packs_runs_that_do_not_divide_a_word() {
+        let total = (1 << 17) - 256;
+        for n in 2..=80 {
+            let pool = AtomicSlotPool::new(total);
+            let runs: Vec<_> = std::iter::from_fn(|| pool.alloc(n)).collect();
+            assert_eq!(runs.len() as u32, total / n, "runs of {n}");
+            for at in runs {
+                assert_eq!(pool.release_with(at, n, |_| {}), n);
+            }
+            assert_eq!(pool.free(), total);
+        }
+    }
+
+    #[test]
+    fn atomic_slot_pool_places_a_long_run_beside_shorter_ones() {
+        let pool = AtomicSlotPool::new((1 << 17) - 256);
+        for _ in 0..2044 {
+            assert!(pool.alloc(34).is_some());
+        }
+        assert!(pool.alloc(60).is_some());
+    }
+
+    #[test]
+    fn atomic_slot_pool_finds_a_run_across_the_run_cursor() {
+        let pool = AtomicSlotPool::new(256);
+        let runs: Vec<_> = (0..7).map(|_| pool.alloc(34).unwrap()).collect();
+        assert_eq!(pool.alloc(34), None);
+        pool.release_with(runs[2], 34, |_| {});
+        pool.release_with(runs[3], 34, |_| {});
+        assert_eq!(pool.alloc(60), Some(runs[2]));
+    }
+
+    #[test]
     fn atomic_slot_pool_8thread_no_duplicates_and_exact_reclaim() {
         let total = 2048 + 13;
         let pool = AtomicSlotPool::new(total);
@@ -420,7 +428,7 @@ mod tests {
                 scope.spawn(move || {
                     barrier.wait();
                     for turn in 0..512 {
-                        let n = [1, 16, 64, 128][(turn + worker) % 4];
+                        let n = [1, 16, 34, 47, 60, 64, 80, 128][(turn + worker) % 8];
                         let at = (0..1000).find_map(|_| {
                             let found = pool.alloc(n);
                             if found.is_none() {

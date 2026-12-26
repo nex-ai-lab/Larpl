@@ -13,24 +13,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Canonical section ordering for deterministic TOML output.
-pub const CANONICAL_SECTIONS: &[&str] = &[
+pub static CANONICAL_SECTIONS: &[&str] = &[
     "meta",
     "display",
     "graphics",
     "graphics.game",
+    "audio",
     "controls",
     "controls.bindings",
-    "addons",
     "ui",
     "achievements",
     "overrides",
-];
-
-/// Heatwave pipeline shader hashes skipped when `[graphics] heatwave = false`.
-pub const HEATWAVE_SKIP_HASHES: &[&str] = &[
-    "0ae87df57872cddb",
-    "a9f81cb27f8acf70",
-    "731a39171b568298",
 ];
 
 static ACTIVE_CONFIG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -1171,6 +1164,7 @@ pub fn game_setting_location<'a>(key: &'a str) -> (&'static str, &'a str) {
         "resolution" | "frame_rate" | "hdr_peak_nits" => ("display", key),
         "hdr_game_nits" => ("display", "hdr_paper_white"),
         "first_person" | "first_person_fov" => ("controls", key),
+        "manual_mip_bias" => ("raw_block", key),
         "upscaler"
         | "upscaler_mode"
         | "rr_mode"
@@ -1187,13 +1181,14 @@ pub fn game_setting_location<'a>(key: &'a str) -> (&'static str, &'a str) {
 pub const FIRST_PERSON_FOV_DEGREES: std::ops::RangeInclusive<i64> = 60..=120;
 
 /// Canonical `(section, key, engine_key)` for canonical game settings outside `[graphics.game]`.
-pub const CANONICAL_GAME_KEYS: &[(&str, &str, &str)] = &[
+pub static CANONICAL_GAME_KEYS: &[(&str, &str, &str)] = &[
     ("display", "resolution", "resolution"),
     ("display", "frame_rate", "frame_rate"),
     ("display", "hdr_peak_nits", "hdr_peak_nits"),
     ("display", "hdr_paper_white", "hdr_game_nits"),
     ("controls", "first_person", "first_person"),
     ("controls", "first_person_fov", "first_person_fov"),
+    ("raw_block", "manual_mip_bias", "manual_mip_bias"),
     ("graphics", "upscaler", "upscaler"),
     ("graphics", "upscaler_mode", "upscaler_mode"),
     ("graphics", "rr_mode", "rr_mode"),
@@ -1302,6 +1297,7 @@ pub fn toml_to_engine_game_value(key: &str, val: &LmbValue) -> Option<String> {
                 Some(format!("{t}%"))
             }
         }
+        "manual_mip_bias" => val.as_f64().filter(|v| v.is_finite()).map(|v| v.to_string()),
         "frame_generator" if val.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("off")) => None,
         "first_person_fov" => {
             let degrees = val.as_i64()?;
@@ -1496,7 +1492,7 @@ pub(super) fn prompt_choice(raw: &str) -> Option<&'static str> {
     })
 }
 
-const MENU_BOOL_KEYS: &[(&str, &str, &str, bool)] = &[
+static MENU_BOOL_KEYS: &[(&str, &str, &str, bool)] = &[
     ("display", "vsync", "vsync", false),
     ("graphics", "heatwave", "heatwave", true),
     ("graphics", "vignette", "vignette", true),
@@ -1514,6 +1510,14 @@ pub(super) fn perf_overlay_style_choice(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "default" | "modern" | "0" => Some("modern"),
         "classic" | "v063" | "v0.6.3" | "legacy" | "1" => Some("classic"),
+        _ => None,
+    }
+}
+
+pub(super) fn overlay_style_choice(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "default" | "modern" | "quick" | "new" | "v0.8" | "0" => Some("modern"),
+        "classic" | "legacy" | "og" | "v0.6.3" | "v063" | "full" | "1" => Some("classic"),
         _ => None,
     }
 }
@@ -1784,6 +1788,9 @@ pub fn read_menu_values(doc: &LmbDocument) -> BTreeMap<String, String> {
     if let Some(style) = doc.get_str("ui", "perf_overlay_style").as_deref().and_then(perf_overlay_style_choice) {
         out.insert("perf_overlay_style".to_owned(), style.to_owned());
     }
+    if let Some(style) = doc.get_str("ui", "overlay_style").as_deref().and_then(overlay_style_choice) {
+        out.insert("overlay_style".to_owned(), style.to_owned());
+    }
     if let Some(v) = doc.get_str("ui", "panel_corner").as_deref().and_then(panel_corner_choice) {
         out.insert("panel_corner".to_owned(), v.to_owned());
     }
@@ -1917,6 +1924,10 @@ pub fn set_menu_value(doc: &mut LmbDocument, key: &str, to: Option<&str>) {
             let style = to.and_then(perf_overlay_style_choice).unwrap_or("modern");
             doc.set("ui", "perf_overlay_style", LmbValue::Str(style.to_owned()));
         }
+        "overlay_style" => {
+            let style = to.and_then(overlay_style_choice).unwrap_or("modern");
+            doc.set("ui", "overlay_style", LmbValue::Str(style.to_owned()));
+        }
         "panel_corner" => {
             let corner = to.and_then(panel_corner_choice).unwrap_or("top-right");
             doc.set("ui", "panel_corner", LmbValue::Str(corner.to_owned()));
@@ -1946,13 +1957,12 @@ pub fn set_menu_value(doc: &mut LmbDocument, key: &str, to: Option<&str>) {
 }
 
 /// The variables `[graphics] low_memory = "on"` sets, the same bundle the launcher applies for Low RAM.
-pub const LOW_MEMORY_VARS: [(&str, &str); 7] = [
+pub const LOW_MEMORY_VARS: [(&str, &str); 6] = [
     ("LARP_KEEP_DRAWN_PIPELINES", "1"),
     ("LARP_KEEP_LASTING_PIPELINES", "0"),
     ("LARP_SHED_DXIL", "1"),
     ("LARP_INFLATE_CACHE_MB", "0"),
     ("LARP_TEX_UPLOAD_BOUND_MB", "64"),
-    ("LARP_COPY_SLABS_MB", "64"),
     ("LARP_WC_KEEP", "16"),
 ];
 
@@ -1975,6 +1985,7 @@ pub struct LmbStartupPlan {
     /// Normal `lmb.toml` settings applied WITH `set_by_menu` (F10 rows stay 100% unlocked).
     pub menu_vars: Vec<(&'static str, String)>,
     pub heatwave_off: bool,
+    pub auto_vrr: bool,
     pub stream_budget_mb: Option<u64>,
     pub card_budget_mb: Option<u64>,
     pub skodar_at_start: bool,
@@ -1988,7 +1999,7 @@ impl LmbStartupPlan {
 
     /// The environment changes startup makes, given which variables the process already has. The
     /// shell wins over `[overrides]`, `[overrides]` wins over normal settings, a cleared variable is
-    /// never set again. The retired RR blend defaults off unless the file overrides it.
+    /// never set again.
     /// Automatic frame pacing is skipped when a frame rate cap is already effective.
     pub fn resolve(&self, inherited: impl Fn(&str) -> bool) -> Vec<StartupEnv> {
         let mut out = Vec::new();
@@ -2011,13 +2022,6 @@ impl LmbStartupPlan {
             }
             set.push((*var).to_owned());
             out.push(StartupEnv::Menu(var, value.clone()));
-        }
-        if !self
-                .overrides
-                .iter()
-                .any(|(key, _)| key.eq_ignore_ascii_case("LARP_RR_RT_BLEND"))
-        {
-            out.push(StartupEnv::Menu("LARP_RR_RT_BLEND", "off".to_owned()));
         }
         if effective(&set, "LARP_FRAME_RATE") {
             let auto_pacing = |var: &str, value: &str| {
@@ -2083,7 +2087,9 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
     }
     let frame_rate = doc.get_i64("display", "frame_rate").unwrap_or(0);
     if let Some(fp) = doc.get_str("display", "frame_pacing") {
-        if fp.trim().eq_ignore_ascii_case("auto_vrr") && frame_rate <= 0 {
+        let auto_vrr = fp.trim().eq_ignore_ascii_case("auto_vrr");
+        plan.auto_vrr = auto_vrr;
+        if auto_vrr && frame_rate <= 0 {
             push("LARP_FRAME_PACING", "auto".to_owned());
         }
     }
@@ -2216,8 +2222,10 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
 
     if let Some(camera) = doc.get_str("graphics", "fg_camera") {
         let camera = camera.trim().to_ascii_lowercase();
-        if matches!(camera.as_str(), "projection" | "synced" | "real") {
-            push("LARP_FG_CAMERA", camera);
+        match camera.as_str() {
+            "projection" => push("LARP_FG_CAMERA", camera),
+            "real" | "synced" | "gpu" | "auto" | "default" => push("LARP_FG_CAMERA", "real".to_owned()),
+            _ => {}
         }
     }
 
@@ -2296,6 +2304,12 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
     if doc.get_bool("graphics", "rt_gi_ultra").unwrap_or(false) {
         push("LARP_RT_GI_ULTRA", "1".to_owned());
     }
+    if doc.get_bool("graphics", "standalone_rtao").unwrap_or(false) {
+        push("LARP_STANDALONE_RTAO", "1".to_owned());
+    }
+    if doc.get_bool("graphics", "rt_distant_full").unwrap_or(false) {
+        push("LARP_RT_DISTANT_FULL", "1".to_owned());
+    }
     if let Some(dof) = doc.get_bool("graphics", "depth_of_field") {
         push("LARP_DOF", if dof { "1" } else { "0" }.to_owned());
     }
@@ -2313,6 +2327,9 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
     }
     if doc.get("graphics", "water_disturber_order").and_then(LmbValue::as_bool) == Some(false) {
         push("LARP_WATER_DISTURBER_ORDER", "0".to_owned());
+    }
+    if doc.get("audio", "legacy_audio_clamp").and_then(LmbValue::as_bool) == Some(true) {
+        push("LARP_AUDIO_RING_8", "0".to_owned());
     }
     if let Some(vd) = doc.get_str("graphics", "view_distance") {
         let t = vd.trim();
@@ -2363,15 +2380,19 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
     }
     let prewarm = doc.get_str("graphics", "prewarm_tier").map(|pt| pt.trim().to_ascii_lowercase());
     match prewarm.as_deref() {
-        Some(tier @ ("essential" | "fast" | "off")) => push("LARP_PREWARM_TIER", tier.to_owned()),
+        Some("full" | "smart") | None if low_memory => push("LARP_PREWARM_TIER", "essential".to_owned()),
+        Some(tier @ ("full" | "smart" | "essential" | "fast" | "off")) => push("LARP_PREWARM_TIER", tier.to_owned()),
         Some("none") => push("LARP_PREWARM_TIER", "off".to_owned()),
-        Some("full") | None if low_memory => push("LARP_PREWARM_TIER", "essential".to_owned()),
-        Some("full") => push("LARP_PREWARM_TIER", "full".to_owned()),
         _ => {}
+    }
+    if let Some(speed) = doc.get_str("graphics", "compile_speed") {
+        if let speed @ ("max" | "high" | "low") = speed.trim().to_ascii_lowercase().as_str() {
+            push("LARP_PIPELINE_WORKERS", speed.to_owned());
+        }
     }
     if let Some(sr) = doc.get_str("graphics", "shader_replace") {
         match sr.trim().to_ascii_lowercase().as_str() {
-            "on" | "1" => push("LARP_SHADER_REPLACE", "1".to_owned()),
+            // Enabled uses automatic discovery. A nonzero value names a folder.
             "off" | "0" => push("LARP_SHADER_REPLACE", "0".to_owned()),
             _ => {}
         }
@@ -2450,28 +2471,6 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
         push("LARP_DS_LIGHTBAR", "off".to_owned());
     }
 
-    let mut owned: Vec<String> = Vec::new();
-    let mut add_owned = |id: &str| {
-        let t = id.trim();
-        if !t.is_empty() && !owned.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-            owned.push(t.to_owned());
-        }
-    };
-    if doc.get_bool("addons", "ultimate_edition").unwrap_or(false) {
-        add_owned("9PN4LLBR8RCH");
-    }
-    if doc.get_bool("addons", "vice_city_pack").unwrap_or(false) {
-        add_owned("9PLVSSH8849X");
-    }
-    if let Some(extra) = doc.get_array("addons", "extra_ids") {
-        for id in extra {
-            add_owned(&id);
-        }
-    }
-    if !owned.is_empty() {
-        push("LARP_OWNED", owned.join(","));
-    }
-
     if !bench {
         let menu = read_menu_values(doc);
         if let Some(mode) = menu.get("perf_overlay") {
@@ -2488,6 +2487,9 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
     }
     if let Some(style) = doc.get_str("ui", "perf_overlay_style").as_deref().and_then(perf_overlay_style_choice) {
         push("LARP_PERF_OVERLAY_STYLE", style.to_owned());
+    }
+    if let Some(style) = doc.get_str("ui", "overlay_style").as_deref().and_then(overlay_style_choice) {
+        push("LARP_OVERLAY_STYLE", style.to_owned());
     }
     if let Some(b) = doc.get_bool("ui", "shader_toast") {
         push("LARP_SHADER_TOAST", if b { "1" } else { "0" }.to_owned());
@@ -2522,23 +2524,6 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
     }
 
     plan
-}
-
-/// Appends `hashes` to a comma-separated `LARP_SKIP_PIPELINES` string without clobbering existing entries.
-pub fn append_skip_pipelines(existing: Option<&str>, hashes: &[&str]) -> String {
-    let mut parts: Vec<String> = existing
-        .unwrap_or("")
-        .split([',', ';', ' ', '\t'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
-    for &h in hashes {
-        if !parts.iter().any(|p| p.eq_ignore_ascii_case(h)) {
-            parts.push(h.to_owned());
-        }
-    }
-    parts.join(",")
 }
 
 /// Reads `[controls]` and `[controls.bindings]` from `lmb.toml` as `controls.ini`-style key/value pairs.
@@ -2744,7 +2729,7 @@ mod tests {
         let raw = "\u{FEFF}# Top comment\n\
             [meta]\n\
             schema_version = 1 ; inline semicolon comment\n\
-            game_dir = \"D:\\Games\\GTA6\\Content\" # unescaped Windows backslashes\n\
+            game_dir = \"D:\\Games\\Title\\Content\" # unescaped Windows backslashes\n\
             cache_dir = 'C:\\Users\\Alice\\AppData\\Local\\larp\\cache-v07'\n\
             setup_done = on\n\
             custom_meta_keep = \"stay\"\n\
@@ -2763,7 +2748,7 @@ mod tests {
 
         let doc = LmbDocument::parse(raw);
         assert_eq!(doc.get_i64("meta", "schema_version"), Some(1));
-        assert_eq!(doc.get_str("meta", "game_dir").as_deref(), Some(r"D:\Games\GTA6\Content"));
+        assert_eq!(doc.get_str("meta", "game_dir").as_deref(), Some(r"D:\Games\Title\Content"));
         assert_eq!(
             doc.get_str("meta", "cache_dir").as_deref(),
             Some(r"C:\Users\Alice\AppData\Local\larp\cache-v07")
@@ -2778,7 +2763,7 @@ mod tests {
         assert_eq!(doc.get_i64("user.custom_section", "mystery_flag"), Some(42));
 
         let serialized = doc.serialize();
-        assert!(serialized.contains("game_dir = 'D:\\Games\\GTA6\\Content'"), "{serialized}");
+        assert!(serialized.contains("game_dir = 'D:\\Games\\Title\\Content'"), "{serialized}");
         assert!(serialized.contains("custom_meta_keep = \"stay\""), "{serialized}");
         assert!(serialized.contains("[user.custom_section]\nmystery_flag = 42"), "{serialized}");
 
@@ -2936,6 +2921,36 @@ vignette = true
     }
 
     #[test]
+    fn startup_plan_asks_for_the_two_slot_audio_buffer_only_when_the_clamp_is_saved_on() {
+        let asked = |text: &str| {
+            build_startup_plan(&LmbDocument::parse(text), false)
+                .menu_vars
+                .iter()
+                .find(|(key, _)| *key == "LARP_AUDIO_RING_8")
+                .map(|(_, value)| value.clone())
+        };
+        for saved in ["true", "\"on\"", "1"] {
+            assert_eq!(asked(&format!("[audio]\nlegacy_audio_clamp = {saved}\n")).as_deref(), Some("0"), "{saved}");
+        }
+        for text in ["", "[audio]\n", "[audio]\nlegacy_audio_clamp = false\n", "[audio]\nlegacy_audio_clamp = \"off\"\n"] {
+            assert_eq!(asked(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_audio_ring_variable_outranks_the_saved_clamp() {
+        let doc = LmbDocument::parse("[audio]\nlegacy_audio_clamp = true\n");
+        let changes = |is_set: bool| {
+            build_startup_plan(&doc, false)
+                .resolve(|var| is_set && var == "LARP_AUDIO_RING_8")
+                .into_iter()
+                .filter(|change| matches!(change, StartupEnv::Menu("LARP_AUDIO_RING_8", _)))
+                .count()
+        };
+        assert_eq!((changes(false), changes(true)), (1, 0));
+    }
+
+    #[test]
     fn startup_plan_separates_overrides_and_keeps_mfg_off_for_skodar_and_frame_warp() {
         let doc = LmbDocument::parse(
             "[display]\n\
@@ -2951,8 +2966,8 @@ vignette = true
              heatwave = false\n\
              [addons]\n\
              ultimate_edition = true\n\
-             vice_city_pack = true\n\
-             extra_ids = [\"9PN4LLBR8RCH\", \"9EXTRA\"]\n\
+             addon_content_pack = true\n\
+             extra_ids = [\"9EXTRA\"]\n\
              [ui]\n\
              hud_specs = true\n\
              [overrides]\n\
@@ -2981,25 +2996,18 @@ vignette = true
         assert_eq!(menu_map.get("LARP_HUD_SPECS"), Some(&"1"));
         assert_eq!(menu_map.get("LARP_HDR"), Some(&"1"));
         assert_eq!(menu_map.get("LARP_HDR_PEAK_NITS"), Some(&"1400"));
-        assert_eq!(
-            menu_map.get("LARP_OWNED"),
-            Some(&"9PN4LLBR8RCH,9PLVSSH8849X,9EXTRA")
-        );
-
-        let appended = append_skip_pipelines(Some("deadbeef"), HEATWAVE_SKIP_HASHES);
-        assert_eq!(
-            appended,
-            "deadbeef,0ae87df57872cddb,a9f81cb27f8acf70,731a39171b568298"
-        );
+        assert!(!menu_map.values().any(|value| value.contains("9EXTRA")), "{menu_map:?}");
     }
 
     #[test]
     fn the_startup_plan_uses_the_saved_fg_camera_and_honors_overrides() {
-        for camera in ["projection", "synced", "real"] {
-            let doc = LmbDocument::parse(&format!("[graphics]\nfg_camera = \"{camera}\"\n"));
+        for (saved, camera) in [("projection", "projection"), ("synced", "real"), ("auto", "real"), ("real", "real")] {
+            let doc = LmbDocument::parse(&format!("[graphics]\nfg_camera = \"{saved}\"\n"));
             assert!(build_startup_plan(&doc, false).resolve(|_| false)
                 .contains(&StartupEnv::Menu("LARP_FG_CAMERA", camera.to_owned())));
         }
+        let unset = build_startup_plan(&LmbDocument::parse("[graphics]\n"), false).resolve(|_| false);
+        assert!(!unset.iter().any(|change| matches!(change, StartupEnv::Menu("LARP_FG_CAMERA", _))));
         let doc = LmbDocument::parse("[graphics]\nfg_camera = \"synced\"\n[overrides]\nLARP_FG_CAMERA = \"real\"\n");
         let env = build_startup_plan(&doc, false).resolve(|_| false);
         assert!(env.contains(&StartupEnv::Override("LARP_FG_CAMERA".to_owned(), "real".to_owned())));
@@ -3106,6 +3114,7 @@ vignette = true
         let auto_vrr = "[display]\nframe_pacing = \"auto_vrr\"\nframe_rate = 0\n";
         assert_eq!(set_by(&startup(auto_vrr, &[]), "LARP_FRAME_PACING").as_deref(), Some("auto"));
         assert_eq!(set_by(&startup(auto_vrr, &["LARP_FRAME_RATE"]), "LARP_FRAME_PACING"), None);
+        assert!(build_startup_plan(&LmbDocument::parse(auto_vrr), false).auto_vrr);
         let pinned = format!("{auto_vrr}[overrides]\nLARP_FRAME_RATE = \"141\"\nLARP_FRAME_PACING = \"auto\"\n");
         let changes = startup(&pinned, &[]);
         assert_eq!(set_by(&changes, "LARP_FRAME_RATE").as_deref(), Some("141"));
@@ -3189,18 +3198,42 @@ vignette = true
 
     #[test]
     fn low_memory_applies_the_launcher_bundle_and_prewarm_off_is_kept() {
-        let low = startup("[graphics]\nlow_memory = \"on\"\nprewarm_tier = \"full\"\n", &["LARP_COPY_SLABS_MB"]);
-        for (var, value) in LOW_MEMORY_VARS.into_iter().filter(|(var, _)| *var != "LARP_COPY_SLABS_MB") {
+        let low = startup("[graphics]\nlow_memory = \"on\"\nprewarm_tier = \"full\"\n", &[]);
+        for (var, value) in LOW_MEMORY_VARS {
             assert_eq!(set_by(&low, var).as_deref(), Some(value), "{var}");
         }
-        assert_eq!(set_by(&low, "LARP_COPY_SLABS_MB"), None);
         assert_eq!(set_by(&low, "LARP_PREWARM_TIER").as_deref(), Some("essential"));
         let auto = startup("[graphics]\nlow_memory = \"auto\"\nprewarm_tier = \"full\"\n", &[]);
         assert_eq!(set_by(&auto, "LARP_SHED_DXIL"), None);
         assert_eq!(set_by(&auto, "LARP_PREWARM_TIER").as_deref(), Some("full"));
-        for (tier, expected) in [("off", "off"), ("none", "off"), ("fast", "fast")] {
+        for (tier, expected) in [("off", "off"), ("none", "off"), ("fast", "fast"), ("smart", "essential")] {
             let doc = format!("[graphics]\nlow_memory = \"on\"\nprewarm_tier = \"{tier}\"\n");
             assert_eq!(set_by(&startup(&doc, &[]), "LARP_PREWARM_TIER").as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn low_memory_reduces_default_prewarm_and_respects_overrides() {
+        const PREWARM: &str = "LARP_PREWARM_TIER";
+        let low = "[graphics]\nlow_memory = \"on\"\n";
+        let loaded = |text| build_startup_plan(&LmbDocument::from_file_text(text), false).resolve(|_| false);
+
+        assert_eq!(set_by(&loaded("[graphics]\n"), PREWARM).as_deref(), Some("smart"));
+        assert_eq!(set_by(&loaded(low), PREWARM).as_deref(), Some("essential"));
+        assert_eq!(set_by(&startup(low, &[PREWARM]), PREWARM), None);
+        let explicit = format!("{low}[overrides]\n{PREWARM} = \"full\"\n");
+        assert_eq!(set_by(&loaded(&explicit), PREWARM).as_deref(), Some("full"));
+    }
+
+    #[test]
+    fn launcher_cache_preferences_load_without_overriding_the_environment() {
+        const VAR: &str = "LARP_PIPELINE_WORKERS";
+        for (speed, expected) in [("auto", None), ("max", Some("max")), ("high", Some("high")), ("low", Some("low"))] {
+            let config = format!("[meta]\nsmart_prewarm_offered = true\n[graphics]\ncompile_speed = '{speed}'\nprewarm_tier = 'smart'\n");
+            let doc = LmbDocument::parse(&config);
+            assert_eq!(doc.get_bool("meta", "smart_prewarm_offered"), Some(true));
+            assert_eq!(set_by(&startup(&config, &[]), VAR).as_deref(), expected);
+            assert_eq!(set_by(&startup(&config, &[VAR]), VAR), None);
         }
     }
 
@@ -3256,13 +3289,9 @@ vignette = true
 
         let launcher = include_str!("../../../../packaging/frontier-launcher/bin/presets/launcher/PS5 Pro.ini");
         let snapshots = [include_str!("preset_parity/launcher_s.txt"), include_str!("preset_parity/launcher_x.txt")];
-        for (key, value, encoded) in [("rr_raw", "on", "b:true"), ("rt_ultra", "crisp", "s:crisp")] {
-            let ini_line = format!("launcher.{key} = {value}");
-            assert!(launcher.lines().any(|line| line == ini_line), "{ini_line}");
-            let snapshot_line = format!("ps5-pro|graphics|{key}|{encoded}");
-            for snapshot in snapshots {
-                assert!(snapshot.lines().any(|line| line == snapshot_line), "{snapshot_line}");
-            }
+        assert!(launcher.lines().any(|line| line == "launcher.rt_ultra = crisp"));
+        for snapshot in snapshots {
+            assert!(snapshot.lines().any(|line| line == "ps5-pro|graphics|rt_ultra|s:crisp"));
         }
         for key in [
             "directional_shadow_quality",
@@ -3284,13 +3313,6 @@ vignette = true
 
     #[test]
     fn boot_hint_and_low_memory_off_emit_expected_startup_vars() {
-        let rr_override = startup(
-            "[graphics]\nrr_raw = true\n[overrides]\nLARP_RR_RAW = '1'\nLARP_RR_RAW_TITLE = 'hooks'\n",
-            &[],
-        );
-        assert_eq!(set_by(&rr_override, "LARP_RR_RAW").as_deref(), Some("1"));
-        assert_eq!(set_by(&rr_override, "LARP_RR_RAW_TITLE").as_deref(), Some("hooks"));
-
         let hint_off = startup("[ui]\nboot_hint = false\n", &[]);
         assert_eq!(set_by(&hint_off, "LARP_OVERLAY_HINT").as_deref(), Some("0"));
         let hint_on = startup("[ui]\nboot_hint = true\n", &[]);
@@ -3596,37 +3618,6 @@ vignette = true
     }
 
     #[test]
-    fn the_legacy_blend_is_off_unless_the_file_overrides_it() {
-        let input = "[graphics]\nrr_raw = true\nrr_rt_blend = 'on'\n";
-        let var = "LARP_RR_RT_BLEND";
-        for inherited in [&[][..], &[var][..]] {
-            let changes = startup(input, inherited);
-            assert_eq!(set_by(&changes, var).as_deref(), Some("off"));
-        }
-
-        let pinned = format!("{input}\n[overrides]\nLARP_RR_RT_BLEND = 'on'\n");
-        let changes = startup(&pinned, &[]);
-        assert!(changes.contains(&StartupEnv::Override(var.to_owned(), "on".to_owned())));
-        assert!(
-            !changes
-                .iter()
-                .any(|entry| matches!(entry, StartupEnv::Menu(key, _) if *key == var))
-        );
-    }
-
-    #[test]
-    fn rr_rt_blend_accepts_legacy_values_without_enabling_them() {
-        let var = "LARP_RR_RT_BLEND";
-        assert_eq!(set_by(&startup("", &[]), var).as_deref(), Some("off"));
-        for val in ["off", "on", "auto", "1", "true", "0.5", "strip", "raw"] {
-            let text = format!("[graphics]\nrr_rt_blend = \"{val}\"\n");
-            assert_eq!(set_by(&startup(&text, &[var]), var).as_deref(), Some("off"), "{val}");
-            let doc = LmbDocument::from_file_text(&text);
-            assert_eq!(doc.get_str("graphics", "rr_rt_blend").as_deref(), Some("off"), "{val}");
-        }
-    }
-
-    #[test]
     fn aim_vignette_round_trips_and_leaves_var_unset_when_absent_so_vignette_off_disables_it() {
         let mut doc = LmbDocument::new();
         set_menu_value(&mut doc, "vignette", Some("1"));
@@ -3786,7 +3777,7 @@ vignette = true
 
     #[test]
     fn overrides_reach_the_runtime_verbatim_after_a_canonical_rewrite_and_the_boot_migration() {
-        let seed = "[graphics]\nvignette = true\n\n[overrides]\nLARP_RR_RAW = 1\nLARP_WEATHER = \"varied\"\nLARP_WEATHER_VARIANCE = 0.5\nLARP_TEXTURE_BIAS = \"nyquist\"\n";
+        let seed = "[graphics]\nvignette = true\n\n[overrides]\nLARP_RESIDENCY_PRIORITY = 1\nLARP_WEATHER = \"varied\"\nLARP_WEATHER_VARIANCE = 0.5\nLARP_TEXTURE_BIAS = \"nyquist\"\n";
         let path = canonical_test_path("overrides-pass");
         std::fs::write(&path, seed).unwrap();
         update_canonical_atomic(&path, |doc| doc.set("graphics", "vignette", larp_settings_core::toml::LmbValue::Bool(false))).unwrap();
@@ -3801,7 +3792,7 @@ vignette = true
             })
             .collect();
         let want: BTreeMap<String, String> = [
-            ("LARP_RR_RAW", "1"),
+            ("LARP_RESIDENCY_PRIORITY", "1"),
             ("LARP_TEXTURE_BIAS", "nyquist"),
             ("LARP_WEATHER", "varied"),
             ("LARP_WEATHER_VARIANCE", "0.50"),
@@ -3902,6 +3893,41 @@ vignette = true
     }
 
     #[test]
+    fn f10_menu_style_round_trips_and_exports_its_variable() {
+        let var_of = |toml: &str| {
+            let doc = LmbDocument::parse(toml);
+            build_startup_plan(&doc, false)
+                .menu_vars
+                .iter()
+                .rev()
+                .find(|(k, _)| *k == "LARP_OVERLAY_STYLE")
+                .map(|(_, v)| v.clone())
+        };
+        for (raw, want) in [
+            ("classic", "classic"),
+            ("Legacy", "classic"),
+            ("og", "classic"),
+            ("v0.6.3", "classic"),
+            ("full", "classic"),
+            ("modern", "modern"),
+            ("quick", "modern"),
+        ] {
+            assert_eq!(var_of(&format!("[ui]\noverlay_style = \"{raw}\"\n")).as_deref(), Some(want), "{raw}");
+        }
+        assert_eq!(var_of("[ui]\noverlay_style = \"sideways\"\n"), None);
+        assert_eq!(var_of(""), None);
+
+        let mut doc = LmbDocument::parse("");
+        set_menu_value(&mut doc, "overlay_style", Some("og"));
+        assert_eq!(doc.get_str("ui", "overlay_style").as_deref(), Some("classic"));
+        assert_eq!(read_menu_values(&doc).get("overlay_style").map(String::as_str), Some("classic"));
+        set_menu_value(&mut doc, "overlay_style", Some("modern"));
+        assert_eq!(doc.get_str("ui", "overlay_style").as_deref(), Some("modern"));
+        set_menu_value(&mut doc, "overlay_style", None);
+        assert_eq!(doc.get_str("ui", "overlay_style").as_deref(), Some("modern"));
+    }
+
+    #[test]
     fn dualsense_speaker_off_and_plus_12db_gain_export_cleanly() {
         let doc = LmbDocument::parse(
             "[controls]\nds_speaker = false\nds_speaker_gain = 12\nds_police_radio = false\n",
@@ -3979,14 +4005,14 @@ frame_rate = 90
         sections.into_iter().map(|(section, body)| format!("[{section}]\n{body}\n")).collect()
     }
 
-    type Startup = (Vec<(&'static str, String)>, Vec<(String, Option<String>)>, (bool, Option<u64>, Option<u64>, bool));
+    type Startup = (Vec<(&'static str, String)>, Vec<(String, Option<String>)>, (bool, bool, Option<u64>, Option<u64>, bool));
 
     fn planned(text: &str, bench: bool) -> Startup {
         let plan = build_startup_plan(&LmbDocument::from_file_text(text), bench);
         let (mut menu, mut overrides) = (plan.menu_vars, plan.overrides);
         menu.sort();
         overrides.sort();
-        (menu, overrides, (plan.heatwave_off, plan.stream_budget_mb, plan.card_budget_mb, plan.skodar_at_start))
+        (menu, overrides, (plan.heatwave_off, plan.auto_vrr, plan.stream_budget_mb, plan.card_budget_mb, plan.skodar_at_start))
     }
 
     fn game(text: &str) -> BTreeMap<String, String> {
@@ -3998,12 +4024,14 @@ frame_rate = 90
     }
 
     #[test]
-    fn a_sparse_file_starts_exactly_like_one_that_spells_out_every_registry_default() {
+    fn sparse_files_use_registry_defaults_except_title_calibration() {
         let full = every_registry_default();
         for bench in [false, true] {
             assert_eq!(planned(SPARSE, bench), planned(&full, bench), "bench={bench}");
         }
-        assert_eq!(game(SPARSE), game(&full));
+        let mut explicit = game(&full);
+        assert_eq!(explicit.remove("gamma").as_deref(), Some("15"));
+        assert_eq!(game(SPARSE), explicit);
 
         let sparse = planned(SPARSE, false);
         let set = |var: &str| menu_var(&sparse, var);
@@ -4015,15 +4043,37 @@ frame_rate = 90
         assert_eq!(set("LARP_LOD_SCALE_DEFAULT").as_deref(), Some("1.00"));
         assert_eq!(set("LARP_DS_TRIGGER_STRENGTH").as_deref(), Some("100"));
         assert_eq!(set("LARP_PAD_FIRST_PERSON").as_deref(), Some("off"));
-        assert_eq!(set("LARP_PREWARM_TIER").as_deref(), Some("full"));
+        assert_eq!(set("LARP_PREWARM_TIER").as_deref(), Some("smart"));
         assert_eq!(set("LARP_SYNC_INTERVAL"), None);
         let settings = game(SPARSE);
         assert_eq!(settings.get("frame_rate").map(String::as_str), Some("unlimited"));
         assert_eq!(settings.get("upscaler_mode").map(String::as_str), Some("quality"));
         assert_eq!(settings.get("motion_blur").map(String::as_str), Some("on"));
-        assert_eq!(settings.get("gamma").map(String::as_str), Some("15"));
+        assert!(!settings.contains_key("gamma"));
         assert_eq!(settings.get("sync_interval"), None);
         assert_eq!(game("[display]\nsync_interval = 2\n").get("sync_interval").map(String::as_str), Some("2"));
+    }
+
+    #[test]
+    fn gamma_requires_an_explicit_override_and_survives_f10_save() {
+        assert!(!game("[display]\nhdr_brightness = 1.0\n").contains_key("gamma"));
+        for value in ["0", "15", "30"] {
+            for section in ["display", "raw_block"] {
+                let text = format!("[{section}]\ngamma = {value}\n");
+                assert_eq!(game(&text).get("gamma").map(String::as_str), Some(value), "{text}");
+            }
+            let mut doc = LmbDocument::from_file_text(SPARSE);
+            set_game_setting(&mut doc, "gamma", value);
+            assert_eq!(game(&doc.to_file_text()).get("gamma").map(String::as_str), Some(value));
+        }
+    }
+
+    #[test]
+    fn shader_replace_enabled_leaves_folder_discovery_to_the_runtime() {
+        for (value, expected) in [("on", None), ("1", None), ("off", Some("0")), ("0", Some("0"))] {
+            let startup = planned(&format!("[graphics]\nshader_replace = \"{value}\"\n"), false);
+            assert_eq!(menu_var(&startup, "LARP_SHADER_REPLACE").as_deref(), expected, "{value}");
+        }
     }
 
     #[test]

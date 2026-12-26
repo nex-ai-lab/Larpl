@@ -302,7 +302,10 @@ impl FileIdentity {
     /// `native-vi-asset-baker::texture_bake::compute_file_identity_hash`:
     /// `BLAKE3(canonical_path || file_size_le || mtime_ns_le)`.
     pub fn from_open_file(host_path: &str, file: &File) -> Option<Self> {
-        let meta = file.metadata().ok()?;
+        Some(Self::from_metadata(host_path, &file.metadata().ok()?))
+    }
+
+    fn from_metadata(host_path: &str, meta: &std::fs::Metadata) -> Self {
         let path_obj = Path::new(host_path);
         let canonical = std::fs::canonicalize(path_obj).unwrap_or_else(|_| path_obj.to_path_buf());
         let mtime_ns = meta
@@ -314,19 +317,18 @@ impl FileIdentity {
         h.update(canonical.to_string_lossy().as_bytes());
         h.update(&meta.len().to_le_bytes());
         h.update(&mtime_ns.to_le_bytes());
-        Some(Self {
+        Self {
             path: host_path.into(),
             hash: *h.finalize().as_bytes(),
-        })
+        }
     }
 
     /// Computes `FileIdentity` from a filesystem path directly.
     pub fn from_path(path: &Path) -> Result<Self> {
-        let file = File::open(path)
-            .with_context(|| format!("opening file for identity hash: {}", path.display()))?;
-        let display = path.to_string_lossy();
-        Self::from_open_file(&display, &file)
-            .ok_or_else(|| anyhow::anyhow!("stat failed for {}", path.display()))
+        // Identity needs no data handle or cached read of a streaming archive.
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("stat failed for {}", path.display()))?;
+        Ok(Self::from_metadata(&path.to_string_lossy(), &meta))
     }
 }
 
@@ -402,6 +404,22 @@ unsafe impl Sync for StoreBacking {}
 
 #[cfg(windows)]
 impl StoreBacking {
+    fn mapping_source(path: &Path, streaming: bool) -> Result<File> {
+        if !streaming {
+            return File::open(path)
+                .with_context(|| format!("opening NVTEX1 store at {}", path.display()));
+        }
+        // NVTEX1 is a separate CPU store. Reject a misdirected archive or
+        // streaming pack BEFORE creating a cached data section, including
+        // aliases. Keep the same read-only handle to avoid a path swap.
+        let (file, header) = crate::pc_dstorage::probe_unbuffered(path)
+            .with_context(|| format!("probing NVTEX1 store at {}", path.display()))?;
+        if &header[..8] != NVTEX_MAGIC {
+            bail!("not an NVTEX1 store");
+        }
+        Ok(file)
+    }
+
     fn open(path: &Path) -> Result<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -409,8 +427,7 @@ impl StoreBacking {
             CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
         };
 
-        let file = File::open(path)
-            .with_context(|| format!("opening NVTEX1 store at {}", path.display()))?;
+        let file = Self::mapping_source(path, crate::pc_dstorage::enabled())?;
         let file_len = file
             .metadata()
             .with_context(|| format!("stat NVTEX1 store at {}", path.display()))?
@@ -1396,6 +1413,34 @@ mod tests {
         std::env::temp_dir().join(format!("larp-nvtex-{tag}-{}-{n}.{ext}", std::process::id()))
     }
 
+    #[test]
+    fn identity_by_path_matches_handle_and_does_not_keep_it_open() {
+        let path = temp_path("identity", "bin");
+        std::fs::write(&path, b"metadata only").unwrap();
+        let by_path = FileIdentity::from_path(&path).unwrap();
+        let by_file = FileIdentity::from_open_file(&path.to_string_lossy(), &File::open(&path).unwrap()).unwrap();
+        assert_eq!(by_path.hash, by_file.hash);
+        assert_eq!(by_path.path, by_file.path);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reject_streaming_pack_before_mapping_and_release_probe() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = temp_path("preflight", "bin");
+        let mut header = [0; HEADER_BYTES];
+        header[..8].copy_from_slice(b"NVDS1\0\0\0");
+        std::fs::write(&path, header).unwrap();
+        let err = StoreBacking::mapping_source(&path, true).unwrap_err();
+        assert!(err.to_string().contains("not an NVTEX1"));
+        drop(OpenOptions::new().read(true).share_mode(0).open(&path).unwrap());
+        header[..8].copy_from_slice(NVTEX_MAGIC);
+        std::fs::write(&path, header).unwrap();
+        drop(StoreBacking::mapping_source(&path, true).unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
+
     // Minimal wire-identical NVTEX1 writer for hermetic tests (matches
     // `native-vi-asset-baker/src/store.rs::NvTexStoreWriter` byte-for-byte).
     struct TestEntrySpec {
@@ -1846,7 +1891,7 @@ mod tests {
         let log_path = temp_path("roundtrip-log", "jsonl");
         let store_none_path = temp_path("roundtrip-none", "nvtex");
         let store_zlib_path = temp_path("roundtrip-zlib", "nvtex");
-        let file_id = *blake3::hash(b"synthetic-gta6-textures.rpf").as_bytes();
+        let file_id = *blake3::hash(b"synthetic-title-textures.rpf").as_bytes();
 
         // 1) BC7_UNORM 256x128 SW_64KB_S (9 mips, non-square)
         let desc_bc7 = TextureDesc {
@@ -1929,7 +1974,7 @@ mod tests {
         // Record JSONL (including a duplicate to verify dedup and Windows backslash escaping).
         let recorder = NvTexRecorder::open(&log_path).expect("open recorder");
         let rec_bc7 = RequestLogRecord {
-            file_path: r"D:\GTA6\x64\textures.rpf",
+            file_path: r"D:\TITLE\x64\textures.rpf",
             file_identity_hash: file_id,
             offset: key_bc7.offset,
             raw_size: key_bc7.raw_size,
@@ -1943,7 +1988,7 @@ mod tests {
             intermediate_size: None,
         };
         let rec_bc4 = RequestLogRecord {
-            file_path: r"D:\GTA6\x64\textures.rpf",
+            file_path: r"D:\TITLE\x64\textures.rpf",
             file_identity_hash: file_id,
             offset: key_bc4.offset,
             raw_size: key_bc4.raw_size,
@@ -1957,7 +2002,7 @@ mod tests {
             intermediate_size: None,
         };
         let rec_rgba = RequestLogRecord {
-            file_path: r"D:\GTA6\x64\textures.rpf",
+            file_path: r"D:\TITLE\x64\textures.rpf",
             file_identity_hash: file_id,
             offset: key_rgba.offset,
             raw_size: key_rgba.raw_size,
@@ -1983,7 +2028,7 @@ mod tests {
         let log_text = std::fs::read_to_string(&log_path).expect("read jsonl");
         let lines: Vec<&str> = log_text.lines().collect();
         assert_eq!(lines.len(), 3);
-        assert!(lines[0].contains(r#""file_path":"D:\\GTA6\\x64\\textures.rpf""#));
+        assert!(lines[0].contains(r#""file_path":"D:\\TITLE\\x64\\textures.rpf""#));
         assert!(lines[0].contains(r#""format":"BC7_UNORM""#));
         assert!(lines[0].contains(r#""swizzle_mode":"SW_64KB_S""#));
         assert!(lines[0].contains(r#""encoding":"raw_tiled""#));
@@ -2331,7 +2376,7 @@ mod tests {
                 swizzle_mode: Swizzle::SW_4KB_S.0,
             };
             let rec = RequestLogRecord {
-                file_path: r"D:\GTA6\x64\idle_flush.rpf",
+                file_path: r"D:\TITLE\x64\idle_flush.rpf",
                 file_identity_hash: file_id,
                 offset,
                 raw_size: 4096,
@@ -2452,7 +2497,7 @@ mod tests {
                     assert_eq!(linear.as_ref(), want.as_slice());
 
                     let rec = RequestLogRecord {
-                        file_path: r"D:\GTA6\x64\mt8.rpf",
+                        file_path: r"D:\TITLE\x64\mt8.rpf",
                         file_identity_hash: key.file_identity_hash,
                         offset: key.offset,
                         raw_size: key.raw_size,

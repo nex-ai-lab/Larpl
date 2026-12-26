@@ -146,7 +146,7 @@ fn map_mouse(value: Option<&str>) -> MapMouse {
 
 static MODE: LazyLock<MapMouse> =
     LazyLock::new(|| map_mouse(std::env::var("LARP_MAP_MOUSE").ok().as_deref()));
-static ON: LazyLock<bool> =
+pub static ON: LazyLock<bool> =
     LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && *MODE != MapMouse::Off);
 
 /// Whether the map takes only the wheel (`LARP_MAP_MOUSE=wheel`): the mouse
@@ -166,13 +166,13 @@ static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
 });
 
 /// The image, once the map hooks are in (0: not hooked).
-static BASE: AtomicUsize = AtomicUsize::new(0);
+pub static BASE: AtomicUsize = AtomicUsize::new(0);
 const MAP_CURSOR_X: u64 = 0x140;
 static MAP_CURSOR_AT: AtomicU64 = AtomicU64::new(0);
 static MAP_HANDLER_VTABLE: AtomicU64 = AtomicU64::new(0);
 static MAP_CURSOR_CANVAS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static LOGGED_CANVAS_CURSOR: AtomicBool = AtomicBool::new(false);
-static MAP_CAM_AFTER: AtomicUsize = AtomicUsize::new(0);
+pub static MAP_CAM_AFTER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_CAM: AtomicUsize = AtomicUsize::new(0);
 static LAST_MAP_UPDATE_US: AtomicU64 = AtomicU64::new(0);
@@ -459,7 +459,7 @@ fn forget_map() {
     clear_touchpad();
 }
 
-unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
+pub unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers.
     let handler = unsafe { (*regs).rcx };
     let base = BASE.load(Ordering::Acquire);
@@ -480,7 +480,7 @@ unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
     }
 }
 
-unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
+pub unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers.
     let handler = unsafe { (*regs).rcx };
     let base = BASE.load(Ordering::Acquire);
@@ -504,7 +504,7 @@ unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
     }
 }
 
-unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
+pub unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers.
     let handler = unsafe { (*regs).rcx as usize };
     if handler != 0 {
@@ -516,7 +516,7 @@ unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
 }
 
 /// Before the title centres the map's cursor: put it where the mouse is.
-unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
+pub unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
     if crate::settings::is_open() || !CURSOR_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
@@ -538,7 +538,7 @@ unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
     }
 }
 
-unsafe extern "C" fn map_get_cam_before(regs: *mut Regs) {
+pub unsafe extern "C" fn map_get_cam_before(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
     let after = MAP_CAM_AFTER.load(Ordering::Relaxed);
@@ -711,7 +711,7 @@ pub(crate) fn touchpad_pinch(log_ratio: f32) {
 
 /// The map's `MapCam` getter returned (on the title's map thread): put the
 /// map's cursor where the mouse is, and apply the drag and the wheel.
-unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
+pub unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     let Some(ret) = MAP_CAM_CALLS.with(|c| c.borrow_mut().pop()) else {
         std::process::abort();
     };
@@ -1507,4 +1507,23 @@ mod tests {
         let scaled = map_stage_to_canvas([2560.0, 1600.0], (5120, 3200));
         assert!((scaled[0] - 1920.0).abs() < 1e-3 && (scaled[1] - 1080.0).abs() < 1e-3);
     }
+}
+
+pub fn verify_helpers(base: usize) {
+    let zoom_ok = bytes_match(base, MAP_ZOOM_STEP_PIVOT, &MAP_ZOOM_STEP_PIVOT_PROLOGUE);
+    ZOOM_OK.store(zoom_ok, Ordering::Release);
+    let raycast_ok = bytes_match(base, MAP_SCREEN_NORM_TO_WORLD, &MAP_SCREEN_NORM_TO_WORLD_PROLOGUE);
+    RAYCAST_OK.store(raycast_ok, Ordering::Release);
+    let helpers_ok = bytes_match(base, MAP_SET_INTERIOR_MODE, &MAP_SET_INTERIOR_MODE_PROLOGUE)
+        && bytes_match(base, MAP_ON_DRAG_POST, &MAP_ON_DRAG_POST_PROLOGUE)
+        && bytes_match(base, MAP_SET_CURSOR_NORM, &MAP_SET_CURSOR_NORM_PROLOGUE)
+        && bytes_match(base, MAP_INIT_CURSOR, &MAP_INIT_CURSOR_PROLOGUE)
+        && bytes_match(base, MAP_SET_CURSOR_ACTIVE, &MAP_SET_CURSOR_ACTIVE_PROLOGUE)
+        && bytes_match(base, MAP_MARK_PANNED, &MAP_MARK_PANNED_PROLOGUE)
+        && bytes_match(base, MAP_MGR_RESET_IDLE, &MAP_MGR_RESET_IDLE_PROLOGUE);
+    HELPERS_OK.store(helpers_ok, Ordering::Release);
+}
+
+pub fn helper_status() -> (bool, bool, bool) {
+    (ZOOM_OK.load(Ordering::Acquire), RAYCAST_OK.load(Ordering::Acquire), HELPERS_OK.load(Ordering::Acquire))
 }

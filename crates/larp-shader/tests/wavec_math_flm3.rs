@@ -31,15 +31,20 @@ const WAVEC_TARGETS: &[&str] = &[
 ];
 
 fn corpus_dir() -> PathBuf {
-    PathBuf::from("./shader-corpus")
+    std::env::var_os("LARP_CORPUS_DXBC_DIR").map(PathBuf::from).unwrap_or_default()
 }
 
 fn dxc_path() -> PathBuf {
-    PathBuf::from("dxc")
+    std::env::var_os("LARP_TEST_DXC_DIR")
+        .map(|dir| PathBuf::from(dir).join(if cfg!(windows) { "dxc.exe" } else { "dxc" }))
+        .or_else(|| std::env::var_os("DXC").map(PathBuf::from))
+        .unwrap_or_default()
 }
 
 fn dxv_path() -> PathBuf {
-    PathBuf::from("dxv")
+    std::env::var_os("LARP_DXV")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dxc_path().with_file_name(if cfg!(windows) { "dxv.exe" } else { "dxv" }))
 }
 
 fn find_by_prefix(dir: &Path, prefix: &str) -> Option<(String, PathBuf)> {
@@ -70,7 +75,6 @@ fn dxv_validate(dxil: &[u8], tag: &str) -> Result<(), String> {
     std::fs::write(&tmp, dxil).map_err(|e| format!("write {tag}: {e}"))?;
     let out = Command::new(&dxv)
         .arg(&tmp)
-        .env("LD_LIBRARY_PATH", "")
         .output()
         .map_err(|e| format!("exec dxv {tag}: {e}"))?;
     let _ = std::fs::remove_file(&tmp);
@@ -104,7 +108,6 @@ fn dump_ir_metrics(dxil: &[u8], tag: &str) -> Result<(IrMetrics, String), String
     std::fs::write(&tmp, dxil).map_err(|e| format!("write {tag}: {e}"))?;
     let out = Command::new(&dxc)
         .args(["-dumpbin", tmp.to_str().unwrap()])
-        .env("LD_LIBRARY_PATH", "")
         .output()
         .map_err(|e| format!("exec dxc {tag}: {e}"))?;
     let _ = std::fs::remove_file(&tmp);
@@ -237,8 +240,8 @@ fn wavec_key_shaders_dramatic_oeq0_and_fast_fp_reduction() {
 }
 
 #[test]
-#[ignore = "dumps 16 Wave C targets + IR metrics across all modes for sm_120 SASS runner"]
-fn wavec_dump_16_targets_for_sm120() {
+#[ignore = "dumps 16 Wave C targets + IR metrics across all modes for gpu_host nv-sass-runner"]
+fn wavec_dump_16_targets_for_gpu_host() {
     let dir = corpus_dir();
     assert!(dir.exists(), "corpus dir missing");
     init_nvidia_host();

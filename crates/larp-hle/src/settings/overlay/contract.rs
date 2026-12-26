@@ -19,6 +19,14 @@ const CHILD: &str = "LARP_TEST_CONTRACT_F10";
 const OVERRIDES: &str = "\n[overrides]\nLARP_CONTRACT_SENTINEL = \"kept verbatim\"\nLARP_SKIP_INTRO = \"\"\n";
 
 // All engine/F10 contract pins burned to zero!
+const TITLE_OWNS_AN_UNSET_GAMMA: &[&str] = &[
+    "sparse file: apply gamma",
+    "sparse file: f10 Gamma",
+    "sparse file: game gamma",
+    "display.gamma left out: apply gamma",
+    "display.gamma left out: f10 Gamma",
+    "display.gamma left out: game gamma",
+];
 const PINNED_LAW2: &[&str] = &[];
 const PINNED_F10_DISPLAY: &[&str] = &[];
 const PINNED_F10_SAVES: &[&str] = &[];
@@ -78,7 +86,16 @@ fn f10_state(dir: &Path, text: &str) -> State {
     }
     let _ = state.store.canon_doc.set(doc.canonical_doc());
     store::set_cached_value(&mut state, "overlay_hud", hud.as_deref());
+    boot_fg_camera(&doc);
     state
+}
+
+fn boot_fg_camera(doc: &LmbDocument) {
+    let camera = lmb_config::build_startup_plan(doc, false).resolve(|_| false).into_iter().find_map(|change| match change {
+        lmb_config::StartupEnv::Menu("LARP_FG_CAMERA", camera) => Some(camera),
+        _ => None,
+    });
+    larp_gpu::dlssfg::set_camera_mode(camera.as_deref().unwrap_or_default());
 }
 
 fn f10_seen(dir: &Path, text: &str) -> Observation {
@@ -188,8 +205,7 @@ fn unrelated(row: Row, route: Route) -> (SettingId, u16) {
         Route::Canon => SettingId::ALL
             .into_iter()
             .find(|id| {
-                // Beer RR is a grouped edit of several graphics keys.
-                *id != SettingId::RrRaw && matches!(link(*id), Link::Canon)
+                *id != SettingId::PathTracing && matches!(link(*id), Link::Canon)
                     && id.canon().is_some_and(|canon| canon.key != row.key() && canon.tokens.get(1).is_some_and(|t| !t.is_empty()))
             })
             .map(|id| (id, 1))
@@ -224,7 +240,7 @@ fn save_check(dir: &Path, lossy: &dyn Fn(String) -> String, every_variant: bool,
                 }
                 let edit = stage_lmb_persist(&mut state, id, v).expect("staged");
                 let mut doc = before.clone();
-                apply_pending_lmb_edit(&mut doc, edit, false);
+                apply_pending_lmb_edit(&mut doc, edit, false, false);
                 let after = LmbDocument::from_file_text(&lossy(doc.to_file_text()));
                 saves += 1;
                 let kept = after.canonical_doc().get(row.section(), row.key()).cloned();
@@ -297,7 +313,7 @@ fn law1_a_sparse_file_behaves_exactly_like_its_dense_defaults() {
                     .map(|key| format!("{} left out: {key}", row.location())),
             );
         }
-        assert!(drift.is_empty(), "{drift:#?}");
+        assert_eq!(drift, pinned(TITLE_OWNS_AN_UNSET_GAMMA), "{drift:#?}");
     });
 }
 

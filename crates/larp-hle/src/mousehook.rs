@@ -211,8 +211,8 @@ struct CameraLatch {
 }
 
 /// The image, once the look hook is in (0: not hooked).
-static BASE: AtomicUsize = AtomicUsize::new(0);
-static AFTER: AtomicUsize = AtomicUsize::new(0);
+pub static BASE: AtomicUsize = AtomicUsize::new(0);
+pub static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
@@ -263,7 +263,8 @@ impl AtomicPair {
 /// Mouse counts not yet given to the camera (indivisible `(dx, dy)` pair).
 static CAM_DELTA: AtomicPair = AtomicPair::new();
 
-static WARP_BASE: AtomicUsize = AtomicUsize::new(0);
+pub static WARP_BASE: AtomicUsize = AtomicUsize::new(0);
+static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static CUM_MOUSE_COUNTS: AtomicPair = AtomicPair::new();
 static MOUSE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -341,7 +342,7 @@ impl TickMouseAnchor {
     }
 }
 
-fn warp_input() -> larp_gpu::framewarp::Input {
+pub fn warp_input() -> larp_gpu::framewarp::Input {
     let base = WARP_BASE.load(Ordering::Acquire);
     let time_us = now_us();
     let (x, y) = AtomicPair::unpack(CUM_MOUSE_COUNTS.0.load(Ordering::Acquire));
@@ -418,8 +419,10 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
 
 /// Frame Warp can start before the live MnK setting is loaded. Install the
 /// direct hook for Auto/MnK at boot so it can latch counts once capture starts.
-fn wants_direct_camera(mnk: bool, warp: bool, controls: mouse::ControlsMode, value: Option<&str>) -> bool {
-    parse_direct_camera(value) && (mnk || (warp && controls != mouse::ControlsMode::Pad))
+pub fn wants_direct_camera(mnk: bool, warp: bool, controls: mouse::ControlsMode, value: Option<&str>) -> bool {
+    !mouse::native_kbm_claimed()
+        && parse_direct_camera(value)
+        && (mnk || (warp && controls != mouse::ControlsMode::Pad))
 }
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
@@ -631,7 +634,7 @@ fn take_motion(block: usize, engine_ms: u32, warp: bool) -> (f32, f32, f32, [i32
     (ex, ey, hold, latch.taken)
 }
 
-unsafe extern "C" fn look_entered(regs: *mut Regs) {
+pub unsafe extern "C" fn look_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
     let block = regs.rcx;
@@ -642,7 +645,7 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
     regs.ret = AFTER.load(Ordering::Relaxed) as u64;
 }
 
-unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
+pub unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
         std::process::abort();
     };
@@ -765,14 +768,10 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
-    let base = match BASE.load(Ordering::Acquire) {
-        0 => WARP_BASE.load(Ordering::Acquire),
-        base => base,
-    };
+    let base = TITLE_BASE.load(Ordering::Acquire);
     if base == 0 {
         return false;
     }
-    // SAFETY: both bases are set only for the known build and these RVAs are in its data section.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
             || *((base + USER_PAUSE) as *const u8) != 0
@@ -797,11 +796,11 @@ pub fn is_radial_wheel_active() -> bool {
 /// What the title shows, for the in-game overlay: its pause menu, a loading
 /// or front-end screen, or play. Play when the title build is not known.
 pub fn pause_state() -> larp_ingame_ui::GamePauseState {
+    pause_state_at(TITLE_BASE.load(Ordering::Acquire))
+}
+
+fn pause_state_at(base: usize) -> larp_ingame_ui::GamePauseState {
     use larp_ingame_ui::GamePauseState;
-    let base = match BASE.load(Ordering::Acquire) {
-        0 => WARP_BASE.load(Ordering::Acquire),
-        base => base,
-    };
     if base == 0 {
         return GamePauseState::Playing;
     }
@@ -834,14 +833,13 @@ pub(crate) fn sync_menu_fg_pause() {
 /// Used by keyboard driving overrides so Spacebar and modifiers yield back to
 /// in-vehicle context actions like radial-wheel healing or refueling menus (#114).
 pub fn is_ui_or_wheel_active() -> bool {
-    let base = match BASE.load(Ordering::Acquire) {
-        0 => WARP_BASE.load(Ordering::Acquire),
-        base => base,
-    };
+    ui_or_wheel_at(TITLE_BASE.load(Ordering::Acquire))
+}
+
+fn ui_or_wheel_at(base: usize) -> bool {
     if base == 0 {
         return false;
     }
-    // SAFETY: both bases are set only for the known build and these RVAs are in its data section.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
             || *((base + USER_PAUSE) as *const u8) != 0
@@ -867,12 +865,24 @@ pub fn refresh_ui_or_wheel_cache() -> bool {
     active
 }
 
+pub fn know_title(base: usize) {
+    TITLE_BASE.store(base, Ordering::Release);
+}
+
+fn learn_title(base: usize, title: &AtomicUsize) -> Vec<u8> {
+    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
+    let known = found == LOOK_PULL_PROLOGUE && image_size(base) > ENGINE_TIME_MS + 4;
+    title.store(if known { base } else { 0 }, Ordering::Release);
+    found
+}
+
 /// Installs direct mouse look on the supported title build when requested by
 /// the mouse settings or by Frame Warp with compatible controls.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    let found = learn_title(base, &TITLE_BASE);
     let warp = larp_gpu::framewarp::wanted();
     let direct = wants_direct_camera(
         mouse::mnk_enabled(),
@@ -883,7 +893,6 @@ pub unsafe fn install(base: usize) {
     if !warp && !direct {
         return;
     }
-    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
         tracing::warn!(
             ?found,
@@ -891,7 +900,7 @@ pub unsafe fn install(base: usize) {
         );
         return;
     }
-    if warp && image_size(base) > ENGINE_TIME_MS + 4 {
+    if warp && TITLE_BASE.load(Ordering::Acquire) != 0 {
         WARP_BASE.store(base, Ordering::Release);
         larp_gpu::framewarp::set_input_source(warp_input);
         crate::modules::gameinput::start_late_stick();
@@ -927,6 +936,54 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{AtomicPair, MotionSmoother, SmoothMode, parse_direct_camera, same_tick_blend};
+
+    #[test]
+    fn menus_are_known_without_any_mouse_hook() {
+        use larp_ingame_ui::GamePauseState;
+        let size = super::ENGINE_TIME_MS + 0x1000;
+        let mut image = vec![0u8; size];
+        image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        image[0xd0..0xd4].copy_from_slice(&(size as u32).to_le_bytes());
+        image[super::LOCAL_PLAYER] = 1;
+        let slot = super::AtomicUsize::new(0);
+        let title = || slot.load(super::Ordering::Acquire);
+        let _ = super::learn_title(image.as_ptr() as usize, &slot);
+        assert_eq!(title(), 0);
+        assert_eq!(super::pause_state_at(title()), GamePauseState::Playing);
+        image[super::LOOK_PULL..super::LOOK_PULL + 8].copy_from_slice(&super::LOOK_PULL_PROLOGUE);
+        let _ = super::learn_title(image.as_ptr() as usize, &slot);
+        assert_eq!(title(), image.as_ptr() as usize);
+        for (flag, state) in [
+            (super::USER_PAUSE, GamePauseState::NativePauseMenu),
+            (super::MENU_PAUSE, GamePauseState::NativePauseMenu),
+            (super::UI_FRONTEND_ACTIVE, GamePauseState::Frontend),
+            (super::SYS_PAUSE, GamePauseState::Loading),
+        ] {
+            image[flag] = 1;
+            assert_eq!(super::pause_state_at(title()), state);
+            assert!(super::ui_or_wheel_at(title()));
+            image[flag] = 0;
+            assert_eq!(super::pause_state_at(title()), GamePauseState::Playing);
+        }
+    }
+
+    #[test]
+    fn a_replaced_look_entry_fails_the_prologue_check_yet_its_menus_still_read() {
+        use larp_ingame_ui::GamePauseState;
+        let size = super::ENGINE_TIME_MS + 0x1000;
+        let mut image = vec![0u8; size];
+        image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        image[0xd0..0xd4].copy_from_slice(&(size as u32).to_le_bytes());
+        image[super::LOCAL_PLAYER] = 1;
+        image[super::LOOK_PULL] = 0xe9;
+        let base = image.as_ptr() as usize;
+        let slot = super::AtomicUsize::new(0);
+        let _ = super::learn_title(base, &slot);
+        assert_eq!(slot.load(super::Ordering::Acquire), 0);
+        image[super::USER_PAUSE] = 1;
+        assert_eq!(super::pause_state_at(base), GamePauseState::NativePauseMenu);
+        assert!(super::ui_or_wheel_at(base));
+    }
 
     #[test]
     fn atomic_pair_accumulates_and_drains_signed_deltas_without_carry_leak() {

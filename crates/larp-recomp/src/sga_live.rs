@@ -21,18 +21,36 @@ use super::sga_device_tap;
 use super::sga_step3::{self, Step3Cmd, Step3Kind};
 use super::sga_step4::{self, Step4Cmd, Step4Target};
 use super::sga_step4b;
+use super::sga_step5;
+use super::sga_step5_b2;
 
 const STEP2_COUNT: usize = 22;
 const STEP3_COUNT: usize = 6;
 const STEP4_COUNT: usize = 17;
 const STEP4B_COUNT: usize = 21;
+const STEP5_B1_COUNT: usize = 19;
+const STEP5_B2_COUNT: usize = sga_step5_b2::NATIVE_TARGET_COUNT;
+const STEP5_COUNT: usize = STEP5_B1_COUNT + STEP5_B2_COUNT;
 
-pub const SITE_COUNT: usize = STEP2_COUNT + STEP3_COUNT + STEP4_COUNT + STEP4B_COUNT;
+pub const SITE_COUNT: usize = STEP2_COUNT + STEP3_COUNT + STEP4_COUNT + STEP4B_COUNT + STEP5_COUNT;
+
+#[allow(dead_code)]
+fn site_counts_match_their_target_arrays() {
+    let _: &[super::sga_record::Step2Target; STEP2_COUNT] = &super::sga_record::STEP2_TARGETS;
+    let _: &[sga_step3::Step3Target; STEP3_COUNT] = &sga_step3::NATIVE_TARGETS;
+    let _: &[Step4Target; STEP4_COUNT] = &sga_step4::NATIVE_TARGETS;
+    let _: &[sga_step4b::Step4bTarget; STEP4B_COUNT] = &sga_step4b::NATIVE_TARGETS;
+    let _: &[sga_step5::Step5Target; STEP5_B1_COUNT] = &sga_step5::NATIVE_TARGETS;
+    let _: &[sga_step5_b2::Step5B2Target; STEP5_B2_COUNT] = &sga_step5_b2::NATIVE_TARGETS;
+}
 
 pub(crate) const STEP2_SITES: Range<usize> = 0..STEP2_COUNT;
 pub(crate) const STEP3_SITES: Range<usize> = STEP2_COUNT..STEP2_COUNT + STEP3_COUNT;
 pub(crate) const STEP4_SITES: Range<usize> = STEP3_SITES.end..STEP3_SITES.end + STEP4_COUNT;
-pub(crate) const STEP4B_SITES: Range<usize> = STEP4_SITES.end..SITE_COUNT;
+pub(crate) const STEP4B_SITES: Range<usize> = STEP4_SITES.end..STEP4_SITES.end + STEP4B_COUNT;
+pub(crate) const STEP5_B1_SITES: Range<usize> = STEP4B_SITES.end..STEP4B_SITES.end + STEP5_B1_COUNT;
+pub(crate) const STEP5_B2_SITES: Range<usize> = STEP5_B1_SITES.end..SITE_COUNT;
+pub(crate) const STEP5_SITES: Range<usize> = STEP4B_SITES.end..SITE_COUNT;
 
 const MAX_STREAM_BYTES: usize = 1 << 20;
 const ROOT_HEADER_COUNT: usize = 128;
@@ -42,7 +60,21 @@ fn device_kind(site: usize) -> Option<sga_step4b::Step4bKind> {
     STEP4B_SITES.contains(&site).then(|| sga_step4b::NATIVE_TARGETS[site - STEP4B_SITES.start].kind)
 }
 
+fn step5_target(site: usize) -> Option<&'static sga_step5::Step5Target> {
+    STEP5_B1_SITES.contains(&site).then(|| &sga_step5::NATIVE_TARGETS[site - STEP5_B1_SITES.start])
+}
+
+fn step5_b2_target(site: usize) -> Option<&'static sga_step5_b2::Step5B2Target> {
+    STEP5_B2_SITES.contains(&site).then(|| &sga_step5_b2::NATIVE_TARGETS[site - STEP5_B2_SITES.start])
+}
+
 fn baked(site: usize) -> &'static Baked {
+    if let Some(target) = step5_target(site) {
+        return &target.baked;
+    }
+    if let Some(target) = step5_b2_target(site) {
+        return &target.baked;
+    }
     if STEP4B_SITES.contains(&site) {
         return &sga_step4b::NATIVE_TARGETS[site - STEP4B_SITES.start].baked;
     }
@@ -230,6 +262,8 @@ pub(crate) struct Globals {
     pub(crate) indirect_heap_base: usize,
     pub(crate) step4: sga_step4::Addresses,
     pub(crate) step4b: sga_step4b::Addresses,
+    pub(crate) step5: sga_step5::Addresses,
+    pub(crate) step5_b2: sga_step5_b2::AddressesB2,
 }
 
 impl Globals {
@@ -245,6 +279,8 @@ impl Globals {
             indirect_heap_base: base + title_rva::INDIRECT_HEAP_BASE,
             step4: sga_step4::Addresses::from_image(base),
             step4b: sga_step4b::Addresses::from_image(base),
+            step5: sga_step5::Addresses::from_image(base),
+            step5_b2: sga_step5_b2::AddressesB2::from_image(base),
         }
     }
 
@@ -370,7 +406,11 @@ pub(crate) fn forecast(globals: &Globals, mem: &dyn Memory, site: usize, args: [
     let record: Vec<RecordCmd> = match probe {
         Probe::RootArgs => flushed(&|env| flush_root_args(env, ctx, b)),
         Probe::ComputeState(class) => flushed(&|env| flush_compute_state(env, ctx, class)),
-        Probe::IaState => decode_ia_state(mem, ctx, b),
+        Probe::IaState => {
+            let mut cmds = Vec::new();
+            decode_ia_state(mem, ctx, b, |cmd| cmds.push(cmd));
+            cmds
+        }
         Probe::Dispatch(_) => vec![RecordCmd::Dispatch { x: low(b), y: low(c), z: low(d) }],
         Probe::ReapplyCached => {
             let object = mem.u64(ctx + ctx_field::CACHED_RESOURCE) as usize;
@@ -429,7 +469,7 @@ fn settle(mem: &dyn Memory, ctx: usize, forecast: Forecast) -> Vec<Expected> {
     cmds
 }
 
-const TAPPED: [usize; 27] = [
+const TAPPED: [usize; 33] = [
     sga_step3::list_slot::CLOSE,
     list_slot::DRAW_INSTANCED,
     list_slot::DRAW_INDEXED_INSTANCED,
@@ -457,6 +497,12 @@ const TAPPED: [usize; 27] = [
     sga_step4::list_slot::SET_DESCRIPTOR_HEAPS,
     sga_step4::list_slot::PACKED_STATE,
     sga_step4::list_slot::PIPELINE_SYNC,
+    sga_step5::list_slot::BEGIN_QUERY,
+    sga_step5::list_slot::END_QUERY,
+    sga_step5::list_slot::RESOLVE_QUERY_DATA,
+    sga_step5::list_slot::WRITE_VALUE32,
+    sga_step5::list_slot::WRITE_VALUE64,
+    sga_step5::list_slot::WAIT_VALUE64,
 ];
 
 pub(crate) type SlotFn = unsafe extern "win64" fn(*mut usize, u64, u64, u64, u64, u64, u64) -> u64;
@@ -562,7 +608,10 @@ fn observe(list: usize, slot: usize, args: [u64; 6]) {
             Ok(cmd) => Some(cmd.fields()),
             Err(_) => match Step3Cmd::from_slot_call(&call, &mem) {
                 Ok(cmd) => Some(cmd.fields()),
-                Err(_) => Step4Cmd::from_slot_call(&call, &mem).ok().map(|cmd| cmd.fields()),
+                Err(_) => match Step4Cmd::from_slot_call(&call, &mem) {
+                    Ok(cmd) => Some(cmd.fields()),
+                    Err(_) => sga_step5::decode_list_call(&call).map(|cmd| cmd.fields()),
+                },
             },
         };
         open.seen.push(Seen { list, put: mem.u64(list + list_field::PUT) as usize, named });
@@ -587,7 +636,7 @@ macro_rules! indexed {
 pub(crate) use indexed;
 
 fn spies() -> [usize; TAPPED.len()] {
-    indexed!(spy: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26)
+    indexed!(spy: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)
 }
 
 fn open_span(slots: &'static [usize]) {
@@ -788,8 +837,8 @@ pub fn summary() -> Vec<(&'static Baked, SiteCounts)> {
 
 static EXIT_SUMMARISED: AtomicBool = AtomicBool::new(false);
 
-fn exit_summary() -> Vec<(&'static Baked, SiteCounts)> {
-    if EXIT_SUMMARISED.swap(true, AcqRel) { Vec::new() } else { summary() }
+fn exit_summary() -> Option<Vec<(&'static Baked, SiteCounts)>> {
+    if EXIT_SUMMARISED.swap(true, AcqRel) { None } else { Some(summary()) }
 }
 
 /// Logs one line per wrapped site that ran.
@@ -799,7 +848,10 @@ pub fn log_summary() {
 
 /// Logs the summary on the first exit path that reaches it and nothing on a later one.
 pub fn log_exit_summary() {
-    log_sites(exit_summary());
+    if let Some(sites) = exit_summary() {
+        log_sites(sites);
+        sga_step5::log_batch_check_summaries();
+    }
 }
 
 fn log_sites(sites: Vec<(&'static Baked, SiteCounts)>) {
@@ -857,10 +909,18 @@ pub(crate) unsafe fn checked(site: usize, globals: &Globals, args: [u64; 5], ori
         entry.blind = unsafe { tap(mem.u64(list) as usize) }.blind;
         entry.put = mem.u64(list + list_field::PUT) as usize;
     }
+    let step4_device = probe.step4().filter(|target| !target.kind.device_slots().is_empty());
+    let device_hears = step4_device.is_some_and(|target| unsafe {
+        sga_step4::tap_device(&mem, &globals.step4, target.kind, args)
+    });
     let forecast = forecast(globals, &mem, site, args);
     let before = probe.step4().map(|target| (target, sga_step4::snapshot(&mem, &globals.step4, target, args)));
     open_span(probe.slots());
+    if let Some(target) = step4_device {
+        sga_device_tap::listen(target.kind.device_slots(), sga_step4::decode_device_call);
+    }
     let result = original();
+    let device_heard = step4_device.and_then(|_| sga_device_tap::heard());
     let end = if list == 0 { 0 } else { mem.u64(list + list_field::PUT) as usize };
     let Some(open) = close_span(list, entry.put..end.max(entry.put)) else {
         count(site, Verdict::Unverified);
@@ -870,7 +930,18 @@ pub(crate) unsafe fn checked(site: usize, globals: &Globals, args: [u64; 5], ori
         Some((target, before)) => sga_step4::state_drift(&mem, &globals.step4, target, args, before, result),
         None => Vec::new(),
     };
-    count(site, judge(globals, &mem, site, args, &entry, forecast, open).with_state(state));
+    let verdict = if let Some(target) = step4_device {
+        match (sga_step4::device_forecast(&mem, &globals.step4, target, args, result), device_heard) {
+            (Some(expected), Some(heard)) if device_hears => match compare_all(expected, heard) {
+                Ok(()) => Verdict::Matched,
+                Err(drifts) => Verdict::Mismatched(drifts),
+            },
+            _ => Verdict::Unverified,
+        }
+    } else {
+        judge(globals, &mem, site, args, &entry, forecast, open)
+    };
+    count(site, verdict.with_state(state));
     result
 }
 
@@ -901,7 +972,152 @@ pub(crate) unsafe fn checked_device(site: usize, globals: &Globals, args: [u64; 
     result
 }
 
+#[cfg(windows)]
+fn live_title_tls_block() -> usize {
+    if larp_loader::title_tls_index().is_some() {
+        unsafe { super::sync::current_title_tls_block() as usize }
+    } else {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+fn live_title_tls_block() -> usize {
+    0
+}
+
+pub(crate) unsafe fn checked_step5_with_tls(
+    site: usize,
+    globals: &Globals,
+    args: &[u64],
+    tls_block: usize,
+    original: impl FnOnce() -> u64,
+) -> u64 {
+    let Some(target) = step5_target(site) else {
+        return original();
+    };
+    let kind = target.kind;
+    let mem = unsafe { ProcessMemory::new() };
+    let at = &globals.step5;
+    let before = sga_step5::snapshot(&mem, at, kind, args, tls_block);
+
+    if !kind.device_slots().is_empty() {
+        let hears = unsafe { sga_step5::tap_device(&mem, at, kind) };
+        sga_device_tap::listen(kind.device_slots(), sga_step5::decode_device_call_named);
+        let result = original();
+        let heard = sga_device_tap::heard();
+        let verdict = match (sga_step5::forecast_device_calls(&mem, at, kind, args, &before), heard) {
+            (Some(expected), Some(heard)) if hears => {
+                let calls = match compare_all(expected, heard) {
+                    Ok(()) => Verdict::Matched,
+                    Err(drifts) => Verdict::Mismatched(drifts),
+                };
+                match sga_step5::verify_state(&mem, at, kind, args, &before, result) {
+                    sga_step5::StateCheck::Matched => calls,
+                    sga_step5::StateCheck::Unverified => Verdict::Unverified,
+                    sga_step5::StateCheck::Mismatched(drifts) => calls.with_state(drifts),
+                }
+            }
+            _ => Verdict::Unverified,
+        };
+        count(site, verdict);
+        return result;
+    }
+
+    if !kind.list_slots().is_empty() {
+        let list = kind.watched_list(&mem, args[0]);
+        let mut blind = false;
+        if list != 0 {
+            let tbl = mem.u64(list) as usize;
+            blind = tbl == 0 || unsafe { tap(tbl) }.blind;
+        }
+        open_span(kind.list_slots());
+        let result = original();
+        let open = close_span(0, 0..0);
+        let verdict = match (sga_step5::forecast_list_calls(&mem, at, kind, args, &before), open) {
+            (Some(expected), Some(open)) => {
+                if expected.is_empty() && open.seen.is_empty() {
+                    Verdict::Matched
+                } else if list == 0 || blind {
+                    Verdict::Unverified
+                } else {
+                    let actual: Vec<_> = open.seen.into_iter().filter_map(|s| s.named).collect();
+                    match sga_step5::compare_list_named(&expected, &actual) {
+                        Ok(()) => Verdict::Matched,
+                        Err(drifts) => Verdict::Mismatched(drifts),
+                    }
+                }
+            }
+            _ => Verdict::Unverified,
+        };
+        count(site, verdict);
+        return result;
+    }
+
+    let result = original();
+    let verdict = match sga_step5::verify_state(&mem, at, kind, args, &before, result) {
+        sga_step5::StateCheck::Matched => Verdict::Matched,
+        sga_step5::StateCheck::Unverified => Verdict::Unverified,
+        sga_step5::StateCheck::Mismatched(drifts) => Verdict::Mismatched(drifts),
+    };
+    count(site, verdict);
+    result
+}
+
+pub(crate) unsafe fn checked_step5_b2(
+    site: usize,
+    globals: &Globals,
+    args: &[u64],
+    original: impl FnOnce() -> u64,
+) -> u64 {
+    let Some(target) = step5_b2_target(site) else {
+        return original();
+    };
+    let kind = target.kind;
+    let mem = unsafe { ProcessMemory::new() };
+    let at = &globals.step5_b2;
+    let before = sga_step5_b2::snapshot(&mem, at, kind, args);
+
+    if !kind.device_slots().is_empty() {
+        let dev = mem.u64(at.device) as usize;
+        let hears = dev != 0 && {
+            let tbl = mem.u64(dev) as usize;
+            tbl != 0 && unsafe { sga_device_tap::DeviceTap::install(tbl) }
+        };
+        sga_device_tap::listen(kind.device_slots(), sga_step5_b2::decode_device);
+        let result = original();
+        let heard = sga_device_tap::heard();
+        let verdict = match (sga_step5_b2::expected_device(kind, &before), heard) {
+            (Some(expected), Some(heard)) if hears => {
+                let calls = match compare_all(expected, heard) {
+                    Ok(()) => Verdict::Matched,
+                    Err(drifts) => Verdict::Mismatched(drifts),
+                };
+                match sga_step5_b2::verify_state(&mem, at, kind, args, &before, result) {
+                    sga_step5::StateCheck::Matched => calls,
+                    sga_step5::StateCheck::Unverified => Verdict::Unverified,
+                    sga_step5::StateCheck::Mismatched(drifts) => calls.with_state(drifts),
+                }
+            }
+            _ => Verdict::Unverified,
+        };
+        count(site, verdict);
+        return result;
+    }
+
+    let result = original();
+    let verdict = match sga_step5_b2::verify_state(&mem, at, kind, args, &before, result) {
+        sga_step5::StateCheck::Matched => Verdict::Matched,
+        sga_step5::StateCheck::Unverified => Verdict::Unverified,
+        sga_step5::StateCheck::Mismatched(drifts) => Verdict::Mismatched(drifts),
+    };
+    count(site, verdict);
+    result
+}
+
 type TitleFn = unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64;
+type TitleFn9 = unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+type TitleFn10 = unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
 
 unsafe extern "win64" fn runner<const SITE: usize>(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
     let original = super::bridge::host_original(baked(SITE).rva).unwrap_or_else(|| TRAMPS[SITE].load(Acquire));
@@ -911,17 +1127,93 @@ unsafe extern "win64" fn runner<const SITE: usize>(a: u64, b: u64, c: u64, d: u6
     let original = unsafe { std::mem::transmute::<usize, TitleFn>(original) };
     let title = || unsafe { original(a, b, c, d, e, f) };
     match GLOBALS.get() {
+        Some(globals) if STEP5_B2_SITES.contains(&SITE) => unsafe {
+            checked_step5_b2(SITE, globals, &[a, b, c, d, e, f], title)
+        },
+        Some(globals) if STEP5_B1_SITES.contains(&SITE) => unsafe {
+            checked_step5_with_tls(SITE, globals, &[a, b, c, d, e, f], live_title_tls_block(), title)
+        },
         Some(globals) if STEP4B_SITES.contains(&SITE) => unsafe { checked_device(SITE, globals, [a, b, c, d, e, f], title) },
         Some(globals) => unsafe { checked(SITE, globals, [a, b, c, d, e], title) },
         None => title(),
     }
 }
 
+unsafe extern "win64" fn runner9<const SITE: usize>(
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    h: u64,
+    i: u64,
+) -> u64 {
+    let original = super::bridge::host_original(baked(SITE).rva).unwrap_or_else(|| TRAMPS[SITE].load(Acquire));
+    if original == 0 {
+        return 0;
+    }
+    let original = unsafe { std::mem::transmute::<usize, TitleFn9>(original) };
+    let title = || unsafe { original(a, b, c, d, e, f, g, h, i) };
+    match GLOBALS.get() {
+        Some(globals) => unsafe {
+            checked_step5_with_tls(SITE, globals, &[a, b, c, d, e, f, g, h, i], live_title_tls_block(), title)
+        },
+        None => title(),
+    }
+}
+
+unsafe extern "win64" fn runner10<const SITE: usize>(
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    h: u64,
+    i: u64,
+    j: u64,
+) -> u64 {
+    let original = super::bridge::host_original(baked(SITE).rva).unwrap_or_else(|| TRAMPS[SITE].load(Acquire));
+    if original == 0 {
+        return 0;
+    }
+    let original = unsafe { std::mem::transmute::<usize, TitleFn10>(original) };
+    let title = || unsafe { original(a, b, c, d, e, f, g, h, i, j) };
+    match GLOBALS.get() {
+        Some(globals) => unsafe {
+            checked_step5_b2(SITE, globals, &[a, b, c, d, e, f, g, h, i, j], title)
+        },
+        None => title(),
+    }
+}
+
+const BUFFER_NEW_RW_SITE: usize = STEP5_B1_SITES.start + 1;
+const TEX_CREATE_OR_REUSE_SITE: usize = STEP5_B2_SITES.start + 2;
+
+const _: () = {
+    assert!(
+        sga_step5::NATIVE_TARGETS[BUFFER_NEW_RW_SITE - STEP5_B1_SITES.start].baked.rva
+            == sga_step5::title_rva::BUFFER_NEW_RW
+    );
+    assert!(
+        sga_step5_b2::NATIVE_TARGETS[TEX_CREATE_OR_REUSE_SITE - STEP5_B2_SITES.start].baked.rva
+            == sga_step5_b2::title_rva::TEX_CREATE_OR_REUSE
+    );
+};
+
 fn runners() -> [usize; SITE_COUNT] {
-    indexed!(
+    let mut table = indexed!(
         runner: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40
         41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65
-    )
+        66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84
+        85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107
+    );
+    table[BUFFER_NEW_RW_SITE] = runner9::<BUFFER_NEW_RW_SITE> as *const () as usize;
+    table[TEX_CREATE_OR_REUSE_SITE] = runner10::<TEX_CREATE_OR_REUSE_SITE> as *const () as usize;
+    table
 }
 
 #[cfg(windows)]
@@ -931,12 +1223,27 @@ pub(crate) unsafe fn install(base: usize, size: usize, sites: Range<usize>) -> u
     let mut installed = 0;
     for site in sites {
         let baked = baked(site);
+        if device_kind(site).is_some_and(sga_step4b::Step4bKind::host_owned) {
+            tracing::info!(
+                site = baked.export,
+                rva = format_args!("{:#x}", baked.rva),
+                "sga live check: skipped host-owned entry (replaced by larp::pieces)"
+            );
+            continue;
+        }
         if super::bridge::recomp_owns(baked.rva) {
             tracing::info!(site = baked.export, rva = format_args!("{:#x}", baked.rva), "sga live check: entry already owned, left as it is");
             continue;
         }
-        let target = super::FunctionTarget { name: baked.export, offset: baked.rva, prologue: &baked.prologue, replacement: runners[site] };
-        match unsafe { super::install_wrapper(base, size, &target, &TRAMPS[site]) } {
+        let (prologue, fallback_len) = if let Some(t) = step5_target(site) {
+            (t.verify_prologue(), t.fallback_len)
+        } else if let Some(t) = step5_b2_target(site) {
+            (t.verify_prologue(), t.fallback_len)
+        } else {
+            (baked.prologue.as_slice(), None)
+        };
+        let target = super::FunctionTarget { name: baked.export, offset: baked.rva, prologue, replacement: runners[site] };
+        match unsafe { super::install_wrapper_with_len(base, size, &target, &TRAMPS[site], fallback_len) } {
             super::RecompStatus::Done => installed += 1,
             status => {
                 tracing::warn!(site = baked.export, rva = format_args!("{:#x}", baked.rva), ?status, "sga live check: wrapper refused");
@@ -950,7 +1257,7 @@ pub(crate) unsafe fn install(base: usize, size: usize, sites: Range<usize>) -> u
 mod tests {
     use super::*;
     use crate::sga_record::{
-        DIRTY_INDEX_BUFFER, DIRTY_STENCIL_REF, FORMAT_R16_UINT, IndexBufferView, RootViewKind, TOPOLOGY_QUAD_LIST, buffer_field,
+        DIRTY_INDEX_BUFFER, DIRTY_STENCIL_REF, FORMAT_R16_UINT, IndexBufferView, RootViewKind, TOPOLOGY_TRIANGLE_FAN, buffer_field,
         cached_object, layout_field, packet,
     };
     use crate::sga_step3::{BarrierGroup, COPY_WHOLE_RESOURCE_FLAGS, copied_object};
@@ -959,7 +1266,16 @@ mod tests {
     const CTX_BYTES: usize = 0x4_8000;
     const COMPUTE_SHIFT: usize = crate::sga_record::COMPUTE_CONTEXT_SHIFT;
 
-    unsafe extern "win64" fn sink(_this: *mut usize, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64) -> u64 {
+    unsafe extern "win64" fn sink(
+        _this: *mut usize,
+        _a: u64,
+        _b: u64,
+        _c: u64,
+        _d: u64,
+        _e: u64,
+        _f: u64,
+        _g: u64,
+    ) -> u64 {
         0
     }
 
@@ -999,13 +1315,13 @@ mod tests {
     }
 
     fn call(list: usize, slot: usize, args: &[u64]) -> u64 {
-        let mut padded = [0u64; 6];
+        let mut padded = [0u64; 7];
         padded[..args.len()].copy_from_slice(args);
-        let [a, b, c, d, e, f] = padded;
+        let [a, b, c, d, e, f, g] = padded;
         unsafe {
             let table = (list as *const usize).read();
-            let method = std::mem::transmute::<usize, SlotFn>(((table + slot) as *const usize).read());
-            method(list as *mut usize, a, b, c, d, e, f)
+            let method = std::mem::transmute::<usize, sga_device_tap::DeviceSlotFn>(((table + slot) as *const usize).read());
+            method(list as *mut usize, a, b, c, d, e, f, g)
         }
     }
 
@@ -1280,7 +1596,7 @@ mod tests {
         let site = site(0xb_fa70);
         let list = list();
         let ctx = ctx(ContextClass::Gfx, list);
-        poke(ctx + ctx_field::TOPOLOGY, TOPOLOGY_QUAD_LIST);
+        poke(ctx + ctx_field::TOPOLOGY, TOPOLOGY_TRIANGLE_FAN);
         let args = [ctx as u64, 8, 2, 40];
         run(site, &Globals::default(), &args, || {});
         assert_eq!(counts(site), tally(1, 1, 0, 0));
@@ -1557,7 +1873,23 @@ mod tests {
         use std::collections::BTreeSet;
 
         assert_eq!(STEP4_SITES.len(), sga_step4::NATIVE_TARGETS.len());
-        assert_eq!((STEP4_SITES.start, STEP4_SITES.end, SITE_COUNT), (28, 45, 66));
+        assert_eq!((STEP4_SITES.start, STEP4_SITES.end, STEP4B_SITES.end, SITE_COUNT), (28, 45, 66, 108));
+        assert_eq!(STEP5_B1_SITES.len(), sga_step5::NATIVE_TARGETS.len());
+        assert_eq!(STEP5_B2_SITES.len(), sga_step5_b2::NATIVE_TARGETS.len());
+        assert_eq!(STEP5_SITES.len(), sga_step5::NATIVE_TARGETS.len() + sga_step5_b2::NATIVE_TARGETS.len());
+        for (step5, target) in sga_step5::NATIVE_TARGETS.iter().enumerate() {
+            let site = STEP5_B1_SITES.start + step5;
+            assert_eq!(site_of(target.baked.rva), Some(site));
+            assert_eq!(baked(site), &target.baked);
+            assert!(target.kind.list_slots().iter().all(|slot| TAPPED.contains(slot)));
+            assert!(target.kind.device_slots().iter().all(|slot| sga_device_tap::TAPPED.contains(slot)));
+        }
+        for (step5_b2, target) in sga_step5_b2::NATIVE_TARGETS.iter().enumerate() {
+            let site = STEP5_B2_SITES.start + step5_b2;
+            assert_eq!(site_of(target.baked.rva), Some(site));
+            assert_eq!(baked(site), &target.baked);
+            assert!(target.kind.device_slots().iter().all(|slot| sga_device_tap::TAPPED.contains(slot)));
+        }
         for (step4, target) in sga_step4::NATIVE_TARGETS.iter().enumerate() {
             let site = STEP4_SITES.start + step4;
             let probe = Probe::of(site);
@@ -1565,6 +1897,11 @@ mod tests {
             assert_eq!(probe, Probe::Step4(step4));
             assert_eq!(probe.step4(), Some(target));
             assert_eq!(probe.slots(), target.kind.slots());
+            assert!(
+                target.kind.device_slots().iter().all(|slot| sga_device_tap::TAPPED.contains(slot)),
+                "{:#x}",
+                target.baked.rva
+            );
             assert_eq!(baked(site), &target.baked);
             assert!(!probe.has_packets() && !probe.gated() && !probe.forecast_goes_stale_on_list_open());
         }
@@ -1768,8 +2105,27 @@ mod tests {
         let site = site(sga_step4::title_rva::FENCE_CREATE);
         let listed = || summary().into_iter().find(|(entry, _)| entry.rva == sga_step4::title_rva::FENCE_CREATE);
         assert_eq!(listed(), None);
-        assert_eq!(run_returning(site, &Globals::default(), &[], || 0xfe9c_e000), 0xfe9c_e000);
-        run_returning(site, &Globals::default(), &[0x1, 0x3], || 0);
+        let dev = block(0x40);
+        poke(dev, table() as u64);
+        let dev_cell = block(8);
+        poke(dev_cell, dev as u64);
+        let iid_fence = block(0x10);
+        let globals = Globals {
+            step4: sga_step4::Addresses { device: dev_cell, iid_fence, ..Default::default() },
+            ..Globals::default()
+        };
+        let mut out = 0u64;
+        assert_eq!(
+            run_returning(site, &globals, &[], || {
+                call(dev, sga_device_tap::device_slot::CREATE_FENCE, &[0, sga_step4::FENCE_SHARED as u64, iid_fence as u64, &raw mut out as u64]);
+                0xfe9c_e000
+            }),
+            0xfe9c_e000
+        );
+        run_returning(site, &globals, &[0x1, 0x3], || {
+            call(dev, sga_device_tap::device_slot::CREATE_FENCE, &[0, sga_step4::FENCE_SHARED as u64, iid_fence as u64, &raw mut out as u64]);
+            0
+        });
         assert_eq!(listed(), Some((baked(site), tally(2, 2, 0, 0))));
         assert!(summary().iter().all(|(_, seen)| seen.calls != 0));
     }
@@ -1780,10 +2136,10 @@ mod tests {
         let out = block(8);
         poke(out, 0x7ab1_e000u64);
         run_returning(site, &Globals::default(), &[0, out as u64, 4], || 0x7ab1_e000);
-        let first = exit_summary();
+        let first = exit_summary().unwrap_or_default();
         assert!(first.contains(&(baked(site), tally(1, 1, 0, 0))));
         assert!(first.iter().all(|(_, seen)| seen.calls != 0));
-        assert!(exit_summary().is_empty());
+        assert!(exit_summary().is_none());
         assert!(summary().contains(&(baked(site), tally(1, 1, 0, 0))));
     }
 
@@ -2246,5 +2602,320 @@ mod tests {
         poke(globals.step4b.placing_device, block(8) as u64);
         makes(0xffff_ffff, 1);
         assert_eq!(counts(site), tally(5, 1, 1, 3));
+    }
+
+    #[test]
+    fn step_4_b1_creators_are_judged_on_their_tapped_device_calls() {
+        let dev = block(0x40);
+        poke(dev, table() as u64);
+        let dev_cell = block(8);
+        poke(dev_cell, dev as u64);
+        let props_global = block(0x20);
+        poke(props_global, [3u32, 0, 0, 1]);
+        let sample_global = block(8);
+        poke(sample_global, 0x1u64);
+        let heap_desc_global = block(0x10);
+        poke(heap_desc_global, [0u32, 0x100, 0, 1]);
+        let main_wrapper = block(0x40);
+        let ring_res = block(8);
+        poke(ring_res, 0x7171_0000u64);
+        let step4 = sga_step4::Addresses {
+            device: dev_cell,
+            ring_resource: ring_res,
+            main_heap_wrapper: main_wrapper,
+            buffer_heap_desc: heap_desc_global,
+            readback_heap_properties: props_global,
+            readback_sample: sample_global,
+            iid_allocator: block(0x10),
+            iid_heap: block(0x10),
+            iid_query_heap: block(0x10),
+            iid_resource: block(0x10),
+            ..Default::default()
+        };
+        let globals = Globals { step4, ..Globals::default() };
+
+        // 1. AllocatorCreate (0x48) — device is args[1], checks matched + mismatched kind.
+        let alloc_site = site(sga_step4::title_rva::ALLOCATOR_CREATE);
+        let entry = block(0x30);
+        let made_alloc = 0xa110_c000u64;
+        run_returning(alloc_site, &globals, &[entry as u64, dev as u64, 2], || {
+            let mut out = 0u64;
+            call(dev, sga_device_tap::device_slot::CREATE_COMMAND_ALLOCATOR, &[2, step4.iid_allocator as u64, &raw mut out as u64]);
+            poke(entry + sga_step4::allocator_entry::ALLOCATOR, made_alloc);
+            poke(entry + sga_step4::allocator_entry::USERS, 1u32);
+            poke(entry + sga_step4::allocator_entry::PENDING, 0u32);
+            poke(entry + sga_step4::allocator_entry::KIND, 2u32);
+            poke(entry + sga_step4::allocator_entry::NEXT, 0u32);
+            made_alloc
+        });
+        assert_eq!(counts(alloc_site), tally(1, 1, 0, 0));
+        run_returning(alloc_site, &globals, &[entry as u64, dev as u64, 2], || {
+            let mut out = 0u64;
+            call(dev, sga_device_tap::device_slot::CREATE_COMMAND_ALLOCATOR, &[3, step4.iid_allocator as u64, &raw mut out as u64]);
+            made_alloc
+        });
+        assert_eq!(counts(alloc_site), tally(2, 1, 1, 0));
+        assert_eq!(first_mismatch(alloc_site), Some(vec![drift(0, "kind", 0, 2, 3)]));
+
+        // 2. QueryCreate (0x138 + 0xd8 with 7 args and upper-dword stack garbage in desc[0]/desc[6]).
+        let query_site = site(sga_step4::title_rva::QUERY_CREATE);
+        let query = block(0x80);
+        poke(query + sga_step4::query_object::COUNT, 16u32);
+        poke(query + sga_step4::query_object::STRIDE, 8u16);
+        poke(query + sga_step4::query_object::KIND, sga_step4::query_object::KIND_OCCLUSION);
+        run_returning(query_site, &globals, &[query as u64], || {
+            let qdesc = [sga_step4::query_object::HEAP_OCCLUSION, 16, 1];
+            call(
+                dev,
+                sga_device_tap::device_slot::CREATE_QUERY_HEAP,
+                &[qdesc.as_ptr() as u64, step4.iid_query_heap as u64, (query + sga_step4::query_object::HEAP) as u64],
+            );
+            let props = [3u32, 0, 0, 1, 1];
+            let rdesc = [
+                0xdead_beef_0000_0001u64,
+                0,
+                128,
+                sga_step4::READBACK_BUFFER_SHAPE,
+                1,
+                1,
+                0xbaad_f00d_0000_0000u64,
+            ];
+            call(
+                dev,
+                sga_device_tap::device_slot::CREATE_COMMITTED_RESOURCE,
+                &[
+                    props.as_ptr() as u64,
+                    0,
+                    rdesc.as_ptr() as u64,
+                    sga_step4::READBACK_STATE_COPY_DEST as u64,
+                    0,
+                    step4.iid_resource as u64,
+                    (query + sga_step4::query_object::READBACK) as u64,
+                ],
+            );
+            poke(query + sga_step4::query_object::TAG, sga_step4::query_object::TAG_OCCLUSION);
+            poke(query + sga_step4::query_object::HEAP, 0x9ea9u64);
+            poke(query + sga_step4::query_object::READBACK, 0x4eadu64);
+            1
+        });
+        assert_eq!(counts(query_site), tally(1, 1, 0, 0));
+        // Failed GPU QueryCreate counts Unverified (not Mismatched).
+        poke(query + sga_step4::query_object::HEAP, 0u64);
+        poke(query + sga_step4::query_object::READBACK, 0u64);
+        run_returning(query_site, &globals, &[query as u64], || 0);
+        assert_eq!(counts(query_site), tally(2, 1, 0, 1));
+
+        // 3. MainHeapCreate (0x78) nesting HeapWrapperCreate (0x78 + 0x70): innermost listener gets inner calls.
+        let main_site = site(sga_step4::title_rva::MAIN_HEAP_CREATE);
+        let wrap_site = site(sga_step4::title_rva::HEAP_WRAPPER_CREATE);
+        run(main_site, &globals, &[0x10_0000, 0x200], || {
+            call(dev, sga_device_tap::device_slot::DESCRIPTOR_INCREMENT, &[0]);
+            run(wrap_site, &globals, &[main_wrapper as u64, 0, 0x10_0000, 0x10, sga_step4::heap_wrapper::SHADER_VISIBLE as u64], || {
+                call(dev, sga_device_tap::device_slot::DESCRIPTOR_INCREMENT, &[0]);
+                let hdesc = [0u32, 0x10, sga_step4::heap_wrapper::SHADER_VISIBLE, 1];
+                let mut out = 0u64;
+                call(
+                    dev,
+                    sga_device_tap::device_slot::CREATE_DESCRIPTOR_HEAP,
+                    &[hdesc.as_ptr() as u64, step4.iid_heap as u64, &raw mut out as u64],
+                );
+                poke(main_wrapper + sga_step4::heap_wrapper::PLACED, 1u8);
+                poke(main_wrapper + sga_step4::heap_wrapper::HEAP, 0x4ea9_1111u64);
+                poke(main_wrapper + sga_step4::heap_wrapper::CPU_START, 0x10_0000u64);
+                poke(main_wrapper + sga_step4::heap_wrapper::CPU_END, 0x10_0200u64);
+                poke(main_wrapper + sga_step4::heap_wrapper::INCREMENT, 0x20u64);
+                poke(main_wrapper + sga_step4::heap_wrapper::GPU_DELTA, 0x80_0000u64);
+            });
+        });
+        assert_eq!(counts(wrap_site), tally(1, 1, 0, 0));
+        assert_eq!(counts(main_site), tally(1, 1, 0, 0));
+
+        // 4. BufferInit (0x70 then 0x78) — early return (0) expects 0 device calls.
+        let init_site = site(sga_step4::title_rva::GFX_BUFFER_INIT);
+        let buf = block(0x40);
+        run_returning(init_site, &globals, &[buf as u64], || {
+            poke(buf + sga_step4::buffer_field::TAG, 0u8);
+            0
+        });
+        assert_eq!(counts(init_site), tally(1, 1, 0, 0));
+    }
+
+    #[test]
+    fn step_5_live_checks_judge_device_list_and_state_entries() {
+        let g = block(0x400);
+        let step5 = sga_step5::Addresses {
+            device: g,
+            desc_stride: g + 0x08,
+            scratch_handles: g + 0x10,
+            view_pool_wrapper: g + 0x50,
+            view_pool_base: g + 0x58,
+            view_pool_head: g + 0x60,
+            ring_seg2_base: g + 0x68,
+            ring_base: g + 0x70,
+            window_a: g + 0x78,
+            window_size: g + 0x80,
+            window_b: g + 0x88,
+            fence_value: g + 0x90,
+            pool_resident_count: g + 0x98,
+            frame_counter_main: g + 0xa0,
+            frame_counter_ptr: g + 0xa8,
+        };
+        let globals = Globals { step5, ..Globals::default() };
+
+        // 1. Device-tapped 0x4e31bb0 (`TableSlotRawBuffer`): matches exact PlacedSRV + CopyDescriptors,
+        //    and catches a mismatched remapped GPU address.
+        let dev_tbl = table();
+        let dev = block(0x40);
+        poke(dev, dev_tbl as u64);
+        poke(dev + 0x18, 1u8);
+        poke(step5.device, dev as u64);
+        poke(step5.desc_stride, 32u32);
+        poke(step5.window_a, 0x1_0000_0000u64);
+        poke(step5.window_size, 0x1000_0000u64);
+        poke(step5.window_b, 0x2_0000_0000u64);
+        let tls = block(0x1400);
+        poke(tls + sga_step5::tls_field::INIT_FLAG, 1u8);
+        poke(tls + sga_step5::tls_field::SCRATCH_SLOT, 1u8);
+        poke(tls + sga_step5::tls_field::THREAD_FLAGS, 0u32);
+        let scratch = block(0x40);
+        poke(step5.scratch_handles + 8, scratch as u64);
+        let tbl_obj = block(0x20);
+        let tbl_mem = block(0x200);
+        poke(tbl_obj + 0x10, tbl_mem as u64);
+        let slot_desc = block(0x10);
+        poke(slot_desc + 2, 3u16);
+
+        let raw_site = site(sga_step5::title_rva::TABLE_SLOT_RAW_BUFFER);
+        let call_dev = |slot: usize, args: &[u64]| {
+            let f: unsafe extern "win64" fn(*mut usize, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                unsafe { std::mem::transmute(peek(peek(dev) as usize + slot)) };
+            let mut a = [0u64; 7];
+            a[..args.len()].copy_from_slice(args);
+            unsafe { f(dev as *mut usize, a[0], a[1], a[2], a[3], a[4], a[5], a[6]) };
+        };
+        unsafe {
+            checked_step5_with_tls(raw_site, &globals, &[tbl_obj as u64, slot_desc as u64, 0x1_0000_0400], tls, || {
+                let (rdesc, vdesc) = sga_step5::raw_buffer_descs(0x2_0000_0400);
+                call_dev(sga_device_tap::device_slot::PLACED_SHADER_RESOURCE_VIEW, &[rdesc.as_ptr() as u64, vdesc.as_ptr() as u64, scratch as u64]);
+                call_dev(sga_device_tap::device_slot::COPY_DESCRIPTORS, &[1, (tbl_mem + 3 * 32) as u64, scratch as u64, 0]);
+                0
+            });
+        }
+        assert_eq!(counts(raw_site), tally(1, 1, 0, 0));
+        unsafe {
+            checked_step5_with_tls(raw_site, &globals, &[tbl_obj as u64, slot_desc as u64, 0x1_0000_0400], tls, || {
+                let (rdesc, vdesc) = sga_step5::raw_buffer_descs(0x9_9999_0000);
+                call_dev(sga_device_tap::device_slot::PLACED_SHADER_RESOURCE_VIEW, &[rdesc.as_ptr() as u64, vdesc.as_ptr() as u64, scratch as u64]);
+                call_dev(sga_device_tap::device_slot::COPY_DESCRIPTORS, &[1, (tbl_mem + 3 * 32) as u64, scratch as u64, 0]);
+                0
+            });
+        }
+        assert_eq!(counts(raw_site), tally(2, 1, 1, 0));
+
+        // 2. List-tapped 0x2484ad0 (`GfxWaitValue64`) and 0x2484330 (`GfxResolveQueryData`).
+        let l = list();
+        let cb = block(0x100);
+        poke(cb + sga_step5::cmdbuf_field::LIST, l as u64);
+        let call_list = |slot: usize, args: &[u64]| {
+            let f: SlotFn = unsafe { std::mem::transmute(peek(peek(l) as usize + slot)) };
+            let mut a = [0u64; 6];
+            a[..args.len()].copy_from_slice(args);
+            unsafe { f(l as *mut usize, a[0], a[1], a[2], a[3], a[4], a[5]) };
+        };
+        let wait_site = site(sga_step5::title_rva::GFX_WAIT_VALUE64);
+        unsafe {
+            checked_step5_with_tls(wait_site, &globals, &[cb as u64, 0x5000, 0x77], 0, || {
+                call_list(sga_step5::list_slot::WAIT_VALUE64, &[0x5000, 7, 0x77, 1]);
+                0
+            });
+        }
+        assert_eq!(counts(wait_site), tally(1, 1, 0, 0));
+        unsafe {
+            checked_step5_with_tls(wait_site, &globals, &[cb as u64, 0x5000, 0x77], 0, || {
+                call_list(sga_step5::list_slot::WAIT_VALUE64, &[0x5000, 7, 0x88, 1]);
+                0
+            });
+        }
+        assert_eq!(counts(wait_site), tally(2, 1, 1, 0));
+
+        // 3. State-verified 0x4e8aa10 (`ContextStateReset`) & 0x4fd2940 (`TexCpuAddressOf`).
+        let reset_site = site(sga_step5::title_rva::CONTEXT_STATE_RESET);
+        let raw_ctx = block(0xe080);
+        let aligned_ctx = (raw_ctx + 63) & !63;
+        unsafe {
+            checked_step5_with_tls(reset_site, &globals, &[aligned_ctx as u64], 0, || {
+                sga_step5::Step5Runtime::run_context_state_reset(aligned_ctx as u64);
+                0
+            });
+        }
+        assert_eq!(counts(reset_site), tally(1, 1, 0, 0));
+
+        let cpu_addr_site = site(sga_step5::title_rva::TEX_CPU_ADDRESS_OF);
+        unsafe {
+            checked_step5_with_tls(cpu_addr_site, &globals, &[0x2_0000_0123, 0], 0, || 0x1_0000_0123);
+            checked_step5_with_tls(cpu_addr_site, &globals, &[0x2_0000_0123, 0], 0, || 0x2_0000_0123);
+        }
+        assert_eq!(counts(cpu_addr_site), tally(2, 1, 1, 0));
+    }
+
+    #[test]
+    fn step_5_b2_live_checks_judge_device_and_state_entries() {
+        let g = block(0x400);
+        let step5_b2 = sga_step5_b2::AddressesB2 {
+            device: g,
+            display_mode_row: g + 0x08,
+            refresh_num: g + 0x10,
+            refresh_den: g + 0x14,
+            frame_token_ring: g + 0x20,
+            frame_id_ring: g + 0x40,
+            frame_token_ring_idx: g + 0x60,
+            scatter_unmap_count: g + 0x68,
+            ..Default::default()
+        };
+        let globals = Globals { step5_b2, ..Globals::default() };
+
+        let dev_tbl = table();
+        let dev = block(0x40);
+        poke(dev, dev_tbl as u64);
+        poke(step5_b2.device, dev as u64);
+        let call_dev = |slot: usize, args: &[u64]| {
+            let f: sga_device_tap::DeviceSlotFn = unsafe { std::mem::transmute(peek(peek(dev) as usize + slot)) };
+            let mut a = [0u64; 7];
+            a[..args.len()].copy_from_slice(args);
+            unsafe { f(dev as *mut usize, a[0], a[1], a[2], a[3], a[4], a[5], a[6]) };
+        };
+
+        let fi_site = site(sga_step5_b2::title_rva::FRAME_INTERVAL_CONFIGURE);
+        let cfg = block(16);
+        poke(cfg + 2, 2u8);
+        poke(cfg + 3, 0u8);
+        poke(step5_b2.display_mode_row, 0u8);
+        unsafe {
+            checked_step5_b2(fi_site, &globals, &[cfg as u64], || {
+                call_dev(sga_device_tap::device_slot::SET_FRAME_INTERVAL_X, &[0, 33333, 3, 0]);
+                call_dev(sga_device_tap::device_slot::SCHEDULE_FRAME_EVENT_X, &[0, 0, 0, 0]);
+                0
+            });
+            checked_step5_b2(fi_site, &globals, &[cfg as u64], || {
+                call_dev(sga_device_tap::device_slot::SET_FRAME_INTERVAL_X, &[0, 16667, 3, 0]);
+                call_dev(sga_device_tap::device_slot::SCHEDULE_FRAME_EVENT_X, &[0, 0, 0, 0]);
+                0
+            });
+        }
+        assert_eq!(counts(fi_site), tally(2, 1, 1, 0));
+
+        let unmap_site = site(sga_step5_b2::title_rva::XMEM_UNMAP_SCATTER_BATCH);
+        poke(step5_b2.scatter_unmap_count, 5u32);
+        unsafe {
+            checked_step5_b2(unmap_site, &globals, &[], || {
+                poke(step5_b2.scatter_unmap_count, 0u32);
+                0
+            });
+            checked_step5_b2(unmap_site, &globals, &[], || {
+                poke(step5_b2.scatter_unmap_count, 1u32);
+                0
+            });
+        }
+        assert_eq!(counts(unmap_site), tally(2, 1, 1, 0));
     }
 }

@@ -82,6 +82,10 @@ static FINALS: RwLock<BTreeMap<usize, Arc<Final>>> = RwLock::new(BTreeMap::new()
 /// most ranges asked about lie outside, and are answered without a lock.
 static SPAN: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub(crate) static UMA_FINALS: crate::shadow::census::Meter<6> = crate::shadow::census::Meter::new();
+const UMA_ENDED: usize = 2;
+const UMA_REFRESH_UPLOADED: usize = 4;
+const UMA_REFRESH_SKIPPED: usize = 5;
 
 fn finals() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Final>>> {
     FINALS.read().unwrap_or_else(|e| e.into_inner())
@@ -163,6 +167,11 @@ fn end_in(map: &mut BTreeMap<usize, Arc<Final>>, from: usize, to: usize, why: En
 
 /// Diagnostics: `gone` stopped being final for `why`.
 fn gone_for(gone: &[Arc<Final>], why: Ended) {
+    if crate::perf_flags::uma_census_armed() {
+        for f in gone {
+            UMA_FINALS.add(UMA_ENDED + f.class as usize, 1, (f.end - f.start) as u64, 0);
+        }
+    }
     #[cfg(feature = "diagnostics")]
     for f in gone {
         counts::gone(f.class, f.end - f.start);
@@ -225,6 +234,9 @@ pub(crate) fn end_origin(class: Class, origin: usize, why: Ended) {
 /// (diagnostics). Returns the range's generation.
 pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &'static str) -> u64 {
     let generation = GENERATION.fetch_add(1, Relaxed);
+    if crate::perf_flags::uma_census_armed() {
+        UMA_FINALS.add(class as usize, 1, (end - start) as u64, 0);
+    }
     #[cfg(feature = "diagnostics")]
     let chain = if check::on(class) { crate::writers::title_chain() } else { Default::default() };
     let mut map = finals_mut();
@@ -393,6 +405,7 @@ pub(crate) fn refresh(
     if finals.is_empty() {
         return None;
     }
+    let started = crate::perf_flags::uma_census_armed().then(std::time::Instant::now);
     let mut plain = Vec::new();
     let mut upload: Vec<(usize, usize, &Arc<Final>)> = Vec::new();
     #[cfg(feature = "diagnostics")]
@@ -460,6 +473,12 @@ pub(crate) fn refresh(
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = path;
+    if let Some(started) = started {
+        let overlap: usize = finals.iter().map(|f| f.end.min(to) - f.start.max(from)).sum();
+        let uploaded: usize = upload.iter().map(|&(a, b, _)| b - a).sum();
+        UMA_FINALS.timed(UMA_REFRESH_UPLOADED, uploaded as u64, Some(started));
+        UMA_FINALS.add(UMA_REFRESH_SKIPPED, 1, (overlap - uploaded) as u64, 0);
+    }
     Some((plain, copied))
 }
 

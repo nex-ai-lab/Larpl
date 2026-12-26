@@ -10,9 +10,31 @@ pub(super) fn prepend<T>(preludes: &mut Vec<T>, lists: &mut Vec<T>, ends: &mut [
     prefix
 }
 
+pub(crate) fn append_run<T>(
+    lists: &mut Vec<T>, order: &mut Vec<usize>, incoming: Vec<T>, indices: Vec<usize>,
+) {
+    let base = lists.len();
+    order.extend(indices.into_iter().map(|index| {
+        assert!(index < incoming.len());
+        base.checked_add(index).expect("command list index")
+    }));
+    lists.extend(incoming);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::prepend;
+    use super::{append_run, prepend};
+
+    #[test]
+    fn order_uses_owner_count_even_with_repeats_and_empty_runs() {
+        let mut lists = vec!['A', 'B'];
+        let mut order = vec![1, 0, 1];
+        append_run(&mut lists, &mut order, vec![], vec![]);
+        append_run(&mut lists, &mut order, vec!['C', 'D'], vec![1, 1, 0]);
+        assert_eq!(order, [1, 0, 1, 3, 3, 2]);
+        assert_eq!(order.iter().map(|&i| lists[i]).collect::<String>(), "BABDDC");
+    }
+
 
     #[test]
     fn independent_preludes_join_the_first_group_without_reordering() {

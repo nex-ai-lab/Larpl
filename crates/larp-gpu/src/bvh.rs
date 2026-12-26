@@ -2,16 +2,13 @@
 //! the title's calls into it, hooked at the title's imports (`apps/larp` places them), and
 //! the two title functions every block of structure memory comes from and goes back through
 //! (`xmem_alloc_wc_256_or_break`, `xmem_free_bvh`), detoured beside them. The DLL's prebuild,
-//! build, rehydrate and copy are not called while the host has ray tracing: the prebuild is
+//! build, rehydrate and copy are not called: the prebuild is
 //! answered with the host device's sizes, so every size the title holds for a structure and
 //! its scratch is the host's, and the other three with host structures alone (`crate::rt`).
 //! The title's structure memory is then the layer's buffers on the card: each block the title
 //! asks for is a host buffer and its card address ([`structure_block`]), and a free of one
 //! releases it ([`structure_freed`]); the title's own allocator over its arena's block runs
-//! unchanged, over a card address. Of the DLL only its constructor, its destructor and
-//! `Set64BitMortonCodes` run. Without host ray tracing the prebuild is the DLL's own and the two
-//! memory functions run as they were: the title then sizes, allocates and calls as on the
-//! console, and the calls make nothing. The imports and the two detours are placed together
+//! unchanged, over a card address. The imports and the two detours are placed together
 //! or not at all (`apps/larp` `bvh_builder`); without them nothing builds the title's
 //! structures, and the builder's own programs never run (`crate::pipeline`, `of_builder`).
 
@@ -28,11 +25,8 @@ pub(crate) fn set_hooked_for_test(v: bool) {
     HOOKED.store(v, Ordering::Release);
 }
 
-/// The DLL's `GetRaytracingAccelerationStructurePrebuildInfo`, as the title's import was bound.
-static CONSOLE_PREBUILD: AtomicUsize = AtomicUsize::new(0);
-
 /// Whether the calls are hooked: only then are host structures built.
-pub(crate) fn hooked() -> bool {
+pub fn hooked() -> bool {
     HOOKED.load(Ordering::Relaxed)
 }
 
@@ -207,23 +201,13 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
 
 /// In place of `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo(inputs,
 /// stream, info)`: `info` (result, scratch and update scratch sizes, 24 bytes) is the host's
-/// answer for the D3D12 inputs at `inputs` (`crate::rt`), or without host ray tracing the
-/// DLL's own.
-pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
+/// answer for the D3D12 inputs at `inputs` (`crate::rt`).
+pub extern "system" fn prebuild(_this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title asks a structure's sizes");
-    match crate::rt::prebuild(inputs as u64, stream as u64) {
-        Some(sizes) if !info.is_null() => {
-            // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
-            unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
-        }
-        Some(_) => {}
-        None => {
-            // SAFETY: the DLL's function as the title's import was bound (set before any call
-            // reaches this hook), called as the title calls it.
-            let console: extern "system" fn(usize, *const u8, *const u8, *mut u8) =
-                unsafe { std::mem::transmute(CONSOLE_PREBUILD.load(Ordering::Acquire)) };
-            console(this, inputs, stream, info);
-        }
+    let sizes = crate::rt::prebuild(inputs as u64, stream as u64).unwrap_or_default();
+    if !info.is_null() {
+        // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
+        unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
     }
 }
 
@@ -267,11 +251,8 @@ pub fn structure_freed(at: u64) -> bool {
     crate::rt::freed(at)
 }
 
-/// The hooks are in place (`apps/larp` detoured the two memory functions, then wrote the
-/// title's imports); `console_prebuild` is what the prebuild's import was bound to, called when
-/// the host has no ray tracing. Before this, the detoured memory functions run as they were.
-pub fn now_hooked(console_prebuild: usize) {
-    CONSOLE_PREBUILD.store(console_prebuild, Ordering::Release);
+/// Before this, the detoured memory functions run as they were.
+pub fn now_hooked() {
     HOOKED.store(true, Ordering::Release);
     tracing::info!(
         "ray-tracing structure builder: the title's calls into it are hooked (prebuild, build, rehydrate, copy), \

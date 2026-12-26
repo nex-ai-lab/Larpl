@@ -605,12 +605,12 @@ mod tests {
         assert!(json.contains("\"formatted\": \"17:45:12\""));
         assert!(json.contains("\"transition_frac\": 0.3500"));
         assert!(json.contains("\"larp_spawn_spot\": \"LARP_SPAWN_SPOT=123.456,-456.789,18.250,1.5708,-0.1250,0xdeadbeef\"\n}\n"));
-        for private in ["tooling/", "python", "--build"] {
+        for private in ["play_runner", "benchmark_runner", "tooling/", "python", "--build"] {
             assert!(!json.contains(private), "{private} leaked into spawn_spot.json");
         }
         let bare = format_spawn_spot_json(Some(&ped), None, None, None);
         assert!(bare.ends_with("  \"larp_spawn_spot\": null\n}\n"));
-        assert!(!bare.contains("tooling/"));
+        assert!(!bare.contains("play_runner"));
     }
 
     #[test]

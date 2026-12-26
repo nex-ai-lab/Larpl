@@ -9,14 +9,14 @@ use super::opt::{OptContext, Tree, resolve};
 use super::{Const, Module, Op, Term, TypeDef, V, for_each_operand, successors};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum Level {
+pub(in crate::emit) enum Level {
     Group,
     Wave,
     Divergent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Scope {
+pub(in crate::emit) struct Scope {
     pub(super) host_tables: bool,
     pub(super) wave_is_group: bool,
 }
@@ -32,6 +32,15 @@ impl Scope {
     pub(super) fn tables() -> Self {
         Self {
             host_tables: true,
+            wave_is_group: false,
+        }
+    }
+
+    /// Phase 2 Native PC SM 6.6 bindless scope: removes the legacy
+    /// `t252`/`t253`/`t255` slot-table uniformity exception.
+    pub(in crate::emit) fn pc_bindless() -> Self {
+        Self {
+            host_tables: false,
             wave_is_group: false,
         }
     }
@@ -219,7 +228,7 @@ impl Module {
         }
     }
 
-    pub(super) fn uniform_analysis(&self, scope: Scope) -> Arc<UniformAnalysis> {
+    pub(in crate::emit) fn uniform_analysis(&self, scope: Scope) -> Arc<UniformAnalysis> {
         let mut solutions = self.uniform_solutions.0.borrow_mut();
         solutions.sync(self);
         if let Some(hit) = solutions.solved.iter().find(|s| s.scope == scope) {
@@ -302,19 +311,15 @@ enum Class {
     Reduce,
     Bits,
     RawLoad,
+    Unary,
     Varying,
 }
 
-fn classify(m: &Module, f: u32, args: &[V]) -> Class {
-    let name = m.funcs[f as usize].name.as_str();
+fn classify(name: &str) -> Class {
     let Some(short) = name.strip_prefix("dx.op.") else {
         return Class::Varying;
     };
     let family = short.split('.').next().unwrap_or(short);
-    let derivative = args
-        .first()
-        .and_then(|&op| m.int_k(op))
-        .is_some_and(|(_, code)| matches!(code, 83..=86));
     match family {
         "groupId" | "waveGetLaneCount" => Class::Uniform,
         "waveActiveBallot" => Class::Ballot,
@@ -323,13 +328,30 @@ fn classify(m: &Module, f: u32, args: &[V]) -> Class {
         "waveActiveOp" => Class::Reduce,
         "waveActiveBit" => Class::Bits,
         "rawBufferLoad" => Class::RawLoad,
-        "unary" if derivative => Class::Varying,
-        "unary" | "unaryBits" | "binary" | "binaryWithTwoOuts" | "binaryWithCarryOrBorrow"
+        "unary" => Class::Unary,
+        "unaryBits" | "binary" | "binaryWithTwoOuts" | "binaryWithCarryOrBorrow"
         | "tertiary" | "quaternary" | "makeDouble" | "splitDouble" | "isSpecialFloat"
         | "cbufferLoadLegacy" | "cbufferLoad" | "getDimensions" | "createHandle"
         | "createHandleFromBinding" | "createHandleFromHeap" | "annotateHandle" => Class::Pure,
         _ if family.starts_with("dot") || family.starts_with("legacyF") => Class::Pure,
         _ => Class::Varying,
+    }
+}
+
+impl Class {
+    fn for_call(self, m: &Module, args: &[V]) -> Self {
+        if self != Self::Unary {
+            return self;
+        }
+        if args
+            .first()
+            .and_then(|&op| m.int_k(op))
+            .is_some_and(|(_, code)| matches!(code, 83..=86))
+        {
+            Self::Varying
+        } else {
+            Self::Pure
+        }
     }
 }
 
@@ -412,15 +434,24 @@ fn find_cycles(m: &Module, tree: &Tree) -> (Vec<Cycle>, Vec<Option<usize>>) {
     (cycles, innermost)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::emit) struct WriteClasses {
+    pub raw_or_atomic: bool,
+    pub typed_buffer: bool,
+    pub texture: bool,
+}
+
 #[derive(PartialEq)]
-pub(super) struct UniformAnalysis {
+pub(in crate::emit) struct UniformAnalysis {
     scope: Scope,
     store_free: bool,
     reducible: bool,
     order: Vec<usize>,
+    idom: Vec<usize>,
     rank: Vec<usize>,
     preds: Vec<Vec<usize>>,
     owner: Vec<usize>,
+    writes: WriteClasses,
     def: Vec<Level>,
     uses: Vec<Level>,
     vary: Vec<Option<usize>>,
@@ -440,14 +471,16 @@ impl UniformAnalysis {
             store_free: !m.has_any_buffer_stores(),
             reducible: true,
             order: Vec::new(),
+            idom: Vec::new(),
             rank: vec![usize::MAX; blocks],
-            preds: vec![Vec::new(); blocks],
+            preds: Vec::new(),
             owner: vec![usize::MAX; insts],
+            writes: WriteClasses::default(),
             def: vec![Level::Group; insts],
-            uses: vec![Level::Group; insts],
+            uses: Vec::new(),
             vary: vec![None; insts],
             cycles: Vec::new(),
-            innermost: vec![None; blocks],
+            innermost: Vec::new(),
             exit_level: Vec::new(),
             join_level: vec![Level::Group; blocks],
             spreads: HashMap::default(),
@@ -458,8 +491,30 @@ impl UniformAnalysis {
         let tree = m.dominator_tree();
         for (k, &b) in tree.order.iter().enumerate() {
             ua.rank[b] = k;
-            for &i in m.blocks[b].phis.iter().chain(&m.blocks[b].body) {
+            for &i in &m.blocks[b].phis {
                 ua.owner[i as usize] = b;
+            }
+            for &i in &m.blocks[b].body {
+                ua.owner[i as usize] = b;
+                match &m.insts[i as usize].op {
+                    Op::AtomicRmw(..) | Op::CmpXchg(..) => ua.writes.raw_or_atomic = true,
+                    Op::Store(ptr, _) if !m.is_lds_ptr(*ptr) => ua.writes.raw_or_atomic = true,
+                    Op::Call(f, _) => {
+                        let name = m.funcs[*f as usize].name.as_str();
+                        if let Some(short) = name.strip_prefix("dx.op.") {
+                            match short.split('.').next().unwrap_or(short) {
+                                "rawBufferStore"
+                                | "atomicBinOp"
+                                | "atomicCompareExchange"
+                                | "bufferUpdateCounter" => ua.writes.raw_or_atomic = true,
+                                "bufferStore" => ua.writes.typed_buffer = true,
+                                "textureStore" => ua.writes.texture = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         for &b in &tree.order {
@@ -471,12 +526,16 @@ impl UniformAnalysis {
         }
         if ua.reducible {
             (ua.cycles, ua.innermost) = find_cycles(m, &tree);
+        } else {
+            ua.innermost.resize(blocks, None);
         }
         ua.exit_level = vec![Level::Group; ua.cycles.len()];
         ua.order = tree.order;
+        ua.idom = tree.idom;
         ua.preds = tree.preds;
-        ua.find_vary(m);
-        ua.solve(m);
+        let classes: Vec<_> = m.funcs.iter().map(|f| classify(&f.name)).collect();
+        ua.find_vary(m, &classes);
+        ua.solve(m, &classes);
         ua.collect_uses(m);
         ua
     }
@@ -499,13 +558,13 @@ impl UniformAnalysis {
         self.scope.host_tables && table_handle(m, args)
     }
 
-    fn steady(&self, m: &Module, i: u32, b: usize) -> bool {
+    fn steady(&self, m: &Module, classes: &[Class], i: u32, b: usize) -> bool {
         match &m.insts[i as usize].op {
             Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => {
                 true
             }
             Op::Load(p) => m.is_const_global_ptr(*p),
-            Op::Call(f, args) => match classify(m, *f, args) {
+            Op::Call(f, args) => match classes[*f as usize].for_call(m, args) {
                 Class::Pure | Class::Uniform => true,
                 Class::RawLoad => self.store_free || table_handle(m, args),
                 Class::Copy | Class::LaneAt => self.passes_through(args, b),
@@ -521,14 +580,20 @@ impl UniformAnalysis {
         args.get(1).is_some_and(|&v| self.at_raw(v, b) <= Level::Wave)
     }
 
-    fn find_vary(&mut self, m: &Module) {
+    fn find_vary(&mut self, m: &Module, classes: &[Class]) -> bool {
+        // Every varying definition is associated with a cycle.
+        if self.cycles.is_empty() {
+            return false;
+        }
+        let mut changed = false;
         for k in 0..self.order.len() {
             let b = self.order[k];
             for &i in &m.blocks[b].phis {
+                changed |= self.vary[i as usize] != self.innermost[b];
                 self.vary[i as usize] = self.innermost[b];
             }
             for &i in &m.blocks[b].body {
-                let vary = if self.steady(m, i, b) {
+                let vary = if self.steady(m, classes, i, b) {
                     let mut deepest = None;
                     for_each_operand(&m.insts[i as usize].op, |v| {
                         if let V::Inst(o) = v {
@@ -547,9 +612,11 @@ impl UniformAnalysis {
                 } else {
                     self.innermost[b]
                 };
+                changed |= self.vary[i as usize] != vary;
                 self.vary[i as usize] = vary;
             }
         }
+        changed
     }
 
     fn at_raw(&self, v: V, block: usize) -> Level {
@@ -583,13 +650,12 @@ impl UniformAnalysis {
         level
     }
 
-    fn solve(&mut self, m: &Module) {
+    fn solve(&mut self, m: &Module, classes: &[Class]) {
         loop {
-            self.propagate(m);
+            self.propagate(m, classes);
             let (joins, exits) = self.forks(m);
-            let vary = self.vary.clone();
-            self.find_vary(m);
-            if joins == self.join_level && exits == self.exit_level && vary == self.vary {
+            let vary_changed = self.find_vary(m, classes);
+            if !vary_changed && joins == self.join_level && exits == self.exit_level {
                 break;
             }
             self.join_level = joins;
@@ -597,14 +663,14 @@ impl UniformAnalysis {
         }
     }
 
-    fn propagate(&mut self, m: &Module) {
+    fn propagate(&mut self, m: &Module, classes: &[Class]) {
         loop {
             let mut changed = false;
             for k in 0..self.order.len() {
                 let b = self.order[k];
                 let blk = &m.blocks[b];
                 for &i in blk.phis.iter().chain(&blk.body) {
-                    let level = self.define(m, i, b);
+                    let level = self.define(m, classes, i, b);
                     if level > self.def[i as usize] {
                         self.def[i as usize] = level;
                         changed = true;
@@ -617,9 +683,9 @@ impl UniformAnalysis {
         }
     }
 
-    fn define(&self, m: &Module, i: u32, b: usize) -> Level {
+    fn define(&self, m: &Module, classes: &[Class], i: u32, b: usize) -> Level {
         let op = &m.insts[i as usize].op;
-        if !self.reducible && (matches!(op, Op::Phi(_)) || !self.steady(m, i, b)) {
+        if !self.reducible && (matches!(op, Op::Phi(_)) || !self.steady(m, classes, i, b)) {
             return Level::Divergent;
         }
         let at = |v: V| self.at_raw(v, b);
@@ -648,7 +714,7 @@ impl UniformAnalysis {
                 }
             }
             Op::Phi(incoming) => self.merge(incoming, b),
-            Op::Call(f, args) => self.call(m, *f, args, b),
+            Op::Call(f, args) => self.call(m, classes[*f as usize].for_call(m, args), args, b),
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Level::Divergent,
         }
     }
@@ -674,9 +740,9 @@ impl UniformAnalysis {
         }
     }
 
-    fn call(&self, m: &Module, f: u32, args: &[V], b: usize) -> Level {
+    fn call(&self, m: &Module, class: Class, args: &[V], b: usize) -> Level {
         let arg = |k: usize| args.get(k).map_or(Level::Divergent, |&v| self.at_raw(v, b));
-        match classify(m, f, args) {
+        match class {
             Class::Pure => args.iter().fold(Level::Group, |l, &v| l.max(self.at_raw(v, b))),
             Class::Uniform => Level::Group,
             Class::Ballot => Level::Wave,
@@ -711,6 +777,7 @@ impl UniformAnalysis {
                 }
             }
             Class::Varying => Level::Divergent,
+            Class::Unary => unreachable!("call classification resolves unary opcodes"),
         }
     }
 
@@ -879,11 +946,23 @@ impl UniformAnalysis {
         }
     }
 
-    pub(super) fn reducible(&self) -> bool {
+    pub(in crate::emit) fn reducible(&self) -> bool {
         self.reducible
     }
 
-    pub(super) fn reached(&self, v: V) -> bool {
+    pub(in crate::emit) fn dominates(&self, a: usize, b: usize) -> bool {
+        super::opt::dominates(&self.idom, a, b)
+    }
+
+    pub(in crate::emit) fn owner(&self, id: u32) -> usize {
+        self.owner[id as usize]
+    }
+
+    pub(in crate::emit) fn write_classes(&self) -> WriteClasses {
+        self.writes
+    }
+
+    pub(in crate::emit) fn reached(&self, v: V) -> bool {
         match v {
             V::Inst(k) => self.owner.get(k as usize).is_some_and(|&b| b != usize::MAX),
             _ => true,
@@ -898,7 +977,7 @@ impl UniformAnalysis {
         }
     }
 
-    pub(super) fn at(&self, v: V, block: usize) -> Level {
+    pub(in crate::emit) fn at(&self, v: V, block: usize) -> Level {
         if block >= self.rank.len() {
             return Level::Divergent;
         }
@@ -925,7 +1004,7 @@ impl UniformAnalysis {
         self.at(v, block) == Level::Group
     }
 
-    pub(super) fn is_wave_at(&self, v: V, block: usize) -> bool {
+    pub(in crate::emit) fn is_wave_at(&self, v: V, block: usize) -> bool {
         self.at(v, block) <= Level::Wave
     }
 
@@ -991,7 +1070,7 @@ pub(super) mod oracle {
 
     use super::super::uniformity::uniform;
     use super::super::{Const, Module, Op, TypeDef, V, for_each_operand};
-    use super::{Level, Scope, UniformAnalysis, rlf_source};
+    use super::{Level, Scope, UniformAnalysis, classify, rlf_source};
 
     const LEGACY_EXAMPLES: usize = 200;
     const FAMILY_EXAMPLES: usize = 12;
@@ -1391,9 +1470,10 @@ pub(super) mod oracle {
     }
 
     fn vary_source(m: &Module, ua: &UniformAnalysis, mut k: usize) -> usize {
+        let classes: Vec<_> = m.funcs.iter().map(|f| classify(&f.name)).collect();
         loop {
             let b = ua.owner[k];
-            if b == usize::MAX || !ua.steady(m, k as u32, b) {
+            if b == usize::MAX || !ua.steady(m, &classes, k as u32, b) {
                 return k;
             }
             let Some(target) = ua.vary[k] else {

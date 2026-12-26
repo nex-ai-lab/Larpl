@@ -12,7 +12,7 @@ pub use larp_settings_core::pipeline::{FgBackend, GpuVendor, NvidiaArch, SystemC
 use larp_settings_core::lock::{LockMarker, LockProbe, classify_marker, format_marker, parse_marker};
 use larp_settings_core::registry::{BlockKind, RAW_BLOCK_REGISTRY, RawBlockDef};
 use larp_settings_core::toml::{
-    LmbDoc, LmbValue, MigrationReport, migrate_in_place, parse_tolerant_bool,
+    LmbDoc, MigrationReport, migrate_in_place, parse_tolerant_bool,
 };
 
 use super::lmb_config;
@@ -280,7 +280,8 @@ pub fn probe_caps(exe_dir: &Path) -> SystemCaps {
     let streamline_override = std::env::var_os("LARP_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let dlss_override = std::env::var_os("LARP_DLSS_PATH").filter(|v| !v.is_empty()).map(PathBuf::from);
     let nr_override = nr_override_dir();
-    hardware_probe_caps(
+    let xess_override = std::env::var_os("LARP_XESS_PATH").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let mut caps = hardware_probe_caps(
         exe_dir,
         display,
         nvidia_arch,
@@ -288,8 +289,13 @@ pub fn probe_caps(exe_dir: &Path) -> SystemCaps {
         streamline_override.as_deref(),
         dlss_override.as_deref(),
         nr_override.as_deref(),
+        xess_override.as_deref(),
         larp_gpu::monitor::chosen_refresh_hz(),
-    )
+    );
+    if let Some(dll) = std::env::var_os("LARP_SM86_FG_DLL").filter(|v| !v.is_empty()) {
+        caps.has_sm86_fg_dll = Path::new(&dll).is_file();
+    }
+    caps
 }
 
 fn gen_to_arch(generation: larp_gpu::sysprobe::NvidiaGen) -> NvidiaArch {
@@ -312,6 +318,7 @@ fn hardware_probe_caps(
     streamline_override: Option<&Path>,
     dlss_override: Option<&Path>,
     nr_override: Option<&Path>,
+    xess_override: Option<&Path>,
     refresh_hz: Option<u32>,
 ) -> SystemCaps {
     let (vendor_id, nvidia_arch, vram_mib) = match display {
@@ -327,7 +334,7 @@ fn hardware_probe_caps(
         vram_mib,
         hags_registry_value: Some(hags),
         is_windows_11_or_newer: false,
-        dlls: probe_install_dlls_with_overrides(exe_dir, streamline_override, dlss_override, nr_override),
+        dlls: probe_install_dlls_with_overrides(exe_dir, streamline_override, dlss_override, nr_override, xess_override),
         hdr_capable: display.and_then(|d| d.hdr_capable),
         vrr_capable: display.and_then(|d| d.vrr_capable),
         refresh_hz,
@@ -400,11 +407,10 @@ pub fn pipeline_env(
     env.push(("LARP_FRAME_GENERATION", effective.fg_multiplier.as_str().to_owned()));
     let xess = if generating && effective.fg_backend == FgBackend::Xess { effective.fg_multiplier.factor().min(4) } else { 0 };
     env.push(("LARP_XESS_FG", xess.to_string()));
-    if changed(&effective.mfg_unlocker)
-        || (effective.mfg_unlocker.effective == "on"
-            && effective.mfg_unlocker.status == FeatureStatus::Active)
-    {
-        env.push(("LARP_MFG_UNLOCKER", if effective.mfg_unlocker.effective == "on" { "1" } else { "0" }.to_owned()));
+    // An unset variable means Auto to the engine, which can re-enable Ada patching.
+    env.push(("LARP_MFG_UNLOCKER", if effective.mfg_unlocker.effective == "on" { "1" } else { "0" }.to_owned()));
+    if effective.sm86_fg.effective == "on" {
+        env.push(("LARP_SM86_FG", "1".to_owned()));
     }
     let reflex = match effective.latency.effective.as_str() {
         "reflex" | "frame_warp" => "on",
@@ -429,17 +435,22 @@ pub fn pipeline_env(
     env
 }
 
-/// Returns the Beer RR startup variables only when DLSS Ray Reconstruction resolved on.
-pub fn beer_rr_env(
+/// Returns the Path Tracing startup variables only when DLSS Ray Reconstruction resolved on.
+pub fn path_tracing_env(
     doc: &LmbDoc,
     effective: &EffectivePipeline,
 ) -> impl Iterator<Item = (&'static str, String)> {
-    let enabled = matches!(doc.get("graphics", "rr_raw"), Some(LmbValue::Bool(true)))
-        && effective.upscaler.effective == "dlss"
-        && effective.ray_reconstruction.effective == "on";
-    enabled
-        .then_some([("LARP_RR_RAW", "1"), ("LARP_RR_RAW_TITLE", "beer")])
-        .into_iter()
+    let mode = (effective.upscaler.effective == "dlss"
+        && effective.ray_reconstruction.effective == "on")
+        .then(|| {
+            doc.get("graphics", "path_tracing")
+                .and_then(larp_settings_core::toml::LmbValue::as_str)
+                .map(|value| value.trim().to_ascii_lowercase())
+        })
+        .flatten();
+    let profile = larp_gpu::pt::ProfileMode::parse(mode.as_deref());
+    let vars = larp_gpu::pt::profile_vars(profile);
+    vars.into_iter()
         .flatten()
         .map(|(key, value)| (key, value.to_owned()))
 }
@@ -511,7 +522,7 @@ pub fn boot_overrides() -> BTreeSet<String> {
     BOOT.get().map(|boot| boot.overridden.clone()).unwrap_or_default()
 }
 
-fn fail_open_caps() -> SystemCaps {
+pub(super) fn fail_open_caps() -> SystemCaps {
     SystemCaps {
         gpu_vendor: GpuVendor::Nvidia,
         nvidia_arch: NvidiaArch::Blackwell50,
@@ -520,6 +531,7 @@ fn fail_open_caps() -> SystemCaps {
         has_streamline_dll: true,
         has_dlssg_dll: true,
         has_mfg_unlocker_dll: true,
+        has_sm86_fg_dll: true,
         has_xess_fg_dll: true,
         has_dlss5_fp8: true,
         has_dlss5_fp16: true,
@@ -531,6 +543,64 @@ fn fail_open_caps() -> SystemCaps {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn path_tracing_env_requires_dlss_rr_and_maps_lite_and_full_modes() {
+        let rtx = SystemCaps {
+            nvidia_arch: NvidiaArch::Blackwell50,
+            ..fail_open_caps()
+        };
+        let lite = LmbDoc::parse("[graphics]\nupscaler = 'dlss'\nray_reconstruction = true\npath_tracing = 'lite'\n");
+        let effective = resolve_pipeline(&PipelineIntent::from_lmb(&lite), &rtx);
+        assert_eq!(
+            path_tracing_env(&lite, &effective).collect::<Vec<_>>(),
+            [
+                ("LARP_PT_LITE", "1".to_owned()),
+                ("LARP_PT_ENABLE_GI", "1".to_owned()),
+                ("LARP_PT_ENABLE_GUIDE_FILL", "1".to_owned()),
+                ("LARP_PT_ENABLE_SUN", "0".to_owned()),
+                ("LARP_PT_GI_BOUNCE_STRENGTH", "0".to_owned()),
+            ]
+        );
+
+        let full = LmbDoc::parse("[graphics]\nupscaler = 'dlss'\nray_reconstruction = true\npath_tracing = 'full'\n");
+        let effective = resolve_pipeline(&PipelineIntent::from_lmb(&full), &rtx);
+        assert_eq!(
+            path_tracing_env(&full, &effective).collect::<Vec<_>>(),
+            [
+                ("LARP_PT_LITE", "1".to_owned()),
+                ("LARP_PT_ENABLE_GI", "1".to_owned()),
+                ("LARP_PT_ENABLE_GUIDE_FILL", "1".to_owned()),
+                ("LARP_PT_ENABLE_SUN", "1".to_owned()),
+                ("LARP_PT_GI_BOUNCE_STRENGTH", "0.75".to_owned()),
+            ]
+        );
+
+        for (vendor, arch) in [
+            (GpuVendor::Amd, NvidiaArch::None),
+            (GpuVendor::Intel, NvidiaArch::None),
+            (GpuVendor::Nvidia, NvidiaArch::Older),
+        ] {
+            let caps = SystemCaps {
+                gpu_vendor: vendor,
+                nvidia_arch: arch,
+                ..rtx
+            };
+            let effective = resolve_pipeline(&PipelineIntent::from_lmb(&full), &caps);
+            assert_eq!(path_tracing_env(&full, &effective).count(), 0, "{vendor:?} {arch:?}");
+        }
+
+        for text in [
+            "[graphics]\nupscaler = 'dlss'\nray_reconstruction = true\npath_tracing = 'off'\n",
+            "[graphics]\nupscaler = 'fsr'\nray_reconstruction = true\npath_tracing = 'full'\n",
+            "[graphics]\nupscaler = 'dlss'\nray_reconstruction = false\npath_tracing = 'full'\n",
+        ] {
+            let doc = LmbDoc::parse(text);
+            let effective = resolve_pipeline(&PipelineIntent::from_lmb(&doc), &rtx);
+            assert_eq!(path_tracing_env(&doc, &effective).count(), 0, "{text}");
+        }
+    }
+
+
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -665,68 +735,42 @@ mod tests {
     }
 
     #[test]
-    fn beer_rr_presets_arm_only_with_resolved_dlss_rr() {
-        use super::super::lmb_config::{LmbDocument, StartupEnv, build_startup_plan};
-        use larp_settings_core::presets::{BUILTIN_PRESETS, apply_preset};
-
-        let rtx = SystemCaps {
-            nvidia_arch: NvidiaArch::Blackwell50,
-            ..fail_open_caps()
-        };
-        for preset in BUILTIN_PRESETS
-            .iter()
-            .filter(|p| matches!(p.name.as_str(), "ps5_pro" | "high_end_pc"))
-        {
-            let mut doc = LmbDoc::new();
-            apply_preset(&mut doc, preset);
-            let lmb = LmbDocument::from_file_text(&doc.to_toml());
-            let plan = build_startup_plan(&lmb, false).resolve(|_| false);
-            assert!(plan.contains(&StartupEnv::Menu("LARP_RT_ULTRA", "crisp".to_owned())));
-            assert!(plan.contains(&StartupEnv::Menu("LARP_RR_RT_BLEND", "off".to_owned())));
-
-            let effective = resolve_pipeline(&PipelineIntent::from_lmb(&doc), &rtx);
-            assert_eq!(
-                beer_rr_env(&doc, &effective).collect::<Vec<_>>(),
-                [
-                    ("LARP_RR_RAW", "1".to_owned()),
-                    ("LARP_RR_RAW_TITLE", "beer".to_owned())
-                ],
-                "{}",
-                preset.name,
-            );
-
-            for (vendor, arch) in [
-                (GpuVendor::Amd, NvidiaArch::None),
-                (GpuVendor::Intel, NvidiaArch::None),
-                (GpuVendor::Nvidia, NvidiaArch::Older),
-            ] {
-                let caps = SystemCaps {
-                    gpu_vendor: vendor,
-                    nvidia_arch: arch,
-                    ..rtx
-                };
-                let effective = resolve_pipeline(&PipelineIntent::from_lmb(&doc), &caps);
-                assert_eq!(
-                    beer_rr_env(&doc, &effective).count(),
-                    0,
-                    "{vendor:?} {arch:?}"
-                );
-            }
-        }
-
-        for text in [
-            "[graphics]\nrr_raw = false\nupscaler = 'dlss'\nray_reconstruction = true\n",
-            "[graphics]\nrr_raw = true\nupscaler = 'fsr'\nray_reconstruction = true\n",
-            "[graphics]\nrr_raw = true\nupscaler = 'dlss'\nray_reconstruction = false\n",
-        ] {
-            let doc = LmbDoc::parse(text);
-            let effective = resolve_pipeline(&PipelineIntent::from_lmb(&doc), &rtx);
-            assert_eq!(beer_rr_env(&doc, &effective).count(), 0, "{text}");
-        }
+    fn explicit_mfg_off_stays_off_on_ada() {
+        let doc = LmbDoc::parse("[graphics]\nmfg_unlocker = 'off'\n");
+        let caps = SystemCaps { nvidia_arch: NvidiaArch::Ada40, ..fail_open_caps() };
+        let effective = resolve_pipeline(&PipelineIntent::from_lmb(&doc), &caps);
+        assert_eq!(effective.mfg_unlocker.status, FeatureStatus::Off);
+        assert!(env_of(&effective).contains(&("LARP_MFG_UNLOCKER", "0".to_owned())));
     }
 
     #[test]
-    fn ampere_2x_arms_the_external_unlocker() {
+    fn sm86_reaches_the_loader_only_when_it_resolved_on_and_never_with_the_unlocker() {
+        let doc = LmbDoc::parse("[graphics]\nfg_multiplier = '4x'\nmfg_unlocker = 'auto'\nsm86_fg = 'on'\n");
+        for nvidia_arch in [NvidiaArch::Turing20, NvidiaArch::Ampere30, NvidiaArch::Ada40, NvidiaArch::Blackwell50] {
+            let caps = SystemCaps { nvidia_arch, ..fail_open_caps() };
+            let env = env_of(&resolve_pipeline(&PipelineIntent::from_lmb(&doc), &caps));
+            for expected in [
+                ("LARP_SM86_FG", "1"),
+                ("LARP_MFG_UNLOCKER", "0"),
+                ("LARP_FG_BACKEND", "streamline"),
+                ("LARP_FRAME_GENERATION", "4x"),
+            ] {
+                assert!(env.contains(&(expected.0, expected.1.to_owned())), "{nvidia_arch:?} {expected:?} {env:?}");
+            }
+            for caps in [
+                SystemCaps { has_sm86_fg_dll: false, ..caps },
+                SystemCaps { has_streamline_dll: false, ..caps },
+            ] {
+                let env = env_of(&resolve_pipeline(&PipelineIntent::from_lmb(&doc), &caps));
+                assert!(env.iter().all(|(name, _)| *name != "LARP_SM86_FG"), "{nvidia_arch:?} {env:?}");
+            }
+        }
+        let off = resolve_pipeline(&PipelineIntent::default(), &fail_open_caps());
+        assert!(env_of(&off).iter().all(|(name, _)| *name != "LARP_SM86_FG"));
+    }
+
+    #[test]
+    fn ampere_auto_2x_uses_fsr_without_arming_the_external_unlocker() {
         let doc = LmbDoc::parse("[graphics]\nfg_backend = 'auto'\nfg_multiplier = '2x'\n");
         let caps = SystemCaps {
             nvidia_arch: NvidiaArch::Ampere30,
@@ -735,9 +779,9 @@ mod tests {
         };
         let effective = resolve_pipeline(&PipelineIntent::from_lmb(&doc), &caps);
         let env = env_of(&effective);
-        assert_eq!(effective.fg_backend, FgBackend::DlssStreamline);
+        assert_eq!(effective.fg_backend, FgBackend::Fsr);
         assert!(env.contains(&("LARP_FRAME_GENERATION", "2x".to_owned())));
-        assert!(env.contains(&("LARP_MFG_UNLOCKER", "1".to_owned())));
+        assert!(env.contains(&("LARP_MFG_UNLOCKER", "0".to_owned())));
     }
 
     #[test]
@@ -759,7 +803,7 @@ mod tests {
             let value = |var: &str| env.iter().find(|(name, _)| *name == var).map(|(_, v)| v.as_str());
             let got = ["LARP_FRAME_GENERATOR", "LARP_FG_BACKEND", "LARP_FRAME_GENERATION", "LARP_XESS_FG", "LARP_REFLEX"].map(value);
             assert_eq!(got, want, "{text}");
-            assert_eq!(value("LARP_MFG_UNLOCKER"), None, "{text}");
+            assert_eq!(value("LARP_MFG_UNLOCKER"), Some("0"), "{text}");
         }
     }
 
@@ -812,6 +856,7 @@ mod tests {
             "streamline/sl.pcl.dll",
             "streamline/nvngx_dlssg.dll",
             "xess/libxess_fg.dll",
+            "xess/libxell.dll",
         ] {
             let path = dir.join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).expect("dir");
@@ -827,12 +872,12 @@ mod tests {
             hdr_capable: Some(true),
             vrr_capable: Some(false),
         };
-        let caps = hardware_probe_caps(&dir, Some(display), || NvidiaArch::Ada40, false, None, None, Some(&override_dir), Some(144));
+        let caps = hardware_probe_caps(&dir, Some(display), || NvidiaArch::Ada40, false, None, None, Some(&override_dir), None, Some(144));
         assert_eq!((caps.gpu_vendor, caps.nvidia_arch, caps.vram_mib), (GpuVendor::Nvidia, NvidiaArch::Ada40, 16 << 10));
         assert!(caps.has_streamline_dll && caps.has_dlssg_dll && caps.has_xess_fg_dll);
         assert!(caps.has_dlss5_fp8 && caps.has_dlss5_fp16, "an override folder counts for both builds");
         assert!(caps.hdr_capable && !caps.vrr_capable && !caps.hags_enabled);
-        let unknown = hardware_probe_caps(&temp_dir("facts-none"), None, || unreachable!(), true, None, None, None, None);
+        let unknown = hardware_probe_caps(&temp_dir("facts-none"), None, || unreachable!(), true, None, None, None, None, None);
         assert_eq!((unknown.gpu_vendor, unknown.nvidia_arch), (GpuVendor::Nvidia, NvidiaArch::Blackwell50));
         assert!(unknown.hdr_capable && unknown.vrr_capable && unknown.hags_enabled);
         assert!(!unknown.has_streamline_dll && !unknown.has_dlss5_fp8);
@@ -856,7 +901,7 @@ mod tests {
                 std::fs::create_dir_all(path.parent().unwrap()).expect("dir");
                 std::fs::write(&path, b"").expect("dll");
             }
-            hardware_probe_caps(&dir, Some(rtx_5090), || NvidiaArch::Blackwell50, true, None, None, None, refresh_hz)
+            hardware_probe_caps(&dir, Some(rtx_5090), || NvidiaArch::Blackwell50, true, None, None, None, None, refresh_hz)
         };
         let layout = |plugins: &str, provider: Option<&str>, skip: &str| {
             STREAMLINE

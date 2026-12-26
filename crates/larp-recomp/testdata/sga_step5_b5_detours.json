@@ -1,0 +1,32 @@
+[
+  {
+    "rva": "0x24774c0",
+    "expected_prologue_hex": "4157415641554154565755534881ecc8000000c5f829b424",
+    "hal_export_name": "nvi_sga_pso_batch_compile_job_24774c0"
+  },
+  {
+    "rva": "0x2481e90",
+    "expected_prologue_hex": "415741564155415456575553b8a8190000e89a521c034829",
+    "hal_export_name": "nvi_sga_submit_present_worker_2481e90"
+  },
+  {
+    "rva": "0x2490110",
+    "expected_prologue_hex": "5541574156415541545657534881ec98000000488dac2480",
+    "hal_export_name": "nvi_sga_rtas_build_batched_gfx_2490110"
+  },
+  {
+    "rva": "0xf2c470",
+    "expected_prologue_hex": "5541574156415541545657534883ec68488d6c24608b7918",
+    "hal_export_name": "nvi_sga_pager_commit_scatter_and_tiles_f2c470"
+  },
+  {
+    "rva": "0x4f4210",
+    "expected_prologue_hex": "4157415641554154565755534881ec88010000c5f97fbc24",
+    "hal_export_name": "nvi_sga_copy_texture_regions_4f4210"
+  },
+  {
+    "rva": "0x28ef700",
+    "expected_prologue_hex": "4157415641554154565755534881ec78030000c578298424",
+    "hal_export_name": "nvi_sga_fsr_dispatch_28ef700"
+  }
+]

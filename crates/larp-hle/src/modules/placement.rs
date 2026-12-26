@@ -467,6 +467,7 @@ pub fn start() {
         larp_gpu::on_report(report);
     }
     boost_start();
+    job_priority();
 }
 
 fn binds_frame_threads() -> bool {
@@ -831,12 +832,89 @@ fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mu
     Some(rva)
 }
 
+const AUDIO_FRAME_TIMER: usize = 0x25a_56f0;
+
+fn parse_job_priority(raw: Option<&str>) -> i32 {
+    raw.and_then(|value| value.trim().parse().ok()).unwrap_or(0)
+}
+
+fn job_priority() -> i32 {
+    static PRIORITY: OnceLock<i32> = OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let job_prio = parse_job_priority(std::env::var("LARP_JOB_PRIO").ok().as_deref());
+        tracing::info!(
+            "thread priority policy: LARP_JOB_PRIO={job_prio} LARP_CT_PRIO={}",
+            priority_policy() as u8
+        );
+        job_prio
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorityPolicy {
+    Stock = 0,
+    SimFirst = 1,
+    SimBesideRecorders = 2,
+}
+
+impl PriorityPolicy {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on" | "true" | "yes") => Self::SimFirst,
+            Some("2") => Self::SimBesideRecorders,
+            _ => Self::Stock,
+        }
+    }
+}
+
+fn priority_policy() -> PriorityPolicy {
+    static POLICY: OnceLock<PriorityPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| PriorityPolicy::parse(std::env::var("LARP_CT_PRIO").ok().as_deref()))
+}
+
+pub fn boosts_critical_phases() -> bool {
+    priority_policy() != PriorityPolicy::Stock
+}
+
+fn disable_wake_boost(thread: *mut c_void) {
+    let set = host!("kernel32.dll", "SetThreadPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
+    if set(thread, 1) == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "thread priority policy: a job worker kept its wake boost");
+    }
+}
+
+const SUBRENDER_RECORDER: usize = 0x43c_4140;
+const RENDER_THREAD: usize = 0x23c_efb0;
+const RENDER_THREAD_BODY: usize = 0x23c_efe0;
+
+fn scheduled_priority(rva: usize, requested: i32, policy: PriorityPolicy, job_priority: i32) -> i32 {
+    use PriorityPolicy::{SimBesideRecorders, SimFirst, Stock};
+    match (rva, policy) {
+        (AUDIO_FRAME_TIMER, _) => requested.max(1),
+        (SUBRENDER_RECORDER, Stock) => requested.max(2),
+        (SUBRENDER_RECORDER, SimFirst) => requested.max(0),
+        (SUBRENDER_RECORDER, SimBesideRecorders) => requested.max(1),
+        (RENDER_THREAD | RENDER_THREAD_BODY, Stock | SimBesideRecorders) => requested.max(2),
+        (TITLE_MIX_WORKER, Stock) if requested == 2 => job_priority,
+        (TITLE_MIX_WORKER, SimBesideRecorders) if requested == 2 => 1,
+        _ => requested,
+    }
+}
+
+fn thread_entry(thread: *mut c_void) -> Option<usize> {
+    THREAD_ENTRY_RVA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&(thread as usize)).copied())
+}
+
 /// Maps a known title entry RVA to its hybrid 3-tier execution class:
 /// Render and Subrender use the frame CPU set. SysDependency and the mixer
 /// share a start address and are classified by their priority request.
 fn hybrid_tier_for_title_rva(rva: Option<usize>) -> HybridTier {
     match rva {
-        Some(0x43c_4140 | 0x23c_efb0 | 0x23c_efe0) => HybridTier::TierA,
+        Some(0x43c_4140 | 0x23c_efb0 | 0x23c_efe0 | AUDIO_FRAME_TIMER) => HybridTier::TierA,
         _ => HybridTier::TierB,
     }
 }
@@ -847,18 +925,9 @@ use super::audio::scheduling::{self, TITLE_MIX_WORKER};
 /// and render workers, and keep SysDependency jobs below them.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32) -> i32 {
     let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
-    let rva = THREAD_ENTRY_RVA
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(&(thread as usize)).copied());
-    if let Some(rva) = rva {
+    if let Some(rva) = thread_entry(thread) {
         let orig = priority;
         match rva {
-            // Subrender recording workers (0 -> +2 HIGHEST)
-            0x43c_4140 if priority < 2 => priority = 2,
-            // Render thread (+1 -> +2 HIGHEST); `0x23cefb0` tail-calls `0x23cefe0`.
-            0x23c_efb0 | 0x23c_efe0 if priority < 2 => priority = 2,
             TITLE_MIX_WORKER if priority == 15 => {
                 use larp_core::thread_policy::{AudioThread, place_audio_thread};
                 if let Some(policy) = scheduling::title_policy(rva, priority) {
@@ -868,22 +937,18 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32)
                     return result;
                 }
             }
-            // SysDependency job workers (+2 -> 0 NORMAL by default,
-            // overridable via `LARP_JOB_PRIO`) so wake-boosted job workers
-            // (8+1=9) stay strictly below Render & Subrender (+2 HIGHEST = 10)
-            // while remaining above dstorage/pipelines (7) and BVH (6).
             TITLE_MIX_WORKER if priority == 2 => {
                 if matches!(placement_plan(), PlacementPlan::HybridSoft { .. }) {
                     bind_tier(thread, Side::Title, HybridTier::TierA);
                 }
-                priority = std::env::var("LARP_JOB_PRIO")
-                    .ok()
-                    .and_then(|s| s.trim().parse::<i32>().ok())
-                    .unwrap_or(0);
+                if priority_policy() == PriorityPolicy::SimBesideRecorders {
+                    disable_wake_boost(thread);
+                }
             }
             _ => {}
         }
-        if matches!(rva, 0x23c_efb0 | 0x23c_efe0)
+        priority = scheduled_priority(rva, orig, priority_policy(), job_priority());
+        if matches!(rva, RENDER_THREAD | RENDER_THREAD_BODY)
             && let Some(mask) = dpc_shield_mask()
         {
             apply_dpc_shield(thread, mask);
@@ -953,8 +1018,27 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread. An active placement plan reports the
-/// existing placement. Without a plan, the call goes to the host.
+/// Use the active LP count in the caller's processor group, like the title's
+/// GetLogicalProcessorInformation scan, even when the process is restricted.
+fn host_lp_count() -> u32 {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+    static COUNT: OnceLock<u32> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let mut info = SYSTEM_INFO::default();
+        // SAFETY: info is writable and sized for SYSTEM_INFO.
+        unsafe { GetSystemInfo(&mut info) };
+        info.dwNumberOfProcessors
+    })
+}
+
+/// The title's cpu = -1 default at 0x1ad0f9a uses a 32-bit SHLX then NOT.
+/// At 32+ LPs the count wraps, so "all" can pin a thread to just the low LPs.
+fn wrapped_default(mask: u64, lp_count: u32) -> bool {
+    lp_count >= u32::BITS && (mask == 0 || mask == u64::from(!u32::MAX.wrapping_shl(lp_count)))
+}
+
+/// An active plan or a wrapped title default reports the existing placement.
+/// Other masks go to the host.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
     match placement_plan() {
@@ -976,6 +1060,10 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
             });
             // Preserve Windows' previous hard affinity mask contract (and return 0
             // on an invalid handle) instead of synthesizing a soft tier mask.
+            larp_core::thread_policy::query_thread_hard_affinity(thread)
+                .map_or(0, |prev| prev as usize)
+        }
+        PlacementPlan::None if wrapped_default(mask as u64, host_lp_count()) => {
             larp_core::thread_policy::query_thread_hard_affinity(thread)
                 .map_or(0, |prev| prev as usize)
         }
@@ -1016,13 +1104,12 @@ fn listed(mask: u64) -> String {
     out.join(", ")
 }
 
-/// What the layer does with a mask the title places a thread with, in
-/// [`Mode::Title`].
+/// How to handle the title's group affinity request.
+#[derive(Debug, PartialEq, Eq)]
 enum Placed {
     /// A mask of console processors: these host processors.
     Host(u64),
-    /// A mask of console processors on a host with no core for each: the
-    /// thread is not placed.
+    /// Leave the thread's current placement alone.
     Dropped,
     /// Not console processors (no processor, or one past the console's:
     /// the title's mask of "all", which it makes from the host's own
@@ -1030,10 +1117,17 @@ enum Placed {
     AsItIs,
 }
 
-fn placed(mask: u64) -> Placed {
+fn placed(mode: Mode, mask: u64, lp_count: u32) -> Placed {
+    if !matches!(mode, Mode::Title | Mode::Spread) || wrapped_default(mask, lp_count) {
+        return Placed::Dropped;
+    }
     if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
         return Placed::AsItIs;
     }
+    if mode == Mode::Spread { placed_spread(mask) } else { placed_title(mask) }
+}
+
+fn placed_title(mask: u64) -> Placed {
     match cores() {
         Ok(cores) => Placed::Host(
             (0..CONSOLE_PROCESSORS).filter(|k| mask >> k & 1 == 1).fold(0, |host, k| host | cores[k]),
@@ -1117,9 +1211,6 @@ fn spread_order() -> Option<&'static [u8]> {
 }
 
 fn placed_spread(mask: u64) -> Placed {
-    if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
-        return Placed::AsItIs;
-    }
     match spread_order() {
         Some(order) => {
             let mapped = remap_spread_mask(mask, order);
@@ -1149,6 +1240,16 @@ fn said(mask: u64, host: Option<u64>, done: bool) {
     }
 }
 
+fn timer_placement(placed: Placed, allowed: u64) -> Placed {
+    // Inherit the current placement when the console's LPs 8..13 cannot
+    // be represented or the translated mask escapes the permitted set.
+    match placed {
+        Placed::Host(mask) if allowed.count_ones() >= CONSOLE_PROCESSORS as u32
+            && mask != 0 && mask & !allowed == 0 => Placed::Host(mask),
+        _ => Placed::Dropped,
+    }
+}
+
 /// The title's placement of a thread: not passed on, or translated from the
 /// console's processors to the host's, by the mode (the module's text).
 pub extern "system" fn SetThreadGroupAffinity(
@@ -1162,10 +1263,12 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
-    let placed = match mode() {
-        Mode::Title => placed(asked.mask as u64),
-        Mode::Spread => placed_spread(asked.mask as u64),
-        _ => Placed::Dropped,
+    let placed = placed(mode(), asked.mask as u64, host_lp_count());
+    let placed = if thread_entry(thread) == Some(AUDIO_FRAME_TIMER) {
+        let allowed = larp_core::thread_policy::query_thread_hard_affinity(thread).unwrap_or(0);
+        timer_placement(placed, allowed)
+    } else {
+        placed
     };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
@@ -1316,7 +1419,29 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+    use super::{CONSOLE_PROCESSORS, Mode, Placed, largest_cache_mask, placed, placed_spread, placed_title};
+
+    #[test]
+    fn wrapped_defaults_never_reach_the_host_or_console_remapper() {
+        for mode in [Mode::Title, Mode::Spread] {
+            for (lps, mask) in [(32, 0), (33, 1), (48, 0), (48, 0xffff), (63, 0x7fff_ffff), (64, 0)] {
+                assert_eq!(placed(mode, mask, lps), Placed::Dropped, "{mode:?} {lps} LPs");
+            }
+            assert_eq!(placed(mode, 0xffff, 16), Placed::AsItIs);
+            assert_eq!(placed(mode, 0, 16), Placed::AsItIs);
+            assert_eq!(placed(mode, 0xffff, 32), Placed::AsItIs);
+        }
+    }
+
+    #[test]
+    fn explicit_console_masks_still_use_each_modes_mapping() {
+        for lps in [32, 48] {
+            for mask in [0x1f00, 0x04] {
+                assert_eq!(placed(Mode::Title, mask, lps), placed_title(mask));
+                assert_eq!(placed(Mode::Spread, mask, lps), placed_spread(mask));
+            }
+        }
+    }
 
     #[test]
     fn symmetric_l3_domains_choose_one_console_sized_domain() {
@@ -1617,6 +1742,89 @@ mod relay_priority_tests {
 }
 
 #[cfg(test)]
+mod job_priority_tests {
+    use super::*;
+
+    #[test]
+    fn job_priority_defaults_to_normal_and_follows_the_requested_level() {
+        for (raw, priority) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("high"), 0),
+            (Some("-1"), -1),
+            (Some("0"), 0),
+            (Some(" 1 "), 1),
+            (Some("2"), 2),
+        ] {
+            assert_eq!(parse_job_priority(raw), priority, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_priority_policy_applies_only_when_asked_for() {
+        for raw in [None, Some(""), Some("0"), Some("off"), Some("3"), Some("no")] {
+            assert_eq!(PriorityPolicy::parse(raw), PriorityPolicy::Stock, "{raw:?}");
+        }
+        for raw in ["1", " ON ", "true", "yes"] {
+            assert_eq!(PriorityPolicy::parse(Some(raw)), PriorityPolicy::SimFirst, "{raw}");
+        }
+        assert_eq!(PriorityPolicy::parse(Some(" 2 ")), PriorityPolicy::SimBesideRecorders);
+    }
+
+    fn priorities_before_the_title_policy(rva: usize, requested: i32, job_priority: i32) -> i32 {
+        match rva {
+            0x25a_56f0 if requested < 1 => 1,
+            0x43c_4140 | 0x23c_efb0 | 0x23c_efe0 if requested < 2 => 2,
+            0x221_c1f0 if requested == 2 => job_priority,
+            _ => requested,
+        }
+    }
+
+    #[test]
+    fn without_the_title_policy_every_thread_is_scheduled_as_before() {
+        for rva in [0x25a_56f0, 0x43c_4140, 0x23c_efb0, 0x23c_efe0, 0x221_c1f0, 0x1234] {
+            for requested in [-15, -2, -1, 0, 1, 2, 15] {
+                for job_priority in [-1, 0, 1, 2] {
+                    assert_eq!(
+                        scheduled_priority(rva, requested, PriorityPolicy::Stock, job_priority),
+                        priorities_before_the_title_policy(rva, requested, job_priority),
+                        "{rva:#x} asks {requested}, jobs at {job_priority}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_title_policy_keeps_sim_above_render_above_recorders() {
+        for job_priority in [-1, 0, 1] {
+            let scheduled = |rva, requested| scheduled_priority(rva, requested, PriorityPolicy::SimFirst, job_priority);
+            assert_eq!(scheduled(0x221_c1f0, 2), 2, "sim");
+            assert_eq!(scheduled(0x23c_efb0, 1), 1, "render");
+            assert_eq!(scheduled(0x23c_efe0, 1), 1, "render");
+            assert_eq!(scheduled(0x43c_4140, 0), 0, "recorder");
+            assert_eq!(scheduled(0x43c_4140, -1), 0, "a recorder never drops below normal");
+            assert_eq!(scheduled(0x25a_56f0, 0), 1, "audio timer");
+            assert_eq!(scheduled(0x221_c1f0, 15), 15, "mixer");
+        }
+    }
+
+    #[test]
+    fn the_peer_policy_runs_sim_beside_recorders_below_render() {
+        for job_priority in [-1, 0, 1] {
+            let scheduled =
+                |rva, requested| scheduled_priority(rva, requested, PriorityPolicy::SimBesideRecorders, job_priority);
+            assert_eq!(scheduled(0x221_c1f0, 2), 1, "sim");
+            assert_eq!(scheduled(0x43c_4140, 0), 1, "recorder");
+            assert_eq!(scheduled(0x23c_efb0, 1), 2, "render");
+            assert_eq!(scheduled(0x23c_efe0, 1), 2, "render");
+            assert_eq!(scheduled(0x25a_56f0, 0), 1, "audio timer");
+            assert_eq!(scheduled(0x221_c1f0, 15), 15, "mixer");
+        }
+    }
+}
+
+#[cfg(test)]
 mod dpc_shield_tests {
     use super::*;
 
@@ -1679,7 +1887,7 @@ mod dpc_shield_tests {
             ("5900X / 7900X / 9900X", 6, 2, 0, 6, 32, 0, 8),
             ("7900X3D / 9900X3D", 6, 2, 0, 6, 96, 0, 8),
             ("7950X3D / 9950X3D", 8, 2, 0, 8, 96, 0x0000_ffff, 8),
-            ("5600X / 7600X / 12400F", 6, 2, 0, 0, 32, 0, 5),
+            ("5600X / 7600X / 12400F", 6, 2, 0, 0, 32, 0, 8),
         ];
         for (name, first, smt, e_cores, second, l3, hard_mask, workers) in cases {
             let first_lps = first * smt;
@@ -1790,6 +1998,17 @@ mod dpc_shield_tests {
         assert_eq!(hybrid_tier_for_title_rva(Some(0x23c_efb0)), HybridTier::TierA);
         assert_eq!(hybrid_tier_for_title_rva(Some(0x23c_efe0)), HybridTier::TierA);
         assert_eq!(hybrid_tier_for_title_rva(None), HybridTier::TierB);
+    }
+
+    #[test]
+    fn audio_frame_timer_keeps_startup_placement_on_small_or_restricted_hosts() {
+        assert_eq!(hybrid_tier_for_title_rva(Some(0x25a_56f0)), HybridTier::TierA);
+        for count in 0..14 {
+            assert!(matches!(timer_placement(Placed::Host(0x3f00), (1 << count) - 1), Placed::Dropped));
+        }
+        assert!(matches!(timer_placement(Placed::Host(0), 0xffff), Placed::Dropped));
+        assert!(matches!(timer_placement(Placed::Host(0x3f00), 0xfeff), Placed::Dropped));
+        assert!(matches!(timer_placement(Placed::Host(0x3f00), 0x3fff), Placed::Host(0x3f00)));
     }
 
     #[test]

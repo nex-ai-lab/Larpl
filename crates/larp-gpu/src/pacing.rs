@@ -3,7 +3,7 @@
 //! when the driver takes it, else the frame clock.
 
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 macro_rules! unpaced {
@@ -314,7 +314,51 @@ fn plan_line_from(kind: &str, request: CapRequest, (generator, backend): (&str, 
     )
 }
 
-static REQUEST: OnceLock<CapRequest> = OnceLock::new();
+static REQUEST_INIT: std::sync::Once = std::sync::Once::new();
+static REQUEST_RAW: AtomicU64 = AtomicU64::new(0);
+
+const REQ_OFF: u64 = 0;
+const REQ_AUTO: u64 = 1;
+const REQ_SHOWN_BASE: u64 = 2;
+
+fn encode_request(req: CapRequest) -> u64 {
+    match req {
+        CapRequest::Off => REQ_OFF,
+        CapRequest::Auto => REQ_AUTO,
+        CapRequest::ShownMilliHz(hz) => REQ_SHOWN_BASE + u64::from(hz),
+    }
+}
+
+fn decode_request(raw: u64) -> CapRequest {
+    match raw {
+        REQ_OFF => CapRequest::Off,
+        REQ_AUTO => CapRequest::Auto,
+        v => CapRequest::ShownMilliHz((v - REQ_SHOWN_BASE) as u32),
+    }
+}
+
+fn ensure_request_initialized() {
+    REQUEST_INIT.call_once(|| {
+        let initial = match parse_request(std::env::var(ENV).ok().as_deref()) {
+            Ok(request) => request,
+            Err(why) => {
+                tracing::warn!("frame cap: {why}; the cap stays off");
+                CapRequest::Off
+            }
+        };
+        REQUEST_RAW.store(encode_request(initial), std::sync::atomic::Ordering::Release);
+    });
+}
+
+pub fn set_request(req: CapRequest) {
+    ensure_request_initialized();
+    let encoded = encode_request(req);
+    if REQUEST_RAW.swap(encoded, std::sync::atomic::Ordering::AcqRel) != encoded {
+        EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        LAST.lock().unwrap_or_else(PoisonError::into_inner).take();
+        tracing::info!(?req, "frame cap: updated live");
+    }
+}
 
 #[inline(never)]
 pub fn request() -> CapRequest {
@@ -322,13 +366,8 @@ pub fn request() -> CapRequest {
     if let Some(forced) = *testing::REQUEST.lock().unwrap_or_else(PoisonError::into_inner) {
         return forced;
     }
-    *REQUEST.get_or_init(|| match parse_request(std::env::var(ENV).ok().as_deref()) {
-        Ok(request) => request,
-        Err(why) => {
-            tracing::warn!("frame cap: {why}; the cap stays off");
-            CapRequest::Off
-        }
-    })
+    ensure_request_initialized();
+    decode_request(REQUEST_RAW.load(std::sync::atomic::Ordering::Acquire))
 }
 
 pub fn active() -> bool {

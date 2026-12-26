@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12RootSignature};
+use windows::core::Interface;
 
 pub(super) const FILE: &str = "root-signatures.bin";
 pub(super) const LOCK: &str = "root-signatures.lock";
@@ -28,6 +29,8 @@ struct Roots {
 }
 
 static ROOTS: Mutex<Option<Roots>> = Mutex::new(None);
+/// Per-device single-instance interning table for the canonical 31-DWORD universal PC root.
+static UNIVERSAL_PC_ROOTS: Mutex<Option<HashMap<usize, ID3D12RootSignature>>> = Mutex::new(None);
 
 /// The root signature of the serialized description `bytes`: the run's one
 /// object for it. The first call makes the listed ones, in their order;
@@ -50,6 +53,24 @@ pub(crate) fn get(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<
         );
         roots.dir = None;
     }
+    Ok(root)
+}
+
+/// Interns **one** canonical 31-DWORD universal PC [`ID3D12RootSignature`] per D3D12 device
+/// with zero per-PSO root fallback.
+#[allow(dead_code)]
+pub(crate) fn get_universal_pc(
+    device: &ID3D12Device,
+    canonical_blob: &[u8],
+) -> windows::core::Result<ID3D12RootSignature> {
+    let dev_key = device.as_raw() as usize;
+    let mut table = UNIVERSAL_PC_ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = table.get_or_insert_with(HashMap::new);
+    if let Some(existing) = map.get(&dev_key) {
+        return Ok(existing.clone());
+    }
+    let root = get(device, canonical_blob)?;
+    map.insert(dev_key, root.clone());
     Ok(root)
 }
 

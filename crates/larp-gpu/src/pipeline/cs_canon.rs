@@ -24,13 +24,19 @@ fn parse_bool_env(val: Option<&str>, default: bool) -> bool {
 }
 
 pub(crate) const CS_CANON_ROOT_ENV: &str = "LARP_CS_CANON_ROOT";
+#[allow(dead_code, reason = "retained for the hosted root diagnostics interface")]
 pub(crate) const CS_CANON_ROOT_OPT: &str = "W11-CS-CANON-ROOT";
 pub(crate) const CS_SINGLE_ROOT_ENV: &str = "LARP_CS_SINGLE_ROOT";
 pub(crate) const CS_S23_SINGLE_BANK_ENV: &str = "LARP_CS_S23_SINGLE_BANK";
 
+#[cfg(test)]
 pub(crate) const CS_ROOT_STD: u8 = 1;
+#[cfg(test)]
 pub(crate) const CS_ROOT_RT: u8 = 2;
+#[allow(dead_code, reason = "retained for the hosted root diagnostics interface")]
+#[cfg(test)]
 pub(crate) const CS_ROOT_KINDS: u8 = CS_ROOT_STD | CS_ROOT_RT;
+#[cfg(test)]
 pub(crate) const CS_ROOT_REPLACED: u8 = 4;
 
 pub(crate) const CS_CANON_FLAT_SLOTS: [u8; 2] = [0, 1];
@@ -249,6 +255,7 @@ pub(crate) fn global_title_eligible(t: &larp_shader::emit::HostShader, replaced:
             && t.static_samplers.iter().enumerate().all(|(n, s)| s.title_index() == Some(t.sampler_register(n))))
 }
 
+#[cfg(test)]
 pub(crate) fn cs_root_class(root: Option<&CsCanonRootKey>, replaced: bool) -> u8 {
     let kind = match root.map(CsCanonRootKey::kind) {
         Some(CsCanonKind::Standard) => CS_ROOT_STD,
@@ -259,15 +266,20 @@ pub(crate) fn cs_root_class(root: Option<&CsCanonRootKey>, replaced: bool) -> u8
 }
 
 pub(crate) fn cs_bank0() -> larp_shader::emit::CsBank0 {
-    static LATCHED: OnceLock<()> = OnceLock::new();
-    LATCHED.get_or_init(latch_cs_bank0);
+    let _ = latched_cs_bank0();
     larp_shader::emit::cs_bank0()
 }
 
-fn latch_cs_bank0() {
+pub(crate) fn latched_cs_bank0() -> [larp_shader::emit::CsBank0; 2] {
+    static LATCHED: OnceLock<[larp_shader::emit::CsBank0; 2]> = OnceLock::new();
+    *LATCHED.get_or_init(latch_cs_bank0)
+}
+
+fn latch_cs_bank0() -> [larp_shader::emit::CsBank0; 2] {
     let flag = |name: &str| parse_bool_env(std::env::var(name).ok().as_deref(), true);
     let (single_bank, single_root) = (flag(CS_S23_SINGLE_BANK_ENV), flag(CS_SINGLE_ROOT_ENV));
-    let bank0 = larp_shader::emit::set_cs_bank0(larp_shader::emit::CsBank0::resolve(single_bank, single_root));
+    let asked = larp_shader::emit::CsBank0::resolve(single_bank, single_root);
+    let bank0 = larp_shader::emit::set_cs_bank0(asked);
     tracing::info!(
         cs_single_root_env = single_root,
         "{CS_S23_SINGLE_BANK_ENV}={} {CS_SINGLE_ROOT_ENV}={} LARP_PROMO_FAST_USE_AT={}",
@@ -280,6 +292,7 @@ fn latch_cs_bank0() {
             "{CS_SINGLE_ROOT_ENV}=1 leaves bank 0 as it is without {CS_S23_SINGLE_BANK_ENV}=1; bank 1 takes W11-CS-SINGLE-ROOT=1"
         );
     }
+    [asked, bank0]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -857,6 +870,7 @@ pub(crate) fn record_fallback() {
     FALLBACKS.fetch_add(1, Relaxed);
 }
 
+#[allow(dead_code, reason = "retained for the hosted root diagnostics interface")]
 pub(crate) fn stats_snapshot() -> (u64, u64, u64, u64) {
     (
         HITS_STD.load(Relaxed),
@@ -1151,15 +1165,18 @@ mod tests {
     const KIND_SRV: u32 = 1;
     const KIND_UAV: u32 = 2;
 
+    #[cfg(feature = "runtime-shader-compiler")]
     fn single_bank<R>(single_root: bool, f: impl FnOnce() -> R) -> R {
         larp_shader::emit::with_cs_bank0(larp_shader::emit::CsBank0::resolve(true, single_root), f)
     }
 
+    #[cfg(feature = "runtime-shader-compiler")]
     fn emitted(bytes: &[u8], single_root: bool) -> HostShader {
         single_bank(single_root, || larp_shader::emit::translate(bytes)).unwrap()
     }
 
     struct Declared {
+        #[cfg_attr(not(feature = "runtime-shader-compiler"), expect(dead_code, reason = "only the compiler PSV test checks register declarations"))]
         registers: std::collections::HashSet<(u32, u32, u32)>,
         samplers: Vec<CanonStaticSampler>,
     }
@@ -1235,6 +1252,7 @@ mod tests {
         Declared { registers, samplers }
     }
 
+    #[cfg(feature = "runtime-shader-compiler")]
     fn undeclared(t: &HostShader, declared: &Declared) -> Vec<[u32; 4]> {
         let container = larp_shader::Container::parse(&t.dxil).unwrap();
         let psv = container.part(larp_shader::FourCC::PSV0).unwrap().data;
@@ -1326,6 +1344,7 @@ mod tests {
         assert_eq!(cs_root_class(None, true), CS_ROOT_REPLACED);
     }
 
+    #[cfg(feature = "runtime-shader-compiler")]
     #[test]
     #[ignore = "offline census: LARP_CS_CORPUS_DIR is the private shader corpus"]
     fn every_corpus_compute_shader_takes_one_of_two_global_roots() {

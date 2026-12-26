@@ -22,7 +22,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::dlss::{self, RrMaskMode};
 use crate::rrdecode::{self, HitFilter};
 use crate::rrhit;
-use crate::rrraw::state as rrraw;
 use crate::sampler;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -102,46 +101,9 @@ struct HotSwapRequest {
     rr_mask: Option<RrMaskMode>,
     rr_hit_distance: Option<bool>,
     rr_hit_filter: Option<HitFilter>,
+    rr_exposure: Option<bool>,
     texture_bias: Option<BiasRequest>,
     fg: Option<u32>,
-    rr_raw: Option<bool>,
-    rr_raw_keep: Option<u16>,
-    rr_raw_guides: Option<bool>,
-    rr_raw_specmv: Option<bool>,
-}
-
-impl HotSwapRequest {
-    fn asks_raw(&self) -> bool {
-        self.rr_raw.is_some() || self.rr_raw_keep.is_some() || self.rr_raw_guides.is_some() || self.rr_raw_specmv.is_some()
-    }
-
-    fn raw_request(&self) -> rrraw::Request {
-        rrraw::Request { wanted: self.rr_raw, keep: self.rr_raw_keep, guides: self.rr_raw_guides, specmv: self.rr_raw_specmv }
-    }
-
-    fn only_raw(&self) -> bool {
-        self.asks_raw()
-            && self.upscaler.is_none()
-            && self.upscaler_scale.is_none()
-            && self.rr_preset.is_none()
-            && self.rr_mask.is_none()
-            && self.rr_hit_distance.is_none()
-            && self.rr_hit_filter.is_none()
-            && self.texture_bias.is_none()
-            && self.fg.is_none()
-    }
-
-    fn raw_settled(&self, raw: rrraw::Probe) -> Result<bool, String> {
-        if let (Some(asked), Some((refused, why))) = (self.rr_raw_keep, raw.keep_refused)
-            && asked == refused
-        {
-            return Err(format!("rr_raw_keep {asked:03x} refused: {why}"));
-        }
-        Ok(self.rr_raw.is_none_or(|want| raw.settled(want))
-            && self.rr_raw_keep.is_none_or(|keep| raw.knobs.keep == keep)
-            && self.rr_raw_guides.is_none_or(|guides| raw.knobs.guides == guides)
-            && self.rr_raw_specmv.is_none_or(|specmv| raw.knobs.specmv == specmv))
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -160,60 +122,10 @@ struct EffectiveState {
     rr_mask: &'static str,
     rr_hit_distance: bool,
     rr_hit_filter: &'static str,
+    rr_exposure: bool,
+    rr_exposure_tagged: bool,
     texture_bias: String,
     fg: String,
-    raw: Option<RawEffective>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct RawEffective {
-    wanted: bool,
-    engaged: bool,
-    reason: rrraw::Reason,
-    keep: u16,
-    guides: bool,
-    specmv: bool,
-}
-
-impl RawEffective {
-    fn of(raw: rrraw::Probe) -> Option<Self> {
-        raw.armed.then_some(Self {
-            wanted: raw.wanted,
-            engaged: raw.engaged,
-            reason: raw.reason,
-            keep: raw.knobs.keep,
-            guides: raw.knobs.guides,
-            specmv: raw.knobs.specmv,
-        })
-    }
-}
-
-type StageRaw = fn(rrraw::Request, rrraw::Probe) -> Result<(), rrraw::StageRefusal>;
-
-fn stage_raw_live(request: rrraw::Request, _seen: rrraw::Probe) -> Result<(), rrraw::StageRefusal> {
-    rrraw::stage(request)
-}
-
-/// Human-readable refusal reason for `rrraw::state::stage` failures.
-pub fn raw_refusal_message(refusal: rrraw::StageRefusal) -> &'static str {
-    raw_refusal_text(refusal)
-}
-
-fn raw_refusal_text(refusal: rrraw::StageRefusal) -> &'static str {
-    match refusal {
-        rrraw::StageRefusal::NotArmed => {
-            "rr_raw keys need a boot armed with LARP_RR_RAW=1 or LARP_RR_RAW=arm; nothing in this request was applied"
-        }
-        rrraw::StageRefusal::Diagnostics => {
-            "rr_raw_keep, rr_raw_guides and rr_raw_specmv values other than the boot defaults need a diagnostics build; nothing in this request was applied"
-        }
-        rrraw::StageRefusal::TitleFull => {
-            "rr_raw=1 is refused on this boot (title_full): its title replacement never enters the raw state; nothing in this request was applied"
-        }
-        rrraw::StageRefusal::TitleBeer => {
-            "rr_raw is refused on this boot (title_beer): its title holds the raw state for the whole boot; nothing in this request was applied"
-        }
-    }
 }
 
 const SCALE_VERIFY_TOL: f32 = 0.025;
@@ -261,27 +173,23 @@ fn format_fg_label(generated: u32) -> String {
 
 impl EffectiveState {
     fn snapshot() -> Self {
-        Self::snapshot_of_globals(rrraw::probe())
-    }
-
-    fn snapshot_of_globals(raw: rrraw::Probe) -> Self {
         let fg_count = if crate::host::host_if_initialized().is_some() || crate::slfg::live() {
             effective_fg_generated()
         } else {
             crate::dlssfg::asked_count()
         };
-        Self::snapshot_with(dlss::upscaler_mode(), dlss::current_render_scale(), fg_count, raw)
+        Self::snapshot_with(dlss::upscaler_mode(), dlss::current_render_scale(), fg_count)
     }
 
     fn snapshot_for_probe(probe: LiveProbe) -> Self {
         if probe.live_gpu {
-            Self::snapshot_with(probe.upscaler_mode, probe.render_scale, probe.fg_generated, probe.raw)
+            Self::snapshot_with(probe.upscaler_mode, probe.render_scale, probe.fg_generated)
         } else {
-            Self::snapshot_of_globals(probe.raw)
+            Self::snapshot()
         }
     }
 
-    fn snapshot_with(upscaler_mode: u32, upscaler_scale: f32, fg_count: u32, raw: rrraw::Probe) -> Self {
+    fn snapshot_with(upscaler_mode: u32, upscaler_scale: f32, fg_count: u32) -> Self {
         Self {
             upscaler: dlss::upscaler_mode_name(upscaler_mode),
             upscaler_scale,
@@ -290,9 +198,10 @@ impl EffectiveState {
             rr_mask: dlss::rr_mask_mode_name(dlss::rr_mask_mode()),
             rr_hit_distance: rrhit::hit_distance_enabled(),
             rr_hit_filter: rrdecode::hit_filter_name(rrdecode::hit_filter()),
+            rr_exposure: dlss::rr_exposure(),
+            rr_exposure_tagged: crate::upscaler::rr_exposure_tagged(),
             texture_bias: sampler::effective_bias_label(),
             fg: format_fg_label(fg_count),
-            raw: RawEffective::of(raw),
         }
     }
 }
@@ -306,7 +215,7 @@ struct PendingAck {
     upscaler_switch_observed: bool,
 }
 
-/// Live GPU/upscaler/FG/raw settle snapshot shared by `hot_swap` and `LARP_SETTINGS_INBOX`.
+/// Live GPU/upscaler/FG settle snapshot shared by `hot_swap` and `LARP_SETTINGS_INBOX`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LiveProbe {
     pub live_gpu: bool,
@@ -319,7 +228,6 @@ pub struct LiveProbe {
     pub reset_req_gen: u64,
     pub reset_done_gen: u64,
     pub fg_generated: u32,
-    pub raw: rrraw::Probe,
 }
 
 impl LiveProbe {
@@ -337,7 +245,6 @@ impl LiveProbe {
             reset_req_gen: dlss::reset_req_gen(),
             reset_done_gen: dlss::reset_done_gen(),
             fg_generated: effective_fg_generated(),
-            raw: rrraw::probe(),
         }
     }
 }
@@ -348,7 +255,6 @@ struct Controller {
     last_error_bytes: Option<Vec<u8>>,
     pending: Option<PendingAck>,
     unwritten_ack: Option<String>,
-    stage_raw: StageRaw,
 }
 
 impl Controller {
@@ -359,7 +265,6 @@ impl Controller {
             last_error_bytes: None,
             pending: None,
             unwritten_ack: None,
-            stage_raw: stage_raw_live,
         }
     }
 
@@ -445,24 +350,6 @@ impl Controller {
         if req.seq <= self.last_seen_seq {
             return;
         }
-        if probe.raw.armed
-            && probe.raw.title == rrraw::TitleMode::Beer
-            && req.upscaler.is_some_and(|upscaler| upscaler != dlss::DLSS_RR)
-        {
-            self.last_seen_seq = req.seq;
-            self.emit_error_ack(path, req.seq, &req.arm, "changing the upscaler while Beer RR raw is armed requires a restart");
-            return;
-        }
-        if req.asks_raw() {
-            if self.last_error_bytes.as_deref() == Some(raw.as_slice()) {
-                return;
-            }
-            if let Err(refusal) = (self.stage_raw)(req.raw_request(), probe.raw) {
-                self.last_error_bytes = Some(raw);
-                self.emit_error_ack(path, req.seq, &req.arm, raw_refusal_text(refusal));
-                return;
-            }
-        }
         self.last_seen_seq = req.seq;
         self.last_error_bytes = None;
         let required_reset_gen = apply_request(&req);
@@ -499,26 +386,8 @@ impl Controller {
             if waited < MIN_SETTLE_PRESENTS {
                 return;
             }
-            let raw_settled = pending.req.raw_settled(probe.raw);
-            let raw_detail = |detail: String| {
-                if pending.req.asks_raw() {
-                    format!("{detail}{}rr_raw_settled=false, rr_raw_reason={}", if detail.is_empty() { "" } else { ", " }, probe.raw.reason)
-                } else {
-                    detail
-                }
-            };
-            if let Err(refused) = &raw_settled {
-                settle_error = Some(refused.clone());
+            if !probe.live_gpu {
                 true
-            } else if !probe.live_gpu {
-                if raw_settled == Ok(true) {
-                    true
-                } else if waited >= MAX_LIVE_WAIT_PRESENTS {
-                    settle_error = Some(format!("settle timeout after {waited} presents ({})", raw_detail(String::new())));
-                    true
-                } else {
-                    false
-                }
             } else {
                 let upscaler_settled =
                     !pending.expect_upscaler_reset || !probe.dlss_live || !probe.has_pending_reset;
@@ -529,7 +398,8 @@ impl Controller {
                     // actually executed at least one reset evaluation before ACKing.
                     pending.required_reset_gen = pending.required_reset_gen.max(probe.reset_req_gen);
                 }
-                let target_own = pending.req.upscaler.unwrap_or(probe.upscaler_mode) == dlss::OWN;
+                let target_own = pending.req.upscaler.unwrap_or(probe.upscaler_mode) == dlss::OWN
+                    || dlss::own_yields_to_frame_generation();
                 let scale_settled = pending.req.upscaler_scale.is_none_or(|want| {
                     target_own || (probe.render_scale - want).abs() <= SCALE_VERIFY_TOL
                 });
@@ -541,14 +411,11 @@ impl Controller {
                     .req
                     .fg
                     .is_none_or(|want| probe.fg_generated == want);
-                if upscaler_settled && scale_settled && reset_settled && fg_settled && raw_settled == Ok(true) {
+                if upscaler_settled && scale_settled && reset_settled && fg_settled {
                     true
                 } else if waited >= MAX_LIVE_WAIT_PRESENTS {
                     settle_error = Some(format!(
-                        "settle timeout after {waited} presents ({})",
-                        raw_detail(format!(
-                            "upscaler_settled={upscaler_settled}, scale_settled={scale_settled}, reset_settled={reset_settled}, fg_settled={fg_settled}"
-                        ))
+                        "settle timeout after {waited} presents (upscaler_settled={upscaler_settled}, scale_settled={scale_settled}, reset_settled={reset_settled}, fg_settled={fg_settled})"
                     ));
                     true
                 } else {
@@ -583,18 +450,12 @@ impl Controller {
                 rr_mask = effective.rr_mask,
                 rr_hit_distance = effective.rr_hit_distance,
                 rr_hit_filter = effective.rr_hit_filter,
+                rr_exposure = effective.rr_exposure,
+                rr_exposure_tagged = effective.rr_exposure_tagged,
                 texture_bias = %effective.texture_bias,
                 fg = %effective.fg,
                 "LARP_HOT_SWAP_APPLIED"
             );
-            if let Some(raw) = effective.raw {
-                tracing::info!(
-                    seq = pending.req.seq,
-                    rr_raw_engaged = raw.engaged,
-                    rr_raw_reason = %raw.reason,
-                    "LARP_HOT_SWAP_APPLIED_RR_RAW"
-                );
-            }
         } else {
             tracing::warn!(
                 seq = pending.req.seq,
@@ -642,7 +503,8 @@ impl Controller {
 
 fn verify_effective(req: &HotSwapRequest, eff: &EffectiveState, live_gpu: bool) -> Option<String> {
     if let Some(u) = req.upscaler {
-        let want = dlss::upscaler_mode_name(u);
+        let native_aa = u == dlss::OWN && dlss::own_yields_to_frame_generation();
+        let want = dlss::upscaler_mode_name(if native_aa { dlss::effective_upscaler() } else { u });
         if live_gpu && eff.upscaler != want {
             return Some(format!("upscaler mismatch: requested {want}, effective {}", eff.upscaler));
         }
@@ -650,6 +512,7 @@ fn verify_effective(req: &HotSwapRequest, eff: &EffectiveState, live_gpu: bool) 
     if let Some(want_scale) = req.upscaler_scale
         && live_gpu
         && eff.upscaler != "native"
+        && !dlss::own_yields_to_frame_generation()
         && (!eff.upscaler_scale.is_finite() || (eff.upscaler_scale - want_scale).abs() > SCALE_VERIFY_TOL)
     {
         return Some(format!(
@@ -680,13 +543,13 @@ fn verify_effective(req: &HotSwapRequest, eff: &EffectiveState, live_gpu: bool) 
             ));
         }
     }
+    if let Some(exposure) = req.rr_exposure
+        && eff.rr_exposure != exposure
+    {
+        return Some(format!("rr_exposure mismatch: requested {exposure}, effective {}", eff.rr_exposure));
+    }
     if let Some(preset) = req.rr_preset {
-        let want = match preset {
-            dlss::RR_PRESET_D => "d",
-            dlss::RR_PRESET_E => "e",
-            dlss::RR_PRESET_F => "f",
-            _ => "default",
-        };
+        let want = dlss::rr_preset_name_for_host(preset);
         if eff.rr_preset != want {
             return Some(format!("rr_preset mismatch: requested {want}, effective {}", eff.rr_preset));
         }
@@ -717,41 +580,7 @@ fn verify_effective(req: &HotSwapRequest, eff: &EffectiveState, live_gpu: bool) 
             return Some(format!("fg mismatch: requested {want}, effective {}", eff.fg));
         }
     }
-    verify_raw(req, eff.raw)
-}
-
-fn verify_raw(req: &HotSwapRequest, raw: Option<RawEffective>) -> Option<String> {
-    if !req.asks_raw() {
-        return None;
-    }
-    let Some(raw) = raw else {
-        return Some("rr_raw mismatch: the boot is not armed".to_owned());
-    };
-    if let Some(want) = req.rr_raw
-        && raw.engaged != want
-    {
-        return Some(format!("rr_raw mismatch: requested {}, effective {} ({})", u8::from(want), u8::from(raw.engaged), raw.reason));
-    }
-    if let Some(want) = req.rr_raw_keep
-        && raw.keep != want
-    {
-        return Some(format!("rr_raw_keep mismatch: requested {want:03x}, effective {:03x}", raw.keep));
-    }
-    if let Some(want) = req.rr_raw_guides
-        && raw.guides != want
-    {
-        return Some(format!("rr_raw_guides mismatch: requested {}, effective {}", raw_guides_name(want), raw_guides_name(raw.guides)));
-    }
-    if let Some(want) = req.rr_raw_specmv
-        && raw.specmv != want
-    {
-        return Some(format!("rr_raw_specmv mismatch: requested {}, effective {}", u8::from(want), u8::from(raw.specmv)));
-    }
     None
-}
-
-fn raw_guides_name(surfaces: bool) -> &'static str {
-    if surfaces { "surfaces" } else { "none" }
 }
 
 enum ReadCappedError {
@@ -786,6 +615,9 @@ fn apply_request(req: &HotSwapRequest) -> u64 {
     if let Some(filter) = req.rr_hit_filter {
         rrdecode::set_hit_filter(filter);
     }
+    if let Some(exposure) = req.rr_exposure {
+        dlss::set_rr_exposure(exposure);
+    }
     if let Some(bias) = req.texture_bias {
         match bias {
             BiasRequest::Auto => {
@@ -815,7 +647,7 @@ fn apply_request(req: &HotSwapRequest) -> u64 {
     if let Some(fg) = req.fg {
         crate::dlssfg::ask(fg);
     }
-    if req.only_raw() { dlss::reset_req_gen() } else { dlss::request_reset() }
+    dlss::request_reset()
 }
 
 fn now_unix_ms() -> u64 {
@@ -886,31 +718,16 @@ fn format_ack_json(
     out.push_str(if eff.rr_hit_distance { "true" } else { "false" });
     out.push_str(",\n    \"rr_hit_filter\": ");
     push_json_str(&mut out, eff.rr_hit_filter);
+    out.push_str(",\n    \"rr_exposure\": ");
+    out.push_str(if eff.rr_exposure { "true" } else { "false" });
+    out.push_str(",\n    \"rr_exposure_tagged\": ");
+    out.push_str(if eff.rr_exposure_tagged { "true" } else { "false" });
     out.push_str(",\n    \"texture_bias\": ");
     push_json_str(&mut out, &eff.texture_bias);
     out.push_str(",\n    \"fg\": ");
     push_json_str(&mut out, &eff.fg);
-    if let Some(raw) = eff.raw {
-        push_raw_json(&mut out, raw);
-    }
     out.push_str("\n  }\n}\n");
     out
-}
-
-fn push_raw_json(out: &mut String, raw: RawEffective) {
-    let flag = |on: bool| if on { "1" } else { "0" };
-    out.push_str(",\n    \"rr_raw\": ");
-    out.push_str(flag(raw.wanted));
-    out.push_str(",\n    \"rr_raw_engaged\": ");
-    out.push_str(flag(raw.engaged));
-    out.push_str(",\n    \"rr_raw_reason\": ");
-    push_json_str(out, &raw.reason.to_string());
-    out.push_str(",\n    \"rr_raw_keep\": ");
-    push_json_str(out, &format!("0x{:03x}", raw.keep));
-    out.push_str(",\n    \"rr_raw_guides\": ");
-    push_json_str(out, raw_guides_name(raw.guides));
-    out.push_str(",\n    \"rr_raw_specmv\": ");
-    out.push_str(flag(raw.specmv));
 }
 
 fn write_ack_atomic(req_path: &Path, json: &str) -> std::io::Result<()> {
@@ -1233,6 +1050,12 @@ fn parse_request(text: &str) -> Result<HotSwapRequest, ParseError> {
         Some(other) => return Err(fail(format!("rr_hit_filter must be a string, got {other:?}"))),
     };
 
+    let rr_exposure = match map.remove("rr_exposure") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Bool(b)) => Some(b),
+        Some(other) => return Err(fail(format!("rr_exposure must be a boolean, got {other:?}"))),
+    };
+
     let texture_bias = match map.remove("texture_bias") {
         None | Some(JsonVal::Null) => None,
         Some(JsonVal::Str(s)) => Some(parse_texture_bias_str(&s).map_err(&fail)?),
@@ -1244,30 +1067,6 @@ fn parse_request(text: &str) -> Result<HotSwapRequest, ParseError> {
         None | Some(JsonVal::Null) => None,
         Some(JsonVal::Str(s)) => Some(parse_fg_strict(&s).map_err(&fail)?),
         Some(other) => return Err(fail(format!("fg must be a string, got {other:?}"))),
-    };
-
-    let switch = |name: &str, value: Option<JsonVal>| match value {
-        None | Some(JsonVal::Null) => Ok(None),
-        Some(JsonVal::Num(n)) | Some(JsonVal::Str(n)) => rrraw::parse_switch(&n)
-            .map(Some)
-            .ok_or_else(|| fail(format!("invalid {name}: {n:?} (0 or 1)"))),
-        Some(other) => Err(fail(format!("{name} must be 0 or 1, got {other:?}"))),
-    };
-    let rr_raw = switch("rr_raw", map.remove("rr_raw"))?;
-    let rr_raw_specmv = switch("rr_raw_specmv", map.remove("rr_raw_specmv"))?;
-    let rr_raw_keep = match map.remove("rr_raw_keep") {
-        None | Some(JsonVal::Null) => None,
-        Some(JsonVal::Str(s)) => Some(
-            rrraw::parse_keep(&s).map_err(|why| fail(format!("invalid rr_raw_keep: {s:?} ({why}; a nonzero hex mask of at most 12 bits)")))?,
-        ),
-        Some(other) => return Err(fail(format!("rr_raw_keep must be a hex string, got {other:?}"))),
-    };
-    let rr_raw_guides = match map.remove("rr_raw_guides") {
-        None | Some(JsonVal::Null) => None,
-        Some(JsonVal::Str(s)) => Some(
-            rrraw::parse_guides(&s).ok_or_else(|| fail(format!("invalid rr_raw_guides: {s:?} (surfaces or none)")))?,
-        ),
-        Some(other) => return Err(fail(format!("rr_raw_guides must be a string, got {other:?}"))),
     };
 
     if let Some((unknown, _)) = map.into_iter().next() {
@@ -1283,12 +1082,9 @@ fn parse_request(text: &str) -> Result<HotSwapRequest, ParseError> {
         rr_mask,
         rr_hit_distance,
         rr_hit_filter,
+        rr_exposure,
         texture_bias,
         fg,
-        rr_raw,
-        rr_raw_keep,
-        rr_raw_guides,
-        rr_raw_specmv,
     })
 }
 
@@ -1340,7 +1136,7 @@ pub fn parse_hit_filter(raw: &str) -> Result<HitFilter, String> {
 
 fn parse_rr_preset_strict(raw: &str) -> Result<u32, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "default" | "auto" | "0" => Ok(0),
+        "default" | "auto" | "0" => Ok(dlss::RR_PRESET_DEFAULT),
         "d" | "4" => Ok(dlss::RR_PRESET_D),
         "e" | "5" => Ok(dlss::RR_PRESET_E),
         "f" | "6" => Ok(dlss::RR_PRESET_F),
@@ -1409,6 +1205,7 @@ mod tests {
             dlss::set_rr_mask_mode(RrMaskMode::Bias);
             rrhit::set_hit_distance_enabled(true);
             rrdecode::set_hit_filter(HitFilter::Bilateral3);
+            dlss::set_rr_exposure(false);
             sampler::set_nvidia_curve(false);
             sampler::set_upscaler_bias(-1.0);
             dlss::ask_rr_preset(None);
@@ -1442,6 +1239,7 @@ mod tests {
             "rr_mask": "responsivity",
             "rr_hit_distance": false,
             "rr_hit_filter": "nearest",
+            "rr_exposure": true,
             "texture_bias": "0.0",
             "fg": "2x"
         }"#;
@@ -1454,6 +1252,7 @@ mod tests {
         assert_eq!(req.rr_mask, Some(RrMaskMode::Responsivity));
         assert_eq!(req.rr_hit_distance, Some(false));
         assert_eq!(req.rr_hit_filter, Some(HitFilter::Nearest));
+        assert_eq!(req.rr_exposure, Some(true));
         assert_eq!(req.texture_bias, Some(BiasRequest::Fixed(0.0)));
         assert_eq!(req.fg, Some(1));
 
@@ -1489,6 +1288,7 @@ mod tests {
             r#"{"seq": 2, "arm": "a", "rr_mask": "magic"}"#,
             r#"{"seq": 2, "arm": "a", "rr_hit_distance": "yes"}"#,
             r#"{"seq": 2, "arm": "a", "rr_hit_filter": "gaussian"}"#,
+            r#"{"seq": 2, "arm": "a", "rr_exposure": "title"}"#,
             r#"{"seq": 2, "arm": "a", "texture_bias": "-0.5"}"#,
             r#"{"seq": 2, "arm": "a", "texture_bias": "3.0"}"#,
             r#"{"seq": 2, "arm": "a", "fg": "8x"}"#,
@@ -1500,6 +1300,18 @@ mod tests {
         assert_eq!(err.seq, 7);
         assert_eq!(err.arm, "bad_arm");
         assert!(err.message.contains("rr_mask"));
+    }
+
+    // These controller tests simulate rendered frames without booting a world.
+    // Report the simulated FG count explicitly even if another test made a device.
+    fn poll_running_world(ctrl: &mut Controller, path: &Path, present: u64, now: Instant) {
+        let probe = LiveProbe {
+            live_gpu: true,
+            world_live: true,
+            fg_generated: crate::dlssfg::asked_count(),
+            ..LiveProbe::now()
+        };
+        ctrl.poll_present_with_probe(path, present, now, probe);
     }
 
     #[test]
@@ -1520,7 +1332,7 @@ mod tests {
 
         // Present 10: reads request, applies immediately, schedules ACK for present 12.
         // APPLIED_SEQ does NOT advance until settled/ACKed (P1-6).
-        ctrl.poll_present_at(&req_path, 10, t0);
+        poll_running_world(&mut ctrl, &req_path, 10, t0);
         assert_eq!(dlss::rr_mask_mode(), RrMaskMode::Off);
         assert!(!rrhit::hit_distance_enabled());
         assert_eq!(rrdecode::hit_filter(), HitFilter::Nearest);
@@ -1530,12 +1342,13 @@ mod tests {
 
         // Present 11: still waiting (only 1 present elapsed); simulate DLSS reset running.
         let before_resets = dlss::reset_count();
-        dlss::note_fsr_reset(dlss::reset_req_gen());
-        ctrl.poll_present_at(&req_path, 11, t0 + Duration::from_millis(5));
+        dlss::RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        dlss::note_reset_done(dlss::reset_req_gen());
+        poll_running_world(&mut ctrl, &req_path, 11, t0 + Duration::from_millis(5));
         assert!(!ack_path.exists(), "ACK must not fire after only 1 present");
 
         // Present 12: 2 presents elapsed -> atomic ACK written and APPLIED_SEQ updated!
-        ctrl.poll_present_at(&req_path, 12, t0 + Duration::from_millis(10));
+        poll_running_world(&mut ctrl, &req_path, 12, t0 + Duration::from_millis(10));
         assert_eq!(current_seq(), 1);
         assert!(ack_path.exists(), "ACK should exist after 2 presents");
         let ack_text = std::fs::read_to_string(&ack_path).unwrap();
@@ -1552,8 +1365,8 @@ mod tests {
 
         // Same seq=1 after poll interval is deduplicated (no state overwrite, no re-ACK).
         std::fs::remove_file(&ack_path).unwrap();
-        ctrl.poll_present_at(&req_path, 20, t0 + Duration::from_millis(100));
-        ctrl.poll_present_at(&req_path, 22, t0 + Duration::from_millis(120));
+        poll_running_world(&mut ctrl, &req_path, 20, t0 + Duration::from_millis(100));
+        poll_running_world(&mut ctrl, &req_path, 22, t0 + Duration::from_millis(120));
         assert!(!ack_path.exists(), "duplicate seq must be ignored");
 
         // Toggle back to true / bilateral3 / nvidia / bias on seq=2, obeying 50ms throttle.
@@ -1562,14 +1375,14 @@ mod tests {
             r#"{"seq": 2, "arm": "L2_restore", "rr_mask": "bias", "rr_hit_distance": true, "rr_hit_filter": "bilateral3", "texture_bias": "nvidia", "fg": "off"}"#,
         )
         .unwrap();
-        ctrl.poll_present_at(&req_path, 25, t0 + Duration::from_millis(130));
+        poll_running_world(&mut ctrl, &req_path, 25, t0 + Duration::from_millis(130));
         assert_eq!(current_seq(), 1);
-        ctrl.poll_present_at(&req_path, 30, t0 + Duration::from_millis(160));
+        poll_running_world(&mut ctrl, &req_path, 30, t0 + Duration::from_millis(160));
         assert_eq!(dlss::rr_mask_mode(), RrMaskMode::Bias);
         assert!(rrhit::hit_distance_enabled());
         assert_eq!(rrdecode::hit_filter(), HitFilter::Bilateral3);
         assert_eq!(sampler::effective_bias_state(), (-1.0, true));
-        ctrl.poll_present_at(&req_path, 32, t0 + Duration::from_millis(170));
+        poll_running_world(&mut ctrl, &req_path, 32, t0 + Duration::from_millis(170));
         assert_eq!(current_seq(), 2);
         let ack2 = std::fs::read_to_string(&ack_path).unwrap();
         assert!(ack2.contains("\"seq\": 2"), "{ack2}");
@@ -1583,7 +1396,7 @@ mod tests {
             r#"{"seq": 3, "arm": "L3_bad", "rr_hit_filter": "bogus_filter"}"#,
         )
         .unwrap();
-        ctrl.poll_present_at(&req_path, 40, t0 + Duration::from_millis(250));
+        poll_running_world(&mut ctrl, &req_path, 40, t0 + Duration::from_millis(250));
         let err_ack = std::fs::read_to_string(&ack_path).unwrap();
         assert!(err_ack.contains("\"seq\": 3"), "{err_ack}");
         assert!(err_ack.contains("\"arm\": \"L3_bad\""), "{err_ack}");
@@ -1617,7 +1430,6 @@ mod tests {
             reset_req_gen: 10,
             reset_done_gen: 9,
             fg_generated: 0,
-            raw: rrraw::Probe::UNARMED,
         };
         ctrl.poll_present_with_probe(&req_path, 100, t0, base_probe);
         // Even 2 presents later, upscaler still pending reset + fg still 0 -> must NOT ACK yet.
@@ -1730,7 +1542,7 @@ mod tests {
             std::fs::write(&req_path, body).unwrap();
             let dt = Duration::from_millis((i as u64 + 1) * 100);
             let p_base = (i as u64 + 1) * 10;
-            ctrl.poll_present_at(&req_path, p_base, t0 + dt);
+            poll_running_world(&mut ctrl, &req_path, p_base, t0 + dt);
             assert!(
                 (dlss::asked_scale_for_upscaler(dlss::DLSS_RR) - expected).abs() < 1e-4,
                 "seq={seq} must clear ASKED_RR_SCALE so DLSS_RR follows {expected}"
@@ -1739,7 +1551,7 @@ mod tests {
                 (dlss::current_render_scale() - expected).abs() < 1e-4,
                 "seq={seq} current_render_scale must equal {expected}"
             );
-            ctrl.poll_present_at(&req_path, p_base + MIN_SETTLE_PRESENTS, t0 + dt + Duration::from_millis(10));
+            poll_running_world(&mut ctrl, &req_path, p_base + MIN_SETTLE_PRESENTS, t0 + dt + Duration::from_millis(10));
             let ack = std::fs::read_to_string(&ack_path).unwrap();
             assert!(ack.contains("\"ok\": true"), "{ack}");
             assert!(
@@ -1761,6 +1573,27 @@ mod tests {
     }
 
     #[test]
+    fn a_running_world_takes_and_acknowledges_the_exposure_switch() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = Guard;
+        dlss::set_rr_exposure(false);
+        let req_path = temp_req_path("exposure");
+        let ack_path = ack_path_for(&req_path);
+        let mut ctrl = Controller::new();
+        let t0 = Instant::now();
+        std::fs::write(&req_path, r#"{"seq": 1, "arm": "exposure_on", "rr_exposure": true}"#).unwrap();
+        poll_running_world(&mut ctrl, &req_path, 10, t0);
+        assert!(dlss::rr_exposure());
+        dlss::note_reset_done(dlss::reset_req_gen());
+        poll_running_world(&mut ctrl, &req_path, 12, t0 + Duration::from_millis(10));
+        let ack = std::fs::read_to_string(&ack_path).unwrap();
+        assert!(ack.contains("\"ok\": true"), "{ack}");
+        assert!(ack.contains("\"rr_exposure\": true"), "{ack}");
+        assert!(ack.contains("\"rr_exposure_tagged\": false"), "{ack}");
+        let _ = std::fs::remove_dir_all(req_path.parent().unwrap());
+    }
+
+    #[test]
     fn verify_effective_and_live_probe_fail_closed_on_upscaler_scale_mismatch() {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = Guard;
@@ -1774,9 +1607,10 @@ mod tests {
             rr_mask: "bias",
             rr_hit_distance: true,
             rr_hit_filter: "bilateral3",
+            rr_exposure: false,
+            rr_exposure_tagged: false,
             texture_bias: "auto".to_owned(),
             fg: "2x".to_owned(),
-            raw: None,
         };
 
         // Live GPU + mismatched scale -> MUST fail closed.
@@ -1810,7 +1644,6 @@ mod tests {
             reset_req_gen: 10,
             reset_done_gen: 10,
             fg_generated: 1,
-            raw: rrraw::Probe::UNARMED,
         };
         ctrl.poll_present_with_probe(&req_path, 100, t0, stale_scale_probe);
         let req_gen = dlss::reset_req_gen();
@@ -1830,6 +1663,37 @@ mod tests {
         assert!(ack_text.contains("\"upscaler_scale\": 0.5000"), "{ack_text}");
 
         let _ = std::fs::remove_dir_all(req_path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_native_request_with_frame_generation_acknowledges_the_native_aa_that_answers_it() {
+        crate::cardmem::isolated_gpu_test_env(
+            concat!(module_path!(), "::a_native_request_with_frame_generation_acknowledges_the_native_aa_that_answers_it"),
+            None,
+            &[("LARP_UPSCALER", None), ("LARP_FRAME_GENERATION", None), ("LARP_XESS_FG", None)],
+            || {
+                let answered = |upscaler| EffectiveState {
+                    upscaler,
+                    upscaler_scale: 1.0,
+                    fg: "2x".to_owned(),
+                    ..EffectiveState::snapshot()
+                };
+                crate::slfg::ready_for_test();
+                dlss::ask_upscaler(Some(dlss::OWN));
+                let native = parse_request(r#"{"seq": 1, "arm": "native", "upscaler_scale": 0.50}"#).unwrap();
+                let native = HotSwapRequest { upscaler: Some(dlss::OWN), ..native };
+                assert_eq!(verify_effective(&native, &answered("native"), true), None);
+                assert!(verify_effective(&native, &answered("dlss_sr"), true).unwrap().contains("upscaler mismatch"));
+
+                crate::dlssfg::ask(1);
+                assert_eq!(verify_effective(&native, &answered("dlss_sr"), true), None);
+                assert!(verify_effective(&native, &answered("native"), true).unwrap().contains("upscaler mismatch"));
+
+                dlss::ask_upscaler(Some(dlss::DLSS));
+                let scaled = HotSwapRequest { upscaler: Some(dlss::DLSS), ..native };
+                assert!(verify_effective(&scaled, &answered("dlss_sr"), true).unwrap().contains("upscaler_scale mismatch"));
+            },
+        );
     }
 
     #[test]
@@ -1872,7 +1736,6 @@ mod tests {
             reset_req_gen: 1,
             reset_done_gen: 1,
             fg_generated: 1,
-            raw: rrraw::Probe::UNARMED,
         };
         ctrl.poll_present_with_probe(&req_path, 100, t0, slfg_on_probe);
         assert_eq!(crate::dlssfg::asked_count(), 0, "fg=off must call dlssfg::ask(0)");
@@ -1918,97 +1781,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(req_path.parent().unwrap());
     }
 
-    fn raw_probe(engaged: bool, streak: u32, reason: rrraw::Reason) -> LiveProbe {
-        LiveProbe {
-            live_gpu: false,
-            world_live: true,
-            dlss_live: false,
-            has_pending_reset: false,
-            upscaler_mode: dlss::DLSS_RR,
-            render_scale: 0.5,
-            evaluated_count: 0,
-            reset_req_gen: 0,
-            reset_done_gen: 0,
-            fg_generated: 0,
-            raw: rrraw::Probe { armed: true, wanted: true, engaged, streak, reason, diagnostics: true, ..rrraw::Probe::UNARMED },
-        }
-    }
-
-    fn ack_of(path: &Path) -> Option<String> {
-        std::fs::read_to_string(ack_path_for(path)).ok()
-    }
-
-    static STAGED: Mutex<Vec<rrraw::Request>> = Mutex::new(Vec::new());
-
-    fn staged() -> Vec<rrraw::Request> {
-        STAGED.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    fn stage_raw_on_probe(request: rrraw::Request, seen: rrraw::Probe) -> Result<(), rrraw::StageRefusal> {
-        seen.refusal(request).map_or(Ok(()), Err)?;
-        STAGED.lock().unwrap_or_else(|e| e.into_inner()).push(request);
-        Ok(())
-    }
-
-    fn raw_controller() -> Controller {
-        STAGED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        Controller { stage_raw: stage_raw_on_probe, ..Controller::new() }
-    }
-
-    #[test]
-    fn rr_raw_refused_request_keeps_its_sequence_free_and_is_acknowledged_once() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = Guard;
-        let req_path = temp_req_path("raw_watermark");
-        let mut ctrl = raw_controller();
-        let t0 = Instant::now();
-        let steady = raw_probe(true, 30, rrraw::Reason::None);
-        let shipping = LiveProbe { raw: rrraw::Probe { diagnostics: false, ..steady.raw }, ..steady };
-
-        std::fs::write(&req_path, r#"{"seq": 4, "arm": "past_boot", "rr_raw": 1, "rr_raw_keep": "0x244", "rr_mask": "off"}"#).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 10, t0, shipping);
-        assert!(ack_of(&req_path).expect("refused at once").contains("need a diagnostics build"));
-        assert_eq!((ctrl.last_seen_seq, staged()), (0, vec![]), "a refused request stages nothing and consumes no sequence");
-        assert_eq!(dlss::rr_mask_mode(), RrMaskMode::Bias, "and applies none of its other keys");
-
-        std::fs::remove_file(ack_path_for(&req_path)).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 20, t0 + Duration::from_millis(100), shipping);
-        assert!(ack_of(&req_path).is_none(), "the same refused bytes are not acknowledged a second time");
-
-        std::fs::write(&req_path, r#"{"seq": 4, "arm": "corrected", "rr_raw": 1, "rr_raw_keep": "0x444", "rr_mask": "off"}"#).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 30, t0 + Duration::from_millis(200), shipping);
-        assert_eq!(ctrl.last_seen_seq, 4, "the corrected request reuses the refused sequence");
-        assert_eq!(
-            staged(),
-            vec![rrraw::Request { wanted: Some(true), keep: Some(0x444), guides: None, specmv: None }],
-            "the whole raw request is staged in one call"
-        );
-        assert_eq!(dlss::rr_mask_mode(), RrMaskMode::Off);
-        ctrl.poll_present_with_probe(&req_path, 32, t0 + Duration::from_millis(300), shipping);
-        assert!(ack_of(&req_path).expect("settled").contains("\"ok\": true"));
-
-        std::fs::remove_file(ack_path_for(&req_path)).unwrap();
-        std::fs::write(&req_path, r#"{"seq": 4, "arm": "replayed", "rr_raw": 0}"#).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 40, t0 + Duration::from_millis(400), shipping);
-        assert_eq!(staged().len(), 1, "the control: an applied sequence is not taken a second time");
-        assert!(ack_of(&req_path).is_none());
-
-        let _ = std::fs::remove_dir_all(req_path.parent().unwrap());
-    }
-
-    #[test]
-    fn rr_raw_only_request_asks_for_no_reset_of_its_own() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = Guard;
-        let raw_only = parse_request(r#"{"seq": 1, "arm": "raw_only", "rr_raw": 1, "rr_raw_keep": "0x444"}"#).unwrap();
-        let mixed = parse_request(r#"{"seq": 2, "arm": "mixed", "rr_raw": 1, "rr_mask": "off"}"#).unwrap();
-        assert!(raw_only.only_raw() && !mixed.only_raw());
-        let before = dlss::reset_req_gen();
-        assert_eq!(apply_request(&raw_only), before, "the raw chain resets RR on the frame that publishes the request");
-        assert_eq!(dlss::reset_req_gen(), before);
-        assert_eq!(apply_request(&mixed), before + 1, "the control: a request with a stock key asks for the ordinary reset");
-    }
-
     #[test]
     fn a_request_with_an_rr_preset_and_a_new_scale_keeps_the_rr_preset_for_the_frame_reset() {
         const CHILD: &str = "LARP_TEST_HOT_SWAP_RR_PRESET_CHILD";
@@ -2041,242 +1813,66 @@ mod tests {
     }
 
     #[test]
-    fn rr_raw_title_modes_refuse_the_key_with_a_reason_of_their_own() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = Guard;
-        let req_path = temp_req_path("raw_title");
-        let t0 = Instant::now();
-        let steady = raw_probe(false, 30, rrraw::Reason::NotWanted);
-        let on = |title| LiveProbe { raw: rrraw::Probe { title, ..steady.raw }, ..steady };
-        for (title, value, reason) in [(rrraw::TitleMode::Full, 1, "title_full"), (rrraw::TitleMode::Beer, 1, "title_beer"), (rrraw::TitleMode::Beer, 0, "title_beer")] {
-            let mut ctrl = raw_controller();
-            std::fs::write(&req_path, format!(r#"{{"seq": 1, "arm": "refused", "rr_raw": {value}}}"#)).unwrap();
-            ctrl.poll_present_with_probe(&req_path, 10, t0, on(title));
-            let ack = ack_of(&req_path).expect("refused at once");
-            assert!(ack.contains("\"ok\": false") && ack.contains(reason), "{title} rr_raw={value}: {ack}");
-            assert!(staged().is_empty() && ctrl.pending.is_none(), "{title} rr_raw={value}");
-            std::fs::remove_file(ack_path_for(&req_path)).unwrap();
+    fn rr_preset_requests_acknowledge_the_effective_preset_after_reset() {
+        const CHILD: &str = "LARP_TEST_HOT_SWAP_RR_ACK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+            return;
         }
-        let mut ctrl = raw_controller();
-        std::fs::write(&req_path, r#"{"seq": 1, "arm": "full_off", "rr_raw": 0}"#).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 10, t0, on(rrraw::TitleMode::Full));
-        assert_eq!(staged().len(), 1, "the control: a full title boot takes rr_raw=0");
 
-        let _ = std::fs::remove_dir_all(req_path.parent().unwrap());
-    }
-
-    #[test]
-    fn rr_raw_keys_parse_and_reject_what_they_cannot_mean() {
-        let req = parse_request(
-            r#"{"seq": 4, "arm": "raw_on", "rr_raw": 1, "rr_raw_keep": "0x244", "rr_raw_guides": "surfaces", "rr_raw_specmv": "0"}"#,
-        )
-        .expect("the four raw keys parse");
-        assert_eq!((req.rr_raw, req.rr_raw_keep, req.rr_raw_guides, req.rr_raw_specmv), (Some(true), Some(0x244), Some(true), Some(false)));
-        for (zero, why) in [("0x000", "all_zero"), ("0", "all_zero"), ("0x1444", "not_12_bit_hex")] {
-            let err = parse_request(&format!(r#"{{"seq": 7, "arm": "a", "rr_raw_keep": "{zero}"}}"#)).unwrap_err();
-            assert!(err.message.contains(why), "{zero}: {}", err.message);
-        }
-        assert!(req.asks_raw());
-
-        let stock = parse_request(r#"{"seq": 5, "arm": "raw_off", "rr_raw": "0", "rr_raw_keep": "444", "rr_raw_guides": "none"}"#).unwrap();
-        assert_eq!((stock.rr_raw, stock.rr_raw_keep, stock.rr_raw_guides, stock.rr_raw_specmv), (Some(false), Some(0x444), Some(false), None));
-
-        let silent = parse_request(r#"{"seq": 6, "arm": "mask", "rr_mask": "off", "rr_raw": null}"#).unwrap();
-        assert!(!silent.asks_raw());
-
-        for bad in [
-            r#"{"seq": 7, "arm": "a", "rr_raw": 2}"#,
-            r#"{"seq": 7, "arm": "a", "rr_raw": true}"#,
-            r#"{"seq": 7, "arm": "a", "rr_raw": "arm"}"#,
-            r#"{"seq": 7, "arm": "a", "rr_raw_keep": 444}"#,
-            r#"{"seq": 7, "arm": "a", "rr_raw_keep": "1444"}"#,
-            r#"{"seq": 7, "arm": "a", "rr_raw_keep": "44g"}"#,
-            r#"{"seq": 7, "arm": "a", "rr_raw_guides": "water"}"#,
-            r#"{"seq": 7, "arm": "a", "rr_raw_guides": 1}"#,
-            r#"{"seq": 7, "arm": "a", "rr_raw_specmv": "on"}"#,
-        ] {
-            let err = parse_request(bad).expect_err(bad);
-            assert!(err.message.contains("rr_raw"), "{bad}: {}", err.message);
-        }
-    }
-
-    #[test]
-    fn rr_raw_request_on_an_unarmed_boot_is_refused_and_applies_nothing() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = Guard;
-        let req_path = temp_req_path("raw_unarmed");
+        let req_path = temp_req_path("rr_preset_ack");
+        let ack_path = ack_path_for(&req_path);
         let mut ctrl = Controller::new();
         let t0 = Instant::now();
-        let unarmed = LiveProbe { raw: rrraw::Probe::UNARMED, ..raw_probe(false, 0, rrraw::Reason::NotArmed) };
-
-        std::fs::write(&req_path, r#"{"seq": 1, "arm": "raw_unarmed", "rr_raw": 1, "rr_mask": "off"}"#).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 10, t0, unarmed);
-        let ack = ack_of(&req_path).expect("the refusal is acknowledged at once");
-        assert!(ack.contains("\"seq\": 1"), "{ack}");
-        assert!(ack.contains("\"ok\": false"), "{ack}");
-        assert!(ack.contains("rr_raw keys need a boot armed with LARP_RR_RAW=1 or LARP_RR_RAW=arm"), "{ack}");
-        assert!(!ack.contains("rr_raw_"), "an unarmed boot writes no raw field: {ack}");
-        assert_eq!(dlss::rr_mask_mode(), RrMaskMode::Bias, "no other key of a refused request is applied");
-        assert!(ctrl.pending.is_none());
-        assert_eq!(current_seq(), 0);
-
-        std::fs::remove_file(ack_path_for(&req_path)).unwrap();
-        std::fs::write(&req_path, r#"{"seq": 2, "arm": "mask_only", "rr_mask": "off"}"#).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 20, t0 + Duration::from_millis(100), unarmed);
-        assert_eq!(dlss::rr_mask_mode(), RrMaskMode::Off, "the same boot still takes a request with no raw key");
-        ctrl.poll_present_with_probe(&req_path, 22, t0 + Duration::from_millis(110), unarmed);
-        let ack = ack_of(&req_path).expect("a request with no raw key settles as before");
-        assert!(ack.contains("\"ok\": true"), "{ack}");
-        assert!(ack.ends_with("\"fg\": \"off\"\n  }\n}\n") && !ack.contains("rr_raw"), "a stock acknowledgement is the stock text: {ack}");
-
-        let _ = std::fs::remove_dir_all(req_path.parent().unwrap());
-    }
-
-    #[test]
-    fn rr_raw_beer_backend_change_requires_restart_before_applying_any_keys() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = Guard;
-        let req_path = temp_req_path("raw_beer_backend");
-        let mut ctrl = raw_controller();
-        let mut probe = raw_probe(true, 30, rrraw::Reason::None);
-        probe.raw.title = rrraw::TitleMode::Beer;
-        std::fs::write(&req_path, r#"{"seq": 1, "arm": "sr", "upscaler": "dlss", "rr_mask": "off"}"#).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 10, Instant::now(), probe);
-        let ack = ack_of(&req_path).unwrap();
-        assert!(ack.contains("requires a restart"), "{ack}");
-        assert_eq!(dlss::rr_mask_mode(), RrMaskMode::Bias);
-        assert!(ctrl.pending.is_none());
-        let _ = std::fs::remove_dir_all(req_path.parent().unwrap());
-    }
-
-    #[test]
-    fn rr_raw_settings_past_the_boot_defaults_need_a_diagnostics_build() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = Guard;
-        let req_path = temp_req_path("raw_diag");
-        let mut ctrl = raw_controller();
-        let t0 = Instant::now();
-        let shipping = |probe: LiveProbe| LiveProbe { raw: rrraw::Probe { diagnostics: false, ..probe.raw }, ..probe };
-        let steady = raw_probe(true, 30, rrraw::Reason::None);
-
-        for (seq, body) in [(1, r#""rr_raw_keep": "0x244""#), (2, r#""rr_raw_guides": "none""#), (3, r#""rr_raw_specmv": 1"#)] {
-            std::fs::write(&req_path, format!(r#"{{"seq": {seq}, "arm": "past_boot", "rr_mask": "off", {body}}}"#)).unwrap();
-            ctrl.poll_present_with_probe(&req_path, seq * 10, t0 + Duration::from_millis(seq * 100), shipping(steady));
-            let ack = ack_of(&req_path).expect("refused at once");
-            assert!(ack.contains("\"ok\": false"), "{ack}");
-            assert!(ack.contains("need a diagnostics build"), "{ack}");
-            assert_eq!(dlss::rr_mask_mode(), RrMaskMode::Bias, "no other key of a refused request is applied");
-            assert!(ctrl.pending.is_none());
-            std::fs::remove_file(ack_path_for(&req_path)).unwrap();
-        }
-
-        std::fs::write(&req_path, r#"{"seq": 4, "arm": "boot_values", "rr_raw": 1, "rr_raw_keep": "0x444", "rr_raw_guides": "surfaces", "rr_raw_specmv": 0}"#).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 40, t0 + Duration::from_millis(400), shipping(steady));
-        assert!(ctrl.pending.is_some(), "the boot defaults are selectable without diagnostics");
-        ctrl.poll_present_with_probe(&req_path, 42, t0, shipping(steady));
-        assert!(ack_of(&req_path).expect("settled").contains("\"ok\": true"));
-
-        std::fs::remove_file(ack_path_for(&req_path)).unwrap();
-        std::fs::write(&req_path, r#"{"seq": 5, "arm": "diag_keep", "rr_raw_keep": "0x244"}"#).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 50, t0 + Duration::from_millis(500), steady);
-        assert!(ctrl.pending.is_some(), "the negative control: a diagnostics build takes the same request");
-
-        let _ = std::fs::remove_dir_all(req_path.parent().unwrap());
-    }
-
-    #[test]
-    fn rr_raw_ack_needs_eight_consecutive_frames_in_the_requested_state() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = Guard;
-        let req_path = temp_req_path("raw_settle");
-        let mut ctrl = raw_controller();
-        let t0 = Instant::now();
-
-        std::fs::write(&req_path, r#"{"seq": 1, "arm": "raw_on", "rr_raw": 1}"#).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 100, t0, raw_probe(false, 3, rrraw::Reason::NotWanted));
-        for frame in 1..=7u32 {
-            ctrl.poll_present_with_probe(&req_path, 100 + u64::from(frame), t0, raw_probe(true, frame, rrraw::Reason::None));
-            assert!(ack_of(&req_path).is_none(), "no ACK after {frame} engaged frames");
-        }
-        for present in 108..100 + MAX_LIVE_WAIT_PRESENTS {
-            ctrl.poll_present_with_probe(&req_path, present, t0, raw_probe(false, 9, rrraw::Reason::RrNotDenoising));
-            assert!(ack_of(&req_path).is_none(), "seven engaged frames then stock gives no ACK (present {present})");
-        }
-        ctrl.poll_present_with_probe(&req_path, 100 + MAX_LIVE_WAIT_PRESENTS, t0, raw_probe(false, 9, rrraw::Reason::RrNotDenoising));
-        let timeout = ack_of(&req_path).expect("an arm that never settles fails closed");
-        assert!(timeout.contains("\"ok\": false"), "{timeout}");
-        assert!(timeout.contains("settle timeout after 60 presents (rr_raw_settled=false, rr_raw_reason=rr_not_denoising)"), "{timeout}");
-        assert!(timeout.contains("\"rr_raw_engaged\": 0"), "{timeout}");
-        assert!(timeout.contains("\"rr_raw_reason\": \"rr_not_denoising\""), "{timeout}");
-        assert_eq!(current_seq(), 0);
-
-        std::fs::remove_file(ack_path_for(&req_path)).unwrap();
-        std::fs::write(&req_path, r#"{"seq": 2, "arm": "raw_on_again", "rr_raw": "1"}"#).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 200, t0 + Duration::from_millis(100), raw_probe(false, 9, rrraw::Reason::RrNotDenoising));
-        for frame in 1..=7u32 {
-            ctrl.poll_present_with_probe(&req_path, 200 + u64::from(frame), t0, raw_probe(true, frame, rrraw::Reason::None));
-            assert!(ack_of(&req_path).is_none(), "no ACK after {frame} engaged frames");
-        }
-        ctrl.poll_present_with_probe(&req_path, 208, t0, raw_probe(true, 8, rrraw::Reason::None));
-        let ok = ack_of(&req_path).expect("the eighth engaged frame settles the arm");
-        assert!(ok.contains("\"seq\": 2"), "{ok}");
-        assert!(ok.contains("\"ok\": true"), "{ok}");
-        assert!(ok.contains("\"rr_raw\": 1"), "{ok}");
-        assert!(ok.contains("\"rr_raw_engaged\": 1"), "{ok}");
-        assert!(ok.contains("\"rr_raw_reason\": \"none\""), "{ok}");
-        assert!(ok.contains("\"rr_raw_keep\": \"0x444\""), "{ok}");
-        assert!(ok.contains("\"rr_raw_guides\": \"surfaces\""), "{ok}");
-        assert!(ok.contains("\"rr_raw_specmv\": 0"), "{ok}");
-        assert_eq!(current_seq(), 2);
-
-        std::fs::remove_file(ack_path_for(&req_path)).unwrap();
-        std::fs::write(&req_path, r#"{"seq": 3, "arm": "raw_off", "rr_raw": 0}"#).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 300, t0 + Duration::from_millis(200), raw_probe(true, 40, rrraw::Reason::None));
-        ctrl.poll_present_with_probe(&req_path, 307, t0, raw_probe(false, 7, rrraw::Reason::NotWanted));
-        assert!(ack_of(&req_path).is_none(), "stock is settled by the same count");
-        ctrl.poll_present_with_probe(&req_path, 308, t0, raw_probe(false, 8, rrraw::Reason::NotWanted));
-        let off = ack_of(&req_path).expect("eight stock frames settle the stock arm");
-        assert!(off.contains("\"ok\": true"), "{off}");
-        assert!(off.contains("\"rr_raw_engaged\": 0"), "{off}");
-        assert!(off.contains("\"rr_raw_reason\": \"not_wanted\""), "{off}");
-
-        let _ = std::fs::remove_dir_all(req_path.parent().unwrap());
-    }
-
-    #[test]
-    fn rr_raw_keep_request_waits_for_its_sibling_and_reports_a_refused_one() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = Guard;
-        let req_path = temp_req_path("raw_keep");
-        let mut ctrl = raw_controller();
-        let t0 = Instant::now();
-        let with = |keep: u16, refused: Option<(u16, rrraw::Refusal)>| {
-            let base = raw_probe(true, 30, rrraw::Reason::None);
-            LiveProbe {
-                raw: rrraw::Probe { knobs: rrraw::Knobs { keep, ..rrraw::Knobs::BOOT }, keep_asked: Some(0x244), keep_refused: refused, ..base.raw },
-                ..base
-            }
+        let mut probe = LiveProbe {
+            live_gpu: true,
+            world_live: true,
+            dlss_live: true,
+            upscaler_mode: dlss::DLSS_RR,
+            evaluated_count: 1,
+            ..LiveProbe::now()
         };
 
-        std::fs::write(&req_path, r#"{"seq": 1, "arm": "keep_244", "rr_raw_keep": "244"}"#).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 10, t0, with(0x444, None));
-        ctrl.poll_present_with_probe(&req_path, 20, t0, with(0x444, None));
-        assert!(ack_of(&req_path).is_none(), "no ACK while frames still carry the old keep mask");
-        ctrl.poll_present_with_probe(&req_path, 21, t0, with(0x244, None));
-        let ok = ack_of(&req_path).expect("the first frame carrying the new mask settles it");
-        assert!(ok.contains("\"ok\": true"), "{ok}");
-        assert!(ok.contains("\"rr_raw_keep\": \"0x244\""), "{ok}");
+        for (seq, requested, raw, effective) in [
+            (1, "f", dlss::RR_PRESET_F, "f"),
+            (2, "default", dlss::RR_PRESET_DEFAULT, "e"),
+            (3, "e", dlss::RR_PRESET_E, "e"),
+        ] {
+            std::fs::write(
+                &req_path,
+                format!(r#"{{"seq": {seq}, "arm": "rr_preset", "rr_preset": "{requested}"}}"#),
+            )
+            .unwrap();
+            let present = 10 * seq;
+            let now = t0 + Duration::from_millis(100 * seq);
+            ctrl.poll_present_with_probe(&req_path, present, now, probe);
+            assert_eq!(dlss::dispatch_preset(true), raw);
+            probe.reset_req_gen = dlss::reset_req_gen();
+            ctrl.poll_present_with_probe(&req_path, present + MIN_SETTLE_PRESENTS, now, probe);
+            assert!(!ack_path.exists(), "{requested} ACK preceded the reset");
 
-        std::fs::remove_file(ack_path_for(&req_path)).unwrap();
-        std::fs::write(&req_path, r#"{"seq": 2, "arm": "keep_244_refused", "rr_raw_keep": "244"}"#).unwrap();
-        ctrl.poll_present_with_probe(&req_path, 30, t0 + Duration::from_millis(100), with(0x444, None));
-        ctrl.poll_present_with_probe(&req_path, 32, t0, with(0x444, Some((0x244, rrraw::Refusal::Abi("user_data")))));
-        let refused = ack_of(&req_path).expect("a refused sibling ends the wait at once");
-        assert!(refused.contains("\"ok\": false"), "{refused}");
-        assert!(refused.contains("rr_raw_keep 244 refused: abi:user_data"), "{refused}");
-        assert!(refused.contains("\"rr_raw_keep\": \"0x444\""), "{refused}");
-        assert_eq!(current_seq(), 0, "a refused arm clears the applied sequence");
+            probe.reset_done_gen = probe.reset_req_gen;
+            ctrl.poll_present_with_probe(&req_path, present + MIN_SETTLE_PRESENTS + 1, now, probe);
+            let ack = std::fs::read_to_string(&ack_path).unwrap();
+            assert!(ack.contains(r#""ok": true"#), "{ack}");
+            assert!(ack.contains(&format!(r#""rr_preset": "{effective}""#)), "{ack}");
+            std::fs::remove_file(&ack_path).unwrap();
+        }
 
-        let _ = std::fs::remove_dir_all(req_path.parent().unwrap());
+        std::fs::remove_dir_all(req_path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_retired_raw_key_is_refused_by_name() {
+        for key in ["rr_raw", "rr_raw_keep", "rr_raw_guides", "rr_raw_specmv"] {
+            let error = parse_request(&format!(r#"{{"seq": 7, "arm": "old", "{key}": 1}}"#)).unwrap_err();
+            assert_eq!((error.seq, error.message), (7, format!("unknown field {key:?}")));
+        }
     }
 }

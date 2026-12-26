@@ -1,5 +1,40 @@
 use std::ffi::c_void;
 
+/// Consume the calling thread's one-shot note before another title fill.
+pub fn take_layout(handle: u64) -> Option<u64> {
+    crate::tablefill::noted(handle)
+}
+
+/// Apply tables, SRVs, UAVs and constants synchronously in title order.
+///
+/// # Safety
+/// The list is an open layer list owned by the caller. Each nonempty run
+/// supplies (first slot, address, count) with live u64 views or u32 words.
+/// Layouts must come from the corresponding fills on this thread.
+pub unsafe fn apply_roots(
+    list: *mut c_void,
+    compute: bool,
+    tables: &[(u32, u64, Option<u64>)],
+    runs: &[(u32, usize, usize); 3],
+) {
+    unsafe { crate::list::direct(list.cast(), compute, tables, runs) }
+}
+
+/// Whether root flushes hand their tables and roots to [`emit_flush`].
+pub fn emits() -> bool {
+    crate::pc_bindless::native_emit()
+}
+
+/// Takes one root flush whole: 0 refuses it, 1 has bound its tables and roots with no table written, 2 has staged it
+/// for a check and leaves the fills and binds to the caller.
+///
+/// # Safety
+/// The list is an open layer list owned by the caller. The words are those of `larp_recomp::sga_record::NATIVE_FLUSH_WORDS`
+/// and every object, layout and table address in them is live through the call.
+pub unsafe fn emit_flush(list: *mut c_void, words: &[usize; crate::draw::NATIVE_FLUSH_WORDS]) -> u8 {
+    unsafe { crate::list::native_flush(list.cast(), words) }
+}
+
 pub mod slot {
     pub const CLOSE: usize = 0x48;
     pub const DRAW_INSTANCED: usize = 0x60;
@@ -8,6 +43,10 @@ pub mod slot {
     pub const IA_SET_PRIMITIVE_TOPOLOGY: usize = 0xa0;
     pub const OM_SET_STENCIL_REF: usize = 0xc0;
     pub const SET_PIPELINE_STATE: usize = 0xc8;
+    pub const RESOURCE_BARRIER: usize = 0xd0;
+    pub const BEGIN_QUERY: usize = 0xe0;
+    pub const END_QUERY: usize = 0xe8;
+    pub const RESOLVE_QUERY_DATA: usize = 0xf0;
     pub const SET_DESCRIPTOR_HEAPS: usize = 0x100;
     pub const SET_COMPUTE_ROOT_SIGNATURE: usize = 0x108;
     pub const SET_COMPUTE_ROOT_DESCRIPTOR_TABLE: usize = 0x118;
@@ -21,11 +60,15 @@ pub mod slot {
     pub const IA_SET_INDEX_BUFFER: usize = 0x178;
     pub const IA_SET_VERTEX_BUFFERS: usize = 0x180;
     pub const EXECUTE_INDIRECT: usize = 0x1e8;
+    pub const WRITE_VALUE32: usize = 0x238;
+    pub const WRITE_VALUE64: usize = 0x240;
+    pub const WAIT_VALUE64: usize = 0x250;
     pub const COPY_RESOURCE_X: usize = 0x2b0;
     pub const RS_SET_SHADING_RATE_IMAGE: usize = 0x3f8;
     pub const SET_PACKED_STATE: usize = 0x400;
     pub const DISPATCH_MESH: usize = 0x408;
     pub const PIPELINE_SYNC: usize = 0x418;
+    pub const PIPELINE_SYNC_WAIT: usize = 0x420;
     pub const RESET_X: usize = 0x458;
     pub const BARRIER_GROUPS: usize = 0x490;
 }
@@ -40,13 +83,24 @@ pub mod device_slot {
     pub const CREATE_RENDER_TARGET_VIEW: usize = 0xa0;
     pub const CREATE_DEPTH_STENCIL_VIEW: usize = 0xa8;
     pub const COPY_DESCRIPTORS_SIMPLE: usize = 0xc0;
+    pub const GET_RESOURCE_ALLOCATION_INFO: usize = 0xc8;
     pub const CREATE_COMMITTED_RESOURCE: usize = 0xd8;
     pub const CREATE_FENCE: usize = 0x120;
     pub const CREATE_QUERY_HEAP: usize = 0x138;
+    pub const CONSOLE_190: usize = 0x190;
     pub const CREATE_SAMPLER: usize = 0x1e8;
+    pub const CREATE_PIPELINE_STATE_X_218: usize = 0x218;
     pub const CREATE_PLACED_SHADER_RESOURCE_VIEW: usize = 0x230;
     pub const CREATE_PLACED_UNORDERED_ACCESS_VIEW: usize = 0x238;
+    pub const SET_FRAME_INTERVAL_X: usize = 0x270;
+    pub const SCHEDULE_FRAME_EVENT_X: usize = 0x278;
+    pub const GET_FRAME_STATISTICS_X: usize = 0x288;
+    pub const WAIT_FRAME_EVENT_X: usize = 0x280;
     pub const CREATE_PLACED_RESOURCE: usize = 0x428;
+}
+
+pub mod queue_slot {
+    pub const GET_TIMESTAMP_FREQUENCY: usize = 0x90;
 }
 
 pub mod heap_slot {
@@ -302,6 +356,26 @@ type BarrierGroups = unsafe extern "system" fn(*mut c_void, u32, *const BarrierG
 type DescriptorHeaps = unsafe extern "system" fn(*mut c_void, u32, *const u64);
 type PackedState = unsafe extern "system" fn(*mut c_void, *const u32);
 type PipelineSync = unsafe extern "system" fn(*mut c_void, u32, u32, u64, u64);
+type QueryMark = unsafe extern "system" fn(*mut c_void, u64, u32, u32);
+type ResolveQueryData = unsafe extern "system" fn(*mut c_void, u64, u32, u32, u32, u64, u64);
+type WriteValue32 = unsafe extern "system" fn(*mut c_void, u64, u32, u32, u32);
+type WriteValue64 = unsafe extern "system" fn(*mut c_void, u64, u64, u32, u32);
+type WaitValue64 = unsafe extern "system" fn(*mut c_void, u64, u32, u64, u32);
+type GetResourceAllocationInfo =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, *const c_void) -> *mut c_void;
+type DeviceConsole190 =
+    unsafe extern "system" fn(*mut c_void, *const c_void, u32, *const c_void) -> i32;
+type SetFrameIntervalX = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32) -> i32;
+type ScheduleFrameEventX =
+    unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void, u32) -> i32;
+type GetFrameStatisticsX =
+    unsafe extern "system" fn(*mut c_void, u64, u32, *mut u32, *mut c_void) -> i32;
+type QueueTimestampFrequency = unsafe extern "system" fn(*mut c_void, *mut u64) -> i32;
+type ResourceBarrier = unsafe extern "system" fn(*mut c_void, u32, *const c_void);
+type CreatePipelineStateX218 =
+    unsafe extern "system" fn(*mut c_void, *const c_void, *const c_void, *mut *mut c_void) -> i32;
+type WaitFrameEventX =
+    unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void, u32, *mut u64) -> i32;
 type RegisterAllocator = unsafe extern "system" fn(*mut c_void, usize, *mut c_void);
 type CreateAllocator =
     unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> i32;
@@ -782,6 +856,168 @@ pub unsafe extern "system" fn pipeline_sync(
 }
 
 /// # Safety
+/// `list` is null or a live, open command list object owned by the calling thread.
+pub unsafe extern "system" fn begin_query(list: *mut c_void, heap: u64, kind: u32, index: u32) {
+    if list.is_null() {
+        return;
+    }
+    unsafe { method_at::<QueryMark>(list, slot::BEGIN_QUERY)(list, heap, kind, index) }
+}
+
+/// # Safety
+/// `list` is null or a live, open command list object owned by the calling thread.
+pub unsafe extern "system" fn end_query(list: *mut c_void, heap: u64, kind: u32, index: u32) {
+    if list.is_null() {
+        return;
+    }
+    unsafe { method_at::<QueryMark>(list, slot::END_QUERY)(list, heap, kind, index) }
+}
+
+/// # Safety
+/// `list` is null or a live, open command list object owned by the calling thread.
+pub unsafe extern "system" fn resolve_query_data(
+    list: *mut c_void,
+    heap: u64,
+    kind: u32,
+    start: u32,
+    count: u32,
+    dst_buffer: u64,
+    dst_offset: u64,
+) {
+    if list.is_null() {
+        return;
+    }
+    unsafe {
+        method_at::<ResolveQueryData>(list, slot::RESOLVE_QUERY_DATA)(
+            list, heap, kind, start, count, dst_buffer, dst_offset,
+        );
+    }
+}
+
+/// # Safety
+/// `list` is null or a live, open command list object owned by the calling thread.
+pub unsafe extern "system" fn write_value32(
+    list: *mut c_void,
+    address: u64,
+    value: u32,
+    flags: u32,
+    extra: u32,
+) {
+    if list.is_null() {
+        return;
+    }
+    unsafe { method_at::<WriteValue32>(list, slot::WRITE_VALUE32)(list, address, value, flags, extra) }
+}
+
+/// # Safety
+/// `list` is null or a live, open command list object owned by the calling thread.
+pub unsafe extern "system" fn write_value64(
+    list: *mut c_void,
+    address: u64,
+    value: u64,
+    flags: u32,
+    extra: u32,
+) {
+    if list.is_null() {
+        return;
+    }
+    unsafe { method_at::<WriteValue64>(list, slot::WRITE_VALUE64)(list, address, value, flags, extra) }
+}
+
+/// # Safety
+/// `list` is null or a live, open command list object owned by the calling thread.
+pub unsafe extern "system" fn wait_value64(
+    list: *mut c_void,
+    address: u64,
+    op: u32,
+    value: u64,
+    flags: u32,
+) {
+    if list.is_null() {
+        return;
+    }
+    unsafe { method_at::<WaitValue64>(list, slot::WAIT_VALUE64)(list, address, op, value, flags) }
+}
+
+/// # Safety
+/// `list` is null or a live, open command list object owned by the calling thread, and
+/// `barriers` points to `count` valid legacy `D3D12_RESOURCE_BARRIER` descriptors.
+pub unsafe extern "system" fn resource_barrier(
+    list: *mut c_void,
+    count: u32,
+    barriers: *const c_void,
+) {
+    if list.is_null() {
+        return;
+    }
+    unsafe { method_at::<ResourceBarrier>(list, slot::RESOURCE_BARRIER)(list, count, barriers) }
+}
+
+/// # Safety
+/// `device` is null or a live device object, `out` is a valid writable 16-byte
+/// `D3D12_RESOURCE_ALLOCATION_INFO`, and `descs` points to `count` valid resource descriptors.
+pub unsafe extern "system" fn get_resource_allocation_info(
+    out: *mut c_void,
+    device: *mut c_void,
+    visible_mask: u32,
+    count: u32,
+    descs: *const c_void,
+) -> *mut c_void {
+    if device.is_null() {
+        return out;
+    }
+    unsafe {
+        method_at::<GetResourceAllocationInfo>(device, device_slot::GET_RESOURCE_ALLOCATION_INFO)(
+            out,
+            device,
+            visible_mask,
+            count,
+            descs,
+        )
+    }
+}
+
+/// # Safety
+/// `device` is null or a live device object, `desc` and `iid` are valid pointers, and `out` is
+/// writable.
+pub unsafe extern "system" fn create_pipeline_state_x_218(
+    device: *mut c_void,
+    desc: *const c_void,
+    iid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if device.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        method_at::<CreatePipelineStateX218>(device, device_slot::CREATE_PIPELINE_STATE_X_218)(
+            device, desc, iid, out,
+        )
+    }
+}
+
+/// # Safety
+/// `device` is null or a live device object, `list` is null or a valid list pointer, and `token`
+/// is a valid writable `u64` out pointer.
+pub unsafe extern "system" fn wait_frame_event_x(
+    device: *mut c_void,
+    kind: u32,
+    timeout_ms: u32,
+    list: *const c_void,
+    flags: u32,
+    token: *mut u64,
+) -> i32 {
+    if device.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        method_at::<WaitFrameEventX>(device, device_slot::WAIT_FRAME_EVENT_X)(
+            device, kind, timeout_ms, list, flags, token,
+        )
+    }
+}
+
+/// # Safety
 /// `allocator` is null or a live command allocator and `callback` is the title entry it calls
 /// with `owner`.
 pub unsafe extern "system" fn register_allocator(
@@ -1128,6 +1364,103 @@ pub unsafe extern "system" fn release(object: *mut c_void) -> u32 {
     unsafe { method_at::<Release>(object, object_slot::RELEASE)(object) }
 }
 
+pub unsafe extern "system" fn pipeline_sync_wait_u32(list: *mut c_void, mode: u32) {
+    if list.is_null() {
+        return;
+    }
+    unsafe { method_at::<Words1>(list, slot::PIPELINE_SYNC_WAIT)(list, mode) }
+}
+
+pub unsafe extern "system" fn device_console_190(
+    device: *mut c_void,
+    callback: *const c_void,
+    flags: u32,
+    aux: *const c_void,
+) -> i32 {
+    if device.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        method_at::<DeviceConsole190>(device, device_slot::CONSOLE_190)(
+            device, callback, flags, aux,
+        )
+    }
+}
+
+pub unsafe extern "system" fn set_frame_interval_x(
+    device: *mut c_void,
+    output: *mut c_void,
+    length: u32,
+    period: u32,
+    flags: u32,
+) -> i32 {
+    if device.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        method_at::<SetFrameIntervalX>(device, device_slot::SET_FRAME_INTERVAL_X)(
+            device, output, length, period, flags,
+        )
+    }
+}
+
+pub unsafe extern "system" fn schedule_frame_event_x(
+    device: *mut c_void,
+    kind: u32,
+    offset: u32,
+    list: *const c_void,
+    flags: u32,
+) -> i32 {
+    if device.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        method_at::<ScheduleFrameEventX>(device, device_slot::SCHEDULE_FRAME_EVENT_X)(
+            device, kind, offset, list, flags,
+        )
+    }
+}
+
+pub unsafe extern "system" fn get_frame_statistics_x(
+    device: *mut c_void,
+    token: u64,
+    kinds: u32,
+    count: *mut u32,
+    out: *mut c_void,
+) -> i32 {
+    if device.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        method_at::<GetFrameStatisticsX>(device, device_slot::GET_FRAME_STATISTICS_X)(
+            device, token, kinds, count, out,
+        )
+    }
+}
+
+pub unsafe extern "system" fn queue_get_timestamp_frequency(
+    queue: *mut c_void,
+    out: *mut u64,
+) -> i32 {
+    if queue.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        method_at::<QueueTimestampFrequency>(queue, queue_slot::GET_TIMESTAMP_FREQUENCY)(queue, out)
+    }
+}
+
+/// The title created texture `resource` with initial data already in its memory.
+///
+/// # Safety
+/// `resource` is null or a live object of the layer.
+pub unsafe extern "system" fn texture_contents_created(resource: *mut c_void) {
+    let resource = resource.cast_const().cast();
+    if crate::resource::is_resource(resource) {
+        crate::texevents::created_with_contents(resource);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1191,6 +1524,13 @@ mod tests {
             set(slot::SET_DESCRIPTOR_HEAPS, descriptor_heaps as *const ());
             set(slot::SET_PACKED_STATE, packed_state as *const ());
             set(slot::PIPELINE_SYNC, pipeline_syncs as *const ());
+            set(slot::BEGIN_QUERY, begin_queries as *const ());
+            set(slot::END_QUERY, end_queries as *const ());
+            set(slot::RESOLVE_QUERY_DATA, resolve_queries as *const ());
+            set(slot::WRITE_VALUE32, write_values32 as *const ());
+            set(slot::WRITE_VALUE64, write_values64 as *const ());
+            set(slot::WAIT_VALUE64, wait_values64 as *const ());
+            set(slot::RESOURCE_BARRIER, resource_barriers as *const ());
             set(
                 slot::SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
                 root_address::<{ slot::SET_COMPUTE_ROOT_DESCRIPTOR_TABLE }> as *const (),
@@ -1268,6 +1608,9 @@ mod tests {
                     resource_view::<{ device_slot::CREATE_DEPTH_STENCIL_VIEW }> as *const (),
                 ),
                 (device_slot::COPY_DESCRIPTORS_SIMPLE, copies_descriptors as *const ()),
+                (device_slot::GET_RESOURCE_ALLOCATION_INFO, gets_allocation_info as *const ()),
+                (device_slot::CREATE_PIPELINE_STATE_X_218, creates_pipeline_x_218 as *const ()),
+                (device_slot::WAIT_FRAME_EVENT_X, waits_frame_event_x as *const ()),
                 (
                     device_slot::CREATE_SAMPLER,
                     described_view::<{ device_slot::CREATE_SAMPLER }> as *const (),
@@ -1419,6 +1762,98 @@ mod tests {
         mask: u64,
     ) {
         log(this, slot::PIPELINE_SYNC, vec![action.into(), scope.into(), object, mask]);
+    }
+
+    unsafe extern "system" fn begin_queries(this: *mut c_void, heap: u64, kind: u32, index: u32) {
+        log(this, slot::BEGIN_QUERY, vec![heap, kind.into(), index.into()]);
+    }
+
+    unsafe extern "system" fn end_queries(this: *mut c_void, heap: u64, kind: u32, index: u32) {
+        log(this, slot::END_QUERY, vec![heap, kind.into(), index.into()]);
+    }
+
+    unsafe extern "system" fn resolve_queries(
+        this: *mut c_void,
+        heap: u64,
+        kind: u32,
+        start: u32,
+        count: u32,
+        dst_buffer: u64,
+        dst_offset: u64,
+    ) {
+        log(this, slot::RESOLVE_QUERY_DATA, vec![heap, kind.into(), start.into(), count.into(), dst_buffer, dst_offset]);
+    }
+
+    unsafe extern "system" fn write_values32(this: *mut c_void, address: u64, value: u32, flags: u32, extra: u32) {
+        log(this, slot::WRITE_VALUE32, vec![address, value.into(), flags.into(), extra.into()]);
+    }
+
+    unsafe extern "system" fn write_values64(this: *mut c_void, address: u64, value: u64, flags: u32, extra: u32) {
+        log(this, slot::WRITE_VALUE64, vec![address, value, flags.into(), extra.into()]);
+    }
+
+    unsafe extern "system" fn wait_values64(this: *mut c_void, address: u64, op: u32, value: u64, flags: u32) {
+        log(this, slot::WAIT_VALUE64, vec![address, op.into(), value, flags.into()]);
+    }
+
+    unsafe extern "system" fn resource_barriers(this: *mut c_void, count: u32, barriers: *const c_void) {
+        log(this, slot::RESOURCE_BARRIER, vec![count.into(), barriers as u64]);
+    }
+
+    unsafe extern "system" fn gets_allocation_info(
+        out: *mut c_void,
+        this: *mut c_void,
+        visible_mask: u32,
+        count: u32,
+        descs: *const c_void,
+    ) -> *mut c_void {
+        log(
+            this,
+            device_slot::GET_RESOURCE_ALLOCATION_INFO,
+            vec![out as u64, visible_mask.into(), count.into(), descs as u64],
+        );
+        if !out.is_null() {
+            unsafe {
+                *(out.cast::<[u64; 2]>()) = [0x4000, 0x1000];
+            }
+        }
+        out
+    }
+
+    unsafe extern "system" fn creates_pipeline_x_218(
+        this: *mut c_void,
+        desc: *const c_void,
+        iid: *const c_void,
+        out: *mut *mut c_void,
+    ) -> i32 {
+        log(
+            this,
+            device_slot::CREATE_PIPELINE_STATE_X_218,
+            vec![desc as u64, iid as u64, out as u64],
+        );
+        if !out.is_null() {
+            unsafe { *out = made(device_slot::CREATE_PIPELINE_STATE_X_218) };
+        }
+        0
+    }
+
+    unsafe extern "system" fn waits_frame_event_x(
+        this: *mut c_void,
+        kind: u32,
+        timeout_ms: u32,
+        list: *const c_void,
+        flags: u32,
+        token: *mut u64,
+    ) -> i32 {
+        log(
+            this,
+            device_slot::WAIT_FRAME_EVENT_X,
+            vec![kind.into(), timeout_ms.into(), list as u64, flags.into(), token as u64],
+        );
+        if !token.is_null() {
+            unsafe { *token = 0xfeed_face_0000_0042 };
+        }
+        0
     }
 
     extern "system" fn described_view<const SLOT: usize>(
@@ -1950,6 +2385,243 @@ mod tests {
         assert_eq!(unsafe { create_fence(device.this(), 0, 1, nowhere, &mut outs[2]) }, FENCE_RESULT);
         assert_eq!(device.take(), vec![call(0x120, &[0, 1, 0])]);
         assert_eq!(outs[2], made(0x120));
+    }
+
+    #[test]
+    fn step5_query_and_fence_entry_points_forward_every_slot_and_ignore_null() {
+        let list = FakeList::new();
+        let null = std::ptr::null_mut();
+        unsafe {
+            begin_query(null, 1, 2, 3);
+            end_query(null, 1, 2, 3);
+            resolve_query_data(null, 1, 2, 3, 4, 5, 6);
+            write_value32(null, 1, 2, 3, 4);
+            write_value64(null, 1, 2, 3, 4);
+            wait_value64(null, 1, 7, 9, 1);
+
+            begin_query(list.this(), 0x100, 1, 5);
+            end_query(list.this(), 0x100, 1, 5);
+            resolve_query_data(list.this(), 0x100, 1, 2, 8, 0x200, 16);
+            write_value32(list.this(), 0x300, 0x42, 0, 0);
+            write_value64(list.this(), 0x400, 0x55, 0x800, 0);
+            wait_value64(list.this(), 0x500, 7, 0x99, 1);
+        }
+        assert_eq!(
+            list.take(),
+            vec![
+                call(slot::BEGIN_QUERY, &[0x100, 1, 5]),
+                call(slot::END_QUERY, &[0x100, 1, 5]),
+                call(slot::RESOLVE_QUERY_DATA, &[0x100, 1, 2, 8, 0x200, 16]),
+                call(slot::WRITE_VALUE32, &[0x300, 0x42, 0, 0]),
+                call(slot::WRITE_VALUE64, &[0x400, 0x55, 0x800, 0]),
+                call(slot::WAIT_VALUE64, &[0x500, 7, 0x99, 1]),
+            ]
+        );
+    }
+
+    #[test]
+    fn step5_b2_device_queue_and_list_slots_forward_and_guard_null() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static HIT_SLOT: AtomicU64 = AtomicU64::new(0);
+        static HIT_ARG: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "system" fn fake_alloc_info(
+            out: *mut c_void,
+            _dev: *mut c_void,
+            visible: u32,
+            count: u32,
+            descs: *const c_void,
+        ) -> *mut c_void {
+            HIT_SLOT.store(device_slot::GET_RESOURCE_ALLOCATION_INFO as u64, Ordering::Relaxed);
+            HIT_ARG.store(
+                ((visible as u64) << 32) ^ (count as u64) ^ (descs as u64),
+                Ordering::Relaxed,
+            );
+            if !out.is_null() {
+                unsafe {
+                    out.cast::<u64>().write(0x2000);
+                    out.cast::<u64>().add(1).write(0x1000);
+                }
+            }
+            out
+        }
+
+        unsafe extern "system" fn fake_190(
+            _dev: *mut c_void,
+            cb: *const c_void,
+            flags: u32,
+            aux: *const c_void,
+        ) -> i32 {
+            HIT_SLOT.store(device_slot::CONSOLE_190 as u64, Ordering::Relaxed);
+            HIT_ARG.store((cb as u64) ^ (flags as u64) ^ (aux as u64), Ordering::Relaxed);
+            19
+        }
+
+        unsafe extern "system" fn fake_set_interval(
+            _dev: *mut c_void,
+            out: *mut c_void,
+            length: u32,
+            period: u32,
+            flags: u32,
+        ) -> i32 {
+            HIT_SLOT.store(device_slot::SET_FRAME_INTERVAL_X as u64, Ordering::Relaxed);
+            HIT_ARG.store(
+                (out as u64) ^ ((length as u64) << 16) ^ ((period as u64) << 4) ^ (flags as u64),
+                Ordering::Relaxed,
+            );
+            27
+        }
+
+        unsafe extern "system" fn fake_schedule(
+            _dev: *mut c_void,
+            kind: u32,
+            offset: u32,
+            list: *const c_void,
+            flags: u32,
+        ) -> i32 {
+            HIT_SLOT.store(device_slot::SCHEDULE_FRAME_EVENT_X as u64, Ordering::Relaxed);
+            HIT_ARG.store(
+                ((kind as u64) << 24) ^ ((offset as u64) << 8) ^ (list as u64) ^ (flags as u64),
+                Ordering::Relaxed,
+            );
+            28
+        }
+
+        unsafe extern "system" fn fake_stats(
+            _dev: *mut c_void,
+            token: u64,
+            kinds: u32,
+            count: *mut u32,
+            out: *mut c_void,
+        ) -> i32 {
+            HIT_SLOT.store(device_slot::GET_FRAME_STATISTICS_X as u64, Ordering::Relaxed);
+            HIT_ARG.store(token ^ (kinds as u64) ^ (out as u64), Ordering::Relaxed);
+            if !count.is_null() {
+                unsafe { count.write(2) };
+            }
+            0
+        }
+
+        unsafe extern "system" fn fake_ts_freq(_q: *mut c_void, out: *mut u64) -> i32 {
+            HIT_SLOT.store(queue_slot::GET_TIMESTAMP_FREQUENCY as u64, Ordering::Relaxed);
+            if !out.is_null() {
+                unsafe { out.write(100_000_000) };
+            }
+            0
+        }
+
+        unsafe extern "system" fn fake_sync_wait(_l: *mut c_void, mode: u32) {
+            HIT_SLOT.store(slot::PIPELINE_SYNC_WAIT as u64, Ordering::Relaxed);
+            HIT_ARG.store(mode as u64, Ordering::Relaxed);
+        }
+
+        let mut table = [std::ptr::null::<()>(); SLOTS];
+        table[device_slot::GET_RESOURCE_ALLOCATION_INFO / 8] = fake_alloc_info as *const ();
+        table[device_slot::CONSOLE_190 / 8] = fake_190 as *const ();
+        table[device_slot::SET_FRAME_INTERVAL_X / 8] = fake_set_interval as *const ();
+        table[device_slot::SCHEDULE_FRAME_EVENT_X / 8] = fake_schedule as *const ();
+        table[device_slot::GET_FRAME_STATISTICS_X / 8] = fake_stats as *const ();
+        table[queue_slot::GET_TIMESTAMP_FREQUENCY / 8] = fake_ts_freq as *const ();
+        table[slot::PIPELINE_SYNC_WAIT / 8] = fake_sync_wait as *const ();
+        let mut obj = table.as_ptr();
+        let this = (&mut obj as *mut *const *const ()).cast::<c_void>();
+        let null = std::ptr::null_mut();
+
+        let mut info = [0u64; 2];
+        let mut stat_count = 6u32;
+        let mut freq = 0u64;
+        unsafe {
+            assert_eq!(get_resource_allocation_info(info.as_mut_ptr().cast(), null, 1, 1, null), info.as_mut_ptr().cast());
+            assert_eq!(device_console_190(null, null, 0, null), E_POINTER);
+            assert_eq!(set_frame_interval_x(null, null, 16667, 3, 0), E_POINTER);
+            assert_eq!(schedule_frame_event_x(null, 0, 0, null, 0), E_POINTER);
+            assert_eq!(get_frame_statistics_x(null, 1, 0x11100, &mut stat_count, null), E_POINTER);
+            assert_eq!(queue_get_timestamp_frequency(null, &mut freq), E_POINTER);
+            pipeline_sync_wait_u32(null, 3);
+
+            let ret = get_resource_allocation_info(info.as_mut_ptr().cast(), this, 1, 1, 0x44usize as *const c_void);
+            assert_eq!(ret, info.as_mut_ptr().cast());
+            assert_eq!(info, [0x2000, 0x1000]);
+            assert_eq!(HIT_SLOT.load(Ordering::Relaxed), device_slot::GET_RESOURCE_ALLOCATION_INFO as u64);
+            assert_eq!(HIT_ARG.load(Ordering::Relaxed), (1u64 << 32) ^ 1 ^ 0x44);
+
+            assert_eq!(device_console_190(this, 0x10usize as *const c_void, 0, 0x20usize as *const c_void), 19);
+            assert_eq!(HIT_SLOT.load(Ordering::Relaxed), device_slot::CONSOLE_190 as u64);
+            assert_eq!(HIT_ARG.load(Ordering::Relaxed), 0x30);
+
+            assert_eq!(set_frame_interval_x(this, null, 16667, 3, 0), 27);
+            assert_eq!(HIT_SLOT.load(Ordering::Relaxed), device_slot::SET_FRAME_INTERVAL_X as u64);
+            assert_eq!(HIT_ARG.load(Ordering::Relaxed), (16667u64 << 16) ^ (3u64 << 4));
+
+            assert_eq!(schedule_frame_event_x(this, 0, 500, null, 0), 28);
+            assert_eq!(HIT_SLOT.load(Ordering::Relaxed), device_slot::SCHEDULE_FRAME_EVENT_X as u64);
+            assert_eq!(HIT_ARG.load(Ordering::Relaxed), 500u64 << 8);
+
+            assert_eq!(get_frame_statistics_x(this, 0xabc, 0x11100, &mut stat_count, 0x80usize as *const c_void as *mut c_void), 0);
+            assert_eq!(stat_count, 2);
+            assert_eq!(HIT_SLOT.load(Ordering::Relaxed), device_slot::GET_FRAME_STATISTICS_X as u64);
+            assert_eq!(HIT_ARG.load(Ordering::Relaxed), 0xabc ^ 0x11100 ^ 0x80);
+
+            assert_eq!(queue_get_timestamp_frequency(this, &mut freq), 0);
+            assert_eq!(freq, 100_000_000);
+            assert_eq!(HIT_SLOT.load(Ordering::Relaxed), queue_slot::GET_TIMESTAMP_FREQUENCY as u64);
+
+            pipeline_sync_wait_u32(this, 3);
+            assert_eq!(HIT_SLOT.load(Ordering::Relaxed), slot::PIPELINE_SYNC_WAIT as u64);
+            assert_eq!(HIT_ARG.load(Ordering::Relaxed), 3);
+        }
+    }
+
+    #[test]
+    fn step5_b3_list_and_device_slots_forward_and_handle_null() {
+        let list = FakeList::new();
+        let dev = FakeList::device();
+        let null = std::ptr::null_mut();
+        let mut alloc_info = [0u64; 2];
+        let mut out_pso: *mut c_void = null;
+        let mut token = 0u64;
+        let barrier = [2u64, 0, 0, 0];
+        let desc = [1u32; 4];
+        let iid = [0x11u8; 16];
+        unsafe {
+            resource_barrier(null, 1, barrier.as_ptr().cast());
+            assert_eq!(
+                get_resource_allocation_info(alloc_info.as_mut_ptr().cast(), null, 1, 1, desc.as_ptr().cast()),
+                alloc_info.as_mut_ptr().cast(),
+            );
+            assert_eq!(create_pipeline_state_x_218(null, desc.as_ptr().cast(), iid.as_ptr().cast(), &mut out_pso), E_POINTER);
+            assert_eq!(wait_frame_event_x(null, 0, u32::MAX, std::ptr::null(), 0, &mut token), E_POINTER);
+
+            resource_barrier(list.this(), 1, barrier.as_ptr().cast());
+            assert_eq!(
+                get_resource_allocation_info(alloc_info.as_mut_ptr().cast(), dev.this(), 1, 1, desc.as_ptr().cast()),
+                alloc_info.as_mut_ptr().cast(),
+            );
+            assert_eq!(create_pipeline_state_x_218(dev.this(), desc.as_ptr().cast(), iid.as_ptr().cast(), &mut out_pso), 0);
+            assert_eq!(wait_frame_event_x(dev.this(), 0, u32::MAX, std::ptr::null(), 0, &mut token), 0);
+        }
+        assert_eq!(alloc_info, [0x4000, 0x1000]);
+        assert_eq!(out_pso, made(device_slot::CREATE_PIPELINE_STATE_X_218));
+        assert_eq!(token, 0xfeed_face_0000_0042);
+        assert_eq!(list.take(), vec![call(slot::RESOURCE_BARRIER, &[1, barrier.as_ptr() as u64])]);
+        assert_eq!(
+            dev.take(),
+            vec![
+                call(
+                    device_slot::GET_RESOURCE_ALLOCATION_INFO,
+                    &[alloc_info.as_mut_ptr() as u64, 1, 1, desc.as_ptr() as u64],
+                ),
+                call(
+                    device_slot::CREATE_PIPELINE_STATE_X_218,
+                    &[desc.as_ptr() as u64, iid.as_ptr() as u64, (&mut out_pso as *mut *mut c_void) as u64],
+                ),
+                call(
+                    device_slot::WAIT_FRAME_EVENT_X,
+                    &[0, u32::MAX as u64, 0, 0, (&mut token as *mut u64) as u64],
+                ),
+            ]
+        );
     }
 
     #[test]

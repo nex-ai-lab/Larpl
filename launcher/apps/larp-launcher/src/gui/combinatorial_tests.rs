@@ -85,8 +85,7 @@ fn fluxer_dirty_v053_v060_folder_migration_preserves_saves_and_quarantines_shade
     let mut a = open(root)?;
     let report = a.migration.as_ref().context("migration notice")?;
     assert!(report.migrated && report.tree_tess_carryover);
-    assert_eq!(report.dropped_dead_keys, 6); // Launcher pacing -> display.frame_pacing; dark_edges -> graphics.vignette.
-    assert!(a.cfg.addons.ultimate_edition && !a.cfg.addons.vice_city_pack);
+    assert_eq!(report.dropped_dead_keys, 7); // Launcher pacing -> display.frame_pacing; dark_edges -> graphics.vignette.
     let archive = report.archived_dir.as_ref().context("legacy archive")?;
     assert_eq!(fs::read_to_string(archive.join("options.ini"))?, options);
     assert!(!root.join("options.ini").exists());
@@ -140,9 +139,15 @@ fn fluxer_dirty_v053_v060_folder_migration_preserves_saves_and_quarantines_shade
 fn all_registry_rows_keep_their_canonical_locations_defaults_and_domains() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut a = app(dir.path())?;
+    a.show_advanced = true;
     let default = LmbDoc::new();
     assert!(ROW + ROWS.len() as u32 <= TITLE);
     assert_eq!(ROWS.len(), REGISTRY.len() + RAW_BLOCK_REGISTRY.len());
+    let help = |when| match when {
+        registry::When::Live => "Can be changed in F10 during play.",
+        registry::When::FrameReset => "Takes effect when the game resets the renderer.",
+        registry::When::Restart => "Takes effect on game restart.",
+    };
     for def in REGISTRY {
         let row = ROWS.iter().enumerate().find(|(_, row)| {
             matches!(row.source, SearchHit::Setting(candidate) if candidate.id == def.id)
@@ -151,23 +156,19 @@ fn all_registry_rows_keep_their_canonical_locations_defaults_and_domains() -> Re
         assert_eq!(row.location(), (def.section, def.key));
         assert_eq!(row.value(&default), def.default);
         assert_eq!(row.title, def.label);
-        let help = match def.when {
-            registry::When::Live => "Can be changed in F10 during play.",
-            registry::When::FrameReset => "Takes effect when the game resets the renderer.",
-            registry::When::Restart => "Takes effect on game restart.",
-        };
-        assert_eq!(row.help, help, "{}", def.key);
+        let expected_help =
+            if def.when == registry::When::Live && def.surface == registry::Surface::LauncherOnly {
+                ""
+            } else {
+                help(def.when)
+            };
+        assert_eq!(row.help, expected_help, "{}", def.key);
         let page = PAGES
             .into_iter()
             .find(|p| p.section() == Some(row.section))
             .unwrap();
         a.goto(page);
-        assert_eq!(
-            a.items().contains(&Item::Row(i)),
-            def.id != SettingId::RrRtBlend,
-            "{} on {page:?}",
-            def.key
-        );
+        assert!(a.items().contains(&Item::Row(i)), "{} on {page:?}", def.key);
         let values = match def.kind {
             registry::Kind::Enum(choices) => {
                 assert_eq!(
@@ -185,9 +186,6 @@ fn all_registry_rows_keep_their_canonical_locations_defaults_and_domains() -> Re
             registry::Kind::FloatStep { values } => values.iter().map(f64::to_string).collect(),
             registry::Kind::Bool => vec!["on".into(), "off".into()],
             registry::Kind::IntRange { min, max, .. } => vec![min.to_string(), max.to_string()],
-            registry::Kind::Text if def.id == SettingId::ExtraIds => {
-                vec!["ABCD1234, WXYZ9876".into()]
-            }
             registry::Kind::Text => vec!["2".into()],
         };
         for value in values {
@@ -215,7 +213,7 @@ fn all_registry_rows_keep_their_canonical_locations_defaults_and_domains() -> Re
     for raw in RAW_BLOCK_REGISTRY {
         let i = key(raw.key);
         assert!(a.items().contains(&Item::Row(i)), "{}", raw.key);
-        assert_eq!(ROWS[i].help, "Takes effect on game restart.", "{}", raw.key);
+        assert_eq!(ROWS[i].help, help(raw.when), "{}", raw.key);
         a.set_row(i, raw.choices[0].text)?;
         assert!(a.settings.get("raw_block", raw.key).is_some());
     }
@@ -270,6 +268,30 @@ fn controls_follow_shared_search_and_unified_dropdowns() -> Result<()> {
 }
 
 #[test]
+fn the_legacy_audio_clamp_starts_off_and_stays_saved_where_the_game_reads_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    installation(root)?;
+    let clamp = key("legacy_audio_clamp");
+    let on_disk = || -> Result<LmbDoc> { Ok(LmbDoc::parse(&fs::read_to_string(root.join("lmb.toml"))?)) };
+    let mut a = open(root)?;
+    assert_eq!(ROWS[clamp].value(&a.cfg.document()), "off");
+    assert_eq!(ROWS[clamp].help, "Takes effect on game restart.");
+    a.set_row(clamp, "on")?;
+    a.commit()?;
+    a.set_row(key("boot_hint"), "off")?;
+    a.commit()?;
+    assert_eq!(on_disk()?.get("audio", "legacy_audio_clamp"), Some(&LmbValue::Bool(true)));
+    drop(a);
+    let mut a = open(root)?;
+    assert_eq!(ROWS[clamp].value(&a.cfg.document()), "on");
+    a.set_row(clamp, "off")?;
+    a.commit()?;
+    assert_ne!(on_disk()?.get("audio", "legacy_audio_clamp"), Some(&LmbValue::Bool(true)));
+    Ok(())
+}
+
+#[test]
 fn templates_apply_detect_custom_and_round_trip_portably() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut a = app(dir.path())?;
@@ -297,17 +319,26 @@ fn templates_apply_detect_custom_and_round_trip_portably() -> Result<()> {
         a.flush()?;
     }
     a.preset(0)?;
-    // Non-template-owned edits also update the label.
+    // Personal (UserPersonal) edits preserve the active preset label.
     a.set_row(key("boot_hint"), "off")?;
-    assert_eq!(a.subtitle(), "Custom");
+    assert_eq!(a.active_preset(), "ps5_pro");
+    assert_eq!(a.subtitle(), "PS5 Pro");
     a.flush()?;
     a.reload_cfg();
-    assert_eq!(a.subtitle(), "Custom");
+    assert_eq!(a.active_preset(), "ps5_pro");
+    assert_eq!(a.subtitle(), "PS5 Pro");
+    // Quality edits keep the base preset name with (modified).
+    a.set_row(key("upscaler_mode"), "native")?;
+    assert_eq!(a.active_preset(), "Custom");
+    assert_eq!(a.subtitle(), "PS5 Pro (modified)");
+    a.flush()?;
+    a.reload_cfg();
+    assert_eq!(a.active_preset(), "Custom");
+    assert_eq!(a.subtitle(), "PS5 Pro (modified)");
 
     a.save_now("Machine settings", |cfg| {
         cfg.meta.cache_dir = dir.path().join("my-cache").to_string_lossy().into_owned();
         cfg.display.monitor = "2".into();
-        cfg.addons.extra_ids = vec!["PRIVATEID".into()];
         cfg.updates.channel = "experimental".into();
         cfg.overrides.insert("LARP_FG_BACKEND".into(), "off".into());
         Ok(())
@@ -318,8 +349,6 @@ fn templates_apply_detect_custom_and_round_trip_portably() -> Result<()> {
     for token in [
         "my-cache",
         "monitor =",
-        "PRIVATEID",
-        "[addons]",
         "[updates]",
         "[overrides]",
     ] {
@@ -338,7 +367,6 @@ fn templates_apply_detect_custom_and_round_trip_portably() -> Result<()> {
         "2 levels down"
     );
     assert_eq!(a.cfg.display.monitor, "2");
-    assert_eq!(a.cfg.addons.extra_ids, ["PRIVATEID"]);
     assert_eq!(a.cfg.updates.channel, "experimental");
     assert_eq!(a.cfg.overrides["LARP_FG_BACKEND"], "off");
     assert!(
@@ -523,7 +551,7 @@ fn game_owner_locks_all_saves_and_exit_reloads_f10_settings() -> Result<()> {
     a.next_game_probe = Instant::now();
     a.poll()?;
     assert!(!a.enabled(i));
-    assert!(a.banners()[0].text.contains("edit settings in F10"));
+    assert!(a.notices()[0].text.contains("Edit settings in F10"));
     assert!(store::save_lmb(root, &a.cfg, "concurrent").is_err());
     assert_eq!(fs::read(&path)?, previous);
     let mut game_doc = LmbDoc::parse(std::str::from_utf8(&previous)?);
@@ -693,13 +721,15 @@ fn dirty_config_preset_switch_wipes_quality_and_raw_keys_and_preserves_personal_
         doc.get("graphics", "rt_ultra"),
         Some(&LmbValue::from("crisp"))
     );
-    assert_eq!(doc.get("graphics", "rr_raw"), Some(&LmbValue::Bool(true)));
     assert!(doc.get("raw_block", "grass_lod").is_none());
     assert_eq!(reloaded.display.frame_rate, 120);
     assert_eq!(reloaded.display.hdr_paper_white, 250);
     assert_eq!(reloaded.graphics.card_budget, 6144);
 
-    // PS5 Pro -> High End PC parity: all 11 RT/lighting keys remain at >= PS5 Pro quality.
+    assert_eq!(reloaded.graphics.upscaler_mode, "balanced");
+    assert_eq!(reloaded.graphics.frame_generation, "2x");
+
+    // Switching to High-End PC applies its own lighting and ray tracing settings.
     a.preset(4)?;
     assert_eq!(a.active_preset(), "high_end_pc");
     let reloaded = store::load_lmb(root)?;
@@ -713,6 +743,7 @@ fn dirty_config_preset_switch_wipes_quality_and_raw_keys_and_preserves_personal_
     assert_eq!(reloaded.graphics.card_budget, 6144);
     for (section, key, expected) in [
         ("raw_block", "lighting_quality", "ultra"),
+        ("raw_block", "particle_quality", "ultra"),
         ("raw_block", "rt_directional_shadows", "low"),
         ("raw_block", "rt_lod_light_shadows", "true"),
         ("raw_block", "rt_dynamic_shadows", "true"),
@@ -720,7 +751,7 @@ fn dirty_config_preset_switch_wipes_quality_and_raw_keys_and_preserves_personal_
         ("graphics", "reflection_quality", "ultra"),
         ("raw_block", "mirror_quality", "ultra"),
         ("raw_block", "shadow_alpha_tinted_shadows", "true"),
-        ("raw_block", "map_msaa", "true"),
+        ("raw_block", "bvh_quality", "ultra+"),
         ("raw_block", "directional_screen_space_shadow_quality", "3"),
         ("raw_block", "decoration_resolution_shift", "0"),
     ] {
@@ -732,59 +763,11 @@ fn dirty_config_preset_switch_wipes_quality_and_raw_keys_and_preserves_personal_
             "High-End PC parity mismatch on [{section}] {key}"
         );
     }
-    Ok(())
-}
-
-#[test]
-fn rr_raw_gui_row_roundtrips_through_save_lmb_checked_and_keeps_v07_env_minimal() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    let mut a = app(root)?;
-    rtx(&mut a);
-    let idx = key("rr_raw");
-    let row = ROWS[idx];
-    assert_eq!(row.title, "Beer RR (Raw Reflections)");
-    assert_eq!(row.section, rows::Section::Core);
-    assert!(matches!(row.kind, rows::Kind::Toggle));
-    assert_eq!(row.default(), "off");
-    assert_eq!(row.help, "Takes effect on game restart.");
-    assert_eq!(row.value(&a.settings), "off");
-
-    a.goto(Page::Graphics);
-    assert!(a.items().contains(&Item::Row(idx)));
-    a.set_row(idx, "on")?;
-    a.flush()?;
-
-    let reloaded = store::load_lmb(root)?;
     assert_eq!(
-        reloaded.document().get("graphics", "rr_raw"),
+        doc.get("raw_block", "map_msaa"),
         Some(&LmbValue::Bool(true))
     );
-    assert_eq!(row.value(&reloaded.document()), "on");
-
-    // v07_env stays minimal: rr_raw travels via lmb.toml, not LARP_RR_RAW env var.
-    let (env, _) = frontier::v07_env(root, &reloaded, &frontier::Host::default())?;
-    assert!(
-        !env.contains_key("LARP_RR_RAW"),
-        "v07_env must not leak LARP_RR_RAW: {env:?}"
-    );
     Ok(())
-}
-
-fn rtx(a: &mut AppState) {
-    a.hw.vendor = Some(0x10de);
-    a.hw.gpu = Some("NVIDIA GeForce RTX 4090".into());
-}
-
-fn seed(a: &mut AppState, graphics: &[(&str, LmbValue)]) -> Result<()> {
-    a.save_now("Seed", |cfg| {
-        cfg.edit_document(|doc| {
-            for (name, value) in graphics {
-                doc.set("graphics", name, value.clone());
-            }
-        });
-        Ok(())
-    })
 }
 
 fn graphics(root: &Path, name: &str) -> Result<Option<String>> {
@@ -794,267 +777,22 @@ fn graphics(root: &Path, name: &str) -> Result<Option<String>> {
         .and_then(LmbValue::scalar_text))
 }
 
-const BEER_RR_COMBO: [&str; 5] = [
-    "upscaler",
-    "ray_reconstruction",
-    "rt_ultra",
-    "rr_rt_blend",
-    "rr_raw",
-];
-
-fn combo(root: &Path) -> Result<Vec<String>> {
-    BEER_RR_COMBO
-        .iter()
-        .map(|name| Ok(graphics(root, name)?.unwrap_or_default()))
-        .collect()
-}
-
 #[test]
-fn beer_rr_sits_beside_ray_reconstruction_on_the_graphics_page_and_is_searchable() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let mut a = app(dir.path())?;
-    let idx = key("rr_raw");
-    assert_eq!(idx, key("ray_reconstruction") + 1);
-    assert_eq!(ROWS.len(), REGISTRY.len() + RAW_BLOCK_REGISTRY.len());
-
-    a.goto(Page::Graphics);
-    let shown = a.items();
-    let at = |name: &str| shown.iter().position(|item| *item == Item::Row(key(name)));
+fn built_in_card_summaries_use_the_preset_quality_and_frame_generation() {
+    let summaries: Vec<_> = BUILTIN_PRESETS.iter().map(paint::preset_summary).collect();
     assert_eq!(
-        at("rr_raw"),
-        at("ray_reconstruction").map(|i| i + 1),
-        "{shown:?}"
+        summaries,
+        [
+            "Balanced RR · 2× FG",
+            "Quality · 2× FG",
+            "Balanced · 2× FG",
+            "Quality · 2× FG",
+            "Balanced RR · 2× FG"
+        ]
     );
-    assert!(at("rr_raw") < at("rt_ultra"));
-    a.goto(Page::Experimental);
-    assert!(!a.items().contains(&Item::Row(idx)));
-
-    for query in [
-        "beer",
-        "rr",
-        "raw",
-        "reflections",
-        "beer rr",
-        "raw reflections",
-    ] {
-        a.goto(Page::Controls);
-        a.settings_search = query.into();
-        assert!(a.items().contains(&Item::Row(idx)), "{query}");
-    }
-    assert!(
-        ROWS[idx]
-            .about
-            .contains("DLSS + Ray Reconstruction + RT Quality (Crisp) + Raw Reflections")
-    );
-    Ok(())
-}
-
-#[test]
-fn turning_beer_rr_on_wires_the_whole_combo_and_turning_it_off_only_clears_rr_raw() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    let mut a = app(root)?;
-    rtx(&mut a);
-    seed(
-        &mut a,
-        &[
-            ("upscaler", "fsr".into()),
-            ("ray_reconstruction", LmbValue::Bool(false)),
-            ("rt_ultra", "off".into()),
-            ("rr_rt_blend", "on".into()),
-        ],
-    )?;
-    assert_eq!(combo(root)?, ["fsr", "false", "off", "off", ""]);
-
-    a.goto(Page::Graphics);
-    a.row_activate(key("rr_raw"), 1, None)?;
-    a.flush()?;
-    assert_eq!(combo(root)?, ["dlss", "true", "crisp", "off", "true"]);
-    assert_eq!(
-        a.message,
-        "Beer RR enabled: DLSS + Ray Reconstruction + RT Quality (Crisp) + Raw Reflections"
-    );
-    let on_disk = fs::read_to_string(root.join("lmb.toml"))?;
-    for line in [
-        "upscaler = \"dlss\"",
-        "ray_reconstruction = true",
-        "rt_ultra = \"crisp\"",
-        "rr_rt_blend = \"off\"",
-        "rr_raw = true",
-    ] {
-        assert!(on_disk.contains(line), "{line}\n{on_disk}");
-    }
-    assert_eq!(store::load_lmb(root)?, a.cfg);
-
-    a.row_activate(key("rr_raw"), 1, None)?;
-    a.flush()?;
-    assert_eq!(combo(root)?, ["dlss", "true", "crisp", "off", "false"]);
-    Ok(())
-}
-
-#[test]
-fn beer_rr_keeps_a_ray_tracing_quality_that_is_already_set() -> Result<()> {
-    for kept in ["auto", "crisp", "max", "raw", "rr"] {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path();
-        let mut a = app(root)?;
-        rtx(&mut a);
-        seed(&mut a, &[("rt_ultra", kept.into())])?;
-        a.goto(Page::Graphics);
-        a.set_row(key("rr_raw"), "on")?;
-        a.flush()?;
-        assert_eq!(graphics(root, "rt_ultra")?.as_deref(), Some(kept));
-        assert_eq!(graphics(root, "rr_raw")?.as_deref(), Some("true"), "{kept}");
-        assert_eq!(
-            a.message,
-            format!(
-                "Beer RR enabled: DLSS + Ray Reconstruction + RT Quality ({}) + Raw Reflections",
-                ROWS[key("rt_ultra")].label(kept)
-            )
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn beer_rr_leaves_an_amd_or_intel_setup_untouched() -> Result<()> {
-    for vendor in [0x1002, 0x8086] {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path();
-        let mut a = app(root)?;
-        a.hw.vendor = Some(vendor);
-        seed(&mut a, &[("upscaler", "fsr".into())])?;
-        let before = combo(root)?;
-        a.goto(Page::Graphics);
-        let refused = a.row_activate(key("rr_raw"), 1, None).unwrap_err();
-        assert_eq!(format!("{refused}"), beer_rr::NEEDS_RTX);
-        a.flush()?;
-        assert_eq!(combo(root)?, before, "{vendor:#x}");
-        a.goto(Page::Home);
-        frame(&mut a)?;
-        assert!(!a.hits.iter().any(|hit| hit.node == BEER_RR), "{vendor:#x}");
-    }
-    Ok(())
-}
-
-#[test]
-fn beer_rr_treats_gtx_16_series_cards_as_non_rtx() -> Result<()> {
-    for gpu in [
-        "NVIDIA GeForce GTX 1650",
-        "NVIDIA GeForce GTX 1660 Ti",
-        "NVIDIA GeForce GTX 1660 SUPER",
-    ] {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path();
-        let mut a = app(root)?;
-        a.hw.vendor = Some(0x10de);
-        a.hw.gpu = Some(gpu.into());
-        a.hw.gpu_arch = Some("turing".into());
-        seed(&mut a, &[("upscaler", "fsr".into())])?;
-        let before = combo(root)?;
-        a.goto(Page::Graphics);
-        let refused = a.row_activate(key("rr_raw"), 1, None).unwrap_err();
-        assert_eq!(format!("{refused}"), beer_rr::NEEDS_RTX, "{gpu}");
-        a.flush()?;
-        assert_eq!(combo(root)?, before, "{gpu}");
-        a.goto(Page::Home);
-        frame(&mut a)?;
-        assert!(!a.hits.iter().any(|hit| hit.node == BEER_RR), "{gpu}");
-
-        seed(
-            &mut a,
-            &[
-                ("upscaler", "dlss".into()),
-                ("rr_raw", LmbValue::Bool(true)),
-                ("ray_reconstruction", LmbValue::Bool(true)),
-            ],
-        )?;
-        assert_eq!(a.row_badge(key("rr_raw")), Some(beer_rr::INACTIVE), "{gpu}");
-        frame(&mut a)?;
-        assert!(!a.hits.iter().any(|hit| hit.node == BEER_RR), "{gpu}");
-    }
-    Ok(())
-}
-
-#[test]
-fn home_quick_pill_toggles_the_beer_rr_combo_for_rtx_owners() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    let mut a = app(root)?;
-    frame(&mut a)?;
-    assert!(!a.hits.iter().any(|hit| hit.node == BEER_RR));
-
-    rtx(&mut a);
-    seed(
-        &mut a,
-        &[("upscaler", "xess".into()), ("rr_rt_blend", "auto".into())],
-    )?;
-    a.goto(Page::Home);
-    frame(&mut a)?;
-    click(&mut a, BEER_RR)?;
-    a.flush()?;
-    assert_eq!(combo(root)?, ["dlss", "true", "crisp", "off", "true"]);
-    assert!(
-        a.message
-            .starts_with("Beer RR enabled: DLSS + Ray Reconstruction")
-    );
-
-    frame(&mut a)?;
-    click(&mut a, BEER_RR)?;
-    a.flush()?;
-    assert_eq!(combo(root)?, ["dlss", "true", "crisp", "off", "false"]);
-    Ok(())
-}
-
-#[test]
-fn retired_rr_blend_is_off_the_settings_pages_and_search_but_still_loads_as_off() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    let mut a = app(root)?;
-    rtx(&mut a);
-    let blend = Item::Row(key("rr_rt_blend"));
-    for raw_tweaks in [false, true] {
-        a.raw_tweaks = raw_tweaks;
-        for page in PAGES {
-            a.goto(page);
-            assert!(!a.items().contains(&blend), "{page:?}");
-            for query in [
-                "rr_rt_blend",
-                "RR ray tracing blend",
-                "blend",
-                "ray tracing",
-                "LARP_RR_RT_BLEND",
-            ] {
-                a.settings_search = query.into();
-                assert!(!a.items().contains(&blend), "{page:?} {query}");
-            }
-            a.settings_search.clear();
-        }
-    }
-    a.goto(Page::Graphics);
-    a.settings_search = "ray tracing".into();
-    assert!(a.items().contains(&Item::Row(key("rt_ultra"))));
-    assert!(a.row_activate(key("rr_rt_blend"), 1, None).is_err());
-
-    for saved in ["on", "auto", "default", "1", "true", "strip", "raw", "0.5"] {
-        fs::write(
-            root.join("lmb.toml"),
-            format!("[graphics]\nupscaler = \"fsr\"\nrr_rt_blend = \"{saved}\"\n"),
-        )?;
-        let loaded = store::load_lmb(root)?;
-        assert_eq!(loaded.graphics.rr_rt_blend, "off", "{saved}");
-        assert_eq!(loaded.graphics.upscaler, "fsr", "{saved}");
-        assert!(
-            loaded.serialize().contains("rr_rt_blend = \"off\""),
-            "{saved}"
-        );
-    }
-    for preset in ["ps5-pro", "high-end", "low-spec"] {
-        let mut cfg = LmbConfig::parse("[graphics]\nrr_rt_blend = \"on\"\n")?;
-        cfg.apply_profile(preset)?;
-        assert_eq!(cfg.graphics.rr_rt_blend, "off", "{preset}");
-    }
-    Ok(())
+    let mut preset = BUILTIN_PRESETS[0].clone();
+    preset.settings.set("graphics", "fg_backend", "off");
+    assert_eq!(paint::preset_summary(&preset), "Balanced RR · FG off");
 }
 
 #[test]
@@ -1062,21 +800,18 @@ fn fg_camera_sits_beside_frame_generation_with_named_choices_and_saves() -> Resu
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let mut a = app(root)?;
+    a.show_advanced = true;
     let camera = key("fg_camera");
     assert_eq!(camera, key("fg_multiplier") + 1);
     assert_eq!(key("fg_multiplier"), key("fg_backend") + 1);
     assert_eq!(ROWS[camera].section, Section::Core);
     assert_eq!(ROWS[camera].title, "FG camera mode");
-    assert_eq!(
-        ROWS[camera].about,
-        "Camera data sent to DLSS Frame Generation. Projection avoids pan ghosting; Synced (GPU) uses render-frame matrices to reduce character warble; Real uses legacy CPU camera."
-    );
+    assert!(ROWS[key("path_tracing")].about.contains("Requires DLSS Ray Reconstruction"));
     assert_eq!(
         a.choices(camera),
         [
-            ("projection".to_owned(), "Projection (Default)".to_owned()),
-            ("synced".to_owned(), "Synced (GPU)".to_owned()),
-            ("real".to_owned(), "Real (CPU)".to_owned()),
+            ("projection".to_owned(), "Projection".to_owned()),
+            ("real".to_owned(), "Real (Default)".to_owned()),
         ]
     );
 
@@ -1089,14 +824,10 @@ fn fg_camera_sits_beside_frame_generation_with_named_choices_and_saves() -> Resu
         at("fg_multiplier").map(|i| i + 1),
         "{shown:?}"
     );
-    assert_eq!(a.value_label(camera), "Projection (Default)");
+    assert_eq!(a.value_label(camera), "Real (Default)");
     assert_eq!(graphics(root, "fg_camera")?, None);
 
-    for (token, label) in [
-        ("synced", "Synced (GPU)"),
-        ("real", "Real (CPU)"),
-        ("projection", "Projection (Default)"),
-    ] {
+    for (token, label) in [("real", "Real (Default)"), ("projection", "Projection")] {
         a.set_row(camera, token)?;
         a.flush()?;
         assert_eq!(graphics(root, "fg_camera")?.as_deref(), Some(token));
@@ -1112,9 +843,15 @@ fn fg_camera_sits_beside_frame_generation_with_named_choices_and_saves() -> Resu
         );
         assert_eq!(store::load_lmb(root)?, a.cfg);
     }
-    assert!(a.set_row(camera, "cpu").is_err());
+    assert!(a.set_row(camera, "synced").is_err());
+    assert_eq!(
+        LmbConfig::from_document(LmbDoc::parse("[graphics]\nfg_camera = 'synced'\n"))
+            .document()
+            .get("graphics", "fg_camera")
+            .and_then(LmbValue::as_str),
+        Some("real")
+    );
 
-    a.set_row(camera, "synced")?;
     a.flush()?;
     let (env, _) = frontier::v07_env(root, &a.cfg, &frontier::Host::default())?;
     assert!(!env.contains_key("LARP_FG_CAMERA"));
@@ -1129,6 +866,7 @@ fn dualsense_ps5_feel_is_a_controls_choice_that_defaults_to_auto_and_saves() -> 
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let mut a = app(root)?;
+    a.show_advanced = true;
     let feel = key("ds_ps5_feel");
     assert_eq!(feel, key("ds_haptics") + 1);
     assert_eq!(ROWS[feel].section, Section::Controls);
@@ -1178,163 +916,6 @@ fn dualsense_ps5_feel_is_a_controls_choice_that_defaults_to_auto_and_saves() -> 
             .as_deref(),
         Some("on")
     );
-    Ok(())
-}
-
-#[test]
-fn v07_env_forces_the_rr_blend_off_under_beer_rr_unless_overrides_pin_it() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    let host = frontier::Host::default();
-    let cfg = |text: &str| LmbConfig::from_document(LmbDoc::parse(text));
-    let blend = |cfg: &LmbConfig| -> Result<Option<String>> {
-        Ok(frontier::v07_env(root, cfg, &host)?
-            .0
-            .get("LARP_RR_RT_BLEND")
-            .cloned())
-    };
-    assert_eq!(blend(&cfg("[graphics]\nrr_rt_blend = \"on\"\n"))?, None);
-    assert_eq!(
-        blend(&cfg("[graphics]\nrr_raw = false\nrr_rt_blend = \"on\"\n"))?,
-        None
-    );
-    assert_eq!(
-        blend(&cfg("[graphics]\nrr_raw = true\nrr_rt_blend = \"on\"\n"))?.as_deref(),
-        Some("off")
-    );
-    assert_eq!(
-        blend(&cfg(
-            "[graphics]\nrr_raw = true\n\n[overrides]\nLARP_RR_RT_BLEND = \"on\"\n"
-        ))?
-        .as_deref(),
-        Some("on")
-    );
-    Ok(())
-}
-
-#[test]
-fn ps5_pro_and_high_end_presets_run_beer_rr_only_where_dlss_ray_reconstruction_resolves()
--> Result<()> {
-    for preset in ["ps5-pro", "high-end"] {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path();
-        let mut cfg = LmbConfig::default();
-        cfg.apply_profile(preset)?;
-        let doc = cfg.document();
-        let saved = |name: &str| doc.get("graphics", name).and_then(LmbValue::scalar_text);
-        assert_eq!(saved("rr_raw").as_deref(), Some("true"), "{preset}");
-        assert_eq!(saved("rt_ultra").as_deref(), Some("crisp"), "{preset}");
-        assert_eq!(saved("rr_rt_blend").as_deref(), Some("off"), "{preset}");
-
-        let host = |vendor: u32, gpu: &str| {
-            let mut host = frontier::Host::default();
-            host.gpu.vendor = Some(vendor);
-            host.gpu.gpu = Some(gpu.into());
-            host
-        };
-        for (vendor, gpu, raw) in [
-            (0x10de, "NVIDIA GeForce RTX 5090", None),
-            (0x10de, "NVIDIA GeForce RTX 4070", None),
-            (0x10de, "NVIDIA GeForce RTX 3080", None),
-            (0x10de, "NVIDIA GeForce RTX 2060", None),
-            (0x10de, "NVIDIA GeForce GTX 1650", Some("0")),
-            (0x10de, "NVIDIA GeForce GTX 1660 Ti", Some("0")),
-            (0x10de, "NVIDIA GeForce GTX 1660 SUPER", Some("0")),
-            (0x10de, "NVIDIA GeForce GTX 1080 Ti", Some("0")),
-            (0x1002, "AMD Radeon RX 9070 XT", Some("0")),
-            (0x8086, "Intel(R) Arc(TM) B580 Graphics", Some("0")),
-        ] {
-            let host = host(vendor, gpu);
-            let (env, _) = frontier::v07_env(root, &cfg, &host)?;
-            assert_eq!(
-                env.get("LARP_RR_RAW").map(String::as_str),
-                raw,
-                "{preset} {gpu}"
-            );
-            assert_eq!(
-                env.get("LARP_RR_RT_BLEND").map(String::as_str),
-                Some("off"),
-                "{preset} {gpu}"
-            );
-            assert_eq!(
-                frontier::beer_rr_active(
-                    &doc,
-                    &frontier::effective_pipeline(root, &cfg, &host.gpu)
-                ),
-                raw.is_none(),
-                "{preset} {gpu}"
-            );
-        }
-
-        let mut pinned = cfg.clone();
-        pinned.overrides.insert("LARP_RR_RAW".into(), "1".into());
-        let (env, _) = frontier::v07_env(root, &pinned, &host(0x1002, "AMD Radeon RX 9070 XT"))?;
-        assert_eq!(env.get("LARP_RR_RAW").map(String::as_str), Some("1"));
-    }
-    Ok(())
-}
-
-#[test]
-fn beer_rr_needs_dlss_ray_reconstruction_even_on_rtx() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    let mut host = frontier::Host::default();
-    host.gpu.vendor = Some(0x10de);
-    host.gpu.gpu = Some("NVIDIA GeForce RTX 5090".into());
-    for (text, raw) in [
-        (
-            "[graphics]\nrr_raw = true\nupscaler = \"dlss\"\nray_reconstruction = true\n",
-            None,
-        ),
-        (
-            "[graphics]\nrr_raw = true\nupscaler = \"fsr\"\nray_reconstruction = true\n",
-            Some("0"),
-        ),
-        (
-            "[graphics]\nrr_raw = true\nupscaler = \"dlss\"\nray_reconstruction = false\n",
-            Some("0"),
-        ),
-        ("[graphics]\nrr_raw = false\nupscaler = \"fsr\"\n", None),
-    ] {
-        let cfg = LmbConfig::from_document(LmbDoc::parse(text));
-        let (env, _) = frontier::v07_env(root, &cfg, &host)?;
-        assert_eq!(env.get("LARP_RR_RAW").map(String::as_str), raw, "{text}");
-    }
-    Ok(())
-}
-
-#[test]
-fn beer_rr_row_says_it_is_inactive_off_rtx_and_can_still_be_turned_off() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    let mut a = app(root)?;
-    let idx = key("rr_raw");
-    a.hw.vendor = Some(0x1002);
-    a.hw.gpu = Some("AMD Radeon RX 9070 XT".into());
-    seed(
-        &mut a,
-        &[
-            ("rr_raw", LmbValue::Bool(true)),
-            ("ray_reconstruction", LmbValue::Bool(true)),
-        ],
-    )?;
-    assert_eq!(a.row_badge(idx), Some(beer_rr::INACTIVE));
-    a.goto(Page::Home);
-    frame(&mut a)?;
-    assert!(!a.hits.iter().any(|hit| hit.node == BEER_RR));
-
-    rtx(&mut a);
-    a.recheck();
-    assert_eq!(a.row_badge(idx), None);
-
-    a.hw.vendor = Some(0x8086);
-    a.hw.gpu = Some("Intel(R) Arc(TM) B580 Graphics".into());
-    a.recheck();
-    assert_eq!(a.row_badge(idx), Some(beer_rr::INACTIVE));
-    a.set_row(idx, "off")?;
-    a.flush()?;
-    assert_eq!(a.row_badge(idx), None);
-    assert_eq!(graphics(root, "rr_raw")?.as_deref(), Some("false"));
     Ok(())
 }
 
@@ -1433,7 +1014,7 @@ fn refused_canceled_and_failed_pagefile_fixes_leave_the_warning_and_say_why() ->
     assert_eq!(pagefile_row(&a), warning);
 
     a.pagefile_done(Ok(pagefile::FixOutcome::Canceled))?;
-    assert_eq!(a.message, "Canceled — no system changes made.");
+    assert_eq!(a.message, "Canceled. No system changes made.");
     assert_eq!(pagefile_row(&a), warning);
 
     let failed = a
@@ -1657,6 +1238,10 @@ fn mfg_buttons_follow_supported_hardware_and_live_install_state() -> Result<()> 
     assert!(!parts(&a, MFG_REMOVE).is_empty());
     assert!(parts(&a, MFG_DOWNLOAD).is_empty());
     click(&mut a, MFG_REMOVE)?;
+    a.input(Input::Key(27))?;
+    assert!(a.confirm.is_none() && a.page == Page::Graphics);
+    assert!(a.items().contains(&Item::MfgUnlocker));
+    confirm_click(&mut a, MFG_REMOVE)?;
     assert!(!a.items().contains(&Item::MfgUnlocker));
     Ok(())
 }
@@ -1703,10 +1288,7 @@ fn mfg_manual_install_preserves_requested_values_and_refreshes_the_pipeline() ->
             cfg.graphics.frame_generation,
             if mult == "off" { "2x" } else { mult }
         );
-        assert_eq!(
-            cfg.graphics.mfg_unlocker,
-            if mode == "off" { "auto" } else { mode }
-        );
+        assert_eq!(cfg.graphics.mfg_unlocker, "auto");
         assert!(frontier::system_caps(root, &a.hw, &cfg).has_mfg_unlocker_dll);
         assert_eq!(a.pipeline.fg_backend, FgBackend::DlssStreamline);
         assert_eq!(a.pipeline.mfg_unlocker.effective, "on");
@@ -1789,5 +1371,167 @@ fn mfg_download_job_verifies_and_installs_offline_then_refreshes_settings() -> R
         b"[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
     );
     assert!(close.settle(&mut a, |_| Ok(())));
+    Ok(())
+}
+
+fn sm86_archive() -> (Vec<u8>, String, Vec<(String, String)>) {
+    use sha2::{Digest, Sha256};
+    use std::io::{Cursor, Write};
+    let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut files = Vec::new();
+    for (name, _) in sm86_fg::RELEASE.files {
+        let bytes = if name.ends_with(".dll") { mfg_dll() } else { b"[General]\r\n".to_vec() };
+        zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&bytes).unwrap();
+        files.push((name.to_string(), sha(&bytes)));
+    }
+    let zip = zip.finish().unwrap().into_inner();
+    let archive_sha256 = sha(&zip);
+    (zip, archive_sha256, files)
+}
+
+fn stage_sm86_fixture(a: &mut AppState) -> Result<()> {
+    let (zip, archive_sha256, files) = sm86_archive();
+    let picked = a.root.join("picked-sm86.zip");
+    fs::write(&picked, zip)?;
+    a.stage_sm86(move |root, cancel, progress| {
+        let files: Vec<_> = files.iter().map(|(n, h)| (n.as_str(), h.as_str())).collect();
+        sm86_fg::Sm86Release { url: "", archive_sha256: &archive_sha256, files: &files }
+            .stage_zip(root, &picked, cancel, progress)
+    })
+}
+
+fn graphics_text<'a>(a: &'a AppState, key: &str) -> Option<&'a str> {
+    a.settings.get("graphics", key).and_then(LmbValue::as_str)
+}
+
+#[test]
+fn sm86_buttons_show_on_every_rtx_card_and_only_there() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = mfg_graphics_fixture(d.path())?;
+    for (gpu, vendor, visible) in [
+        ("2080", 0x10de, true),
+        ("3080", 0x10de, true),
+        ("4090", 0x10de, true),
+        ("5090", 0x10de, true),
+        ("3080", 0x1002, false),
+    ] {
+        a.refresh_display(mfg_hardware(gpu, vendor))?;
+        a.goto(Page::Graphics);
+        assert_eq!(a.items().contains(&Item::Sm86Fg), visible, "{gpu}");
+        frame(&mut a)?;
+        assert_eq!(!parts(&a, SM86_DOWNLOAD).is_empty(), visible, "{gpu}");
+        assert!(parts(&a, SM86_REMOVE).is_empty() && parts(&a, SM86_TOGGLE).is_empty());
+        if visible {
+            assert_eq!(click(&mut a, SM86_INSTALL)?, Action::PickSm86Fg);
+        } else {
+            assert!(a.activate(SM86_DOWNLOAD, 1, None).is_err());
+            assert!(a.install_sm86_file("any.zip".into()).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sm86_install_toggles_and_removal_drive_the_saved_settings() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    let mut a = mfg_graphics_fixture(root)?;
+    a.refresh_display(mfg_hardware("3080", 0x10de))?;
+    a.goto(Page::Graphics);
+    assert!(graphics_text(&a, "sm86_fg").is_none_or(|value| value == "off"));
+    stage_sm86_fixture(&mut a)?;
+    assert!(a.busy() && a.activate(SM86_DOWNLOAD, 1, None).is_err());
+    assert_eq!(smoke::wait(&mut a)?, Action::None);
+    assert!(sm86_fg::is_installed(root));
+    let document = saved(&a)?.document();
+    let text = |key| document.get("graphics", key).and_then(LmbValue::as_str);
+    assert_eq!(text("sm86_fg"), Some("on"));
+    assert_eq!(text("fg_backend"), Some("dlss_streamline"));
+    assert_eq!(text("fg_multiplier"), Some("2x"));
+    assert_eq!(a.pipeline.sm86_fg.effective, "on");
+    assert_eq!(a.pipeline.mfg_unlocker.effective, "off");
+    assert!(a.guardrails.is_empty(), "{:?}", a.guardrails);
+
+    frame(&mut a)?;
+    assert!(parts(&a, SM86_DOWNLOAD).is_empty());
+    click(&mut a, SM86_ENGINE)?;
+    assert_eq!(graphics_text(&a, "sm86_fg_engine"), Some("dlss"));
+    click(&mut a, SM86_ENGINE)?;
+    assert_eq!(graphics_text(&a, "sm86_fg_engine"), Some("xess"));
+    click(&mut a, SM86_HUD)?;
+    assert_eq!(a.settings.get("graphics", "sm86_fg_hud"), Some(&LmbValue::Bool(true)));
+    click(&mut a, SM86_TOGGLE)?;
+    assert_eq!(graphics_text(&a, "sm86_fg"), Some("off"));
+    assert_eq!(a.pipeline.sm86_fg.effective, "off");
+    assert!(sm86_fg::is_installed(root));
+    click(&mut a, SM86_TOGGLE)?;
+    assert_eq!(a.pipeline.sm86_fg.effective, "on");
+
+    confirm_click(&mut a, SM86_REMOVE)?;
+    assert!(!root.join("bin/sm86").exists());
+    let document = saved(&a)?.document();
+    assert_eq!(document.get("graphics", "sm86_fg").and_then(LmbValue::as_str), Some("off"));
+    frame(&mut a)?;
+    assert!(!parts(&a, SM86_DOWNLOAD).is_empty() && parts(&a, SM86_REMOVE).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_wrong_or_canceled_sm86_archive_changes_nothing() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    let mut a = mfg_graphics_fixture(root)?;
+    a.refresh_display(mfg_hardware("5090", 0x10de))?;
+    a.goto(Page::Graphics);
+    let before = a.settings.clone();
+    let picked = root.join("wrong.zip");
+    fs::write(&picked, sm86_archive().0)?;
+    a.install_sm86_file(picked)?;
+    let error = smoke::wait(&mut a).unwrap_err();
+    assert!(format!("{error:#}").contains("SHA-256"), "{error:#}");
+    assert!(!root.join("bin/sm86").exists() && !a.busy());
+    assert_eq!(a.settings, before);
+
+    let (resume, pause) = std::sync::mpsc::channel::<()>();
+    a.stage_sm86(move |root, cancel, progress| {
+        pause.recv_timeout(Duration::from_secs(5))?;
+        sm86_fg::RELEASE.stage_zip(root, &root.join("wrong.zip"), cancel, progress)
+    })?;
+    assert!(a.cancel_update());
+    resume.send(())?;
+    let _ = smoke::wait(&mut a);
+    assert!(!root.join("bin/sm86").exists() && !a.busy());
+    assert_eq!(a.settings, before);
+    Ok(())
+}
+
+#[test]
+fn sm86_and_mfg_unlocker_replace_each_other_and_explain_missing_streamline() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    let mut a = mfg_graphics_fixture(root)?;
+    a.refresh_display(mfg_hardware("3080", 0x10de))?;
+    a.goto(Page::Graphics);
+    let picked = root.join("winmm.dll");
+    fs::write(&picked, mfg_dll())?;
+    a.install_mfg_unlocker_file(picked.clone())?;
+    assert_eq!(a.pipeline.mfg_unlocker.effective, "on");
+    stage_sm86_fixture(&mut a)?;
+    smoke::wait(&mut a)?;
+    assert_eq!(a.pipeline.sm86_fg.effective, "on");
+    assert_eq!(a.pipeline.mfg_unlocker.effective, "off");
+    a.install_mfg_unlocker_file(picked)?;
+    assert_eq!(graphics_text(&a, "sm86_fg"), Some("off"));
+    assert_eq!(a.pipeline.mfg_unlocker.effective, "on");
+    assert!(a.message.contains("SM86 frame generation turned off"), "{}", a.message);
+
+    a.activate(SM86_TOGGLE, 1, None)?;
+    fs::remove_file(root.join("bin/streamline/sl.pcl.dll"))?;
+    a.recheck();
+    let guard = a.guardrails.iter().position(|guard| guard.id == "sm86_fg").unwrap();
+    assert!(a.guardrails[guard].detail.contains("bin/streamline"));
+    assert!(a.items().windows(2).any(|pair| pair == [Item::Sm86Fg, Item::Guard(guard)]));
     Ok(())
 }

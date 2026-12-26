@@ -182,6 +182,51 @@ pub(super) fn name(view: &View) -> Option<u64> {
 /// The view ring name `name` (40 bits) names; none if its slot was taken
 /// again since.
 pub(super) fn view(name: u64) -> Option<View> {
+    let (s, view) = named(name)?;
+    let now = now();
+    if s.used.load(Relaxed) != now {
+        s.used.store(now, Relaxed);
+    }
+    Some(view)
+}
+
+/// Keep a name already decoded under its epoch without reading all its view words again.
+pub(super) fn touch(name: u64) -> bool {
+    let idx = (name & (RING as u64 - 1)) as usize;
+    let epoch = name >> RING_BITS;
+    let Some(slot) = PAGES[idx / PAGE].get().and_then(|page| page.get(idx % PAGE)) else { return false };
+    let seq = epoch << 1;
+    if slot.seq.load(Acquire) != seq {
+        return false;
+    }
+    let now = now();
+    if slot.used.load(Relaxed) != now {
+        slot.used.store(now, Relaxed);
+    }
+    slot.seq.load(Acquire) == seq
+}
+
+/// As [`view`], but no use of the name: its slot is not kept longer.
+pub(super) fn peek(name: u64) -> Option<View> {
+    named(name).map(|(_, view)| view)
+}
+
+#[cfg(test)]
+pub(super) fn test_given() -> u64 {
+    GIVEN.load(Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn test_take_again(taken: u64, by: &View) {
+    let idx = taken & (RING as u64 - 1);
+    page(idx as usize / PAGE)[idx as usize % PAGE].used.store(0, Relaxed);
+    CURSOR.store(idx, Relaxed);
+    let next = name(by).expect("the idle slot");
+    assert_eq!(next & (RING as u64 - 1), idx);
+    assert_ne!(next >> RING_BITS, taken >> RING_BITS);
+}
+
+fn named(name: u64) -> Option<(&'static Slot, View)> {
     let idx = (name & (RING as u64 - 1)) as usize;
     let epoch = name >> RING_BITS;
     let gone = || {
@@ -198,11 +243,7 @@ pub(super) fn view(name: u64) -> Option<View> {
     if s.seq.load(Relaxed) != seq {
         return gone();
     }
-    let now = now();
-    if s.used.load(Relaxed) != now {
-        s.used.store(now, Relaxed);
-    }
-    Some(decode(&w))
+    Some((s, decode(&w)))
 }
 
 /// For the log (every 1,048,576 namings): slots given, the ring's size, namings that found

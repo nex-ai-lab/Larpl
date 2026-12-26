@@ -8,41 +8,62 @@
 use std::cell::RefCell;
 use std::sync::{PoisonError, RwLock};
 
-use super::sga_live::{SlotFn, indexed, write_entry};
+use super::sga_live::{indexed, write_entry};
 use super::sga_record::{Memory, Named, ProcessMemory};
 
 /// Offsets into the device's function table of the methods the tap hears.
 pub mod device_slot {
+    pub const CREATE_COMMAND_ALLOCATOR: usize = 0x48;
+    pub const CREATE_DESCRIPTOR_HEAP: usize = 0x70;
+    pub const DESCRIPTOR_INCREMENT: usize = 0x78;
     pub const CONSTANT_BUFFER_VIEW: usize = 0x88;
     pub const SHADER_RESOURCE_VIEW: usize = 0x90;
     pub const UNORDERED_ACCESS_VIEW: usize = 0x98;
     pub const RENDER_TARGET_VIEW: usize = 0xa0;
     pub const DEPTH_STENCIL_VIEW: usize = 0xa8;
     pub const COPY_DESCRIPTORS: usize = 0xc0;
+    pub const CREATE_COMMITTED_RESOURCE: usize = 0xd8;
+    pub const CREATE_FENCE: usize = 0x120;
+    pub const CREATE_QUERY_HEAP: usize = 0x138;
     pub const SAMPLER: usize = 0x1e8;
     pub const PLACED_SHADER_RESOURCE_VIEW: usize = 0x230;
     pub const PLACED_UNORDERED_ACCESS_VIEW: usize = 0x238;
+    pub const SET_FRAME_INTERVAL_X: usize = 0x270;
+    pub const SCHEDULE_FRAME_EVENT_X: usize = 0x278;
+    pub const GET_FRAME_STATISTICS_X: usize = 0x288;
     pub const PLACED_RESOURCE: usize = 0x428;
 }
 
-pub(crate) const TAPPED: [usize; 10] = [
+pub(crate) const TAPPED: [usize; 19] = [
+    device_slot::CREATE_COMMAND_ALLOCATOR,
+    device_slot::CREATE_DESCRIPTOR_HEAP,
+    device_slot::DESCRIPTOR_INCREMENT,
     device_slot::CONSTANT_BUFFER_VIEW,
     device_slot::SHADER_RESOURCE_VIEW,
     device_slot::UNORDERED_ACCESS_VIEW,
     device_slot::RENDER_TARGET_VIEW,
     device_slot::DEPTH_STENCIL_VIEW,
     device_slot::COPY_DESCRIPTORS,
+    device_slot::CREATE_COMMITTED_RESOURCE,
+    device_slot::CREATE_FENCE,
+    device_slot::CREATE_QUERY_HEAP,
     device_slot::SAMPLER,
     device_slot::PLACED_SHADER_RESOURCE_VIEW,
     device_slot::PLACED_UNORDERED_ACCESS_VIEW,
+    device_slot::SET_FRAME_INTERVAL_X,
+    device_slot::SCHEDULE_FRAME_EVENT_X,
+    device_slot::GET_FRAME_STATISTICS_X,
     device_slot::PLACED_RESOURCE,
 ];
 
-/// One call made through a tapped device slot: the slot and the six arguments after the device.
+/// Win64 device method signature wide enough for `CreateCommittedResource` (`this` + 7 args).
+pub(crate) type DeviceSlotFn = unsafe extern "win64" fn(*mut usize, u64, u64, u64, u64, u64, u64, u64) -> u64;
+
+/// One call made through a tapped device slot: the slot and the seven arguments after the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceCall {
     pub slot: usize,
-    pub args: [u64; 6],
+    pub args: [u64; 7],
 }
 
 pub(crate) type Decode = fn(&DeviceCall, &dyn Memory) -> Named;
@@ -115,17 +136,26 @@ fn observe(call: DeviceCall) {
     });
 }
 
-unsafe extern "win64" fn spy<const INDEX: usize>(this: *mut usize, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+unsafe extern "win64" fn spy<const INDEX: usize>(
+    this: *mut usize,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+) -> u64 {
     let original = DeviceTap::original(unsafe { this.read() }, INDEX);
-    observe(DeviceCall { slot: TAPPED[INDEX], args: [a, b, c, d, e, f] });
+    observe(DeviceCall { slot: TAPPED[INDEX], args: [a, b, c, d, e, f, g] });
     if original == 0 {
         return 0;
     }
-    unsafe { std::mem::transmute::<usize, SlotFn>(original)(this, a, b, c, d, e, f) }
+    unsafe { std::mem::transmute::<usize, DeviceSlotFn>(original)(this, a, b, c, d, e, f, g) }
 }
 
 fn spies() -> [usize; TAPPED.len()] {
-    indexed!(spy: 0 1 2 3 4 5 6 7 8 9)
+    indexed!(spy: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18)
 }
 
 /// Starts noting, decoded by `decode`, the calls this thread makes through `slots` until the matching `heard`.
@@ -147,15 +177,24 @@ mod tests {
     const SLOTS: usize = 160;
 
     thread_local! {
-        static RAN: RefCell<Vec<(usize, [u64; 6])>> = const { RefCell::new(Vec::new()) };
+        static RAN: RefCell<Vec<(usize, [u64; 7])>> = const { RefCell::new(Vec::new()) };
     }
 
-    unsafe extern "win64" fn own<const SLOT: usize>(_this: *mut usize, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
-        RAN.with(|ran| ran.borrow_mut().push((SLOT, [a, b, c, d, e, f])));
+    unsafe extern "win64" fn own<const SLOT: usize>(
+        _this: *mut usize,
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+        e: u64,
+        f: u64,
+        g: u64,
+    ) -> u64 {
+        RAN.with(|ran| ran.borrow_mut().push((SLOT, [a, b, c, d, e, f, g])));
         0x1000 + SLOT as u64
     }
 
-    fn ran() -> Vec<(usize, [u64; 6])> {
+    fn ran() -> Vec<(usize, [u64; 7])> {
         RAN.with(|ran| std::mem::take(&mut *ran.borrow_mut()))
     }
 
@@ -163,6 +202,7 @@ mod tests {
         let mut table = [own::<0> as *const () as usize; SLOTS];
         table[device_slot::CONSTANT_BUFFER_VIEW / 8] = own::<0x88> as *const () as usize;
         table[device_slot::COPY_DESCRIPTORS / 8] = own::<0xc0> as *const () as usize;
+        table[device_slot::CREATE_COMMITTED_RESOURCE / 8] = own::<0xd8> as *const () as usize;
         table[device_slot::PLACED_RESOURCE / 8] = own::<0x428> as *const () as usize;
         let table = Box::leak(Box::new(table)).as_mut_ptr() as usize;
         Box::leak(Box::new(table)) as *mut usize as usize
@@ -173,12 +213,12 @@ mod tests {
         (0..SLOTS).map(|index| unsafe { ((table + 8 * index) as *const usize).read() }).collect()
     }
 
-    fn call(device: usize, slot: usize, args: [u64; 6]) -> u64 {
-        let [a, b, c, d, e, f] = args;
+    fn call(device: usize, slot: usize, args: [u64; 7]) -> u64 {
+        let [a, b, c, d, e, f, g] = args;
         unsafe {
             let table = (device as *const usize).read();
-            let method = std::mem::transmute::<usize, SlotFn>(((table + slot) as *const usize).read());
-            method(device as *mut usize, a, b, c, d, e, f)
+            let method = std::mem::transmute::<usize, DeviceSlotFn>(((table + slot) as *const usize).read());
+            method(device as *mut usize, a, b, c, d, e, f, g)
         }
     }
 
@@ -187,7 +227,7 @@ mod tests {
     }
 
     fn raw(call: &DeviceCall, _mem: &dyn Memory) -> Named {
-        ("Call", scalars([("slot", call.slot as u64), ("first", call.args[0]), ("last", call.args[5])]))
+        ("Call", scalars([("slot", call.slot as u64), ("first", call.args[0]), ("last", call.args[6])]))
     }
 
     fn noted(slot: usize, first: u64, last: u64) -> Named {
@@ -210,10 +250,11 @@ mod tests {
     fn a_tapped_call_still_runs_the_device_entry_with_every_argument_and_returns_its_result() {
         let device = device();
         tap(device);
-        let args = [1, 2, 3, 4, 5, 6];
+        let args = [1, 2, 3, 4, 5, 6, 7];
         assert_eq!(call(device, device_slot::PLACED_RESOURCE, args), 0x1428);
+        assert_eq!(call(device, device_slot::CREATE_COMMITTED_RESOURCE, args), 0x10d8);
         assert_eq!(call(device, device_slot::CONSTANT_BUFFER_VIEW, args), 0x1088);
-        assert_eq!(ran(), [(0x428, args), (0x88, args)]);
+        assert_eq!(ran(), [(0x428, args), (0xd8, args), (0x88, args)]);
         assert_eq!(heard(), None);
     }
 
@@ -221,11 +262,11 @@ mod tests {
     fn a_call_is_noted_only_while_its_slot_is_listened_for() {
         let device = device();
         tap(device);
-        call(device, device_slot::COPY_DESCRIPTORS, [7, 0, 0, 0, 0, 8]);
+        call(device, device_slot::COPY_DESCRIPTORS, [7, 0, 0, 0, 0, 0, 8]);
         listen(&[device_slot::COPY_DESCRIPTORS], raw);
-        call(device, device_slot::CONSTANT_BUFFER_VIEW, [1, 0, 0, 0, 0, 2]);
-        call(device, device_slot::COPY_DESCRIPTORS, [3, 0, 0, 0, 0, 4]);
-        call(device, device_slot::COPY_DESCRIPTORS, [5, 0, 0, 0, 0, 6]);
+        call(device, device_slot::CONSTANT_BUFFER_VIEW, [1, 0, 0, 0, 0, 0, 2]);
+        call(device, device_slot::COPY_DESCRIPTORS, [3, 0, 0, 0, 0, 0, 4]);
+        call(device, device_slot::COPY_DESCRIPTORS, [5, 0, 0, 0, 0, 0, 6]);
         assert_eq!(heard(), Some(vec![noted(0xc0, 3, 4), noted(0xc0, 5, 6)]));
         assert_eq!(ran().len(), 4);
     }
@@ -235,10 +276,10 @@ mod tests {
         let device = device();
         tap(device);
         listen(&[device_slot::CONSTANT_BUFFER_VIEW, device_slot::COPY_DESCRIPTORS], raw);
-        call(device, device_slot::COPY_DESCRIPTORS, [1, 0, 0, 0, 0, 1]);
+        call(device, device_slot::COPY_DESCRIPTORS, [1, 0, 0, 0, 0, 0, 1]);
         listen(&[device_slot::COPY_DESCRIPTORS], raw);
-        call(device, device_slot::COPY_DESCRIPTORS, [2, 0, 0, 0, 0, 2]);
-        call(device, device_slot::CONSTANT_BUFFER_VIEW, [3, 0, 0, 0, 0, 3]);
+        call(device, device_slot::COPY_DESCRIPTORS, [2, 0, 0, 0, 0, 0, 2]);
+        call(device, device_slot::CONSTANT_BUFFER_VIEW, [3, 0, 0, 0, 0, 0, 3]);
         assert_eq!(heard(), Some(vec![noted(0xc0, 2, 2)]));
         assert_eq!(heard(), Some(vec![noted(0xc0, 1, 1), noted(0x88, 3, 3)]));
         assert_eq!(heard(), None);
@@ -249,7 +290,7 @@ mod tests {
         let device = device();
         let untouched = entries(device);
         listen(&[device_slot::COPY_DESCRIPTORS], raw);
-        call(device, device_slot::COPY_DESCRIPTORS, [1, 0, 0, 0, 0, 1]);
+        call(device, device_slot::COPY_DESCRIPTORS, [1, 0, 0, 0, 0, 0, 1]);
         assert_eq!(heard(), Some(Vec::new()));
         assert_eq!(entries(device), untouched);
         assert_eq!(ran().len(), 1);

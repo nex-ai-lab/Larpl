@@ -5,8 +5,9 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, Weak};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
@@ -191,7 +192,7 @@ impl GraphicsState {
     pub(crate) fn rt0_blend_enabled(&self) -> bool {
         self.blend.RenderTarget[0].BlendEnable.as_bool()
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-shader-compiler"))]
     pub(super) fn shed_test_state() -> Self {
         let mut graphics = Self {
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
@@ -320,6 +321,16 @@ impl GraphicsState {
         }
     }
 
+    #[cfg(all(test, feature = "runtime-shader-compiler"))]
+    pub(crate) fn single_target(format: DXGI_FORMAT) -> Self {
+        let mut state = Self { topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, ..Default::default() };
+        state.depth.DepthEnable = false.into();
+        state.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        state.targets.NumRenderTargets = 1;
+        state.targets.RTFormats[0] = format;
+        state
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
     pub(crate) fn describe(&self) -> String {
@@ -415,7 +426,18 @@ pub(crate) struct Input {
 }
 
 /// The console's own primitive topology types.
-const RECTANGLES: i32 = 19;
+pub(crate) const RECTANGLES: i32 = 19;
+
+fn mesh_rects_ready(host: &crate::host::Host) -> bool {
+    static WAVE32: OnceLock<bool> = OnceLock::new();
+    host.mesh_shaders()
+        && *WAVE32.get_or_init(|| {
+            let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            let size = size_of_val(&o1) as u32;
+            unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size) }
+                .is_ok_and(|()| o1.WaveLaneCountMin >= 32)
+        })
+}
 
 /// How a `RECTANGLES` (`TOPO(19)`) pipeline turns each 3-vertex console
 /// rectangle into two triangles on the host.
@@ -434,6 +456,50 @@ pub(crate) enum RectMode {
     /// (`larp_shader::emit::RectTransform::ExpandTriangles`): `3 -> 6` vertex
     /// expansion into native `TRIANGLELIST`.
     ExpandTriangles,
+    ExpandVertexBuffer,
+}
+
+impl RectMode {
+    #[inline]
+    pub(crate) const fn is_zero_gs(self) -> bool {
+        matches!(self, Self::MeshShader | Self::ExpandTriangles | Self::ExpandVertexBuffer)
+    }
+
+    const fn uses_input_layout(self) -> bool {
+        match self {
+            Self::None | Self::GeometryShader | Self::ExpandVertexBuffer => true,
+            Self::ExpandTriangles | Self::MeshShader => false,
+        }
+    }
+}
+
+struct PcRect<'a> {
+    mode: RectMode,
+    gs: Option<Vec<u8>>,
+    quad: &'a PcQuad,
+}
+
+enum PcQuad {
+    Off,
+    Title,
+    Generated(Vec<u8>),
+}
+
+impl PcQuad {
+    fn masks(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    fn generated(&self) -> Option<&[u8]> {
+        match self {
+            Self::Generated(ps) => Some(ps),
+            Self::Off | Self::Title => None,
+        }
+    }
+
+    fn pixel<'a>(&'a self, pass: &'a super::pc_build::PcPass) -> Option<&'a [u8]> {
+        self.generated().or_else(|| pass.shaders.get(1).map(|ps| &ps.dxil[..]))
+    }
 }
 
 /// Configured zero-GS `TOPO(19)` policy (`LARP_ZERO_GS_RECT=vs|ms|off`, default `vs`).
@@ -459,7 +525,7 @@ pub(crate) fn zero_gs_rect_policy() -> ZeroGsRectPolicy {
     })
 }
 
-fn create_rect_mesh_signature(
+pub(super) fn create_rect_mesh_signature(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     rect_draw_param: u32,
@@ -521,7 +587,7 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
     /// The program walks structures by the sites table
-    /// (`larp_shader::emit::sites::listed`) and binds no host structure
+    /// (`crate::pipeline::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
     pub(crate) walks_listed: bool,
     /// Its replacement picks structures from the view heap
@@ -648,6 +714,7 @@ pub(crate) struct Plan {
     pub(crate) stores: bool,
     pub(crate) stores_by_address: bool,
     pub(crate) replaced: bool,
+    pub(crate) picks_textures: bool,
     pub(crate) packed_shifts: bool,
     pub(crate) has_half_views: bool,
     pub(crate) store_provenance: larp_shader::emit::StoreProvenance,
@@ -822,12 +889,21 @@ impl Plan {
                     half_dwords,
                     slot_bits: {
                         let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
-                            let at = v.1 as usize / 64;
+                        // Fold bounded paint views into the existing slot mask once at
+                        // pipeline creation. The draw path and graphics plans stay unchanged.
+                        let slots = host.slot_views.iter()
+                            .filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY)
+                            .map(|v| v.1);
+                        let paint = (host.stage == larp_shader::HwStage::Cs && crate::probes::rt_paint_bounded_enabled())
+                            .then(|| crate::probes::ended_entries(&table_used, slot))
+                            .into_iter()
+                            .flatten();
+                        for k in slots.chain(paint) {
+                            let at = k as usize / 64;
                             if bits.len() <= at {
                                 bits.resize(at + 1, 0u64);
                             }
-                            bits[at] |= 1 << (v.1 % 64);
+                            bits[at] |= 1 << (k % 64);
                         }
                         bits
                     },
@@ -861,6 +937,7 @@ impl Plan {
             stores: t.stores,
             stores_by_address: t.stores_by_address,
             replaced: t.replaced,
+            picks_textures: true,
             packed_shifts: t.packed_shifts,
             has_half_views: !host.half_views.is_empty(),
             store_provenance: host.store_provenance.clone(),
@@ -872,10 +949,165 @@ impl Plan {
         }
     }
 
+    /// Builds a [`Plan`] directly from explicit Phase 2 [`super::pc_root::PcPassPipelineMeta`]
+    /// and [`larp_shader_abi::pc::PcAccessFlags`], replacing legacy slot-based `lists`,
+    /// `memory`, `structures`, and `heap_structures` derivation (`host.rs:860-874`).
+    #[allow(dead_code)]
+    pub(crate) fn from_pc_meta(
+        meta: &super::pc_root::PcPassPipelineMeta,
+        stores: bool,
+        stores_by_address: bool,
+        store_provenance: larp_shader::emit::StoreProvenance,
+        picks_textures: bool,
+    ) -> Plan {
+        Plan {
+            lists: meta.needs_lists(),
+            needs_t252: false,
+            flat_tables: Vec::new(),
+            promo_cbvs: Vec::new(),
+            memory: meta.needs_memory(),
+            structures: meta.needs_structures(),
+            stores: stores || meta.access_summary.writes_uav,
+            stores_by_address: stores_by_address || meta.needs_memory(),
+            replaced: false,
+            picks_textures,
+            packed_shifts: false,
+            has_half_views: false,
+            store_provenance,
+            user_data_steps: Vec::new(),
+            biased: [0; 4],
+            structure_user: [None; larp_shader::emit::sites::RTAS_VIEWS as usize],
+            table_used: Vec::new(),
+            tables: Vec::new(),
+        }
+    }
+
     /// Whether the shader adds the early bytes of root SRV `slot`'s raw view.
     pub(crate) fn biased(&self, slot: u8) -> bool {
         self.biased[usize::from(slot / 64)] & 1 << (slot % 64) != 0
     }
+}
+
+struct DxbcSigElem<'a> {
+    name: &'a [u8],
+    index: u32,
+    sys_val: u32,
+    mask: u8,
+    rw_mask: u8,
+}
+
+fn parse_dxbc_sig(part: &[u8]) -> Option<Vec<DxbcSigElem<'_>>> {
+    let u32_at = |at: usize| -> Option<u32> {
+        let bytes: [u8; 4] = part.get(at..at + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    let count = u32_at(0)? as usize;
+    let base = u32_at(4)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = base.checked_add(32usize.checked_mul(i)?)?;
+        let name_at = u32_at(at + 4)? as usize;
+        let name = part.get(name_at..)?.split(|&b| b == 0).next()?;
+        out.push(DxbcSigElem {
+            name,
+            index: u32_at(at + 8)?,
+            sys_val: u32_at(at + 12)?,
+            mask: *part.get(at + 24)?,
+            rw_mask: *part.get(at + 25)?,
+        });
+    }
+    Some(out)
+}
+
+pub(crate) fn writes_position(first_dxil: &[u8]) -> bool {
+    larp_shader::Container::parse(first_dxil)
+        .ok()
+        .and_then(|first| parse_dxbc_sig(first.part(larp_shader::FourCC::OSG1)?.data))
+        .is_some_and(|outputs| outputs.iter().any(|output| output.sys_val == 1))
+}
+
+fn zero_gs_ps_compatible(vs_dxil: &[u8], ps_dxil: Option<&[u8]>) -> bool {
+    let Ok(vs) = larp_shader::Container::parse(vs_dxil) else {
+        return false;
+    };
+    let Some(osg) = vs
+        .part(larp_shader::FourCC::OSG1)
+        .and_then(|p| parse_dxbc_sig(p.data))
+    else {
+        return false;
+    };
+    if !osg.iter().any(|e| e.sys_val == 1) {
+        return false;
+    }
+    let Some(ps_bytes) = ps_dxil else {
+        return true;
+    };
+    let Ok(ps) = larp_shader::Container::parse(ps_bytes) else {
+        return false;
+    };
+    const D3D_SHADER_REQUIRES_BARYCENTRICS: u32 = 0x2_0000;
+    if let Some(sfi) = ps.part(larp_shader::FourCC::SFI0) {
+        let Some(flags) = sfi
+            .data
+            .get(0..4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+        else {
+            return false;
+        };
+        if flags & D3D_SHADER_REQUIRES_BARYCENTRICS != 0 {
+            return false;
+        }
+    }
+    if let Some(isg) = ps.part(larp_shader::FourCC::ISG1) {
+        let Some(inputs) = parse_dxbc_sig(isg.data) else {
+            return false;
+        };
+        for inp in inputs {
+            if inp.sys_val == 7 || inp.sys_val == 23 {
+                return false;
+            }
+            if inp.sys_val == 0 && inp.rw_mask != 0 {
+                let matched = osg.iter().any(|o| {
+                    o.sys_val == 0
+                        && o.index == inp.index
+                        && o.name.eq_ignore_ascii_case(inp.name)
+                        && (o.mask & inp.mask) == inp.mask
+                });
+                if !matched {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(feature = "runtime-shader-compiler")]
+fn rect_gs_stage(vs: &[u8], ps: Option<&[u8]>, shaders: &dyn std::fmt::Debug) -> Option<Vec<u8>> {
+    if let Some(packed) = crate::shader_cache::packed_helper(crate::shader_cache::Helper::RectListGs, &[Some(vs), ps]) {
+        return Some(packed);
+    }
+    match larp_shader::emit::rect_list_gs(vs, ps) {
+        Ok(gs) => {
+            crate::shader_cache::note_helper(crate::shader_cache::Helper::RectListGs, &[Some(vs), ps], &gs);
+            Some(gs)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back");
+            None
+        }
+    }
+}
+
+#[cfg(not(feature = "runtime-shader-compiler"))]
+fn rect_gs_stage(vs: &[u8], ps: Option<&[u8]>, shaders: &dyn std::fmt::Debug) -> Option<Vec<u8>> {
+    let helper = crate::shader_cache::Helper::RectListGs;
+    let packed = crate::shader_cache::packed_helper(helper, &[Some(vs), ps]);
+    if packed.is_none() {
+        super::record_pack_only_miss(&format!("{shaders:?}"), helper.name(), "helper_shader_not_in_the_pack");
+    }
+    packed
 }
 
 fn uses_heap_structures(hash: &str, replaced: bool, root_srvs: &[u8]) -> bool {
@@ -883,7 +1115,7 @@ fn uses_heap_structures(hash: &str, replaced: bool, root_srvs: &[u8]) -> bool {
         return crate::shader_replace::heap_structures(hash);
     }
     root_srvs.iter().copied().any(larp_shader::emit::sites::is_rtas_slot)
-        && u64::from_str_radix(hash, 16).is_ok_and(larp_shader::emit::sites::heap_views)
+        && u64::from_str_radix(hash, 16).is_ok_and(crate::pipeline::sites::heap_views)
 }
 
 impl Stage {
@@ -944,7 +1176,40 @@ fn shadow_pipeline(
     Ok((pso, Some(slot)))
 }
 
+fn depth_writes_stencil(d: &D3D12_DEPTH_STENCIL_DESC) -> bool {
+    d.StencilEnable.as_bool()
+        && d.StencilWriteMask != 0
+        && [
+            d.FrontFace.StencilFailOp,
+            d.FrontFace.StencilDepthFailOp,
+            d.FrontFace.StencilPassOp,
+            d.BackFace.StencilFailOp,
+            d.BackFace.StencilDepthFailOp,
+            d.BackFace.StencilPassOp,
+        ]
+        .iter()
+        .any(|op| *op != D3D12_STENCIL_OP_KEEP)
+}
+
+fn premultiplied_over(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, samples: DXGI_SAMPLE_DESC) -> bool {
+    let b = &blend.RenderTarget[0];
+    targets.NumRenderTargets == 1
+        && targets.RTFormats[0] == DXGI_FORMAT_R8G8B8A8_UNORM
+        && samples.Count <= 1
+        && !blend.AlphaToCoverageEnable.as_bool()
+        && b.BlendEnable.as_bool()
+        && !b.LogicOpEnable.as_bool()
+        && b.SrcBlend == D3D12_BLEND_ONE
+        && b.DestBlend == D3D12_BLEND_INV_SRC_ALPHA
+        && b.BlendOp == D3D12_BLEND_OP_ADD
+        && b.SrcBlendAlpha == D3D12_BLEND_ONE
+        && b.DestBlendAlpha == D3D12_BLEND_INV_SRC_ALPHA
+        && b.BlendOpAlpha == D3D12_BLEND_OP_ADD
+        && b.RenderTargetWriteMask == D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8
+}
+
 pub(crate) struct HostPipeline {
+    pub(crate) premultiplied_over: bool,
     pub(crate) depth_bias: Option<[f32; 3]>,
     _shared_shadow: Option<Arc<ShadowSlot>>,
     /// A compute pipeline (else graphics).
@@ -956,8 +1221,8 @@ pub(crate) struct HostPipeline {
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     pub(crate) uber: Option<super::dual::Twin>,
-    pub(crate) sibling: Option<Sibling>,
     pub(crate) gfx_canon: bool,
+    pub(crate) writes_stencil: bool,
     pub(crate) t4_shader_facts: std::sync::OnceLock<(bool, bool)>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
@@ -973,7 +1238,7 @@ pub(crate) struct HostPipeline {
     /// `self.root` for indirect `RectMode::MeshShader` draws.
     pub(crate) rect_mesh_sig: Option<ID3D12CommandSignature>,
     /// Its shaders, for reports of slow submissions.
-    pub(crate) name: std::sync::Arc<str>,
+    pub(crate) name: &'static str,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -991,6 +1256,7 @@ pub(crate) struct HostPipeline {
     pub(crate) indirect_split: Option<(u32, u32)>,
     /// True when consecutive binds with only `Root::Constants` changes can
     /// safely skip descriptor table / root view resolution.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code, reason = "diagnostic recording bypasses the fast path"))]
     pub(crate) fast_bind_const_only: bool,
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
@@ -1009,6 +1275,79 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Phase 2 Native PC SM 6.6 Bindless explicit pipeline metadata (`None` for legacy pipelines).
+    #[allow(dead_code)]
+    pub(crate) pc_meta: Option<Arc<super::pc_root::PcPassPipelineMeta>>,
+    pub(crate) native_plan: super::native_plan::NativePlan,
+    pub(crate) native_refusal: std::sync::OnceLock<Option<crate::pc_bindless::emit::Fallback>>,
+    pub(crate) first_bind: super::first_bind::FirstBind,
+}
+
+static PIPELINE_NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+static INTERN_CALLS: AtomicU64 = AtomicU64::new(0);
+static INTERN_UNIQUE: AtomicU64 = AtomicU64::new(0);
+static INTERN_WHILE_DRAWING: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static MAKING_FOR_A_DRAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) struct MakingForDraw(bool);
+
+impl MakingForDraw {
+    pub(super) fn enter() -> Self {
+        Self(MAKING_FOR_A_DRAW.replace(true))
+    }
+}
+
+impl Drop for MakingForDraw {
+    fn drop(&mut self) {
+        MAKING_FOR_A_DRAW.set(self.0);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InternCounts {
+    pub(crate) calls: u64,
+    pub(crate) unique: u64,
+    pub(crate) while_drawing: u64,
+}
+
+pub(crate) fn intern_counts() -> InternCounts {
+    let [calls, unique, while_drawing] =
+        [&INTERN_CALLS, &INTERN_UNIQUE, &INTERN_WHILE_DRAWING].map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
+    InternCounts { calls, unique, while_drawing }
+}
+
+pub(super) fn pipeline_name(shaders: &[Arc<Shader>]) -> &'static str {
+    intern_pipeline_name(format!("{shaders:?}"))
+}
+
+fn intern_pipeline_name(name: impl AsRef<str>) -> &'static str {
+    use std::sync::atomic::Ordering::Relaxed;
+    INTERN_CALLS.fetch_add(1, Relaxed);
+    if MAKING_FOR_A_DRAW.get() {
+        INTERN_WHILE_DRAWING.fetch_add(1, Relaxed);
+        debug_assert!(false, "a pipeline made for a waiting draw was not named when it was registered");
+    }
+    let (name, added) = intern_name(&PIPELINE_NAMES, name.as_ref());
+    INTERN_UNIQUE.fetch_add(u64::from(added), Relaxed);
+    name
+}
+
+fn intern_name(names: &Mutex<BTreeSet<&'static str>>, name: &str) -> (&'static str, bool) {
+    let known = || names.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&kept) = known().get(name) {
+        return (kept, false);
+    }
+    let made: Box<str> = Box::from(name);
+    let mut names = known();
+    if let Some(&kept) = names.get(name) {
+        return (kept, false);
+    }
+    let kept: &'static str = Box::leak(made);
+    names.insert(kept);
+    (kept, true)
 }
 
 #[derive(Default)]
@@ -1186,6 +1525,35 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+fn warn_compute_unmade(hash: &str, why: &'static str) {
+    static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(hash.to_owned()) {
+        tracing::warn!(shader = hash, why, "pc compute pipeline: none");
+    }
+}
+
+fn hashed_ray_variant(shaders: &[Arc<Shader>]) -> Option<(u64, crate::shader_cache::pc::PcVariant)> {
+    let [compute] = shaders else { return None };
+    let program = u64::from_str_radix(&compute.hash, 16).ok()?;
+    Some((program, crate::shader_cache::pc::PcVariant::rr_hashed(program)?))
+}
+
+fn hashed_or_stock<P>(
+    stock_noise: &std::sync::atomic::AtomicU64,
+    hashed: Option<crate::shader_cache::pc::PcVariant>,
+    resolve: impl Fn(crate::shader_cache::pc::PcVariant) -> Option<P>,
+) -> (Option<P>, bool) {
+    let made = hashed.and_then(&resolve);
+    if made.is_some() {
+        return (made, true);
+    }
+    let stock = resolve(crate::shader_cache::pc::PcVariant::Stock);
+    if hashed.is_some() && stock.is_some() {
+        stock_noise.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    (stock, false)
+}
+
 pub(crate) const MAX_ROOT_SIGNATURE_DWORDS: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1344,82 +1712,40 @@ pub(crate) fn hash_root_blob(bytes: &[u8]) -> [u64; 2] {
 }
 
 impl HostPipeline {
+    #[cfg(all(test, feature = "runtime-shader-compiler"))]
+    pub(crate) fn masks_quad(&self) -> bool {
+        self.quad_stage || self.stages.iter().any(|stage| stage.quad)
+    }
+
+    /// Returns the Phase 2 Native PC Bindless pipeline metadata when built under the universal 31-DWORD root.
+    #[allow(dead_code)]
     #[inline]
-    pub(crate) fn bound_pso(&self, token: crate::rrraw::state::Token) -> &ID3D12PipelineState {
-        match &self.sibling {
-            None => &self.pso,
-            Some(Sibling::Raw(raw)) => raw.bound(token).unwrap_or(&self.pso),
-            Some(Sibling::Strip(_)) => self.bound_pso_for(
-                super::rr_rt_blend(),
-                crate::dlss::rr_denoising(),
-                crate::rrhit::full_res_reflections(),
-            ),
-        }
+    pub(crate) fn pc_meta(&self) -> Option<&super::pc_root::PcPassPipelineMeta> {
+        self.pc_meta.as_deref()
     }
 
+    /// Whether this pipeline uses the single canonical 31-DWORD universal PC root signature.
+    #[allow(dead_code)]
     #[inline]
-    fn bound_pso_for(
-        &self,
-        blend: larp_shader::emit::RrRtBlend,
-        rr_denoising: bool,
-        full_res: bool,
-    ) -> &ID3D12PipelineState {
-        match &self.sibling {
-            Some(Sibling::Strip(sibling)) if sibling.strip.engaged(blend, rr_denoising, full_res) => &sibling.pso,
-            _ => &self.pso,
-        }
-    }
-
-    pub(crate) fn prepare_raw_frame(&self) {
-        let (Some(Sibling::Raw(raw)), Some(stage)) = (&self.sibling, self.stages.first()) else { return };
-        if raw.deferred && !super::blobs::is_cached_only() {
-            raw.make(stage, &self.root, crate::rrraw::state::boot_keep());
-        }
-        if raw.program == crate::rrraw::state::CULL
-            && let Some(keep) = crate::rrraw::state::keep_asked()
-        {
-            raw.make(stage, &self.root, keep);
-        }
-    }
-
-    pub(crate) fn raw_executed(
-        &self,
-        list: &crate::host::HostList,
-        program: u64,
-        token: crate::rrraw::state::Token,
-        boot: Option<crate::rrraw::state::BootFrame>,
-        pso: usize,
-    ) {
-        let sibling = matches!(&self.sibling, Some(Sibling::Raw(raw))
-            if raw.bound(token).is_some_and(|sibling| sibling.as_raw() as usize == pso));
-        if let Some(frame) = boot {
-            use crate::rrraw::state::{BootNote, boot_note};
-            boot_note(list, frame, BootNote::Dispatch { program, sibling });
-            return;
-        }
-        match raw_dispatch(token, sibling) {
-            RawDispatch::Sibling => crate::rrraw::state::note_bound(program, token),
-            RawDispatch::Absent => raw_sibling_absent(),
-            RawDispatch::Stock => {}
-        }
-    }
-
-    pub(crate) fn raw_program(&self) -> Option<u64> {
-        self.raw_programs().next()
-    }
-
-    pub(crate) fn raw_programs(&self) -> impl Iterator<Item = u64> + Clone + '_ {
-        self.stages.iter().filter_map(|stage| u64::from_str_radix(&stage.shader.hash, 16).ok())
+    pub(crate) fn is_pc_bindless(&self) -> bool {
+        self.pc_meta.is_some()
     }
 
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        Self::make_with_zero_gs(shaders, g, quad, true)
+        Self::named(pipeline_name(shaders), shaders, g, quad)
+    }
+
+    pub(super) fn named(
+        pipeline_name: &'static str, shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool,
+    ) -> Option<HostPipeline> {
+        Self::make_with_zero_gs(pipeline_name, shaders, g, quad, true)
     }
 
     pub(crate) fn make_with_zero_gs(
+        pipeline_name: &'static str,
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
@@ -1431,14 +1757,339 @@ impl HostPipeline {
             None
         };
         let dynamic = g.is_some_and(|g| g.host_raster(true).1.is_some()) && host()?.dynamic_depth_bias;
-        let made = Self::build(shaders, g, quad, dynamic, false, true, policy);
+        let made = Self::build(pipeline_name, shaders, g, quad, dynamic, false, true, policy);
         if dynamic && made.is_none() && !super::blobs::passed_over() && !super::blobs::is_cached_only() {
-            return Self::build(shaders, g, quad, false, false, true, policy);
+            return Self::build(pipeline_name, shaders, g, quad, false, false, true, policy);
         }
         made
     }
 
+    pub(super) fn distant_current(pipeline_name: &'static str, shaders: &[Arc<Shader>]) -> Option<Self> {
+        if crate::pc_bindless::cut_mode().is_none() {
+            return None;
+        }
+        Self::build_pc(pipeline_name, shaders, None, false, false, None, Some(crate::shader_cache::pc::PcVariant::RrDistantCurrent))
+    }
+
+    fn build_pc(
+        pipeline_name: &'static str,
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        dynamic: bool,
+        rect_policy: Option<ZeroGsRectPolicy>,
+        variant: Option<crate::shader_cache::pc::PcVariant>,
+    ) -> Option<HostPipeline> {
+        use super::pc_build;
+        use crate::shader_cache::pc::PcVariant;
+        use larp_shader_abi::pc::{PC_INLINE_GROUP_X_BASE_DWORD, PcPipelineFamily, PcRootOrdinal};
+        let host = host()?;
+        let (family, ordered) = match pc_build::ordered(shaders) {
+            Ok(ordered) => ordered,
+            Err(error) => {
+                tracing::warn!(%error, ?shaders, "pc pipeline: refused");
+                return None;
+            }
+        };
+        if family == PcPipelineFamily::Mesh && !host.mesh_shaders() {
+            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+        }
+        if quad && family == PcPipelineFamily::Compute {
+            return refuse("a quad mask variant of a compute pipeline", shaders);
+        }
+        let policies = pc_build::PcPolicies::current(host.mesh_shaders());
+        let root = match super::pc_root::universal_pc_root(&host.device) {
+            Ok(root) => root,
+            Err(error) => {
+                tracing::warn!(?error, ?shaders, "pc pipeline: no universal root");
+                return None;
+            }
+        };
+        let pc_stages = |pass: &pc_build::PcPass| -> Vec<Stage> {
+            ordered
+                .iter()
+                .zip(&pass.shaders)
+                .map(|(shader, pc)| Stage {
+                    quad: quad && shader.stage == "pixel",
+                    ..pc_build::stage(shader, pc, &pass.meta)
+                })
+                .collect()
+        };
+        let quad_pass = |pass: Arc<pc_build::PcPass>| -> Option<(Arc<pc_build::PcPass>, PcQuad)> {
+            if !quad {
+                return Some((pass, PcQuad::Off));
+            }
+            match pc_build::resolve_quad(&ordered, family, &pass, |key| pc_build::resolve(&ordered, key, &policies))? {
+                pc_build::PcQuadPass::Title(masked) => Some((Arc::new(masked), PcQuad::Title)),
+                pc_build::PcQuadPass::Generated(ps) => Some((pass, PcQuad::Generated(ps))),
+            }
+        };
+        let rectangles = g.is_some_and(|g| g.topology.0 == RECTANGLES);
+        let request = rect_policy.filter(|_| rectangles).map(|policy| pc_build::PcRectRequest {
+            policy,
+            auto_zero_gs: larp_shader::emit::auto_zero_gs(),
+            rect_list: std::env::var_os("LARP_ZERO_GS_RECT").is_some(),
+            mesh_rects: mesh_rects_ready(host),
+        });
+        for (variant, mode) in pc_build::rect_candidates(family, request) {
+            let key = pc_build::pass_key(family, &ordered, variant);
+            let Some(pass) = pc_build::probe(&ordered, key, &policies) else {
+                continue;
+            };
+            let expanded = matches!(variant, PcVariant::RectExpand | PcVariant::RectExpandVertexBuffer);
+            let Some((pass, quad)) = quad_pass(pass) else {
+                continue;
+            };
+            if expanded && !zero_gs_ps_compatible(pass.dxil(0), quad.pixel(&pass)) {
+                continue;
+            }
+            let rect = PcRect { mode, gs: None, quad: &quad };
+            if let Some(made) = Self::build_pc_graphics(pipeline_name, shaders, g, dynamic, &pass, root.clone(), pc_stages(&pass), rect) {
+                return Some(made);
+            }
+        }
+        let hashed = hashed_ray_variant(&ordered);
+        let fallback = hashed.map_or(&crate::rrhit::RR_HASHED_FALLBACK, |(program, _)| crate::rrhit::hashed_fallbacks(program));
+        let resolve = |variant| pc_build::resolve(&ordered, pc_build::pass_key(family, &ordered, variant), &policies);
+        let (pass, traces_hashed_rays) = match variant {
+            Some(variant) => (resolve(variant), false),
+            None => hashed_or_stock(fallback, hashed.map(|(_, variant)| variant), resolve),
+        };
+        if hashed.is_some() && !traces_hashed_rays {
+            tracing::warn!(shader = %ordered[0].hash, "RR hashed-ray pipeline unavailable");
+        }
+        let Some(pass) = pass else {
+            if family == PcPipelineFamily::Compute {
+                warn_compute_unmade(&ordered[0].hash, "no PC build of its pass");
+            }
+            return None;
+        };
+        if family != PcPipelineFamily::Compute {
+            let Some((pass, quad)) = quad_pass(pass) else {
+                return refuse("a quad mask variant whose masked pixel stage is unavailable", shaders);
+            };
+            let gs = if rectangles && family == PcPipelineFamily::Graphics {
+                rect_gs_stage(pass.dxil(0), quad.pixel(&pass), &shaders)
+            } else {
+                None
+            };
+            if gs.is_some() {
+                tracing::warn!(?shaders, "pc pipeline: rectangle list falls back to a geometry shader");
+                let rect = PcRect { mode: RectMode::GeometryShader, gs, quad: &quad };
+                let made = Self::build_pc_graphics(pipeline_name, shaders, g, dynamic, &pass, root.clone(), pc_stages(&pass), rect);
+                if made.is_some() || super::blobs::passed_over() {
+                    return made;
+                }
+            }
+            let rect = PcRect { mode: RectMode::None, gs: None, quad: &quad };
+            return Self::build_pc_graphics(pipeline_name, shaders, g, dynamic, &pass, root, pc_stages(&pass), rect);
+        }
+        let stages = pc_stages(&pass);
+        let pso = match compute_pipeline(&host.device, &root, pc_code(pass.dxil(0)), &pass.blob_name("compute", ""), pass.native()) {
+            Ok(pso) => pso,
+            Err(_) if super::blobs::passed_over() => {
+                warn_compute_unmade(&ordered[0].hash, "its driver blob was passed over");
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(%error, ?shaders, "pc pipeline: refused");
+                host.log_messages();
+                return None;
+            }
+        };
+        if traces_hashed_rays {
+            tracing::info!(shader = %ordered[0].hash, "RR hashed-ray pipeline made");
+        }
+        crate::host::name(&pso, || format!("{shaders:?}"));
+        let group_base = (PcRootOrdinal::InlineConstants.as_u32(), PC_INLINE_GROUP_X_BASE_DWORD);
+        let unbounded = stages.first().is_some_and(|stage| crate::indirect::bounded(&stage.shader.hash).is_none());
+        Some(HostPipeline {
+            writes_stencil: false,
+            premultiplied_over: false,
+            depth_bias: None,
+            _shared_shadow: None,
+            compute: true,
+            mesh: false,
+            pso,
+            root,
+            stages,
+            uber: None,
+            gfx_canon: false,
+            t4_shader_facts: Default::default(),
+            slots: 0,
+            inputs: Vec::new(),
+            rects: RectMode::None,
+            rect_draw_param: None,
+            rect_mesh_sig: None,
+            name: pipeline_name,
+            state: String::new(),
+            samples: 1,
+            sample_mask: u32::MAX,
+            group_base: Some(group_base),
+            indirect_split: Some(group_base).filter(|_| unbounded),
+            fast_bind_const_only: false,
+            quad_stage: false,
+            exposure_wait: shaders.iter().any(|s| s.hash == "214cae4f6e1ef745"),
+            static_data_params: super::pc_root::PC_BANK_PARAMS,
+            rtas_params: 0,
+            vignette_cb: None,
+            card_name: std::sync::OnceLock::new(),
+            pc_meta: Some(pass.meta.clone()),
+            native_plan: super::native_plan::NativePlan::new(&pass.meta),
+            native_refusal: std::sync::OnceLock::new(),
+            first_bind: Default::default(),
+        })
+    }
+
+    fn build_pc_graphics(
+        pipeline_name: &'static str,
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        dynamic: bool,
+        pass: &super::pc_build::PcPass,
+        root: ID3D12RootSignature,
+        stages: Vec<Stage>,
+        rect: PcRect<'_>,
+    ) -> Option<HostPipeline> {
+        let host = host()?;
+        let Some(g) = g else {
+            return refuse("graphics state not kept (plain description)", shaders);
+        };
+        let mesh_family = pass.key.family == larp_shader_abi::pc::PcPipelineFamily::Mesh;
+        let rect_mesh = rect.mode == RectMode::MeshShader;
+        let rect_mesh_sig = if rect_mesh {
+            Some(super::pc_root::create_pc_rect_mesh_signature(&host.device, &root)?)
+        } else {
+            None
+        };
+        let input_layout = !mesh_family && rect.mode.uses_input_layout();
+        let vertex = pc_code(pass.dxil(0));
+        let pixel = pc_code(rect.quad.pixel(pass).unwrap_or_default());
+        let depth_bounds = g.depth_bounds && host.depth_bounds();
+        let (raster, depth_bias) = g.host_raster(dynamic);
+        let mut state = g.describe_raster(raster);
+        let flags = if depth_bias.is_some() {
+            state.push_str(" dynamic depth bias");
+            D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS
+        } else {
+            D3D12_PIPELINE_STATE_FLAG_NONE
+        };
+        if depth_bounds {
+            state.push_str(" depth bounds");
+        }
+        let sample_mask = if rect.quad.masks() { u32::MAX } else { g.sample_mask };
+        if rect.quad.masks() {
+            state.push_str(" quad mask");
+        }
+        if let Some(ps) = rect.quad.generated() {
+            state.push_str(&format!(" {}", &blake3::hash(ps).to_hex()[..16]));
+        }
+        let made = if mesh_family {
+            let kind = if rect_mesh { "mesh rectangles" } else { "mesh triangles" };
+            let name = pass.blob_name(kind, &state);
+            shadow_pipeline(&name, depth_bias.is_some(), || {
+                mesh_pipeline(&host.device, &root, vertex, pixel, g, raster, flags, sample_mask, depth_bounds, &name)
+            })
+        } else {
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                VS: vertex,
+                PS: pixel,
+                GS: rect.gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: gs.as_ptr().cast(),
+                    BytecodeLength: gs.len(),
+                }),
+                BlendState: host_blend(&g.blend, &g.targets),
+                SampleMask: sample_mask,
+                RasterizerState: raster,
+                Flags: flags,
+                DepthStencilState: g.depth,
+                InputLayout: if input_layout {
+                    D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: g.inputs.as_ptr(), NumElements: g.inputs.len() as u32 }
+                } else {
+                    D3D12_INPUT_LAYOUT_DESC::default()
+                },
+                IBStripCutValue: g.strip_cut,
+                PrimitiveTopologyType: match g.topology.0 {
+                    RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                    _ => g.topology,
+                },
+                NumRenderTargets: g.targets.NumRenderTargets,
+                RTVFormats: g.targets.RTFormats,
+                DSVFormat: g.depth_format,
+                SampleDesc: g.samples,
+                ..Default::default()
+            };
+            let kind = match rect.mode {
+                RectMode::GeometryShader => "graphics rectangles",
+                RectMode::ExpandTriangles => "graphics rectangles zero-gs",
+                RectMode::ExpandVertexBuffer => "graphics rectangles vertex buffer",
+                RectMode::None | RectMode::MeshShader => "graphics",
+            };
+            let name = pass.blob_name(kind, &state);
+            shadow_pipeline(&name, depth_bias.is_some(), || {
+                if depth_bounds {
+                    return graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name);
+                }
+                super::blobs::pipeline(
+                    &name,
+                    "graphics",
+                    |cached| unsafe {
+                        host.device.CreateGraphicsPipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    },
+                )
+            })
+        };
+        let (pso, shared) = match made {
+            Ok(made) => made,
+            Err(_) if super::blobs::passed_over() => return None,
+            Err(error) => {
+                tracing::warn!(%error, ?shaders, rects = ?rect.mode, "pc pipeline: refused");
+                host.log_messages();
+                return None;
+            }
+        };
+        crate::host::name(&pso, || format!("{shaders:?}"));
+        Some(HostPipeline {
+            writes_stencil: depth_writes_stencil(&g.depth),
+            premultiplied_over: premultiplied_over(&g.blend, &g.targets, g.samples),
+            depth_bias,
+            _shared_shadow: shared,
+            compute: false,
+            mesh: mesh_family && !rect_mesh,
+            pso,
+            root,
+            stages,
+            uber: None,
+            gfx_canon: false,
+            t4_shader_facts: Default::default(),
+            slots: if input_layout { g.slots() } else { 0 },
+            inputs: if input_layout { g.elements() } else { Vec::new() },
+            rects: rect.mode,
+            rect_draw_param: rect_mesh.then_some(super::pc_root::PC_RECT_DRAW_ROOT_ORDINAL),
+            rect_mesh_sig,
+            name: pipeline_name,
+            state,
+            samples: g.samples.Count.max(1),
+            sample_mask: g.sample_mask,
+            group_base: None,
+            indirect_split: None,
+            fast_bind_const_only: false,
+            quad_stage: rect.quad.generated().is_some(),
+            exposure_wait: false,
+            static_data_params: super::pc_root::PC_BANK_PARAMS,
+            rtas_params: 0,
+            vignette_cb: None,
+            card_name: std::sync::OnceLock::new(),
+            pc_meta: Some(pass.meta.clone()),
+            native_plan: super::native_plan::NativePlan::new(&pass.meta),
+            native_refusal: std::sync::OnceLock::new(),
+            first_bind: Default::default(),
+        })
+    }
+
     fn build(
+        pipeline_name: &'static str,
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
@@ -1451,6 +2102,17 @@ impl HostPipeline {
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
         super::blobs::label(format!("{shaders:?}"));
+        if crate::pc_bindless::cut_mode().is_some() && !fallback {
+            let made = Self::build_pc(pipeline_name, shaders, g, quad, dynamic, rect_policy, None);
+            let legacy = crate::pc_bindless::identity_mode() && !dynamic && !super::blobs::passed_over() && !super::blobs::is_cached_only();
+            if made.is_some() || !legacy {
+                return made;
+            }
+            tracing::info!(?shaders, "pc pipeline: none, the pass keeps its legacy pipeline");
+        }
+        if let Some((program, _)) = hashed_ray_variant(shaders) {
+            crate::rrhit::hashed_fallbacks(program).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -1500,6 +2162,7 @@ impl HostPipeline {
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
+        #[cfg_attr(not(feature = "runtime-shader-compiler"), allow(unused_mut))]
         let mut stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
         } else {
@@ -1556,7 +2219,7 @@ impl HostPipeline {
                         ?shaders,
                         "host pipeline: stage signature width mismatch with shader replacement, using translation"
                     );
-                    return Self::build(shaders, g, quad, dynamic, true, try_gfx_canon, rect_policy);
+                    return Self::build(pipeline_name, shaders, g, quad, dynamic, true, try_gfx_canon, rect_policy);
                 }
             }
         }
@@ -1580,7 +2243,7 @@ impl HostPipeline {
         let cs_canon_on = bank0.s23() || bank0.single_root() || super::cs_canon::cs_canon_root_env_enabled();
         let cs_single_root = bank0.single_root();
         let mut specialized_stages: Vec<Option<Arc<Translated>>> = vec![None; stages.len()];
-        let mut rect_target: Option<larp_shader::emit::RectTransform> = None;
+        let mut rect_mode_target = RectMode::None;
         if compute.is_none()
             && mesh.is_none()
             && g.is_some_and(|g| g.topology.0 == RECTANGLES)
@@ -1589,14 +2252,30 @@ impl HostPipeline {
         {
             let (vs_shader, _, _) = stages[0];
             let vs_live = translation(vs_shader, false, fallback);
-            let vs_dxil = vs_live
-                .filter(|t| !t.replaced)
-                .and_then(|t| t.dxil_bytes(vs_shader));
+            let vs_replaced = vs_live.is_some_and(|t| t.replaced);
             let ps_dxil = stages.get(1).and_then(|&(ps, _, q)| {
                 translation(ps, q, fallback).and_then(|t| t.dxil_bytes(ps))
             });
-            if let Some(vs_dxil) = vs_dxil {
-                let ps_slice = ps_dxil.as_deref();
+            let ps_slice = ps_dxil.as_deref();
+            if !fallback
+                && !vs_replaced
+                && larp_shader::emit::auto_zero_gs()
+                && let Some((vs_exp, plan)) = vs_shader.rect_expanded_translated()
+                && let Some(exp_dxil) = vs_exp.dxil_bytes(vs_shader)
+                && zero_gs_ps_compatible(&exp_dxil, ps_slice)
+            {
+                if plan.expands_in_vs() {
+                    specialized_stages[0] = Some(vs_exp);
+                    rect_mode_target = RectMode::ExpandTriangles;
+                } else if plan == larp_shader::emit::RectVsPlan::AffineVertexBuffer {
+                    rect_mode_target = RectMode::ExpandVertexBuffer;
+                }
+            }
+            #[cfg(feature = "runtime-shader-compiler")]
+            if rect_mode_target == RectMode::None
+                && std::env::var_os("LARP_ZERO_GS_RECT").is_some()
+                && let Some(vs_dxil) = vs_live.filter(|t| !t.replaced).and_then(|t| t.dxil_bytes(vs_shader))
+            {
                 let try_ms = policy == ZeroGsRectPolicy::MeshShader
                     && host.mesh_shaders()
                     && host.wave_lane_count_min() >= 32;
@@ -1613,7 +2292,7 @@ impl HostPipeline {
                 {
                     specialized_stages[0] = Some(ms_t);
                     stages[0].1 = D3D12_SHADER_VISIBILITY_MESH;
-                    rect_target = Some(larp_shader::emit::RectTransform::MeshShader);
+                    rect_mode_target = RectMode::MeshShader;
                 } else if larp_shader::emit::vs_dxil_zero_gs_eligible(
                     &vs_dxil,
                     ps_slice,
@@ -1623,14 +2302,13 @@ impl HostPipeline {
                     larp_shader::emit::RectTransform::ExpandTriangles,
                 ) {
                     specialized_stages[0] = Some(vs_t);
-                    rect_target = Some(larp_shader::emit::RectTransform::ExpandTriangles);
+                    rect_mode_target = RectMode::ExpandTriangles;
                 }
             }
         }
-        let next_rect_fallback = match rect_target {
-            Some(larp_shader::emit::RectTransform::MeshShader) => Some(ZeroGsRectPolicy::ExpandTriangles),
-            Some(larp_shader::emit::RectTransform::ExpandTriangles) => None,
-            None => None,
+        let next_rect_fallback = match rect_mode_target {
+            RectMode::MeshShader => Some(ZeroGsRectPolicy::ExpandTriangles),
+            RectMode::ExpandTriangles | RectMode::ExpandVertexBuffer | RectMode::GeometryShader | RectMode::None => None,
         };
         fn resolve_stage<'a>(
             stages: &'a [(&'a Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
@@ -1700,7 +2378,7 @@ impl HostPipeline {
                             canon_unused_cbvs: mapped.unused_cbv_params,
                             root_srvs: mapped.root_srvs,
                             root_uavs: Vec::new(),
-                            walks_listed: u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                            walks_listed: u64::from_str_radix(&shader.hash, 16).is_ok_and(crate::pipeline::sites::listed),
                             heap_structures: uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                             quad,
                             layer_constants: None,
@@ -1768,7 +2446,7 @@ impl HostPipeline {
                                 root_srvs: mapped.root_srvs,
                                 root_uavs: mapped.root_uavs,
                                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(crate::pipeline::sites::listed),
                                 heap_structures: uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                                 quad,
                                 layer_constants: None,
@@ -1851,7 +2529,7 @@ impl HostPipeline {
                         root_srvs: Vec::new(),
                         root_uavs: Vec::new(),
                         walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                            && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                            && u64::from_str_radix(&shader.hash, 16).is_ok_and(crate::pipeline::sites::listed),
                         heap_structures: uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                         quad,
                         layer_constants: None,
@@ -1868,7 +2546,7 @@ impl HostPipeline {
                         stage.layer_constants = Some(params.len() as u32);
                         params.push(hdr_layer_cbv(visibility));
                     }
-                    if i == 0 && rect_target == Some(larp_shader::emit::RectTransform::MeshShader) {
+                    if i == 0 && rect_mode_target == RectMode::MeshShader {
                         rect_draw_param = Some(params.len() as u32);
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -2075,8 +2753,8 @@ impl HostPipeline {
                         !t.flat_tables.is_empty(),
                         !t.promo_cbvs.is_empty(),
                     ) {
-                        if i == 0 && rect_target.is_some() {
-                            return Self::build(shaders, g, quad, dynamic, fallback, try_gfx_canon, next_rect_fallback);
+                        if i == 0 && rect_mode_target.is_zero_gs() {
+                            return Self::build(pipeline_name, shaders, g, quad, dynamic, fallback, try_gfx_canon, next_rect_fallback);
                         }
                         if resolved.replaced {
                             tracing::warn!(
@@ -2100,7 +2778,7 @@ impl HostPipeline {
                         };
                         let Some(translated) = translated else {
                             if can_fallback {
-                                return Self::build(shaders, g, quad, dynamic, true, try_gfx_canon, rect_policy);
+                                return Self::build(pipeline_name, shaders, g, quad, dynamic, true, try_gfx_canon, rect_policy);
                             }
                             return None;
                         };
@@ -2112,35 +2790,35 @@ impl HostPipeline {
                 let dwords = root_signature_dwords(&params);
                 if dwords > MAX_ROOT_SIGNATURE_DWORDS {
                     if can_fallback {
-                        return Self::build(shaders, g, quad, dynamic, true, try_gfx_canon, rect_policy);
+                        return Self::build(pipeline_name, shaders, g, quad, dynamic, true, try_gfx_canon, rect_policy);
                     }
                     tracing::warn!(?shaders, dwords, "HDR root signature exceeds the DWORD limit");
                     return None;
                 }
                 tracing::debug!(?shaders, dwords, "HDR root signature with layer CBV");
             }
-            if rect_target.is_some() && root_signature_dwords(&params) > MAX_ROOT_SIGNATURE_DWORDS {
-                tracing::info!(?shaders, ?rect_target, "zero-GS rect root signature exceeds 64 DWORDs; falling back");
-                return Self::build(shaders, g, quad, dynamic, fallback, try_gfx_canon, next_rect_fallback);
+            if rect_mode_target.is_zero_gs() && root_signature_dwords(&params) > MAX_ROOT_SIGNATURE_DWORDS {
+                tracing::info!(?shaders, ?rect_mode_target, "zero-GS rect root signature exceeds 64 DWORDs; falling back");
+                return Self::build(pipeline_name, shaders, g, quad, dynamic, fallback, try_gfx_canon, next_rect_fallback);
             }
             let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
-            let is_rect_ms = rect_target == Some(larp_shader::emit::RectTransform::MeshShader);
+            let is_rect_ms = rect_mode_target == RectMode::MeshShader;
             let has_mesh_stage = mesh.is_some() || is_rect_ms;
             let has_inputs = compute.is_none()
                 && !has_mesh_stage
-                && rect_target.is_none()
+                && rect_mode_target.uses_input_layout()
                 && g.is_some_and(|g| !g.inputs.is_empty());
             let (static_data_params, rtas_params) = derive_static_param_masks(&bound, &params);
             let flags = root_flags(compute.is_some(), has_mesh_stage, has_pixel, has_inputs, host.mesh_shaders());
             match root_signature(&host.device, &params, &samplers, flags) {
                 Ok((root, root_blob)) => (root, root_blob, static_data_params, rtas_params),
-                Err(e) if rect_target.is_some() => {
-                    tracing::warn!(error = %e, ?shaders, ?rect_target, "zero-GS rect root signature: refused, falling back");
-                    return Self::build(shaders, g, quad, dynamic, fallback, try_gfx_canon, next_rect_fallback);
+                Err(e) if rect_mode_target.is_zero_gs() => {
+                    tracing::warn!(error = %e, ?shaders, ?rect_mode_target, "zero-GS rect root signature: refused, falling back");
+                    return Self::build(pipeline_name, shaders, g, quad, dynamic, fallback, try_gfx_canon, next_rect_fallback);
                 }
                 Err(e) if can_fallback => {
                     tracing::warn!(error = %e, ?shaders, "host root signature: refused with a shader replacement, retrying with the translation");
-                    return Self::build(shaders, g, quad, dynamic, true, try_gfx_canon, rect_policy);
+                    return Self::build(pipeline_name, shaders, g, quad, dynamic, true, try_gfx_canon, rect_policy);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -2165,7 +2843,7 @@ impl HostPipeline {
             let Some(bytes) = stage.dxil_bytes(stages[i].0).filter(|bytes| !bytes.is_empty()) else {
                 tracing::warn!(?shaders, stage = stages[i].0.stage, "host pipeline: translated DXIL unavailable");
                 if can_fallback {
-                    return Self::build(shaders, g, quad, dynamic, true, try_gfx_canon, rect_policy);
+                    return Self::build(pipeline_name, shaders, g, quad, dynamic, true, try_gfx_canon, rect_policy);
                 }
                 return None;
             };
@@ -2183,8 +2861,7 @@ impl HostPipeline {
             let native = bound[0].nvapi_extn_param.is_some();
             let salt = if native { "nvapi-u127-s99" } else { "" };
             let hdr_layer = has_layer_constants;
-            let compute_name = |bytes: &[u8]| super::blobs::name_with_hdr_mode("compute", &root_blob, &[bytes], salt, hdr_layer, hdr_mode);
-            let name = compute_name(code_bytes(&code(0)));
+            let name = super::blobs::name_with_hdr_mode("compute", &root_blob, &[code_bytes(&code(0))], salt, hdr_layer, hdr_mode);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -2195,7 +2872,7 @@ impl HostPipeline {
                 Err(e) if can_fallback => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused with a shader replacement, retrying with the translation");
                     host.log_messages();
-                    return Self::build(shaders, g, quad, dynamic, true, try_gfx_canon, rect_policy);
+                    return Self::build(pipeline_name, shaders, g, quad, dynamic, true, try_gfx_canon, rect_policy);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
@@ -2232,20 +2909,11 @@ impl HostPipeline {
                     && s.plan.tables.iter().all(|tp| tp.indexed.is_empty())
             });
             let uber = bound.first().and_then(|stage| super::dual::load_compute(stage, &bytecode[0], &host.device, &root));
-            let raw_program = bound.first().and_then(|stage| stage.shader.rr_raw_wanted());
-            let sibling = match (bound.first(), raw_program) {
-                (Some(stage), Some(program)) => {
-                    let blob = root_blob.to_vec();
-                    let name = move |bytes: &[u8]| super::blobs::name_with_hdr_mode("compute", &blob, &[bytes], salt, hdr_layer, hdr_mode);
-                    Some(Sibling::Raw(RawSibling::new(program, stage, &host.device, &root, Box::new(name))))
-                }
-                (Some(stage), None) => rr_strip_sibling(stage, &host.device, &root, compute_name).map(Sibling::Strip),
-                (None, _) => None,
-            };
             return Some(HostPipeline {
+                premultiplied_over: false,
                 uber,
-                sibling,
                 gfx_canon: false,
+                writes_stencil: false,
                 t4_shader_facts: Default::default(),
                 depth_bias: None,
                 _shared_shadow: None,
@@ -2254,7 +2922,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: std::sync::Arc::from(format!("{shaders:?}")),
+                name: pipeline_name,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: RectMode::None,
@@ -2272,6 +2940,10 @@ impl HostPipeline {
                 rtas_params,
                 vignette_cb,
                 card_name: std::sync::OnceLock::new(),
+            pc_meta: None,
+            native_plan: Default::default(),
+            native_refusal: std::sync::OnceLock::new(),
+            first_bind: Default::default(),
             });
         }
         let Some(g) = g else {
@@ -2307,7 +2979,7 @@ impl HostPipeline {
             D3D12_PIPELINE_STATE_FLAG_NONE
         };
         let hdr_layer = has_layer_constants;
-        if rect_target == Some(larp_shader::emit::RectTransform::MeshShader) {
+        if rect_mode_target == RectMode::MeshShader {
             let name = super::blobs::name_with_hdr_mode(
                 "graphics rectangles ms",
                 &root_blob,
@@ -2317,10 +2989,10 @@ impl HostPipeline {
                 hdr_mode,
             );
             let Some(draw_param) = rect_draw_param else {
-                return Self::build(shaders, Some(g), quad, dynamic, fallback, try_gfx_canon, next_rect_fallback);
+                return Self::build(pipeline_name, shaders, Some(g), quad, dynamic, fallback, try_gfx_canon, next_rect_fallback);
             };
             let Some(sig) = create_rect_mesh_signature(&host.device, &root, draw_param) else {
-                return Self::build(shaders, Some(g), quad, dynamic, fallback, try_gfx_canon, next_rect_fallback);
+                return Self::build(pipeline_name, shaders, Some(g), quad, dynamic, fallback, try_gfx_canon, next_rect_fallback);
             };
             tracing::trace!(?shaders, "host rect mesh pipeline: creating");
             let made = shadow_pipeline(&name, depth_bias.is_some(), || {
@@ -2343,7 +3015,7 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host rect mesh pipeline: refused, falling back");
                     host.log_messages();
-                    return Self::build(shaders, Some(g), quad, dynamic, fallback, try_gfx_canon, next_rect_fallback);
+                    return Self::build(pipeline_name, shaders, Some(g), quad, dynamic, fallback, try_gfx_canon, next_rect_fallback);
                 }
             };
             tracing::trace!(?shaders, "host rect mesh pipeline: made");
@@ -2363,9 +3035,10 @@ impl HostPipeline {
                     && s.plan.tables.iter().all(|tp| tp.indexed.is_empty())
             });
             return Some(HostPipeline {
+                premultiplied_over: false,
                 uber: None,
-                sibling: None,
                 gfx_canon,
+                writes_stencil: depth_writes_stencil(&g.depth),
                 t4_shader_facts: Default::default(),
                 depth_bias,
                 _shared_shadow: shared,
@@ -2374,7 +3047,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: std::sync::Arc::from(format!("{shaders:?}")),
+                name: pipeline_name,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: RectMode::MeshShader,
@@ -2392,6 +3065,10 @@ impl HostPipeline {
                 rtas_params,
                 vignette_cb,
                 card_name: std::sync::OnceLock::new(),
+            pc_meta: None,
+            native_plan: Default::default(),
+            native_refusal: std::sync::OnceLock::new(),
+            first_bind: Default::default(),
             });
         }
         if mesh.is_some() {
@@ -2425,12 +3102,12 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
-                Err(_) if gfx_canon => return Self::build(shaders, Some(g), quad, dynamic, fallback, false, rect_policy),
+                Err(_) if gfx_canon => return Self::build(pipeline_name, shaders, Some(g), quad, dynamic, fallback, false, rect_policy),
                 Err(e) if can_fallback => {
                     let transient = is_transient_pso_error(e.code().0);
                     tracing::warn!(error = %e, transient, ?shaders, "host mesh pipeline: refused with a shader replacement, retrying with the translation");
                     host.log_messages();
-                    let retried = Self::build(shaders, Some(g), quad, dynamic, true, try_gfx_canon, rect_policy);
+                    let retried = Self::build(pipeline_name, shaders, Some(g), quad, dynamic, true, try_gfx_canon, rect_policy);
                     if retried.is_some()
                         && !transient
                         && let Some(key) = mesh_key.or_else(|| mesh_fallback_key(mesh, pixel, quad, dynamic))
@@ -2466,9 +3143,10 @@ impl HostPipeline {
                     && s.plan.tables.iter().all(|tp| tp.indexed.is_empty())
             });
             return Some(HostPipeline {
+                premultiplied_over: false,
                 uber: None,
-                sibling: None,
                 gfx_canon,
+                writes_stencil: depth_writes_stencil(&g.depth),
                 t4_shader_facts: Default::default(),
                 depth_bias,
                 _shared_shadow: shared,
@@ -2477,7 +3155,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: std::sync::Arc::from(format!("{shaders:?}")),
+                name: pipeline_name,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: RectMode::None,
@@ -2495,6 +3173,10 @@ impl HostPipeline {
                 rtas_params,
                 vignette_cb,
                 card_name: std::sync::OnceLock::new(),
+            pc_meta: None,
+            native_plan: Default::default(),
+            native_refusal: std::sync::OnceLock::new(),
+            first_bind: Default::default(),
             });
         }
 
@@ -2502,13 +3184,11 @@ impl HostPipeline {
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
-        let zero_gs_expand = rect_target == Some(larp_shader::emit::RectTransform::ExpandTriangles);
+        let zero_gs_expand = rect_mode_target == RectMode::ExpandTriangles;
+        let zero_gs_vb = rect_mode_target == RectMode::ExpandVertexBuffer;
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES && !zero_gs_expand {
-            match larp_shader::emit::rect_list_gs(&bytecode[0], bytecode.get(1).map(AsRef::as_ref)) {
-                Ok(gs) => rect_gs = Some(gs),
-                Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
-            }
+        if g.topology.0 == RECTANGLES && !zero_gs_expand && !zero_gs_vb {
+            rect_gs = rect_gs_stage(&bytecode[0], bytecode.get(1).map(AsRef::as_ref), &shaders);
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
@@ -2609,16 +3289,16 @@ impl HostPipeline {
         }
         let (pso, shared) = match made {
             Ok(pso) => pso,
-            Err(e) if zero_gs_expand => {
-                tracing::warn!(error = %e, ?shaders, "host zero-GS expand rect pipeline: refused, falling back to GS");
+            Err(e) if zero_gs_expand || zero_gs_vb => {
+                tracing::warn!(error = %e, ?shaders, ?rect_mode_target, "host zero-GS expand rect pipeline: refused, falling back to GS");
                 host.log_messages();
-                return Self::build(shaders, Some(g), quad, dynamic, fallback, try_gfx_canon, None);
+                return Self::build(pipeline_name, shaders, Some(g), quad, dynamic, fallback, try_gfx_canon, None);
             }
-            Err(_) if gfx_canon => return Self::build(shaders, Some(g), quad, dynamic, fallback, false, rect_policy),
+            Err(_) if gfx_canon => return Self::build(pipeline_name, shaders, Some(g), quad, dynamic, fallback, false, rect_policy),
             Err(e) if can_fallback => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused with a shader replacement, retrying with the translation");
                 host.log_messages();
-                return Self::build(shaders, Some(g), quad, dynamic, true, try_gfx_canon, rect_policy);
+                return Self::build(pipeline_name, shaders, Some(g), quad, dynamic, true, try_gfx_canon, rect_policy);
             }
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
@@ -2668,9 +3348,10 @@ impl HostPipeline {
             })
         });
         Some(HostPipeline {
+            premultiplied_over: premultiplied_over(&g.blend, &g.targets, g.samples),
             uber,
-            sibling: None,
             gfx_canon,
+            writes_stencil: depth_writes_stencil(&g.depth),
             t4_shader_facts: Default::default(),
             depth_bias,
             _shared_shadow: shared,
@@ -2679,11 +3360,13 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: std::sync::Arc::from(format!("{shaders:?}")),
+            name: pipeline_name,
             slots: if zero_gs_expand { 0 } else { g.slots() },
             inputs: if zero_gs_expand { Vec::new() } else { g.elements() },
             rects: if zero_gs_expand {
                 RectMode::ExpandTriangles
+            } else if zero_gs_vb {
+                RectMode::ExpandVertexBuffer
             } else if rect_gs.is_some() {
                 RectMode::GeometryShader
             } else {
@@ -2702,6 +3385,10 @@ impl HostPipeline {
             rtas_params,
             vignette_cb,
             card_name: std::sync::OnceLock::new(),
+            pc_meta: None,
+            native_plan: Default::default(),
+            native_refusal: std::sync::OnceLock::new(),
+            first_bind: Default::default(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -2712,7 +3399,7 @@ impl HostPipeline {
                 };
                 let bounds = if depth_bounds { " bounds true" } else { "" };
                 format!(
-                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} alpha-src {} alpha-dst {} alpha-op {} mask {:#x}",
                     d.DepthEnable.as_bool(),
                     d.DepthWriteMask.0,
                     d.DepthFunc.0,
@@ -2727,6 +3414,9 @@ impl HostPipeline {
                     b.SrcBlend.0,
                     b.DestBlend.0,
                     b.BlendOp.0,
+                    b.SrcBlendAlpha.0,
+                    b.DestBlendAlpha.0,
+                    b.BlendOpAlpha.0,
                     b.RenderTargetWriteMask
                 )
             },
@@ -2975,213 +3665,11 @@ fn compute_pipeline(
     )
 }
 
-pub(crate) struct RrStripSibling {
-    strip: larp_shader::emit::RrStrip,
-    pso: ID3D12PipelineState,
-}
-
-pub(crate) enum Sibling {
-    Strip(RrStripSibling),
-    Raw(RawSibling),
-}
-
-const RAW_KEEP_SLOTS: usize = 4;
-
-type RawName = Box<dyn Fn(&[u8]) -> String + Send + Sync>;
-
-struct KeepSlot<T> {
-    key: u16,
-    made: std::sync::OnceLock<Option<T>>,
-}
-
-struct KeepSlots<T>([std::sync::OnceLock<KeepSlot<T>>; RAW_KEEP_SLOTS]);
-
-impl<T> KeepSlots<T> {
-    fn new() -> Self {
-        Self(Default::default())
+fn pc_code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
+    if bytes.is_empty() {
+        return D3D12_SHADER_BYTECODE::default();
     }
-
-    fn made(&self, key: u16) -> Option<&T> {
-        self.0.iter().filter_map(std::sync::OnceLock::get).find(|slot| slot.key == key)?.made.get()?.as_ref()
-    }
-
-    fn reserve(&self, key: u16) -> Option<&KeepSlot<T>> {
-        self.0
-            .iter()
-            .map(|slot| slot.get_or_init(|| KeepSlot { key, made: std::sync::OnceLock::new() }))
-            .find(|slot| slot.key == key)
-    }
-
-    fn fill(
-        &self,
-        key: u16,
-        make: impl FnOnce() -> Result<T, crate::rrraw::state::Refusal>,
-    ) -> Option<crate::rrraw::state::SiblingResult> {
-        let Some(slot) = self.reserve(key) else {
-            return Some(Err(crate::rrraw::state::Refusal::NoSlot));
-        };
-        let mut published = None;
-        slot.made.get_or_init(|| {
-            let made = make();
-            published = Some(made.as_ref().map(|_| ()).map_err(|refusal| *refusal));
-            made.ok()
-        });
-        published
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RawDispatch {
-    Sibling,
-    Absent,
-    Stock,
-}
-
-fn raw_dispatch(token: crate::rrraw::state::Token, sibling_bound: bool) -> RawDispatch {
-    match (sibling_bound, token.raw) {
-        (true, _) => RawDispatch::Sibling,
-        (false, true) => RawDispatch::Absent,
-        (false, false) => RawDispatch::Stock,
-    }
-}
-
-fn raw_key(program: u64, keep: u16) -> u16 {
-    if program == crate::rrraw::state::CULL { keep } else { 0 }
-}
-
-fn raw_bound_key(program: u64, token: crate::rrraw::state::Token) -> Option<u16> {
-    token.raw.then(|| raw_key(program, token.knobs.keep))
-}
-
-pub(crate) struct RawSibling {
-    program: u64,
-    device: ID3D12Device,
-    name: RawName,
-    made: KeepSlots<ID3D12PipelineState>,
-    deferred: bool,
-}
-
-impl RawSibling {
-    fn new(program: u64, stage: &Stage, device: &ID3D12Device, root: &ID3D12RootSignature, name: RawName) -> Self {
-        let deferred = super::blobs::is_cached_only();
-        let sibling = Self { program, device: device.clone(), name, made: KeepSlots::new(), deferred };
-        if !deferred {
-            sibling.make(stage, root, crate::rrraw::state::boot_keep());
-        }
-        sibling
-    }
-
-    #[inline]
-    fn bound(&self, token: crate::rrraw::state::Token) -> Option<&ID3D12PipelineState> {
-        self.made.made(raw_bound_key(self.program, token)?)
-    }
-
-    fn make(&self, stage: &Stage, root: &ID3D12RootSignature, keep: u16) {
-        let filled = self.made.fill(raw_key(self.program, keep), || rr_raw_sibling(stage, &self.device, root, &self.name, keep));
-        if let Some(result) = filled {
-            crate::rrraw::state::note_sibling(self.program, keep, result);
-        }
-    }
-}
-
-#[cold]
-fn raw_sibling_absent() {
-    crate::rrraw::state::taint(crate::rrraw::state::Taint::Refused(crate::rrraw::SIBLING_ABSENT));
-}
-
-fn rr_raw_sibling(
-    stage: &Stage,
-    device: &ID3D12Device,
-    root: &ID3D12RootSignature,
-    name: &dyn Fn(&[u8]) -> String,
-    keep: u16,
-) -> Result<ID3D12PipelineState, crate::rrraw::state::Refusal> {
-    use crate::rrraw::state::Refusal;
-    let hash = &stage.shader.hash;
-    let stock = stage.translated();
-    if stage.quad || stage.fallback || stage.specialized.is_some() || stock.replaced {
-        return Err(Refusal::BoundOther);
-    }
-    if super::blobs::is_cached_only() {
-        return Err(Refusal::CachedOnly);
-    }
-    let other_keep;
-    let variant = if keep == crate::rrraw::state::boot_keep() {
-        stage.shader.rr_raw_translated()
-    } else {
-        other_keep = stage.shader.rr_raw_translated_for(keep);
-        other_keep.as_deref()
-    }
-    .ok_or(Refusal::NoDxil)?;
-    if let Some(field) = super::dual::abi_difference(&stock.host, &variant.host) {
-        return Err(Refusal::Abi(field));
-    }
-    if stock.host.samplers != variant.host.samplers {
-        return Err(Refusal::Abi("samplers"));
-    }
-    let code = variant.dxil_bytes(&stage.shader).filter(|bytes| !bytes.is_empty()).ok_or(Refusal::NoDxil)?;
-    if stock.dxil_bytes(&stage.shader).is_some_and(|stock_code| stock_code == code) {
-        return Err(Refusal::SameAsStock);
-    }
-    let variant_native = larp_shader::emit::sites::nvapi_op98() && larp_shader::emit::uses_nvapi_op98(&code);
-    if variant_native != stage.nvapi_extn_param.is_some() {
-        return Err(Refusal::Abi("nvapi_extn"));
-    }
-    let cs = D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() };
-    match compute_pipeline(device, root, cs, &name(&code), variant_native) {
-        Ok(pso) => {
-            crate::host::name(&pso, || format!("{hash} rr raw {keep:03x}"));
-            Ok(pso)
-        }
-        Err(error) => {
-            tracing::warn!(%hash, keep, %error, "rr raw variant: refused, the stock program stays bound");
-            Err(Refusal::PsoRefused)
-        }
-    }
-}
-
-fn rr_strip_sibling(
-    stage: &Stage,
-    device: &ID3D12Device,
-    root: &ID3D12RootSignature,
-    name: impl FnOnce(&[u8]) -> String,
-) -> Option<RrStripSibling> {
-    let strip = stage.shader.rr_strip()?;
-    let hash = &stage.shader.hash;
-    let stock = stage.translated();
-    if stage.quad || stage.fallback || stage.specialized.is_some() || stock.replaced {
-        tracing::info!(%hash, "rr strip variant: the program binds as other than its translation, the stock program stays bound");
-        return None;
-    }
-    if super::blobs::is_cached_only() {
-        return None;
-    }
-    let variant = stage.shader.rr_strip_translated()?;
-    if !super::dual::abi_matches(&stock.host, &variant.host) || stock.host.samplers != variant.host.samplers {
-        tracing::warn!(%hash, "rr strip variant: binds other than the program, the stock program stays bound");
-        return None;
-    }
-    let Some(code) = variant.dxil_bytes(&stage.shader).filter(|bytes| !bytes.is_empty()) else {
-        tracing::warn!(%hash, "rr strip variant: translated DXIL unavailable, the stock program stays bound");
-        return None;
-    };
-    let variant_native = larp_shader::emit::sites::nvapi_op98() && larp_shader::emit::uses_nvapi_op98(&code);
-    if variant_native != stage.nvapi_extn_param.is_some() {
-        tracing::warn!(%hash, "rr strip variant: native NVAPI extension binding differs from stock, the stock program stays bound");
-        return None;
-    }
-    let cs = D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() };
-    match compute_pipeline(device, root, cs, &name(&code), variant_native) {
-        Ok(pso) => {
-            tracing::info!(%hash, ?strip, "rr strip variant: made");
-            crate::host::name(&pso, || format!("{hash} rr strip"));
-            Some(RrStripSibling { strip, pso })
-        }
-        Err(error) => {
-            tracing::warn!(%hash, %error, "rr strip variant: refused, the stock program stays bound");
-            None
-        }
-    }
+    D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() }
 }
 
 /// The bytes of shader code (none for an absent stage).
@@ -3393,6 +3881,89 @@ fn root_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ray_prepass_is_counted_only_when_stock_noise_takes_the_place_of_its_hashed_pass() {
+        use crate::shader_cache::pc::PcVariant::{self, RrHashed, Stock};
+        let made = |hashed: Option<PcVariant>, packed: &[PcVariant]| {
+            let stock_noise = std::sync::atomic::AtomicU64::new(0);
+            let resolve = |variant| packed.contains(&variant).then_some(variant);
+            (hashed_or_stock(&stock_noise, hashed, resolve), stock_noise.into_inner())
+        };
+        assert_eq!(made(Some(RrHashed), &[RrHashed, Stock]), ((Some(RrHashed), true), 0));
+        assert_eq!(made(Some(RrHashed), &[Stock]), ((Some(Stock), false), 1));
+        assert_eq!(made(Some(RrHashed), &[]), ((None, false), 0));
+        assert_eq!(made(None, &[RrHashed, Stock]), ((Some(Stock), false), 0), "hashed rays switched off on purpose");
+    }
+
+    #[cfg(feature = "runtime-shader-compiler")]
+    #[test]
+    fn pc_build_makes_quad_masked_pipelines_on_the_universal_root() {
+        const CASE: &str = "LARP_TEST_PC_QUAD_PIPELINE_CHILD";
+        const VS: &[u8] = include_bytes!("../../../larp-shader/tests/mesh-fp16-io/vs-fp16-pack2.bin");
+        const MS: &[u8] = include_bytes!("../../../larp-shader/tests/mesh-fp16-io/ms-fp16-pack2.bin");
+        const PS: &[u8] = include_bytes!("../../../larp-shader/tests/mesh-fp16-io/ps-fp16-pack2.bin");
+        if std::env::var_os(CASE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CASE, "1")
+                .env("LARP_PC_BINDLESS", "cut1")
+                .env("LARP_SHADER_REPLACE", "0")
+                .env("VKD3D_SHADER_MODEL", "6_6")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{stderr}");
+            print!("{stdout}{stderr}");
+            return;
+        }
+        crate::shader_replace::open().unwrap();
+        let made = |stages: &[(&'static str, &[u8])], sample_mask| {
+            let shaders: Vec<_> = stages.iter().map(|(stage, bytes)| super::super::shader(stage, bytes)).collect();
+            let names: Vec<CString> = ["POSITION", "NORMAL"].map(|name| CString::new(name).unwrap()).into();
+            let inputs = names
+                .iter()
+                .zip([DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R16G16_FLOAT])
+                .map(|(name, format)| D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: windows::core::PCSTR(name.as_ptr().cast()),
+                    Format: format,
+                    AlignedByteOffset: D3D12_APPEND_ALIGNED_ELEMENT,
+                    ..Default::default()
+                })
+                .collect();
+            let state = GraphicsState {
+                sample_mask,
+                inputs,
+                names,
+                topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                ..Default::default()
+            };
+            [false, true].map(|quad| HostPipeline::new(&shaders, Some(&state), quad))
+        };
+        let host = host().expect("a host device");
+        let root = super::super::pc_root::universal_pc_root(&host.device).expect("the universal root");
+        let passes = [
+            (&[("vertex", VS), ("pixel", PS)][..], false),
+            (&[("vertex", VS)][..], true),
+            (&[("mesh", MS), ("pixel", PS)][..], false),
+            (&[("mesh", MS)][..], true),
+        ];
+        for (stages, generated) in passes {
+            if stages[0].0 == "mesh" && !host.mesh_shaders() {
+                println!("SKIP mesh quad mask pipeline: no mesh shaders");
+                continue;
+            }
+            let [stock, quad] = made(stages, 0x5).map(|made| made.expect("a pipeline"));
+            assert!(!stock.masks_quad() && quad.masks_quad());
+            assert_eq!(quad.quad_stage, generated);
+            assert_eq!((stock.sample_mask, quad.sample_mask), (0x5, 0x5));
+            assert_eq!((&stock.root, &quad.root), (&root, &root));
+            assert_ne!(stock.pso, quad.pso);
+            assert_eq!(stock.pc_meta().unwrap(), quad.pc_meta().unwrap());
+            println!("PASS quad mask pipeline on the universal root: {} generated={generated}", quad.name);
+        }
+    }
 
     #[test]
     fn a_16_bit_depth_bias_counts_24_bit_steps() {
@@ -3753,6 +4324,30 @@ mod tests {
     }
 
     #[test]
+    fn rectangle_root_flags_follow_input_layout() {
+        let allow_ia = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        for (mode, uses_layout) in [
+            (RectMode::None, true),
+            (RectMode::GeometryShader, true),
+            (RectMode::ExpandVertexBuffer, true),
+            (RectMode::ExpandTriangles, false),
+            (RectMode::MeshShader, false),
+        ] {
+            assert_eq!(mode.uses_input_layout(), uses_layout, "{mode:?}");
+            for inputs_present in [false, true] {
+                let mesh = mode == RectMode::MeshShader;
+                let has_inputs = !mesh && mode.uses_input_layout() && inputs_present;
+                let flags = root_flags(false, mesh, true, has_inputs, true);
+                assert_eq!(
+                    flags & allow_ia == allow_ia,
+                    uses_layout && inputs_present,
+                    "{mode:?}, inputs_present={inputs_present}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn root_flags_deny_unused_stages() {
         let cs = root_flags(true, false, false, false, true);
         assert_eq!(
@@ -3878,6 +4473,67 @@ mod mesh_fallback_cache_tests {
 }
 
 #[cfg(test)]
+impl Plan {
+    pub(crate) fn empty_for_test() -> Self {
+        Plan {
+            lists: false, needs_t252: false, flat_tables: vec![], promo_cbvs: vec![],
+            memory: false, structures: false, stores: false, stores_by_address: false,
+            replaced: false, picks_textures: false, packed_shifts: false, has_half_views: false,
+            store_provenance: larp_shader::emit::StoreProvenance::no_stores(),
+            user_data_steps: vec![], biased: [0; 4],
+            structure_user: [None; larp_shader::emit::sites::RTAS_VIEWS as usize],
+            table_used: vec![], tables: vec![],
+        }
+    }
+}
+
+#[cfg(test)]
+mod interface_blend_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_title_s_premultiplied_blend_into_one_rgba8_target_can_be_replayed() {
+        let over = || {
+            let mut blend = D3D12_BLEND_DESC::default();
+            blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D12_BLEND_ONE,
+                DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D12_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D12_BLEND_ONE,
+                DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                RenderTargetWriteMask: 0xf,
+                ..Default::default()
+            };
+            let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+            targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            (blend, targets, DXGI_SAMPLE_DESC { Count: 1, Quality: 0 })
+        };
+        type State = (D3D12_BLEND_DESC, D3D12_RT_FORMAT_ARRAY, DXGI_SAMPLE_DESC);
+        let replayed = |change: fn(&mut State)| {
+            let mut state = over();
+            change(&mut state);
+            premultiplied_over(&state.0, &state.1, state.2)
+        };
+        assert!(replayed(|_| {}));
+        assert!(!replayed(|s| s.0.RenderTarget[0].BlendEnable = false.into()));
+        assert!(!replayed(|s| s.0.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA));
+        assert!(!replayed(|s| s.0.RenderTarget[0].DestBlend = D3D12_BLEND_ONE));
+        assert!(!replayed(|s| s.0.RenderTarget[0].BlendOp = D3D12_BLEND_OP_MAX));
+        assert!(!replayed(|s| s.0.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ZERO));
+        assert!(!replayed(|s| s.0.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE));
+        assert!(!replayed(|s| s.0.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO));
+        assert!(!replayed(|s| s.0.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_MAX));
+        assert!(!replayed(|s| s.0.RenderTarget[0].RenderTargetWriteMask = 0x7));
+        assert!(!replayed(|s| s.0.AlphaToCoverageEnable = true.into()));
+        assert!(!replayed(|s| s.1.NumRenderTargets = 2));
+        assert!(!replayed(|s| s.1.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert!(!replayed(|s| s.2.Count = 4));
+    }
+}
+
+#[cfg(test)]
 impl HostPipeline {
     pub(crate) fn test_indirect_split_compute(
         shader: Arc<Shader>,
@@ -3998,9 +4654,10 @@ impl HostPipeline {
             plan,
         };
         HostPipeline {
+            premultiplied_over: false,
             uber: None,
-            sibling: None,
             gfx_canon: false,
+            writes_stencil: false,
             t4_shader_facts: Default::default(),
             depth_bias: None,
             _shared_shadow: None,
@@ -4009,7 +4666,7 @@ impl HostPipeline {
             pso,
             root,
             stages: vec![stage],
-            name: std::sync::Arc::from(format!("test-{}", shader.hash)),
+            name: intern_pipeline_name(format!("test-{}", shader.hash)),
             slots: 0,
             inputs: Vec::new(),
             rects: RectMode::None,
@@ -4027,6 +4684,10 @@ impl HostPipeline {
             rtas_params: 0,
             vignette_cb: None,
             card_name: std::sync::OnceLock::new(),
+            pc_meta: None,
+            native_plan: Default::default(),
+            native_refusal: std::sync::OnceLock::new(),
+            first_bind: Default::default(),
         }
     }
 }
@@ -4066,191 +4727,40 @@ mod native_rt_hardware {
 }
 
 #[cfg(test)]
-mod rr_strip_hardware {
+mod pipeline_name_tests {
     use super::*;
-    use larp_shader::emit::{RrRtBlend, RrStrip};
-    use windows::core::Interface;
 
     #[test]
-    #[ignore = "requires native NVIDIA D3D12 and LARP_RR_TEST_CORPUS"]
-    fn rr_strip_sibling_psos_and_live_binding() {
-        crate::shader_replace::open().unwrap();
-        let host = host().expect("D3D12 host");
-        let dir = std::path::PathBuf::from(std::env::var_os("LARP_RR_TEST_CORPUS").unwrap());
-        let blend = super::super::rr_rt_blend();
-        let expect_siblings = blend != RrRtBlend::Off;
-        let views: u32 = std::env::var("LARP_RT_TEST_VIEWS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1_000_000);
-        crate::descriptor::host::probe_view_limit();
-        larp_shader::emit::set_view_heap_limit(views - 1);
-        larp_shader::emit::set_view_title_limit(views - (2 + (1 << 17) + (1 << 18)));
-
-        let cases = [
-            ("71883e40620a567a", true, true),   // RT_OPAQUE_TEMPORAL_RESOLVE
-            ("63381c3250b287fa", true, false),  // RT_OPAQUE_SPATIAL_FILTER_STD
-            ("ff6fdf23ce0b9048", true, false),  // RT_OPAQUE_SPATIAL_FILTER
-            ("34992f2b65a789a5", false, false), // Alpha resolve (must stay stock-only)
-        ];
-        let mut sibling_count = 0usize;
-        for (hash, is_target, is_temporal) in cases {
-            let bytes = std::fs::read(dir.join(format!("{hash}.dxbc"))).unwrap();
-            let shader = super::super::shader("compute", &bytes);
-            let pipeline = HostPipeline::new(std::slice::from_ref(&shader), None, false)
-                .expect("RR compute PSO");
-            let stock_raw = pipeline.pso.as_raw();
-            if is_target && expect_siblings {
-                let Some(Sibling::Strip(sibling)) = pipeline.sibling.as_ref() else {
-                    panic!("{hash}: expected compiled RR strip sibling PSO under {blend:?}");
-                };
-                let sib_raw = sibling.pso.as_raw();
-                assert_ne!(sib_raw, stock_raw, "{hash}: sibling PSO must be distinct from stock PSO");
-                if is_temporal {
-                    assert!(matches!(sibling.strip, RrStrip::Temporal(_)), "{hash}: expected Temporal strip");
-                } else {
-                    assert_eq!(sibling.strip, RrStrip::Spatial, "{hash}: expected Spatial strip");
-                }
-                // Live per-dispatch binding matrix:
-                assert_eq!(pipeline.bound_pso(crate::rrraw::state::Token::STOCK).as_raw(), stock_raw, "{hash}: stock bound when RR inactive");
-                assert_eq!(pipeline.bound_pso_for(blend, false, false).as_raw(), stock_raw);
-                assert_eq!(pipeline.bound_pso_for(blend, false, true).as_raw(), stock_raw);
-                let want_half = if is_temporal || blend == RrRtBlend::Raw { sib_raw } else { stock_raw };
-                assert_eq!(pipeline.bound_pso_for(blend, true, false).as_raw(), want_half);
-                assert_eq!(pipeline.bound_pso_for(blend, true, true).as_raw(), sib_raw);
-                assert_eq!(pipeline.bound_pso_for(RrRtBlend::Off, true, true).as_raw(), stock_raw);
-                sibling_count += 1;
-                eprintln!("RR_STRIP_PSO {hash} blend={blend:?} strip={:?} stock={stock_raw:?} sibling={sib_raw:?}", sibling.strip);
-            } else {
-                assert!(pipeline.sibling.is_none(), "{hash}: unexpected RR strip sibling under {blend:?}");
-                assert_eq!(pipeline.bound_pso_for(blend, true, true).as_raw(), stock_raw);
-                eprintln!("RR_STRIP_PSO {hash} blend={blend:?} strip=None stock={stock_raw:?}");
-            }
+    fn a_name_made_again_is_the_same_string_and_adds_no_entry() {
+        let names = Mutex::new(BTreeSet::new());
+        let (first, first_added) = intern_name(&names, "[vertex 01, pixel 02]");
+        let (other, other_added) = intern_name(&names, "[vertex 01, pixel 03]");
+        assert!(first_added && other_added);
+        assert_eq!((first, other), ("[vertex 01, pixel 02]", "[vertex 01, pixel 03]"));
+        assert!(!std::ptr::eq(first, other));
+        for _ in 0..64 {
+            let (again, added) = intern_name(&names, &String::from("[vertex 01, pixel 02]"));
+            assert!(std::ptr::eq(again, first) && !added);
         }
-        let expected_siblings = if expect_siblings { 3 } else { 0 };
-        assert_eq!(sibling_count, expected_siblings);
-        eprintln!("RR_STRIP_HW_OK blend={blend:?} siblings={sibling_count}");
-        // SAFETY: live device handle.
-        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+        assert_eq!(names.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn threads_that_make_one_pipeline_share_its_name() {
+        let names = Mutex::new(BTreeSet::new());
+        let made: Vec<(&'static str, bool)> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8).map(|_| scope.spawn(|| intern_name(&names, "[compute 04]"))).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        assert!(made.iter().all(|(name, _)| std::ptr::eq(*name, made[0].0)));
+        assert_eq!(made.iter().filter(|(_, added)| *added).count(), 1);
+        assert_eq!(names.lock().unwrap().len(), 1);
     }
 }
 
 #[cfg(test)]
-mod rr_raw_slot_tests {
-    use super::{KeepSlots, RAW_KEEP_SLOTS, RawDispatch, raw_bound_key, raw_dispatch, raw_key};
-    use crate::rrraw::state::{CULL, Knobs, MATERIAL, OPAQUE, Refusal, Token, WATER, WATER_SSR};
-
-    fn token(raw: bool, keep: u16) -> Token {
-        Token { title_frame: 7, serial: 3, raw, issued: true, knobs: Knobs { keep, ..Knobs::BOOT } }
-    }
-
-    #[test]
-    fn rr_raw_only_the_cull_is_keyed_by_the_keep_mask() {
-        assert_eq!(raw_key(CULL, 0x444), 0x444);
-        assert_eq!(raw_key(CULL, 0x244), 0x244);
-        for program in [OPAQUE, WATER, WATER_SSR, MATERIAL] {
-            assert_eq!(raw_key(program, 0x444), raw_key(program, 0x244), "{program:016x}");
-        }
-    }
-
-    #[test]
-    fn rr_raw_stock_token_selects_no_sibling() {
-        for program in [OPAQUE, WATER, WATER_SSR, CULL, MATERIAL] {
-            assert_eq!(raw_bound_key(program, Token::STOCK), None, "{program:016x}");
-            assert_eq!(raw_bound_key(program, token(false, 0x244)), None, "{program:016x}");
-            assert_eq!(raw_bound_key(program, token(true, 0x244)), Some(raw_key(program, 0x244)), "{program:016x}");
-        }
-    }
-
-    #[test]
-    fn rr_raw_keep_slots_hold_one_program_per_mask_and_make_each_once() {
-        let slots = KeepSlots::<u32>::new();
-        assert_eq!(slots.made(0x444), None);
-        assert_eq!(slots.fill(0x444, || Ok(1)), Some(Ok(())));
-        assert_eq!(slots.fill(0x244, || Ok(2)), Some(Ok(())));
-        assert_eq!(slots.made(0x444), Some(&1));
-        assert_eq!(slots.made(0x244), Some(&2));
-        assert_eq!(slots.made(0x144), None);
-        assert_eq!(slots.fill(0x444, || panic!("a mask that has its program is not made again")), None);
-        assert_eq!(slots.made(0x444), Some(&1));
-    }
-
-    #[test]
-    fn rr_raw_refused_mask_stays_refused_and_binds_nothing() {
-        let slots = KeepSlots::<u32>::new();
-        assert_eq!(slots.fill(0x744, || Err(Refusal::Abi("user_data"))), Some(Err(Refusal::Abi("user_data"))));
-        assert_eq!(slots.made(0x744), None);
-        assert_eq!(slots.fill(0x744, || panic!("a refused mask is not tried again")), None);
-        assert_eq!(slots.fill(0x444, || Ok(1)), Some(Ok(())));
-        assert_eq!(slots.made(0x444), Some(&1));
-    }
-
-    #[test]
-    fn rr_raw_keep_slot_is_reserved_before_its_program_is_made_and_only_the_maker_reports() {
-        let slots = std::sync::Arc::new(KeepSlots::<u32>::new());
-        let (entered, has_entered) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let first = {
-            let slots = slots.clone();
-            std::thread::spawn(move || {
-                slots.fill(0x244, || {
-                    entered.send(()).unwrap();
-                    released.recv().unwrap();
-                    Ok(1)
-                })
-            })
-        };
-        has_entered.recv().unwrap();
-        assert_eq!(slots.made(0x244), None, "a reserved mask binds nothing until its program is published");
-        assert_eq!(slots.fill(0x444, || Ok(2)), Some(Ok(())), "another mask takes the next slot meanwhile");
-        let (started, has_started) = std::sync::mpsc::channel();
-        let second = {
-            let slots = slots.clone();
-            std::thread::spawn(move || {
-                started.send(()).unwrap();
-                slots.fill(0x244, || panic!("a reserved mask is not made a second time"))
-            })
-        };
-        has_started.recv().unwrap();
-        release.send(()).unwrap();
-        assert_eq!(first.join().unwrap(), Some(Ok(())), "the maker reports what it published");
-        assert_eq!(second.join().unwrap(), None, "the caller that found the mask reserved reports nothing");
-        assert_eq!((slots.made(0x244), slots.made(0x444)), (Some(&1), Some(&2)));
-    }
-
-    #[test]
-    fn rr_raw_dispatch_under_a_raw_token_without_a_published_sibling_is_absent() {
-        let raw = token(true, 0x244);
-        let bound = |slots: &KeepSlots<u32>, token: Token| {
-            raw_dispatch(token, raw_bound_key(CULL, token).and_then(|key| slots.made(key)).is_some())
-        };
-        let slots = KeepSlots::<u32>::new();
-        assert_eq!(bound(&slots, raw), RawDispatch::Absent, "a mask nobody made");
-        assert_eq!(slots.fill(0x244, || Err(Refusal::PsoRefused)), Some(Err(Refusal::PsoRefused)));
-        assert_eq!(bound(&slots, raw), RawDispatch::Absent, "a refused mask");
-        let full = KeepSlots::<u32>::new();
-        for mask in 0..RAW_KEEP_SLOTS as u16 {
-            full.fill(mask, || Ok(0));
-        }
-        assert_eq!(full.fill(0x244, || Ok(1)), Some(Err(Refusal::NoSlot)));
-        assert_eq!(bound(&full, raw), RawDispatch::Absent, "a mask past the last slot");
-        let made = KeepSlots::<u32>::new();
-        made.fill(0x244, || Ok(1));
-        assert_eq!(bound(&made, raw), RawDispatch::Sibling, "the control: a published mask binds");
-        assert_eq!(bound(&made, token(false, 0x244)), RawDispatch::Stock, "a stock token is not absent and binds no sibling");
-        assert_eq!(bound(&made, Token::STOCK), RawDispatch::Stock);
-    }
-
-    #[test]
-    fn rr_raw_mask_past_the_last_slot_is_refused_without_being_made() {
-        let slots = KeepSlots::<u32>::new();
-        for mask in 0..RAW_KEEP_SLOTS as u16 {
-            assert_eq!(slots.fill(mask, || Ok(u32::from(mask))), Some(Ok(())));
-        }
-        assert_eq!(slots.fill(0x444, || panic!("no slot is left to hold it")), Some(Err(Refusal::NoSlot)));
-        assert_eq!(slots.made(0x444), None);
-        assert_eq!(slots.made(1), Some(&1));
-    }
+pub(crate) fn interned_pipeline_names() -> Vec<&'static str> {
+    PIPELINE_NAMES.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect()
 }
 
 #[cfg(test)]
@@ -4298,5 +4808,6 @@ mod static_param_mask_tests {
 }
 
 #[cfg(test)]
+#[cfg(all(test, feature = "runtime-shader-compiler"))]
 #[path = "rect_hw_test.rs"]
 mod rect_hw_test;

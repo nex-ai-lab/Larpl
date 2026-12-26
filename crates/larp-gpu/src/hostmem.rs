@@ -52,6 +52,11 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+#[cfg(feature = "diagnostics")]
+mod xray;
+#[cfg(feature = "diagnostics")]
+pub(crate) use xray::{log_once, top_committed_textures};
+
 /// What memory is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -183,32 +188,41 @@ fn sub(pool: usize, place: usize, bytes: u64) {
 
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
 /// into `pool` until the host destroys it.
+#[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
     // SAFETY: a plain query of a live resource.
     let desc = unsafe { resource.GetDesc() };
-    let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+    let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        && !desc.Flags.contains(crate::capabilities::USE_TIGHT_ALIGNMENT)
+    {
         desc.Width.next_multiple_of(64 << 10)
     } else {
         let Some(host) = crate::host::host() else { return };
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    tag(
+        resource, pool, place_of(heap), bytes,
+        #[cfg(feature = "diagnostics")]
+        xray::Registration::new(pool, resource.as_raw() as usize, bytes, &desc),
+    );
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
 /// the host destroys it.
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
-    // SAFETY: a plain query of a live heap.
-    let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    try_heap(pool, heap);
 }
 
 /// [`heap`], saying whether the heap took the tag that counts it; a heap that
 /// refused it is not counted.
 pub(crate) fn try_heap(pool: Pool, heap: &ID3D12Heap) -> bool {
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes)
+    tag(
+        heap, pool, place_of(&desc.Properties), desc.SizeInBytes,
+        #[cfg(feature = "diagnostics")]
+        None,
+    )
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -237,8 +251,15 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`;
 /// false when the object refused the tag and is not counted.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) -> bool {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+fn tag(
+    object: &ID3D12Object, pool: Pool, place: Place, bytes: u64,
+    #[cfg(feature = "diagnostics")] registration: Option<xray::Registration>,
+) -> bool {
+    let tag = Box::into_raw(Box::new(Tag {
+        methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes,
+        #[cfg(feature = "diagnostics")]
+        _registration: registration,
+    }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -267,6 +288,8 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    #[cfg(feature = "diagnostics")]
+    _registration: Option<xray::Registration>,
 }
 
 #[repr(C)]
@@ -314,6 +337,12 @@ impl Tag {
         }
         left
     }
+}
+
+/// Unique physical allocation tags, including idle heaps and resources
+/// retained solely by descriptors. Unlike Pool usage, excludes heap pieces.
+pub(crate) fn copies_backing() -> [u64; 2] {
+    BACKING[Pool::Copies as usize].each_ref().map(|n| n.load(Ordering::Relaxed))
 }
 
 /// The account as it stands.
@@ -419,6 +448,8 @@ struct MinuteSummary {
     rt: crate::rt::VramSnapshot,
     placed_textures: (u64, u64),
     pager: crate::pager::VramSnapshot,
+    pc_records: crate::pc_bindless::records::VramSnapshot,
+    calm: crate::cardmem::trim::calm::Summary,
     untagged: u64,
 }
 
@@ -434,6 +465,7 @@ impl MinuteSummary {
         let rt = crate::rt::vram_snapshot();
         let placed_textures = crate::resource::placed_texture_vram_snapshot();
         let pager = crate::pager::vram_snapshot();
+        let pc_records = crate::pc_bindless::records::vram_snapshot();
         let physical = Physical {
             tagged: read_pools(&BACKING),
             parents: HEAPS.each_ref().map(|bytes| bytes.load(Ordering::Relaxed)),
@@ -442,8 +474,26 @@ impl MinuteSummary {
         let mut used = read_pools(&BYTES);
         used[Pool::Streamed as usize][Place::Card as usize] += texheap.taken;
         let untagged = UNTAGGED.load(Ordering::Relaxed);
-        Self { elapsed_ms, dxgi, uma, physical, used, aliases, texheap, mips, pieces, heaps, rt, placed_textures, pager, untagged }
+        let calm = crate::cardmem::trim::calm::summary();
+        Self { elapsed_ms, dxgi, uma, physical, used, aliases, texheap, mips, pieces, heaps, rt, placed_textures, pager, pc_records, calm, untagged }
     }
+}
+
+pub(crate) fn rt_reset_memory(reset: u64, phase: &str) {
+    let host = crate::host::made_host();
+    let dxgi = host.map(crate::host::Host::video_memory_segments);
+    let parents = HEAPS.each_ref().map(|bytes| bytes.load(Ordering::Relaxed));
+    let allocated = IN_HEAPS.each_ref().map(|bytes| bytes.load(Ordering::Relaxed));
+    let account = now();
+    let rt_gpu_bytes = account.pools[Pool::RayTracing as usize][Place::Card as usize];
+    let placed = crate::resource::placed_texture_vram_snapshot();
+    let (indirect_ring, half_ao_ring) = crate::pt::reset_memory();
+    tracing::info!(
+        reset, phase, private_bytes = crate::host::private_bytes(), ?dxgi,
+        card_bytes = account.total(Place::Card), host_bytes = account.total(Place::Pc),
+        ?parents, ?allocated, ?placed, rt_gpu_bytes, ?indirect_ring, ?half_ao_ring,
+        host_retirements = crate::host::retired_waiting(), "RT reset host and AO memory"
+    );
 }
 
 pub(crate) fn mib(bytes: u64) -> f64 {
@@ -455,7 +505,7 @@ pub(crate) fn signed_mib(bytes: i64) -> f64 {
 }
 
 /// Stable pool names in Pool order, independent of the UI language.
-const TELEMETRY_POOLS: [&str; N] = [
+pub(crate) const TELEMETRY_POOLS: [&str; N] = [
     "streamed", "textures", "copies", "fed_heap", "geometry", "rt", "bind", "frame_gen",
     "sharpen", "upload", "read_back", "diagnostics", "alias_pool",
 ];
@@ -492,6 +542,11 @@ impl fmt::Display for MinuteSummary {
             mib(alias.own_bytes), alias.active_heaps, mib(alias.active_bytes), alias.replaced_heaps,
             mib(alias.replaced_bytes), alias.tiled, alias.placed, alias.own_fallbacks,
         )?;
+        for (reason, [copies, bytes]) in crate::poolheap::EXEMPT_REASONS.into_iter().zip(alias.exempt) {
+            write!(f, " alias_exempt_{reason}={copies} alias_exempt_{reason}_mib={:.3}", mib(bytes))?;
+        }
+        write!(f, " alias_rr_pt_shared={} alias_rr_pt_resets={}", alias.rr_pt_shared, alias.rr_pt_resets)?;
+        write!(f, " {} {}", self.pc_records, self.calm)?;
         let (texheap, mips, pieces) = (&self.texheap, &self.mips, &self.pieces);
         write!(
             f, " texheap_blocks={} texheap_pool_mib={:.3} texheap_backing_mib={:.3} texheap_taken_mib={:.3} texheap_empty={} \
@@ -784,6 +839,7 @@ mod telemetry_tests {
             assert!(line.contains("local_usage_mib=na"));
             assert!(line.contains("texheap_oldest_empty_ms="));
             assert!(line.contains("rt_unflagged_compacts="));
+            assert!(line.contains(" pc_records_live_mib=0.000 pc_records_peak_mib=0.000 pc_records_cap_mib=0.000 pc_records_refused=0 "));
         });
     }
 }

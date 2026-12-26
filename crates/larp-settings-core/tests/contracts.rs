@@ -30,10 +30,37 @@ fn schema_is_unique_and_block_fields_fit_without_aliases() {
             occupy(offset, kind);
         }
     }
+    const STARTUP_ONLY: [&str; 13] = [
+        "async_compute_enabled",
+        "desired_fps",
+        "hair_gpu_memory_budget",
+        "map_msaa",
+        "rt_directional_shadows",
+        "rt_dynamic_shadows",
+        "rt_local_shadows",
+        "rt_lod_light_shadows",
+        "tessellation",
+        "texture_quality",
+        "transfer_queues_enabled",
+        "vrs_enabled",
+        "water_tessellation_quality",
+    ];
+    for key in STARTUP_ONLY {
+        assert!(RAW_BLOCK_REGISTRY.iter().any(|raw| raw.key == key), "{key}");
+    }
     for raw in RAW_BLOCK_REGISTRY {
         assert!(keys.insert(("raw_block", raw.key)));
         assert!(!raw.choices.is_empty());
-        assert_eq!(raw.when, When::Restart, "{}", raw.key);
+        if STARTUP_ONLY.contains(&raw.key) {
+            assert_eq!(raw.when, When::Restart, "startup-only raw field {}", raw.key);
+        } else {
+            assert!(
+                matches!(raw.when, When::Live | When::FrameReset),
+                "expected Live or FrameReset for {}, got {:?}",
+                raw.key,
+                raw.when
+            );
+        }
         occupy(raw.offset, raw.kind);
     }
     assert_eq!(RAW_BLOCK_REGISTRY.len(), 76);
@@ -90,6 +117,7 @@ fn hardware() -> [SystemCaps; 6] {
         has_streamline_dll: true,
         has_dlssg_dll: true,
         has_mfg_unlocker_dll: true,
+        has_sm86_fg_dll: true,
         has_xess_fg_dll: true,
         has_dlss5_fp8: true,
         has_dlss5_fp16: true,
@@ -129,12 +157,13 @@ fn hardware() -> [SystemCaps; 6] {
     ]
 }
 
-fn features(pipeline: &EffectivePipeline) -> [&FeatureTruth; 8] {
+fn features(pipeline: &EffectivePipeline) -> [&FeatureTruth; 9] {
     [
         &pipeline.upscaler,
         &pipeline.ray_reconstruction,
         &pipeline.frame_gen,
         &pipeline.mfg_unlocker,
+        &pipeline.sm86_fg,
         &pipeline.dlss5_nr,
         &pipeline.latency,
         &pipeline.frame_warp,
@@ -177,8 +206,9 @@ fn exhaustive_pipeline_matrix_has_no_silent_noops_or_broken_fixes() {
     let mut intent = PipelineIntent::default();
     let mut states = 0;
     let mut fixes = 0;
+    let mut sm86_states = 0;
     for hardware in hardware() {
-        for mask in [0b111111, 0b000000, 0b011000] {
+        for mask in [0b1111111, 0b0000000, 0b1011000] {
             let caps = SystemCaps {
                 has_streamline_dll: mask & 1 != 0,
                 has_dlssg_dll: mask & 2 != 0,
@@ -186,6 +216,7 @@ fn exhaustive_pipeline_matrix_has_no_silent_noops_or_broken_fixes() {
                 has_xess_fg_dll: mask & 8 != 0,
                 has_dlss5_fp8: mask & 16 != 0,
                 has_dlss5_fp16: mask & 32 != 0,
+                has_sm86_fg_dll: mask & 64 != 0,
                 ..hardware
             };
             for upscaler in upscalers {
@@ -209,6 +240,9 @@ fn exhaustive_pipeline_matrix_has_no_silent_noops_or_broken_fixes() {
                                             [(states / 11) % 3];
                                     intent.frame_warp_with_fg = states % 5 == 0;
                                     intent.vsync = states % 9 == 0;
+                                    intent.sm86_fg = states % 13 < 6;
+                                    intent.sm86_fg_engine =
+                                        [Sm86FgEngine::Xess, Sm86FgEngine::Dlss][(states / 13) % 2];
                                     intent.frame_rate = if states % 7 == 0 { 60 } else { 0 };
                                     let pipeline = resolve_pipeline(&intent, &caps);
                                     for (index, truth) in
@@ -281,6 +315,18 @@ fn exhaustive_pipeline_matrix_has_no_silent_noops_or_broken_fixes() {
                                             "reflex" | "reflex_boost"
                                         ));
                                     }
+                                    if pipeline.sm86_fg.effective == "on" {
+                                        assert!(intent.sm86_fg);
+                                        assert_eq!(pipeline.fg_backend, FgBackend::DlssStreamline);
+                                        assert_eq!(pipeline.mfg_unlocker.effective, "off");
+                                        assert!(caps.has_sm86_fg_dll && caps.has_streamline_dll);
+                                        assert!(mode != LatencyMode::FrameWarp || intent.frame_warp_with_fg);
+                                        assert!(
+                                            intent.sm86_fg_engine == Sm86FgEngine::Dlss
+                                                || pipeline.fg_multiplier.factor() <= 4
+                                        );
+                                        sm86_states += 1;
+                                    }
                                     if pipeline.mfg_unlocker.effective == "on" {
                                         assert_eq!(pipeline.fg_backend, FgBackend::DlssStreamline);
                                         let minimum = match caps.nvidia_arch {
@@ -303,6 +349,170 @@ fn exhaustive_pipeline_matrix_has_no_silent_noops_or_broken_fixes() {
     }
     assert_eq!(states, 60_480);
     assert!(fixes > 10_000);
+    assert!(sm86_states > 0);
+}
+
+fn sm86_intent(engine: &str, multiplier: &str) -> PipelineIntent {
+    PipelineIntent::from_lmb(&LmbDoc::parse(&format!(
+        "[graphics]\nupscaler = 'dlss'\nfg_backend = 'auto'\nfg_multiplier = '{multiplier}'\nsm86_fg = 'on'\nsm86_fg_engine = '{engine}'\n"
+    )))
+}
+
+#[test]
+fn sm86_is_off_by_default_and_changes_nothing_until_it_is_turned_on() {
+    let intent = PipelineIntent::default();
+    assert!(!intent.sm86_fg && !intent.sm86_fg_hud);
+    assert_eq!(intent.sm86_fg_engine, Sm86FgEngine::Xess);
+    for caps in hardware() {
+        for multiplier in [FgMultiplier::Off, FgMultiplier::X2, FgMultiplier::X6] {
+            let intent = PipelineIntent { fg_multiplier: multiplier, ..PipelineIntent::default() };
+            let installed = resolve_pipeline(&intent, &caps);
+            let missing = resolve_pipeline(&intent, &SystemCaps { has_sm86_fg_dll: false, ..caps });
+            assert_eq!(installed, missing);
+            assert_eq!(installed.sm86_fg.status, FeatureStatus::Off);
+            assert!(!installed.format_boot_receipt().contains("SM86"));
+        }
+    }
+}
+
+#[test]
+fn sm86_unlocks_every_rtx_generation_and_caps_only_the_xess_engine() {
+    for caps in &hardware()[..4] {
+        let caps = SystemCaps { has_mfg_unlocker_dll: false, ..*caps };
+        for (engine, requested, expected) in [
+            ("xess", "2x", FgMultiplier::X2),
+            ("xess", "3x", FgMultiplier::X3),
+            ("xess", "4x", FgMultiplier::X4),
+            ("xess", "5x", FgMultiplier::X4),
+            ("xess", "6x", FgMultiplier::X4),
+            ("dlss", "2x", FgMultiplier::X2),
+            ("dlss", "3x", FgMultiplier::X3),
+            ("dlss", "4x", FgMultiplier::X4),
+            ("dlss", "5x", FgMultiplier::X5),
+            ("dlss", "6x", FgMultiplier::X6),
+        ] {
+            let pipeline = resolve_pipeline(&sm86_intent(engine, requested), &caps);
+            assert_eq!(pipeline.sm86_fg.status, FeatureStatus::Active);
+            assert_eq!(pipeline.fg_backend, FgBackend::DlssStreamline);
+            assert_eq!(pipeline.fg_multiplier, expected, "{engine} {requested}");
+            assert_eq!(
+                matches!(pipeline.frame_gen.status, FeatureStatus::Adjusted { .. }),
+                expected.as_str() != requested
+            );
+            assert!(pipeline.format_boot_receipt().contains("SM86 frame generation: on -> on"));
+        }
+    }
+}
+
+#[test]
+fn sm86_guardrails_name_the_missing_requirement() {
+    let ready = hardware()[2];
+    let reason = |intent: &PipelineIntent, caps: &SystemCaps| {
+        let pipeline = resolve_pipeline(intent, caps);
+        match pipeline.sm86_fg.status {
+            FeatureStatus::Blocked { reason, fix } => {
+                assert_eq!(fix, Some(FixPatch::SetSm86Fg(false)));
+                reason
+            }
+            status => panic!("expected a block, got {status:?}"),
+        }
+    };
+    for engine in ["xess", "dlss"] {
+        let intent = sm86_intent(engine, "2x");
+        assert!(reason(&intent, &hardware()[4]).contains("NVIDIA RTX"));
+        assert!(reason(&intent, &SystemCaps { has_sm86_fg_dll: false, ..ready }).contains("bin/sm86"));
+        assert!(reason(&intent, &SystemCaps { has_streamline_dll: false, ..ready }).contains("bin/streamline"));
+        assert!(reason(&intent, &SystemCaps { hags_enabled: false, ..ready }).contains("HAGS"));
+        let other_backend = PipelineIntent { fg_backend: FgBackend::Fsr, ..intent.clone() };
+        assert!(reason(&other_backend, &ready).contains("Streamline"));
+        assert!(reason(&sm86_intent(engine, "off"), &ready).contains("2x"));
+        let mut warp = PipelineIntent { latency_mode: LatencyMode::FrameWarp, ..intent };
+        assert!(reason(&warp, &ready).contains("Frame Warp"));
+        warp.frame_warp_with_fg = true;
+        assert_eq!(resolve_pipeline(&warp, &ready).sm86_fg.status, FeatureStatus::Active);
+    }
+}
+
+#[test]
+fn sm86_and_the_mfg_unlocker_never_run_together() {
+    for caps in &hardware()[..4] {
+        let mut intent = sm86_intent("dlss", "4x");
+        for mode in [MfgUnlocker::Auto, MfgUnlocker::Off, MfgUnlocker::On] {
+            intent.mfg_unlocker = mode;
+            let pipeline = resolve_pipeline(&intent, caps);
+            assert_eq!(pipeline.sm86_fg.effective, "on");
+            assert_eq!(pipeline.mfg_unlocker.effective, "off");
+            assert_eq!(
+                matches!(
+                    &pipeline.mfg_unlocker.status,
+                    FeatureStatus::Blocked { reason, fix: Some(FixPatch::SetMfgUnlocker(MfgUnlocker::Off)) }
+                        if reason.contains("cannot run together")
+                ),
+                mode == MfgUnlocker::On
+            );
+        }
+        intent.sm86_fg = false;
+        intent.mfg_unlocker = MfgUnlocker::On;
+        let mfg = resolve_pipeline(&intent, caps);
+        assert_eq!(mfg.sm86_fg.effective, "off");
+        assert_eq!(mfg.mfg_unlocker.effective == "on", caps.nvidia_arch != NvidiaArch::Blackwell50);
+    }
+}
+
+#[test]
+fn sm86_environment_values_override_the_file_and_are_reported() {
+    let doc = LmbDoc::parse("[graphics]\nfg_multiplier = '2x'\nsm86_fg = 'off'\n");
+    for (value, expected) in [("1", true), ("on", true), ("TRUE", true), ("0", false), ("off", false), ("junk", false)] {
+        let intent = resolve_pipeline_intent(&doc, |name| match name {
+            "LARP_SM86_FG" => Some(value.to_owned()),
+            "LARP_SM86_FG_ENGINE" => Some("DLSS".to_owned()),
+            "LARP_SM86_FG_HUD" => Some("1".to_owned()),
+            _ => None,
+        });
+        assert_eq!(intent.sm86_fg, expected, "{value}");
+        assert_eq!(intent.sm86_fg_engine, Sm86FgEngine::Dlss);
+        assert!(intent.sm86_fg_hud);
+        assert_eq!(
+            resolve_pipeline(&intent, &hardware()[2]).sm86_fg.status,
+            FeatureStatus::OverriddenByEnv { env_var: "LARP_SM86_FG".to_owned() }
+        );
+    }
+}
+
+#[test]
+fn sm86_file_values_are_normalised_and_survive_presets() {
+    for (raw, expected) in [("true", "on"), ("1", "on"), ("'on'", "on"), ("false", "off"), ("'no'", "off")] {
+        let mut doc = LmbDoc::parse(&format!("[graphics]\nsm86_fg = {raw}\n"));
+        migrate_in_place(&mut doc);
+        assert_eq!(doc.get("graphics", "sm86_fg").and_then(LmbValue::as_str), Some(expected), "{raw}");
+    }
+    for id in [SettingId::Sm86Fg, SettingId::Sm86FgEngine, SettingId::Sm86FgHud] {
+        assert_eq!(setting(id).preset_scope, PresetScope::UserPersonal);
+    }
+}
+
+#[test]
+fn sm86_probe_needs_every_payload_dll_beside_the_proxy() {
+    let root = std::env::temp_dir().join(format!("larp-sm86-probe-{}", std::process::id()));
+    let bin = root.join("bin");
+    for dll in SM86_FG_DLLS {
+        assert!(!probe_install_dlls(&bin, None, None).has_sm86_fg_dll);
+        let path = bin.join("sm86").join(dll);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, []).unwrap();
+    }
+    for exe_dir in [&bin, &root] {
+        let dlls = probe_install_dlls(exe_dir, None, None);
+        assert!(dlls.has_sm86_fg_dll);
+        assert!(normalize_caps(&RawHardwareProbe { dlls, ..RawHardwareProbe::default() }).has_sm86_fg_dll);
+    }
+    for dll in SM86_FG_DLLS {
+        let path = bin.join("sm86").join(dll);
+        fs::remove_file(&path).unwrap();
+        assert!(!probe_install_dlls(&bin, None, None).has_sm86_fg_dll, "{dll}");
+        fs::write(path, []).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -691,6 +901,7 @@ fn migration_collapses_duplicates_and_retains_unknown_and_override_data() {
 [graphics]
 upscaler = "dlss-rr"
 directional_shadow_quality = "high"
+sun_shadow_sharpness = "150%"
 frame_generation = "3x"
 [graphics.game]
 upscaler = "fsr"
@@ -709,6 +920,10 @@ LARP_FG_BACKEND = "ngx"
     );
     let report = migrate_in_place(&mut doc);
     assert_eq!(report.removed_duplicates.len(), 3);
+    assert_eq!(
+        doc.get("graphics", "sun_shadow_sharpness").and_then(LmbValue::as_str),
+        Some("150")
+    );
     for (section, key, expected) in [
         ("graphics", "upscaler", "dlss"),
         ("graphics", "directional_shadow_quality", "high"),
@@ -766,19 +981,95 @@ fn sparse_v07_upscaler_preserves_ray_reconstruction_choice() {
 }
 
 #[test]
-fn migration_reports_and_removes_retired_overlay_style() {
+fn migration_normalizes_overlay_style_and_retires_unknown_values() {
+    for (raw, want) in [
+        ("modern", "modern"),
+        ("quick", "modern"),
+        ("Default", "modern"),
+        ("classic", "classic"),
+        ("full", "classic"),
+        ("Legacy", "classic"),
+        ("og", "classic"),
+        ("v0.6.3", "classic"),
+    ] {
+        let mut doc = LmbDoc::parse(&format!("[ui]\noverlay_style = \"{raw}\"\n"));
+        let report = migrate_in_place(&mut doc);
+        assert!(report.removed_retired.is_empty(), "{raw}");
+        assert_eq!(doc.get("ui", "overlay_style"), Some(&LmbValue::from(want)), "{raw}");
+        assert_eq!(migrate_in_place(&mut doc), MigrationReport::default(), "{raw}");
+    }
+
     let mut doc = LmbDoc::parse(
-        "[ui]\noverlay_style = quick\nperf_overlay = mini\n[graphics.game]\noverlay_style = full\n",
+        "[ui]\noverlay_style = sideways\nperf_overlay = mini\n[graphics.game]\noverlay_style = full\n",
     );
     let report = migrate_in_place(&mut doc);
-    assert_eq!(
-        report.removed_retired,
-        ["ui.overlay_style", "graphics.game.overlay_style"]
-    );
-    assert_eq!(doc.get("ui", "overlay_style"), None);
+    assert_eq!(report.removed_retired, ["ui.overlay_style"]);
+    assert_eq!(doc.get("ui", "overlay_style"), Some(&LmbValue::from("classic")));
     assert_eq!(doc.get("graphics.game", "overlay_style"), None);
     assert_eq!(doc.get("ui", "perf_overlay"), Some(&"mini".into()));
     assert_eq!(migrate_in_place(&mut doc), MigrationReport::default());
+
+    let mut doc = LmbDoc::parse("[graphics.game]\noverlay_style = 7\n");
+    let report = migrate_in_place(&mut doc);
+    assert_eq!(report.removed_retired, ["graphics.game.overlay_style"]);
+    assert_eq!(doc.get("ui", "overlay_style"), None);
+}
+
+#[test]
+fn migration_drops_a_saved_standalone_gi_and_keeps_path_tracing() {
+    for section in ["graphics", "graphics.game"] {
+        for saved in [true, false] {
+            let mut doc = LmbDoc::parse("[graphics]\npath_tracing = \"full\"\n");
+            doc.set(section, "pt_gi_only", LmbValue::Bool(saved));
+            let report = migrate_in_place(&mut doc);
+            assert_eq!(report.removed_retired, [format!("{section}.pt_gi_only")]);
+            assert_eq!(doc.get(section, "pt_gi_only"), None);
+            assert_eq!(doc.get("graphics", "path_tracing"), Some(&LmbValue::from("full")));
+            assert_eq!(migrate_in_place(&mut doc), MigrationReport::default());
+        }
+    }
+}
+
+#[test]
+fn migration_drops_the_raw_reflection_settings_and_moves_the_synced_camera_to_real() {
+    for section in ["graphics", "graphics.game"] {
+        let mut doc = LmbDoc::parse(&format!("[{section}]\nrr_raw = true\nrr_rt_blend = \"on\"\nfg_camera = \"synced\"\n"));
+        let report = migrate_in_place(&mut doc);
+        assert_eq!(report.removed_retired, [format!("{section}.rr_raw"), format!("{section}.rr_rt_blend")]);
+        for section in ["graphics", "graphics.game"] {
+            assert_eq!(doc.get(section, "rr_raw"), None);
+            assert_eq!(doc.get(section, "rr_rt_blend"), None);
+        }
+        assert_eq!(doc.get("graphics", "fg_camera"), Some(&LmbValue::from("real")));
+        assert_eq!(migrate_in_place(&mut doc), MigrationReport::default());
+    }
+}
+
+#[test]
+fn the_fg_camera_defaults_to_real_and_a_saved_projection_choice_survives_migration() {
+    assert_eq!(setting(SettingId::FgCamera).default, "real");
+    assert_eq!(setting(SettingId::FgCamera).when, When::Live);
+    for (saved, kept) in [("projection", "projection"), ("real", "real"), ("auto", "real"), ("gpu", "real")] {
+        let mut doc = LmbDoc::parse(&format!("[graphics]\nfg_camera = \"{saved}\"\n"));
+        migrate_in_place(&mut doc);
+        assert_eq!(doc.get("graphics", "fg_camera"), Some(&LmbValue::from(kept)), "{saved}");
+    }
+}
+
+#[test]
+fn presets_never_touch_the_f10_menu_style() {
+    assert_eq!(setting(SettingId::OverlayStyle).preset_scope, PresetScope::UserPersonal);
+    assert_eq!(setting(SettingId::OverlayStyle).default, "modern");
+    for preset in BUILTIN_PRESETS.iter() {
+        let mut doc = LmbDoc::parse("[ui]\noverlay_style = \"classic\"\n");
+        apply_preset(&mut doc, preset);
+        assert_eq!(
+            doc.get("ui", "overlay_style"),
+            Some(&LmbValue::from("classic")),
+            "preset {} changed the F10 menu style",
+            preset.name
+        );
+    }
 }
 
 #[test]
@@ -942,6 +1233,30 @@ fn each_builtin_applies_detects_and_validates_on_its_target_gpu() {
 }
 
 #[test]
+fn retired_ownership_keys_are_dropped_and_neighbours_survive() {
+    let former_pack = ["vice", "city", "pack"].join("_");
+    let text = format!(
+        "dlc_ultimate_edition = true\n[display]\nframe_rate = 75\n[Addons]\nultimate_edition = true\n\
+         extra_ids = [\"LEGACYID\"]\n[graphics]\n{former_pack} = true\nupscaler = \"fsr\"\n\
+         [graphics.game]\nextra_ids = [\"OLDID\"]\n[overrides]\nLarp_Owned = \"LEGACYID\"\nLARP_CUSTOM_FLAG = \"keep\"\n"
+    );
+    let mut doc = LmbDoc::parse(&text);
+    let before = format!("{doc:?}").to_ascii_lowercase();
+    let retired = ["addons", "dlc_", "ultimate_edition", "extra_ids", former_pack.as_str(), "larp_owned", "legacyid", "oldid"];
+    for key in retired {
+        assert!(before.contains(key), "{key} must start in the file");
+    }
+    migrate_in_place(&mut doc);
+    let after = format!("{doc:?}").to_ascii_lowercase();
+    for key in retired {
+        assert!(!after.contains(key), "{key} survived: {after}");
+    }
+    assert_eq!(doc.get("display", "frame_rate"), Some(&LmbValue::Int(75)));
+    assert_eq!(doc.get("graphics", "upscaler"), Some(&LmbValue::from("fsr")));
+    assert_eq!(doc.get("overrides", "LARP_CUSTOM_FLAG"), Some(&LmbValue::from("keep")));
+}
+
+#[test]
 fn presets_strip_paths_machine_fields_unknowns_and_overrides() {
     let input = r#"
 [meta]
@@ -969,13 +1284,12 @@ LARP_UPSCALER = "off"
 LARP_RR_MODE = "off"
 "#;
     let imported = import_preset(input).unwrap();
+    assert!(!imported.stripped_keys.iter().any(|key| key.starts_with("addons.")));
     for stripped in [
         "meta.cache_dir",
         "graphics.sharpen_mode",
         "graphics.loader_path",
         "display.monitor",
-        "addons.ultimate_edition",
-        "addons.extra_ids",
         "updates.channel",
         "raw_block.future",
         "overrides.LARP_UPSCALER",
@@ -1094,8 +1408,7 @@ fn toxic_dirty_config_preset_reset_wipes_all_quality_and_raw_keeps_user_personal
             SettingId::ViewDistance => LmbValue::Float(1.5),
             SettingId::RtUltra => LmbValue::from("max"),
             SettingId::RtGiUltra => LmbValue::Bool(true),
-            SettingId::RrRaw => LmbValue::Bool(true),
-            SettingId::RrRtBlend => LmbValue::from("on"),
+            SettingId::PathTracing => LmbValue::from("full"),
             SettingId::DlssNr => LmbValue::Bool(true),
             SettingId::DlssNrIntensity => LmbValue::Int(77),
             SettingId::DlssNrStructure => LmbValue::Int(81),
@@ -1114,7 +1427,6 @@ fn toxic_dirty_config_preset_reset_wipes_all_quality_and_raw_keeps_user_personal
             SettingId::DepthOfField => LmbValue::Bool(false),
             SettingId::Heatwave => LmbValue::Bool(false),
             SettingId::Monitor => LmbValue::from("DELL-PRIMARY-2"),
-            SettingId::ExtraIds => LmbValue::Array(vec![LmbValue::from("9AAA")]),
             SettingId::FrameRate => LmbValue::Int(90),
             SettingId::SyncInterval => LmbValue::Int(2),
             SettingId::FirstPersonFov => LmbValue::Int(95),
@@ -1237,7 +1549,7 @@ fn toxic_dirty_config_preset_reset_wipes_all_quality_and_raw_keeps_user_personal
         .iter()
         .find(|p| p.name == "high_end_pc")
         .unwrap();
-    let mut ps5_doc = LmbDoc::parse("[graphics]\nrr_raw = true\nrt_ultra = 'max'\n");
+    let mut ps5_doc = LmbDoc::parse("[graphics]\nrt_ultra = 'max'\n");
     apply_preset(&mut ps5_doc, ps5);
     for (key, value) in [
         ("texture_streaming_quality", "high"),
@@ -1260,11 +1572,9 @@ fn toxic_dirty_config_preset_reset_wipes_all_quality_and_raw_keeps_user_personal
         assert_eq!(ps5_doc.get("graphics", key), Some(&LmbValue::from(value)), "{key}");
     }
     let mut high_doc = ps5_doc.clone();
-    high_doc.set("graphics", "rr_raw", LmbValue::Bool(true));
     high_doc.set("graphics", "rt_ultra", "max");
     apply_preset(&mut high_doc, high);
     for doc in [&ps5_doc, &high_doc] {
-        assert_eq!(doc.get("graphics", "rr_raw"), Some(&LmbValue::Bool(true)));
         assert_eq!(doc.get("graphics", "rt_ultra"), Some(&LmbValue::from("crisp")));
     }
 
@@ -1536,6 +1846,7 @@ fn probe_install_dlls_honors_custom_streamline_dir_and_dlss_path() {
             Some(&custom_sl),
             None,
             None,
+            None,
         ))
         .has_streamline_dll
     );
@@ -1547,6 +1858,7 @@ fn probe_install_dlls_honors_custom_streamline_dir_and_dlss_path() {
             None,
             Some(&custom_dlss),
             None,
+            None,
         ))
         .has_streamline_dll
     );
@@ -1555,6 +1867,7 @@ fn probe_install_dlls_honors_custom_streamline_dir_and_dlss_path() {
             &bin,
             None,
             Some(&custom_dlss.join("nvngx_dlss.dll")),
+            None,
             None,
         ))
         .has_streamline_dll
@@ -1572,9 +1885,43 @@ fn probe_install_dlls_honors_custom_streamline_dir_and_dlss_path() {
             Some(&empty_override),
             Some(&custom_dlss),
             None,
+            None,
         ))
         .has_streamline_dll
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_root_level_executable_finds_frame_generation_libraries_under_bin() {
+    let dir = std::env::temp_dir().join(format!("larp-core-root-exe-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let streamline = dir.join("bin/streamline");
+    let dlss = dir.join("bin/dlss");
+    let mfg = dir.join("bin/mfg");
+    for folder in [&streamline, &dlss, &mfg] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(dlss.join("nvngx_dlss.dll"), b"").unwrap();
+    let probe = || {
+        probe_install_dlls_with_overrides(&dir, Some(&streamline), Some(&dlss), None, None)
+    };
+    assert!(!probe().has_dlssg_dll && !probe().has_external_mfg_dll);
+
+    let dlssg = streamline.join("nvngx_dlssg.dll");
+    fs::write(&dlssg, b"").unwrap();
+    assert!(probe().has_dlssg_dll);
+    fs::remove_file(dlssg).unwrap();
+    assert!(!probe().has_dlssg_dll);
+
+    for name in ["winmm.dll", "MFGUnlocker.dll"] {
+        let unlocker = mfg.join(name);
+        fs::write(&unlocker, b"").unwrap();
+        assert!(probe().has_external_mfg_dll, "{name}");
+        fs::remove_file(unlocker).unwrap();
+        assert!(!probe().has_external_mfg_dll, "{name}");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1699,18 +2046,7 @@ fn quality_presets_keep_the_manual_card_budget() {
 }
 
 #[test]
-fn rr_raw_registry_bounds_and_low_spec_export_import_roundtrip() {
-    let rr_raw = setting(SettingId::RrRaw);
-    assert_eq!(rr_raw.section, "graphics");
-    assert_eq!(rr_raw.key, "rr_raw");
-    assert_eq!(rr_raw.label, "Beer RR (Raw Reflections)");
-    assert_eq!(rr_raw.when, When::Restart);
-    assert_eq!(rr_raw.surface, Surface::Both);
-    assert_eq!(rr_raw.preset_scope, PresetScope::Quality);
-    assert_eq!(rr_raw.kind, Kind::Bool);
-    assert_eq!(rr_raw.default, "off");
-    assert_eq!(rr_raw.backend, Backend::Engine("LARP_RR_RAW"));
-
+fn registry_bounds_and_low_spec_export_import_roundtrip() {
     // Aligned bounds checks
     assert!(setting(SettingId::CardBudget).accepts("65536"));
     assert!(!setting(SettingId::CardBudget).accepts("65537"));
@@ -1723,14 +2059,12 @@ fn rr_raw_registry_bounds_and_low_spec_export_import_roundtrip() {
     assert_eq!(setting(SettingId::VramLimit).backend, Backend::Engine("LARP_CARD_BUDGET_PERCENT"));
     assert_eq!(setting(SettingId::CardBudget).preset_scope, PresetScope::UserPersonal);
 
-    // The low-spec preset round-trips its memory settings and the explicit Beer RR choice.
     let low = BUILTIN_PRESETS
         .iter()
         .find(|p| p.name == "low_spec_8gb")
         .unwrap();
     let mut src = LmbDoc::new();
     apply_preset(&mut src, low);
-    src.set("graphics", "rr_raw", LmbValue::Bool(true));
 
     let exported = export_preset(&src, "My 8GB");
     let imported = import_preset(&exported).unwrap();
@@ -1754,10 +2088,6 @@ fn rr_raw_registry_bounds_and_low_spec_export_import_roundtrip() {
     assert_eq!(
         imported.preset.settings.get("graphics", "stream_budget"),
         Some(&LmbValue::Int(3600))
-    );
-    assert_eq!(
-        imported.preset.settings.get("graphics", "rr_raw"),
-        Some(&LmbValue::Bool(true))
     );
 }
 

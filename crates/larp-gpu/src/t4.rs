@@ -776,9 +776,9 @@ mod tests {
             let common = D3D12_RESOURCE_STATE_COMMON;
             let dst = D3D12_RESOURCE_STATE_COPY_DEST;
             let readable = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            prep.list.ResourceBarrier(&[crate::host::transition(&placed, common, dst)]);
-            prep.list.CopyBufferRegion(&placed, 0, &source, 0, 64);
-            prep.list.ResourceBarrier(&[crate::host::transition(&placed, dst, readable)]);
+            prep.list().ResourceBarrier(&[crate::host::transition(&placed, common, dst)]);
+            prep.list().CopyBufferRegion(&placed, 0, &source, 0, 64);
+            prep.list().ResourceBarrier(&[crate::host::transition(&placed, dst, readable)]);
         }
         let gpu = unsafe { placed.GetGPUVirtualAddress() };
         let snapshot = Snapshot { buffer: placed, len: 64 };
@@ -805,7 +805,7 @@ mod tests {
         peer.mark_work();
         unsafe {
             value.cast::<u64>().write_volatile(0x71e);
-            peer.list.CopyBufferRegion(&observed, 0, &copy, 0, 8);
+            peer.list().CopyBufferRegion(&observed, 0, &copy, 0, 8);
         }
         peer.close();
         host.wait_for_t4_test(&[&prep, &peer]);

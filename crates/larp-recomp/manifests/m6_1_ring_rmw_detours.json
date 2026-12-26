@@ -1,0 +1,73 @@
+[
+  {
+    "rva": "0xff9680",
+    "expected_prologue_hex": "56574883ec78c5f857c0488b3537c7f007",
+    "hal_export_name": "m6_ring_rmw_ff9680",
+    "abi": "win64",
+    "return": "void",
+    "arguments": [],
+    "end_rva_exclusive": "0xff9850",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0xff9686"
+  },
+  {
+    "rva": "0x1f50b0",
+    "expected_prologue_hex": "415741565657534881ecc0000000c5f829bc24b0000000c5f829b424a0000000",
+    "hal_export_name": "m6_ring_rmw_1f50b0",
+    "abi": "win64",
+    "return": "void",
+    "arguments": [],
+    "end_rva_exclusive": "0x1f5925",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x1f50b5"
+  },
+  {
+    "rva": "0x2bc4b30",
+    "expected_prologue_hex": "56574883ec6880b9d2000000000f8599000000",
+    "hal_export_name": "m6_ring_rmw_2bc4b30",
+    "abi": "win64",
+    "return": "void",
+    "arguments": [
+      {
+        "register": "RCX",
+        "type": "void *",
+        "name": "object"
+      }
+    ],
+    "end_rva_exclusive": "0x2bc4be3",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x2bc4b36"
+  },
+  {
+    "rva": "0x1f48c0",
+    "expected_prologue_hex": "41574156565755534883ec78c5f829742460",
+    "hal_export_name": "m6_ring_rmw_1f48c0",
+    "abi": "win64",
+    "return": "void",
+    "arguments": [
+      {
+        "register": "RCX",
+        "type": "void *",
+        "name": "object"
+      },
+      {
+        "register": "DL",
+        "type": "uint8_t",
+        "name": "active"
+      },
+      {
+        "register": "R8B",
+        "type": "uint8_t",
+        "name": "reuse"
+      },
+      {
+        "register": "R9B",
+        "type": "uint8_t",
+        "name": "select"
+      }
+    ],
+    "end_rva_exclusive": "0x1f4e58",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x1f48c5"
+  }
+]

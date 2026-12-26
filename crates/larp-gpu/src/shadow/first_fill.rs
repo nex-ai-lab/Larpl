@@ -64,7 +64,6 @@ fn exclusive_srv(
         && !crate::pieces::holds(key.0, len as u64)
         && !crate::pieces::holds(end - 1, 1)
         && !crate::copyback::readbacks::overlaps(start, len)
-        && !crate::gut_uma::overlaps_range(key.0, end)
         && !table
             .map()
             .range((key.0.saturating_sub(table.max_registered_len), 0)..(end, 0))
@@ -143,7 +142,7 @@ mod tests {
         let list = host.new_list().expect("copy list");
         list.mark_work();
         unsafe {
-            list.list
+            list.list()
                 .CopyBufferRegion(&out, 0, &copy.buffer, copy.buffer_offset(copy.start), len)
         };
         list.close();

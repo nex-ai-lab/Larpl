@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use larp_ingame_ui::settings::value;
 use larp_ingame_ui::input::InputKind;
@@ -24,18 +24,31 @@ use crate::present_queue::PresentQueue;
 
 const SAMPLES: usize = 128;
 const STATUS_EVERY_S: f64 = 0.5;
+const MAX_RETIRED_DRAWS: usize = 4;
 
-#[cfg(test)]
-static RAM_SAMPLES: AtomicU64 = AtomicU64::new(0);
+static HUD_VISIBLE: AtomicBool = AtomicBool::new(false);
+static RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
+static COMMIT_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn bytes_to_gib(bytes: u64) -> f32 {
     (bytes as f64 / f64::from(1u32 << 30)) as f32
 }
 
-fn process_ram_gb() -> f32 {
-    #[cfg(test)]
-    RAM_SAMPLES.fetch_add(1, Relaxed);
-    bytes_to_gib(crate::host::private_bytes())
+fn start_memory_sampler() {
+    static SAMPLER: OnceLock<()> = OnceLock::new();
+    SAMPLER.get_or_init(|| {
+        if let Err(error) = std::thread::Builder::new().name("larp-hud-memory".into()).spawn(|| {
+            loop {
+                if HUD_VISIBLE.load(Acquire) && DRAWABLE.load(Relaxed) == YES && !bench() && !classic() {
+                    RESIDENT_BYTES.store(crate::host::private_resident(), Relaxed);
+                    COMMIT_BYTES.store(crate::host::private_bytes(), Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(1750));
+            }
+        }) {
+            tracing::warn!(%error, "HUD memory sampler unavailable");
+        }
+    });
 }
 
 fn pack_present_sample(ms: f32, base_ms: f32) -> u64 {
@@ -53,6 +66,7 @@ const YES: u8 = 1;
 const NO: u8 = 2;
 
 static LOADING: AtomicBool = AtomicBool::new(true);
+static SHELL_PAUSE: AtomicU8 = AtomicU8::new(u8::MAX);
 static WANTED: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static OPEN: AtomicBool = AtomicBool::new(false);
@@ -61,7 +75,16 @@ static REQUESTED_HUD: AtomicU8 = AtomicU8::new(u8::MAX);
 static REQUESTED_HUD_HIDDEN: AtomicU8 = AtomicU8::new(u8::MAX);
 static REQUESTED_HUD_STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
 static ACHIEVEMENT_PENDING: AtomicBool = AtomicBool::new(false);
+static STORAGE_WARNING_PENDING: AtomicBool = AtomicBool::new(false);
 static REQUESTED_OPEN_ACHIEVEMENTS: AtomicBool = AtomicBool::new(false);
+
+pub fn queue_storage_warning() {
+    STORAGE_WARNING_PENDING.store(true, Release);
+}
+
+fn take_storage_warning(pending: &AtomicBool, bench: bool, no_ui: Option<&std::ffi::OsStr>) -> bool {
+    pending.swap(false, Acquire) && !bench && no_ui != Some(std::ffi::OsStr::new("1"))
+}
 
 pub fn set_hud_mode(mode: u8) {
     REQUESTED_HUD.store(mode, Release);
@@ -84,9 +107,10 @@ pub fn request_open_achievements() {
 static TICK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BENCH: AtomicBool = AtomicBool::new(false);
 static PAD_CHORD: AtomicBool = AtomicBool::new(true);
+static CLASSIC: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static DRAWABLE: AtomicU8 = AtomicU8::new(UNKNOWN);
-static STATE: Mutex<Option<Ingame>> = Mutex::new(None);
+static STATE: Mutex<Option<Box<Ingame>>> = Mutex::new(None);
 
 const PREWARM_ACTIVE: u8 = 1;
 const PREWARM_LOADING: u8 = 2;
@@ -137,6 +161,31 @@ pub fn hint_disabled(vars: impl IntoIterator<Item = (String, String)>) -> bool {
         (k == "LARP_OVERLAY_HINT" && t == "0")
             || (k == "LARP_BOOT_HINT" && matches!(t.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
     })
+}
+
+pub fn legacy_forced() -> bool {
+    static LEGACY: OnceLock<bool> = OnceLock::new();
+    *LEGACY.get_or_init(|| legacy_env(std::env::var("LARP_OVERLAY_LEGACY").ok().as_deref()))
+}
+
+fn legacy_env(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+/// Whether F10 opens the classic full menu: `LARP_OVERLAY_LEGACY=1` always
+/// wins, otherwise the saved `overlay_style` decides.
+pub fn classic_style(legacy_env: bool, saved_classic: bool) -> bool {
+    legacy_env || saved_classic
+}
+
+/// Records the saved `overlay_style`; the quick panel stays dormant while it is classic.
+pub fn set_style(classic: bool) {
+    CLASSIC.store(classic, Release);
+}
+
+/// Whether F10 belongs to the classic full menu.
+pub fn classic() -> bool {
+    classic_style(legacy_forced(), CLASSIC.load(Acquire))
 }
 
 /// Whether this run is a bench run.
@@ -253,15 +302,15 @@ pub fn now() -> f64 {
 /// Starts the in-game overlay over `host`'s settings. Nothing is drawn and
 /// no GPU object exists until the shell has something to show.
 pub fn install(host: Box<dyn OverlayHost + Send>, saved: Settings, bench: bool) -> bool {
-    BENCH.store(bench, Relaxed);
     let display = host.current_display_info();
     let t = now();
     let mut shell = OverlayShell::new(boot_settings(saved, bench), display, t);
     shell.adopt_timing(&*host);
     shell.set_pause_state(GamePauseState::Loading, t);
     let text = if bench { None } else { adopt_headings(&mut shell) };
+    shell.set_prewarm_only(classic());
     shell.set_prewarm(reported_prewarm(), t);
-    let ingame = Ingame {
+    let mut ingame = Ingame {
         shell,
         host,
         text,
@@ -272,13 +321,25 @@ pub fn install(host: Box<dyn OverlayHost + Send>, saved: Settings, bench: bool) 
         status_at: f64::NEG_INFINITY,
         queued: Replays::default(),
         draw: None,
+        retired: crate::host::on_wine().then(Vec::new),
         in_flight: false,
         displayed: None,
     };
     let mut state = lock();
+    if state.as_ref().is_some_and(|o| {
+        o.retired.as_ref().is_some_and(|r| o.draw.is_some() || !r.is_empty())
+    }) {
+        // Reinstalling must not free heaps that are still bound on Wine.
+        return false;
+    }
+    if take_storage_warning(&STORAGE_WARNING_PENDING, bench, std::env::var_os("LARP_NO_UI").as_deref()) {
+        ingame.shell.queue_storage_warning();
+    }
+    BENCH.store(bench, Relaxed);
     LOADING.store(true, Release);
+    SHELL_PAUSE.store(GamePauseState::Loading as u8, Release);
     PRESENT.last.store(0, Relaxed);
-    *state = Some(ingame);
+    *state = Some(Box::new(ingame));
     if let Some(o) = state.as_mut() {
         let hidden = match REQUESTED_HUD_HIDDEN.swap(u8::MAX, Acquire) {
             u8::MAX => super::perf::classic_owns_corner(),
@@ -287,8 +348,11 @@ pub fn install(host: Box<dyn OverlayHost + Send>, saved: Settings, bench: bool) 
         o.shell.set_hud_hidden(hidden);
         drain_requested_hud_style(o);
     }
+    if !bench {
+        start_memory_sampler();
+    }
     INSTALLED.store(true, Release);
-    publish(state.as_ref());
+    publish(state.as_deref());
     true
 }
 
@@ -298,7 +362,37 @@ pub fn usable() -> bool {
     INSTALLED.load(Acquire)
         && !FAILED.load(Relaxed)
         && !BENCH.load(Relaxed)
+        && !classic()
         && DRAWABLE.load(Relaxed) == YES
+}
+
+/// Return directly from the full menu once its settings lock is released.
+pub fn open_quick(pause: GamePauseState) -> Result<(), &'static str> {
+    if legacy_forced() {
+        return Err("LARP_OVERLAY_LEGACY forces the classic menu");
+    }
+    if bench() {
+        return Err("overlays are disabled for benchmarks");
+    }
+    if FAILED.load(Acquire) {
+        return Err("the panel renderer failed");
+    }
+    if !INSTALLED.load(Acquire) {
+        return Err("input is not ready");
+    }
+    if !usable() {
+        return Err("no supported display target is ready");
+    }
+    if !pause.allows_sheet() {
+        return Err("the panel is unavailable during a cutscene");
+    }
+    let mut state = lock();
+    let o = state.as_mut().ok_or("input is not ready")?;
+    let t = now();
+    o.set_pause(pause, t);
+    o.shell.open_from_menu(t, &*o.host);
+    publish(state.as_deref());
+    Ok(())
 }
 
 /// Closes the Quick Sheet and hands every held key and button back to the
@@ -308,7 +402,7 @@ pub fn release_input() {
     if let Some(o) = state.as_mut() {
         o.release(now());
     }
-    publish(state.as_ref());
+    publish(state.as_deref());
 }
 
 /// Whether the pad chord should run: never in bench mode.
@@ -332,7 +426,7 @@ pub fn route(ev: InputEvent) -> Option<Routed> {
     let routed = o.shell.handle(ev, &mut *o.host);
     drain_requested_hud_hidden(o);
     drain_requested_hud_style(o);
-    publish(state.as_ref());
+    publish(state.as_deref());
     Some(routed)
 }
 
@@ -357,7 +451,7 @@ pub fn route_pointer(x: f32, y: f32, client: (f32, f32), down: Option<bool>) -> 
     let routed = o.shell.handle(InputEvent { t: now(), kind }, &mut *o.host);
     drain_requested_hud_hidden(o);
     drain_requested_hud_style(o);
-    publish(state.as_ref());
+    publish(state.as_deref());
     Some(routed)
 }
 
@@ -371,7 +465,7 @@ pub fn route_wheel(notches: i8) -> Option<Routed> {
     let routed = o.shell.handle(InputEvent { t: now(), kind: InputKind::Wheel { notches } }, &mut *o.host);
     drain_requested_hud_hidden(o);
     drain_requested_hud_style(o);
-    publish(state.as_ref());
+    publish(state.as_deref());
     Some(routed)
 }
 
@@ -382,7 +476,7 @@ pub fn bug_bundle_key() -> bool {
         let mut state = lock();
         if let Some(o) = state.as_mut() {
             let taken = o.shell.request_bug_bundle(now(), &mut *o.host);
-            publish(state.as_ref());
+            publish(state.as_deref());
             return taken;
         }
     }
@@ -437,13 +531,17 @@ pub fn tick() -> Replays {
     if replays.is_empty() {
         replays = std::mem::take(&mut o.queued);
     }
-    publish(state.as_ref());
+    publish(state.as_deref());
     replays
 }
 
 /// Whether presents may tear, which a variable-refresh display follows.
 pub fn variable_refresh() -> bool {
     crate::host::tearing_allowed()
+}
+
+pub fn shell_follows(pause: GamePauseState) -> bool {
+    SHELL_PAUSE.load(Acquire) == pause as u8
 }
 
 /// Tells the shell what the game is showing.
@@ -453,12 +551,12 @@ pub fn set_pause(pause: GamePauseState) {
     if let Some(o) = state.as_mut() {
         o.set_pause(pause, now());
     }
-    publish(state.as_ref());
+    publish(state.as_deref());
 }
 
 #[inline(never)]
 pub(super) fn cycle_hud() -> bool {
-    if !INSTALLED.load(Acquire) || FAILED.load(Relaxed) || DRAWABLE.load(Relaxed) == NO || bench() {
+    if !INSTALLED.load(Acquire) || FAILED.load(Relaxed) || classic() || DRAWABLE.load(Relaxed) == NO || bench() {
         return false;
     }
     let mut state = lock();
@@ -470,7 +568,7 @@ pub(super) fn cycle_hud() -> bool {
     }
     drain_requested_hud_hidden(o);
     drain_requested_hud_style(o);
-    publish(state.as_ref());
+    publish(state.as_deref());
     true
 }
 
@@ -549,6 +647,14 @@ pub(crate) struct Pending {
     stamp: Stamp,
     drawn_mask: u32,
     prewarm: bool,
+    binding: HeapBinding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HeapBinding {
+    None,
+    Possible,
+    Confirmed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -631,7 +737,11 @@ pub(crate) fn record(host: &Host, list: &ID3D12GraphicsCommandList, back: BackBu
     }
     let prewarm = prewarm_pending();
     let rtv = target_format(back.format);
-    let Some(rtv) = rtv else {
+    let classic = classic();
+    if classic && OPEN.load(Acquire) {
+        release_input();
+    }
+    let Some(rtv) = rtv.filter(|_| !classic || prewarm || WANTED.load(Acquire)) else {
         if OPEN.load(Acquire) {
             release_input();
         }
@@ -668,12 +778,12 @@ pub(crate) fn record(host: &Host, list: &ID3D12GraphicsCommandList, back: BackBu
             Some(p)
         }
         Ok(None) => {
-            publish(state.as_ref());
+            publish(state.as_deref());
             None
         }
         Err(e) => {
             o.fail(host, &e);
-            publish(state.as_ref());
+            publish(state.as_deref());
             missed_prewarm();
             None
         }
@@ -698,6 +808,9 @@ pub(crate) fn finish(host: &Host, pending: Option<Pending>, sent: Sent) {
         return;
     };
     // The pending frame pins Draw (and therefore its submitting queue) until finish.
+    if sent != Sent::NotSubmitted {
+        d.binding = d.binding.max(pending.binding);
+    }
     let bound = d.present.clone();
     let done = bound.as_ref().map_or(Queue::Graphics, Queue::Present).with(host, |_| settle(d, sent));
     match done {
@@ -712,7 +825,7 @@ pub(crate) fn finish(host: &Host, pending: Option<Pending>, sent: Sent) {
         Ok(false) => {}
         Err(e) => o.fail(host, &Fault::Render(e)),
     }
-    publish(state.as_ref());
+    publish(state.as_deref());
 }
 
 fn settle(d: &mut Draw, sent: Sent) -> Result<bool, RenderError> {
@@ -731,8 +844,12 @@ fn settle(d: &mut Draw, sent: Sent) -> Result<bool, RenderError> {
     .map(|()| true)
 }
 
-fn lock() -> MutexGuard<'static, Option<Ingame>> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+fn lock() -> MutexGuard<'static, Option<Box<Ingame>>> {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(o) = state.as_mut() {
+        o.shell.set_prewarm_only(classic());
+    }
+    state
 }
 
 fn publish(state: Option<&Ingame>) {
@@ -744,6 +861,7 @@ fn publish(state: Option<&Ingame>) {
         let tick_active = (!failed && o.shell.needs_tick()) || !o.queued.is_empty();
         (wanted, open, tick_active, o.shell.settings().is_on(SettingId::PadChord))
     });
+    HUD_VISIBLE.store(!failed && state.is_some_and(|o| o.shell.hud_visible()), Release);
     PAD_CHORD.store(pad_chord, Relaxed);
     TICK_ACTIVE.store(tick_active, Release);
     WANTED.store(wanted, Release);
@@ -758,6 +876,7 @@ enum Fault {
     Device(windows::core::Error),
     Render(RenderError),
     Packet(larp_ui::primitives::PacketError),
+    RetiredDrawLimit,
 }
 
 impl std::fmt::Display for Fault {
@@ -766,6 +885,7 @@ impl std::fmt::Display for Fault {
             Fault::Device(e) => write!(f, "device: {e}"),
             Fault::Render(e) => write!(f, "renderer: {e}"),
             Fault::Packet(e) => write!(f, "packet: {e:?}"),
+            Fault::RetiredDrawLimit => f.write_str("Wine overlay renderer retention limit reached"),
         }
     }
 }
@@ -802,6 +922,7 @@ struct Draw {
     mode: OutputMode,
     size: (u32, u32),
     epoch: u32,
+    binding: HeapBinding,
 }
 
 unsafe impl Send for Draw {}
@@ -840,6 +961,8 @@ struct Ingame {
     status_at: f64,
     queued: Replays,
     draw: Option<Draw>,
+    // Renderer heaps that may still be bound on Wine. Native Windows uses immediate retirement.
+    retired: Option<Vec<Draw>>,
     in_flight: bool,
     displayed: Option<Stamp>,
 }
@@ -848,6 +971,7 @@ impl Ingame {
     fn compose(&mut self, host: &Host, list: &ID3D12GraphicsCommandList, target: Target) -> Result<Option<Pending>, Fault> {
         let t = now();
         self.drain(t);
+        self.shell.set_prewarm_only(classic());
         self.shell.set_prewarm(reported_prewarm(), t);
         if t - self.status_at >= STATUS_EVERY_S {
             self.status_at = t;
@@ -903,15 +1027,32 @@ impl Ingame {
         };
         let prewarm = self.shell.prewarm_visible();
         let recorded = d.renderer.record_into_target(&d.gpu, list, packet, &external, completed)?;
-        Ok(recorded.stamp.map(|stamp| Pending { stamp, drawn_mask: recorded.drawn_mask, prewarm }))
+        let binding = if recorded.draws > 0 {
+            HeapBinding::Confirmed
+        } else if recorded.commands > 0 {
+            // A compute pass can bind a heap without emitting a draw.
+            HeapBinding::Possible
+        } else {
+            HeapBinding::None
+        };
+        Ok(recorded.stamp.map(|stamp| Pending { stamp, drawn_mask: recorded.drawn_mask, prewarm, binding }))
     }
 
     fn ready(&mut self, host: &Host, target: Target, mode: OutputMode) -> Result<(), Fault> {
         let size = (target.width, target.height);
-        if self.draw.as_ref().is_some_and(|d| !target.queue.matches(&d.present)) {
+        let preserve_heaps = self.retired.is_some();
+        if self.draw.as_ref().is_some_and(|d| {
+            !target.queue.matches(&d.present)
+                || (preserve_heaps && (d.size != size || d.rtv != target.rtv))
+        }) {
+            // Resizing or changing formats can also replace the packed HDR resolve heap.
             self.retire_draw(host)?;
             self.shell.resized();
             self.displayed = None;
+        }
+        // Reserve room for the active renderer to retire even if its binding is uncertain.
+        if self.draw.is_none() && self.retired.as_ref().is_some_and(|r| r.len() >= MAX_RETIRED_DRAWS) {
+            return Err(Fault::RetiredDrawLimit);
         }
         let shell = &mut self.shell;
         target.queue.with(host, |queue| -> Result<(), Fault> {
@@ -926,7 +1067,17 @@ impl Ingame {
                         Queue::Graphics => None,
                         Queue::Present(pq) => Some(Arc::clone(pq)),
                     };
-                    self.draw.insert(Draw { present, gpu, renderer, atlas: None, rtv: target.rtv, mode, size, epoch: 1 })
+                    self.draw.insert(Draw {
+                        present,
+                        gpu,
+                        renderer,
+                        atlas: None,
+                        rtv: target.rtv,
+                        mode,
+                        size,
+                        epoch: 1,
+                        binding: HeapBinding::None,
+                    })
                 }
             };
             if d.size != size {
@@ -952,7 +1103,23 @@ impl Ingame {
         let bound = d.present.clone();
         bound.as_ref().map_or(Queue::Graphics, Queue::Present).with(host, |_| {
             let result = d.renderer.release_after_idle(&mut d.gpu);
-            drop(d);
+            if let Some(retired) = self.retired.as_mut() {
+                if result.is_err() {
+                    // An unproven idle leaves both the current and older heaps pinned.
+                    self.draw = Some(d);
+                } else if d.binding != HeapBinding::None {
+                    if d.binding == HeapBinding::Confirmed {
+                        // A draw on this exact queue replaced its last bound overlay heap.
+                        // The idle above also covers a draw whose original signal failed.
+                        retired.retain(|old| old.gpu.queue != d.gpu.queue);
+                    }
+                    // vkd3d-proton can hit Xid 31 if the last bound heap is released here.
+                    // Keep it until a known replacement has drained on the same queue.
+                    retired.push(d);
+                }
+            } else {
+                drop(d);
+            }
             result
         })
     }
@@ -966,6 +1133,7 @@ impl Ingame {
             self.warmup_until = t + 2.0;
         }
         LOADING.store(loading, Release);
+        SHELL_PAUSE.store(pause as u8, Release);
         self.shell.set_pause_state(pause, t);
     }
 
@@ -1015,13 +1183,7 @@ impl Ingame {
             }
         };
         let (fg, fg_factor, fg_name) = generation_status(source);
-        let upscaler = match crate::dlss::effective_upscaler() {
-            crate::dlss::DLSS => "DLSS",
-            crate::dlss::DLSS_RR => "DLSS RR",
-            crate::dlss::FSR => "FSR",
-            crate::dlss::XESS => "XeSS",
-            _ => "",
-        };
+        let upscaler = crate::dlss::active_upscaler_label();
         let (vram_used_gb, vram_total_gb) = host
             .video_memory()
             .map_or((0.0, 0.0), |[budget, used, ..]| (bytes_to_gib(used), bytes_to_gib(budget)));
@@ -1059,7 +1221,8 @@ impl Ingame {
             reflex_cap_fps: crate::pacing::last_reflex_cap_fps(),
             vram_used_gb,
             vram_total_gb,
-            ram_used_gb: process_ram_gb(),
+            ram_used_gb: bytes_to_gib(RESIDENT_BYTES.load(Relaxed)),
+            commit_gb: bytes_to_gib(COMMIT_BYTES.load(Relaxed)),
             specs,
             hud_corner,
         });
@@ -1083,7 +1246,9 @@ impl Ingame {
         FAILED.store(true, Relaxed);
         self.release(now());
         self.in_flight = false;
-        let _ = self.retire_draw(host);
+        if self.retired.is_none() {
+            let _ = self.retire_draw(host);
+        }
     }
 }
 
@@ -1101,10 +1266,26 @@ fn detected_gpu_specs() -> Option<(String, Option<String>)> {
     DETECTED_GPU_SPECS.get().cloned()
 }
 
+static HUD_SPECS_INIT: std::sync::Once = std::sync::Once::new();
+static HUD_SPECS: AtomicBool = AtomicBool::new(false);
+
+fn ensure_hud_specs_init() {
+    HUD_SPECS_INIT.call_once(|| {
+        let on = std::env::var("LARP_HUD_SPECS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        HUD_SPECS.store(on, std::sync::atomic::Ordering::Release);
+    });
+}
+
+pub fn set_hud_specs_enabled(on: bool) {
+    ensure_hud_specs_init();
+    HUD_SPECS.store(on, std::sync::atomic::Ordering::Release);
+}
+
 pub fn hud_specs_enabled() -> bool {
-    std::env::var("LARP_HUD_SPECS")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    ensure_hud_specs_init();
+    HUD_SPECS.load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[allow(clippy::too_many_arguments)]

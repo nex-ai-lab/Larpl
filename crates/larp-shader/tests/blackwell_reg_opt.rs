@@ -35,11 +35,11 @@ const CANDIDATE_PROFILES: &[&str] = &[
 ];
 
 fn corpus_dir() -> PathBuf {
-    PathBuf::from("./shader-corpus")
+    PathBuf::from("./fixtures/p0-flm3-diff/shader-db-backtest/corpus")
 }
 
 fn dxv_path() -> PathBuf {
-    PathBuf::from("dxv")
+    PathBuf::from("./fixtures/tools/dxc/bin/dxv")
 }
 
 fn find_by_prefix(dir: &Path, prefix: &str) -> Option<(String, PathBuf)> {
@@ -275,7 +275,7 @@ fn export_w6g_hot_120_dxil_sweep() {
         .unwrap_or_else(|_| "/tmp/w6g_hot_hashes.txt".to_string());
     let out_dir = PathBuf::from(
         std::env::var("LARP_W6G_OUT_DIR")
-            .unwrap_or_else(|_| "./sass-sweep".to_string()),
+            .unwrap_or_else(|_| "./fixtures/w6g-sass-sweep".to_string()),
     );
     let dxil_dir = out_dir.join("dxil");
     std::fs::create_dir_all(&dxil_dir).expect("create dxil out dir");

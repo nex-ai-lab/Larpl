@@ -158,7 +158,7 @@ fn w5_rayquery_dead_lds_fixtures_cancel_the_lds_readback_with_the_stored_literal
         let text: Vec<String> = larp_shader::native_programs(dxil)
             .unwrap()
             .iter()
-            .flat_map(|p| larp_shader::gfx10::decode(&p.patched_code()).unwrap())
+            .flat_map(|p| larp_shader::gfx10::decode(&larp_shader::spill::patched_code(p)).unwrap())
             .map(|i| i.text(false))
             .collect();
         assert!(

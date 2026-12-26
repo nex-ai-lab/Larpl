@@ -15,9 +15,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{
     BackBuffer, NO, PREWARM_MISSES_BEFORE_FALLBACK, Queue, Sent, TICK_ACTIVE, UNKNOWN, WANTED, YES, bench_mode, boot_settings,
-    chord_enabled, draws_prewarm, end_prewarm, finish, frame_presented, hint_disabled, install, is_open,
+    chord_enabled, classic, classic_style, draws_prewarm, end_prewarm, finish, frame_presented, hint_disabled, install, is_open,
     lock, note_screen, on_loading_screen, prewarm_drawable, prewarm_flags, prewarm_from, prewarm_presented, record,
-    report_prewarm, route, set_pause, tick, update_back_buffer, usable,
+    report_prewarm, route, set_pause, set_style, tick, update_back_buffer, usable,
 };
 use crate::host::Host;
 
@@ -71,6 +71,14 @@ fn bench_mode_is_set_by_bench_runs_only_and_the_hint_switch_only_hides_the_hint(
     for keep in [vars(&[]), vars(&[("LARP_OVERLAY_HINT", "1")]), vars(&[("LARP_BENCH_PROFILE", "x")])] {
         assert!(!hint_disabled(keep.clone()), "{keep:?}");
     }
+}
+
+#[test]
+fn the_legacy_switch_beats_the_saved_style_and_quick_is_the_default() {
+    assert!(!classic_style(false, false));
+    assert!(classic_style(false, true));
+    assert!(classic_style(true, false));
+    assert!(classic_style(true, true));
 }
 
 #[test]
@@ -345,17 +353,17 @@ impl Rig {
     fn present_in(&mut self, state: D3D12_RESOURCE_STATES, admitted: bool, sent: Sent) -> (bool, Image) {
         let list = self.host.new_list().expect("Host::new_list");
         let back = self.target.keep_alive().0;
-        self.target.restore(&list.list, D3D12_RESOURCE_STATE_COMMON);
+        self.target.restore(list.list(), D3D12_RESOURCE_STATE_COMMON);
         let to = |from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES| {
             if from != to {
-                unsafe { list.list.ResourceBarrier(&[crate::host::transition(&back, from, to)]) };
+                unsafe { list.list().ResourceBarrier(&[crate::host::transition(&back, from, to)]) };
             }
         };
         to(D3D12_RESOURCE_STATE_COMMON, state);
         let format = if admitted { DXGI_FORMAT_R8G8B8A8_UNORM } else { DXGI_FORMAT_UNKNOWN };
         let buffer = BackBuffer { resource: &back, hdr: false, format, width: WIDTH, height: HEIGHT, state };
         update_back_buffer(buffer.format);
-        let pending = record(self.host, &list.list, buffer, Queue::Graphics);
+        let pending = record(self.host, list.list(), buffer, Queue::Graphics);
         to(state, D3D12_RESOURCE_STATE_COMMON);
         list.close();
         self.host.execute(&[&list]);
@@ -555,14 +563,61 @@ fn losing_drawable_support_closes_the_sheet_and_gives_input_back() {
 }
 
 #[test]
-fn bench_runs_leave_f10_to_the_game() {
-    if run_in_child("bench_runs_leave_f10_to_the_game") {
+fn the_classic_style_and_bench_runs_leave_f10_to_the_full_menu() {
+    if run_in_child("the_classic_style_and_bench_runs_leave_f10_to_the_full_menu") {
         return;
     }
     let Some(host) = crate::host::host() else {
-        panic!("no D3D12 device: the bench proof needs one");
+        panic!("no D3D12 device: the style proof needs one");
     };
     let mut rig = Rig::new(host);
+    assert!(install(Box::new(RecordingHost::default()), quiet_saved(), false));
+    set_pause(GamePauseState::Playing);
+    let _ = tick();
+    open_settled(&mut rig);
+    set_style(true);
+    assert!(classic());
+    let (drew, shown) = rig.present();
+    assert!(!drew);
+    assert_eq!(rig.changed(&shown), 0, "the quick panel draws nothing while the classic menu owns F10");
+    assert!(!is_open());
+    assert!(!usable());
+    assert!(route(key(Key::F10, true)).is_none());
+    set_style(false);
+    super::open_quick(GamePauseState::Playing).unwrap();
+    assert!(is_open());
+    let _ = rig.present();
+    assert!(usable());
+}
+
+#[test]
+fn the_classic_style_raises_the_storage_warning_once_play_begins() {
+    if run_in_child("the_classic_style_raises_the_storage_warning_once_play_begins") {
+        return;
+    }
+    use larp_ingame_ui::host::ToastKind;
+    assert!(!super::shell_follows(GamePauseState::Loading));
+    set_style(true);
+    super::queue_storage_warning();
+    assert!(install(Box::new(RecordingHost::default()), loud_saved(), false));
+    assert!(super::shell_follows(GamePauseState::Loading));
+    let notice = || lock().as_ref().map(|o| (o.shell.view().notice_kind, o.shell.is_idle()));
+    let _ = tick();
+    assert_eq!(notice(), Some((ToastKind::BootHint, true)));
+    set_pause(GamePauseState::Playing);
+    assert!(super::shell_follows(GamePauseState::Playing) && !super::shell_follows(GamePauseState::Loading));
+    let _ = tick();
+    assert_eq!(notice(), Some((ToastKind::StorageWarning, false)));
+}
+
+// A bench boot needs its own process. On Wine a previous draw deliberately
+// prevents reinstallation until the last bound heaps can be retired.
+#[test]
+fn bench_boot_leaves_f10_to_the_full_menu() {
+    if run_in_child("bench_boot_leaves_f10_to_the_full_menu") {
+        return;
+    }
+    let mut rig = Rig::new(crate::host::host().expect("bench boot device"));
     assert!(install(Box::new(RecordingHost::default()), loud_saved(), true));
     set_pause(GamePauseState::Playing);
     let _ = tick();
@@ -570,8 +625,120 @@ fn bench_runs_leave_f10_to_the_game() {
     assert!(!drew);
     assert_eq!(rig.changed(&shown), 0);
     assert!(!usable());
+    assert!(super::open_quick(GamePauseState::Playing).is_err());
     assert!(route(key(Key::F10, true)).is_none());
     assert!(lock().as_ref().is_some_and(|o| o.text.is_none() && o.packet.is_none()), "a bench run allocates no text or packet");
+}
+
+#[test]
+fn returning_from_the_classic_style_draws_the_quick_sheet_on_its_first_open_frame() {
+    if run_in_child("returning_from_the_classic_style_draws_the_quick_sheet_on_its_first_open_frame") {
+        return;
+    }
+    check_style_return(false);
+}
+
+#[test]
+fn returning_from_the_classic_style_by_f10_draws_on_its_first_open_frame() {
+    if run_in_child("returning_from_the_classic_style_by_f10_draws_on_its_first_open_frame") {
+        return;
+    }
+    check_style_return(true);
+}
+
+fn check_style_return(by_f10: bool) {
+    let mut rig = Rig::new(crate::host::host().expect("style return device"));
+    let how = if by_f10 { "F10 after the style changed" } else { "opened from the full menu" };
+    set_style(true);
+    assert!(install(Box::new(RecordingHost::default()), quiet_saved(), false));
+    set_pause(GamePauseState::Playing);
+    let _ = tick();
+    let (drew, shown) = rig.present();
+    assert!(!drew && rig.changed(&shown) == 0, "{how}: the classic style draws nothing at rest");
+    assert!(!WANTED.load(std::sync::atomic::Ordering::Acquire), "{how}: no notice, prewarm or HUD is pending");
+
+    set_style(false);
+    if by_f10 {
+        press(Key::F10);
+    } else {
+        super::open_quick(GamePauseState::Playing).unwrap();
+    }
+    assert!(is_open(), "{how}: the sheet holds the input");
+    assert!(WANTED.load(std::sync::atomic::Ordering::Acquire), "{how}: the open sheet asks to be drawn");
+    std::thread::sleep(Duration::from_millis(700));
+    let (drew, shown) = rig.present();
+    assert!(drew, "{how}: the first open frame was not recorded");
+    assert!(rig.changed(&shown) > 1000, "{how}: the first open frame changed {} pixels", rig.changed(&shown));
+
+    press(Key::F10);
+    assert!(!is_open(), "{how}: closing gives the input back");
+    settle_closed();
+    let (drew, shown) = rig.present();
+    assert!(!drew && rig.changed(&shown) == 0, "{how}: the closed sheet still draws");
+}
+
+#[test]
+fn wine_overlay_retains_heaps_until_its_own_queue_draws_a_replacement_and_caps_growth() {
+    if run_in_child("wine_overlay_retains_heaps_until_its_own_queue_draws_a_replacement_and_caps_growth") {
+        return;
+    }
+    use super::{Fault, HeapBinding, MAX_RETIRED_DRAWS, Target};
+    use larp_ui::resolve::OutputMode;
+
+    let host = crate::host::host().expect("device");
+    let pq = crate::present_queue::create(&host.device, 8 << 30, true, false).expect("dedicated queue");
+    let graphics = host.with_queue(crate::queues::GRAPHICS, |q| q.clone());
+    let gpu = Gpu::from_queue(&host.device, &graphics, DeviceOwnership::SharedEngine).unwrap();
+    let back = Offscreen::new(&gpu, 96, 96, OffscreenFormat::Srgb8).unwrap().keep_alive().0;
+    let target = |queue, width| Target {
+        queue,
+        hdr: false,
+        back: &back,
+        rtv: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        width,
+        height: 96,
+        state: D3D12_RESOURCE_STATE_PRESENT,
+    };
+    assert!(install(Box::new(RecordingHost::default()), quiet_saved(), false));
+    let mut state = lock();
+    let o = state.as_mut().unwrap();
+    // Exercise the retention policy on both native Windows and Wine.
+    o.retired = Some(Vec::new());
+    let ready = |o: &mut super::Ingame, queue, width| {
+        o.ready(host, target(queue, width), OutputMode::SdrUnorm).unwrap_or_else(|e| panic!("{e}"));
+        o.draw.as_ref().unwrap().gpu.fence.clone()
+    };
+    let first = ready(o, Queue::Graphics, 96);
+    o.draw.as_mut().unwrap().binding = HeapBinding::Confirmed;
+
+    let present = ready(o, Queue::Present(&pq), 96);
+    o.draw.as_mut().unwrap().binding = HeapBinding::Confirmed;
+    assert!(o.retired.as_ref().unwrap()[0].gpu.fence == first);
+
+    ready(o, Queue::Graphics, 96);
+    // This renderer never submitted. Its retirement proves nothing about the first graphics heap.
+    let replacement = ready(o, Queue::Graphics, 97);
+    assert_eq!(o.retired.as_ref().unwrap().len(), 2);
+    o.draw.as_mut().unwrap().binding = HeapBinding::Confirmed;
+    ready(o, Queue::Graphics, 98);
+    let retired = o.retired.as_ref().unwrap();
+    assert_eq!(retired.len(), 2);
+    assert!(retired.iter().any(|d| d.gpu.fence == present));
+    assert!(retired.iter().any(|d| d.gpu.fence == replacement));
+    assert!(retired.iter().all(|d| d.gpu.fence != first));
+
+    // Compute-only submissions without a proven binding may accumulate up to the fixed limit.
+    for retired_count in 2..MAX_RETIRED_DRAWS - 1 {
+        o.draw.as_mut().unwrap().binding = HeapBinding::Possible;
+        ready(o, Queue::Graphics, 99 + retired_count as u32);
+    }
+    o.draw.as_mut().unwrap().binding = HeapBinding::Possible;
+    assert!(matches!(
+        o.ready(host, target(Queue::Graphics, 110), OutputMode::SdrUnorm),
+        Err(Fault::RetiredDrawLimit)
+    ));
+    assert_eq!(o.retired.as_ref().unwrap().len(), MAX_RETIRED_DRAWS);
+    assert!(o.draw.is_none());
 }
 
 #[test]
@@ -873,6 +1040,32 @@ fn a_second_boot_prewarm_after_the_hold_draws_the_boot_screen_with_the_hud_off_a
 }
 
 #[test]
+fn the_classic_style_still_draws_the_prewarm_screen_and_nothing_else() {
+    if run_in_child("the_classic_style_still_draws_the_prewarm_screen_and_nothing_else") {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        panic!("no D3D12 device: the prewarm proof needs one");
+    };
+    let mut rig = Rig::new(host);
+    assert!(install(Box::new(RecordingHost::default()), loud_saved(), false));
+    set_style(true);
+    set_pause(GamePauseState::Loading);
+    let _ = tick();
+    let (drew, shown) = rig.present();
+    assert!(!drew && rig.changed(&shown) == 0, "the classic style keeps the quick HUD and hint away");
+    report_prewarm(PrewarmReport::active(58_565, 60_620, false, PrewarmLook::Boot));
+    let (drew, shown) = present_faded_in(&mut rig);
+    assert!(drew, "the classic style hid the prewarm screen");
+    assert!(rig.changed(&shown) > 1000);
+    assert_eq!(changed_outside_middle(&rig, &shown), 0, "only the centered screen draws, no HUD or hint");
+    assert!(!usable(), "F10 still belongs to the full menu");
+    end_prewarm();
+    present_until_idle(&mut rig);
+    assert!(!WANTED.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[test]
 fn an_undrawable_back_buffer_hands_the_progress_back_to_the_top_panel() {
     if run_in_child("an_undrawable_back_buffer_hands_the_progress_back_to_the_top_panel") {
         return;
@@ -891,7 +1084,15 @@ fn an_undrawable_back_buffer_hands_the_progress_back_to_the_top_panel() {
     let (drew, _) = present_faded_in(&mut rig);
     assert!(drew, "a supported back buffer takes the progress again");
     assert!(draws_prewarm());
+}
 
+#[test]
+fn bench_boot_keeps_the_previous_prewarm_panel() {
+    if run_in_child("bench_boot_keeps_the_previous_prewarm_panel") {
+        return;
+    }
+    let mut rig = Rig::new(crate::host::host().expect("bench prewarm device"));
+    report_prewarm(PrewarmReport::active(10, 400, false, PrewarmLook::Boot));
     assert!(install(Box::new(RecordingHost::default()), quiet_saved(), true));
     assert!(!draws_prewarm(), "a bench run keeps the previous panel");
     let (drew, shown) = rig.present();
@@ -943,54 +1144,36 @@ fn a_closed_overlay_changes_no_pixel_and_makes_no_gpu_object_on_real_d3d12() {
 }
 
 #[test]
-fn process_ram_is_read_with_the_half_second_status_and_never_per_frame() {
-    if run_in_child("process_ram_is_read_with_the_half_second_status_and_never_per_frame") {
+fn process_memory_samples_only_with_a_visible_hud() {
+    if run_in_child("process_memory_samples_only_with_a_visible_hud") {
         return;
     }
-    use std::sync::atomic::Ordering::Relaxed;
-    assert!(super::STATUS_EVERY_S >= 0.5);
-    let ram = super::process_ram_gb();
-    assert!(ram.is_finite() && ram > 0.0 && ram < 4096.0, "process RAM read {ram} GiB");
-    let Some(host) = crate::host::host() else {
-        panic!("no D3D12 device: the status cadence proof needs one");
-    };
-    let mut rig = Rig::new(host);
-    let saved = Settings::defaults().with(SettingId::BootHint, value::OFF).with(SettingId::PerfHud, value::HUD_COMPACT);
-    assert!(install(Box::new(RecordingHost::default()), saved, false));
-    set_pause(GamePauseState::Playing);
-    let _ = tick();
-    let pin = |at: f64| lock().as_mut().unwrap().status_at = at;
-    let shown = || lock().as_ref().unwrap().shell.perf_status().ram_used_gb;
+    assert!(install(Box::new(RecordingHost::default()), loud_saved(), true));
+    assert!(!super::HUD_VISIBLE.load(super::Acquire));
 
-    pin(f64::INFINITY);
-    feed_frames(40, Duration::from_millis(7));
-    std::thread::sleep(Duration::from_millis(700));
-    let before = super::RAM_SAMPLES.load(Relaxed);
-    let mut drawn = 0;
-    for _ in 0..12 {
-        frame_presented();
-        drawn += usize::from(rig.present().0);
+    super::hide_hud(true);
+    assert!(install(Box::new(RecordingHost::default()), loud_saved(), false));
+    update_back_buffer(DXGI_FORMAT_R8G8B8A8_UNORM);
+    assert!(!super::HUD_VISIBLE.load(super::Acquire));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(super::RESIDENT_BYTES.load(super::Relaxed), 0);
+    assert_eq!(super::COMMIT_BYTES.load(super::Relaxed), 0);
+
+    super::hide_hud(false);
+    tick();
+    assert!(super::HUD_VISIBLE.load(super::Acquire));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resident = super::RESIDENT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        let commit = super::COMMIT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        if commit > 0 {
+            assert!(super::bytes_to_gib(resident) < 4096.0);
+            assert!(super::bytes_to_gib(commit) < 4096.0);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the memory sampler produced no reading");
+        std::thread::sleep(Duration::from_millis(25));
     }
-    assert!(drawn >= 10, "the mini pill drew {drawn} of 12 frames");
-    assert_eq!(super::RAM_SAMPLES.load(Relaxed), before, "process RAM was read on a frame between status updates");
-    assert_eq!(shown(), 0.0);
-
-    pin(f64::NEG_INFINITY);
-    let (drew, _) = rig.present();
-    assert!(drew);
-    assert_eq!(super::RAM_SAMPLES.load(Relaxed), before + 1, "a due status update reads process RAM once");
-    let at = lock().as_ref().unwrap().status_at;
-    assert!(at.is_finite() && at <= super::now(), "the status clock restarted at {at}");
-    let ram = shown();
-    assert!(ram.is_finite() && ram > 0.0 && ram < 4096.0, "the pill was handed {ram} GiB");
-
-    pin(super::now() + 3600.0);
-    for _ in 0..12 {
-        frame_presented();
-        assert!(rig.present().0);
-    }
-    assert_eq!(super::RAM_SAMPLES.load(Relaxed), before + 1, "process RAM was read again before the next status update");
-    assert_eq!(shown(), ram);
 }
 
 #[test]
@@ -1211,4 +1394,21 @@ fn perf_set_style_while_holding_ingame_state_never_deadlocks_and_updates_hud_hid
     tap(Key::Left);
     assert_eq!(perf::style(), Style::Modern);
     assert_eq!(super::REQUESTED_HUD_HIDDEN.load(Acquire), u8::MAX);
+}
+
+#[test]
+fn storage_warning_is_discarded_in_headless_runs() {
+    use std::ffi::OsStr;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use super::take_storage_warning;
+
+    let pending = AtomicBool::new(true);
+    assert!(!take_storage_warning(&pending, false, Some(OsStr::new("1"))));
+    assert!(!take_storage_warning(&pending, false, None));
+    pending.store(true, Relaxed);
+    assert!(!take_storage_warning(&pending, true, None));
+    assert!(!take_storage_warning(&pending, false, None));
+    pending.store(true, Relaxed);
+    assert!(take_storage_warning(&pending, false, Some(OsStr::new("0"))));
+    assert!(!take_storage_warning(&pending, false, None));
 }

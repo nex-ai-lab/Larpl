@@ -42,7 +42,7 @@ fn host_gpu_failed(what: &str) -> ! {
 /// another folder: `LARP_PIPELINE_CACHE_DIR`).
 pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) {
     larp_gpu::pipeline::use_pipeline_cache(pipelines);
-    larp_gpu::shader_cache::use_shader_cache(dir);
+    larp_gpu::pipeline::use_shader_cache_with_ready(dir);
     crate::settings::set_dof_change_hook(larp_gpu::dof::set_enabled);
 }
 

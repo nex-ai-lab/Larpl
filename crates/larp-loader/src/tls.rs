@@ -163,6 +163,85 @@ pub fn title_tls_index() -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
+/// Read the TLS index already populated by Windows without modifying the image.
+///
+/// # Safety
+/// `base` is the address of the mapped image described by `info`.
+pub(crate) unsafe fn remember_native_index(base: usize, info: &ImageInfo) -> Result<bool> {
+    let Some(tls) = &info.tls else { return Ok(false) };
+    let offset = tls.directory_rva as usize + TLS64_ADDRESS_OF_INDEX;
+    let len = info.size_of_image as usize;
+    anyhow::ensure!(offset + size_of::<usize>() <= len, "native TLS directory is outside the image");
+    let index_at = unsafe { ((base + offset) as *const usize).read_unaligned() };
+    anyhow::ensure!(index_at.checked_sub(base).and_then(|rva| rva.checked_add(size_of::<u32>()))
+        .is_some_and(|end| end <= len), "native TLS index is outside the image");
+    let index = unsafe { (index_at as *const u32).read_unaligned() };
+    anyhow::ensure!(index != u32::MAX, "invalid native TLS index");
+    TITLE_INDEX.store(index, Ordering::Relaxed);
+    Ok(true)
+}
+
+/// Section name emitted by `scarlett-gut` for static Native-VI thunks and imports.
+pub const NVI_SECTION_NAME: &str = ".nvi";
+
+/// Returns `true` if an executable `.nvi` section contains baked
+/// `mov r64, gs:[0x58]` TLS thunks (`scarlett-gut --tls-mode=bake-thunks`).
+pub fn section_has_baked_tls_thunks(code: &[u8]) -> bool {
+    if code.len() < LOAD_LEN {
+        return false;
+    }
+    let last = code.len() - LOAD_LEN;
+    (0..=last).any(|pos| match_gs_load(code, pos).is_some())
+}
+
+/// Returns `true` if `info` contains an executable `.nvi` section.
+pub fn has_nvi_section(info: &ImageInfo) -> bool {
+    info.sections
+        .iter()
+        .any(|s| s.name == NVI_SECTION_NAME && (s.characteristics & SCN_MEM_EXECUTE) != 0)
+}
+
+/// Returns `true` when raw PE bytes carry an executable `.nvi` section with
+/// baked TLS thunks (`scarlett-gut --tls-mode=bake-thunks`), meaning loader-time
+/// Xbox TLS rewriting must be skipped to avoid double-patching.
+pub fn has_nvi_baked_tls_in_pe(info: &ImageInfo, pe_bytes: &[u8]) -> bool {
+    let Some(sec) = info
+        .sections
+        .iter()
+        .find(|s| s.name == NVI_SECTION_NAME && (s.characteristics & SCN_MEM_EXECUTE) != 0)
+    else {
+        return false;
+    };
+    let start = sec.file_offset as usize;
+    let len = sec.virtual_size.min(sec.file_size) as usize;
+    pe_bytes
+        .get(start..start.saturating_add(len))
+        .is_some_and(section_has_baked_tls_thunks)
+}
+
+/// Returns `true` for baked-thunk `.nvi` images or direct-boot `keep-index0` EXEs with a verified `_tls_index == 0` guard.
+pub fn has_nvi_direct_tls_in_pe(info: &ImageInfo, pe_bytes: &[u8]) -> bool {
+    if has_nvi_baked_tls_in_pe(info, pe_bytes) { return true; }
+    let Some(tls) = (!info.is_dll() && info.entry_rva & 15 == 0).then_some(info.tls.as_ref()).flatten() else { return false };
+    let Some(sec) = info.sections.iter().find(|s| s.name == NVI_SECTION_NAME && (s.characteristics & SCN_MEM_EXECUTE) != 0) else { return false };
+    let Some(idx_off) = tls.directory_rva.checked_add(TLS64_ADDRESS_OF_INDEX as u32).and_then(|r| info.rva_to_file_offset(r)) else { return false };
+    let Some(idx_rva) = pe_bytes.get(idx_off as usize..idx_off as usize + 8).and_then(|b| u64::from_le_bytes(b.try_into().ok()?).checked_sub(info.image_base)).and_then(|r| u32::try_from(r).ok()) else { return false };
+    let start = sec.file_offset as usize;
+    let Some(nvi) = pe_bytes.get(start..start.saturating_add(sec.virtual_size.min(sec.file_size) as usize)) else { return false };
+    let Some(shim) = info.entry_rva.checked_sub(sec.rva).filter(|&o| o >= 32).and_then(|o| nvi.get(o as usize..o as usize + 37)) else { return false };
+    nvi.get(16..24) == Some(b"NVIENT01") && nvi.get(28..32) == Some(info.entry_rva.to_le_bytes().as_slice())
+        && shim[0..6] == [0x48, 0x83, 0xec, 0x28, 0x83, 0x3d] && shim[10..13] == [0x00, 0x75, 0x15] && shim[34..37] == [0xcc, 0x0f, 0x0b]
+        && i64::from(info.entry_rva) + 11 + i64::from(i32::from_le_bytes(shim[6..10].try_into().unwrap())) == i64::from(idx_rva)
+}
+
+/// Pure decision helper: whether loader TLS rewriting should be skipped for
+/// an image given the optional bytes of its executable `.nvi` section.
+pub fn should_skip_tls_rewrite(info: &ImageInfo, nvi_exec_bytes: Option<&[u8]>) -> bool {
+    has_nvi_section(info) && nvi_exec_bytes.is_some_and(section_has_baked_tls_thunks)
+}
+
+
+
 /// Signature of MSVC's `__dyn_tls_on_demand_init` thunk (`0x55db994` in Scarlett):
 /// `xor r8d, r8d; xor ecx, ecx; lea edx, [r8 + 2]; jmp rel32 __dyn_tls_init`.
 const DYN_TLS_INIT_SIG: [u8; 10] = [0x45, 0x33, 0xC0, 0x33, 0xC9, 0x41, 0x8D, 0x50, 0x02, 0xE9];
@@ -3416,6 +3495,132 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nvi_direct_tls_accepts_bake_thunks_and_keep_index0_and_rejects_unpatched() {
+        use larp_pe::{SectionInfo, TlsInfo};
+
+        let image_base = 0x1_4000_0000u64;
+        let entry_rva = 0x1_0040u32;
+        let tls_dir_rva = 0x2_0000u32;
+        let idx_rva = 0x2_0100u32;
+        let make_info = |characteristics: u16, sections: Vec<SectionInfo>, tls: Option<TlsInfo>| ImageInfo {
+            machine: larp_pe::MACHINE_AMD64,
+            characteristics,
+            timestamp: 0,
+            subsystem: 3,
+            dll_characteristics: 0,
+            image_base,
+            size_of_image: 0x30000,
+            entry_rva,
+            stack_reserve: 0x100000,
+            stack_commit: 0x1000,
+            sections,
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
+            exports: Vec::new(),
+            tls,
+            has_relocations: true,
+            has_exception_table: false,
+            has_load_config: false,
+            codeview: None,
+        };
+        let nvi_sec = SectionInfo {
+            name: ".nvi".into(),
+            rva: 0x1_0000,
+            virtual_size: 0x200,
+            file_offset: 0x400,
+            file_size: 0x200,
+            characteristics: 0x6000_0020,
+        };
+        let data_sec = SectionInfo {
+            name: ".data".into(),
+            rva: 0x2_0000,
+            virtual_size: 0x200,
+            file_offset: 0x600,
+            file_size: 0x200,
+            characteristics: 0xC000_0040,
+        };
+        let tls_info = Some(TlsInfo {
+            directory_rva: tls_dir_rva,
+            callbacks_va: 0,
+            callback_rvas: Vec::new(),
+        });
+
+        let mut pe = vec![0u8; 0x800];
+        let idx_va = image_base + u64::from(idx_rva);
+        pe[0x600 + TLS64_ADDRESS_OF_INDEX..0x600 + TLS64_ADDRESS_OF_INDEX + 8]
+            .copy_from_slice(&idx_va.to_le_bytes());
+
+        // Unpatched EXE (no .nvi) is rejected.
+        let unpatched = make_info(0x0022, vec![data_sec.clone()], tls_info.clone());
+        assert!(!has_nvi_direct_tls_in_pe(&unpatched, &pe));
+
+        // Direct-boot keep-index0 EXE with verified NVIENT01 header + 37-byte guard passes.
+        let exe_info = make_info(0x0022, vec![nvi_sec.clone(), data_sec.clone()], tls_info.clone());
+        pe[0x400 + 16..0x400 + 24].copy_from_slice(b"NVIENT01");
+        pe[0x400 + 24..0x400 + 28].copy_from_slice(&0x056a_1ec8u32.to_le_bytes());
+        pe[0x400 + 28..0x400 + 32].copy_from_slice(&entry_rva.to_le_bytes());
+        let shim_at = 0x400 + (entry_rva - nvi_sec.rva) as usize;
+        let disp = i32::try_from(i64::from(idx_rva) - i64::from(entry_rva + 11)).unwrap();
+        pe[shim_at..shim_at + 6].copy_from_slice(&[0x48, 0x83, 0xec, 0x28, 0x83, 0x3d]);
+        pe[shim_at + 6..shim_at + 10].copy_from_slice(&disp.to_le_bytes());
+        pe[shim_at + 10..shim_at + 13].copy_from_slice(&[0x00, 0x75, 0x15]);
+        pe[shim_at + 34..shim_at + 37].copy_from_slice(&[0xcc, 0x0f, 0x0b]);
+        assert!(!has_nvi_baked_tls_in_pe(&exe_info, &pe));
+        assert!(has_nvi_direct_tls_in_pe(&exe_info, &pe));
+
+        // Hosted DLL with keep-index0 is rejected.
+        let dll_info = make_info(0x2022, vec![nvi_sec.clone(), data_sec.clone()], tls_info.clone());
+        assert!(!has_nvi_direct_tls_in_pe(&dll_info, &pe));
+
+        // Missing TLS directory or tampered disp32 / trap / header is rejected.
+        let no_tls = make_info(0x0022, vec![nvi_sec.clone(), data_sec.clone()], None);
+        assert!(!has_nvi_direct_tls_in_pe(&no_tls, &pe));
+        let mut bad_disp = pe.clone();
+        bad_disp[shim_at + 6] ^= 1;
+        assert!(!has_nvi_direct_tls_in_pe(&exe_info, &bad_disp));
+        let mut bad_trap = pe.clone();
+        bad_trap[shim_at + 36] = 0x90;
+        assert!(!has_nvi_direct_tls_in_pe(&exe_info, &bad_trap));
+        let mut bad_hdr = pe.clone();
+        bad_hdr[0x400 + 16] = b"X"[0];
+        assert!(!has_nvi_direct_tls_in_pe(&exe_info, &bad_hdr));
+
+        // Bake-thunks EXE continues to pass.
+        let mut bake_pe = vec![0u8; 0x800];
+        let baked_thunk: [u8; 9] = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00];
+        bake_pe[0x400..0x400 + baked_thunk.len()].copy_from_slice(&baked_thunk);
+        assert!(has_nvi_baked_tls_in_pe(&exe_info, &bake_pe));
+        assert!(has_nvi_direct_tls_in_pe(&exe_info, &bake_pe));
+    }
+
+    #[test]
+    fn real_staged_keep_index0_and_bake_thunks_direct_tls_pe() {
+        let keep0 = std::path::Path::new(r"C:\fixtures\staged\tls-keep-index0-2026-12-20\Native-VI.exe");
+        if keep0.is_file() {
+            let bytes = std::fs::read(keep0).expect("read staged keep-index0 Native-VI.exe");
+            let info = ImageInfo::parse(&bytes).expect("parse staged keep-index0 Native-VI.exe");
+            assert!(has_nvi_section(&info));
+            assert!(!has_nvi_baked_tls_in_pe(&info, &bytes));
+            assert!(has_nvi_direct_tls_in_pe(&info, &bytes));
+        }
+        let bake = std::path::Path::new(r"C:\fixtures\staged\rehosted-bake4-2026-12-20\Native-VI.exe");
+        if bake.is_file() {
+            let bytes = std::fs::read(bake).expect("read staged bake-thunks Native-VI.exe");
+            let info = ImageInfo::parse(&bytes).expect("parse staged bake-thunks Native-VI.exe");
+            assert!(has_nvi_section(&info));
+            assert!(has_nvi_baked_tls_in_pe(&info, &bytes));
+            assert!(has_nvi_direct_tls_in_pe(&info, &bytes));
+        }
+        let retail = std::path::Path::new(r"C:\fixtures\re-db\scarlett.exe");
+        if retail.is_file() {
+            let bytes = std::fs::read(retail).expect("read retail scarlett.exe");
+            let info = ImageInfo::parse(&bytes).expect("parse retail scarlett.exe");
+            assert!(!has_nvi_section(&info));
+            assert!(!has_nvi_direct_tls_in_pe(&info, &bytes));
+        }
+    }
+
     use super::*;
 
     #[test]

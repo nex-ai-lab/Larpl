@@ -8,10 +8,10 @@ use larp_shader::emit::{
 
 fn corpus_dir() -> PathBuf {
     std::env::var_os("LARP_CORPUS_DXBC_DIR")
-        .map_or_else(|| PathBuf::from("./shader-corpus"), PathBuf::from)
+        .map_or_else(|| PathBuf::from("./fixtures/p0-flm3-diff/shader-db-backtest/corpus"), PathBuf::from)
 }
 
-const DXC: &str = "./dxc";
+const DXC: &str = "./fixtures/tools/dxc";
 
 fn run(tool: &str, args: &[&str], dxil: &[u8], tag: &str) -> String {
     let tmp = std::env::temp_dir().join(format!("larp_quad_perm_{}_{tag}_{tool}.dxil", std::process::id()));

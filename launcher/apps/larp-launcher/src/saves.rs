@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 
+mod transaction;
+pub(crate) use transaction::recover_interrupted_locked;
+
+const MAX_ZIP_SAVE_BYTES: u64 = 64 << 20;
+const MAX_ZIP_TOTAL_BYTES: u64 = 256 << 20;
+const MAX_ZIP_ENTRIES: usize = 4096;
+const LAUNCH_IN_PROGRESS: &str = "Another launch or save is in progress";
 const PICK_GAME_FIRST: &str = "Select your game folder first, then import saves";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,7 +43,7 @@ fn timestamp_slug() -> String {
 }
 
 /// Compute a canonical filesystem identity string to deduplicate NTFS junctions,
-/// symlinks, and duplicate paths pointing to the same real directory (GTAHub PR #12).
+/// symlinks, and duplicate paths pointing to the same real directory.
 pub fn canonical_identity(path: &Path) -> Result<String> {
     let canon = path.canonicalize()?;
     #[cfg(unix)]
@@ -283,41 +290,79 @@ fn discover_save_sources_in(
     Ok(out)
 }
 
-fn copy_tree_no_links(
-    src: &Path,
-    dst: &Path,
-    merge: bool,
-    copied: &mut usize,
-    skipped: &mut usize,
-    bytes: &mut u64,
-) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        // Never copy or clobber lmb.toml or cache folders!
-        if name_str.eq_ignore_ascii_case("lmb.toml") || name_str.eq_ignore_ascii_case("cache") {
-            continue;
-        }
-        let sp = entry.path();
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            continue;
-        }
-        let dp = dst.join(&name);
-        if ft.is_dir() {
-            copy_tree_no_links(&sp, &dp, merge, copied, skipped, bytes)?;
-        } else if ft.is_file() {
-            if merge && dp.exists() {
-                *skipped += 1;
+fn save_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    fn collect(base: &Path, rel: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in fs::read_dir(base.join(rel))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if is_protected_name(&name) {
                 continue;
             }
-            *bytes = bytes.saturating_add(fs::copy(&sp, &dp)?);
-            *copied += 1;
+            let rel = rel.join(name);
+            no_save_link(&entry.path())?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                collect(base, &rel, files)?;
+            } else {
+                ensure!(
+                    kind.is_file(),
+                    "{} is not a save file",
+                    entry.path().display()
+                );
+                files.push(rel);
+            }
         }
+        Ok(())
+    }
+
+    no_save_link(dir)?;
+    let mut files = Vec::new();
+    if dir.try_exists()? {
+        collect(dir, Path::new(""), &mut files)?;
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn no_save_link(path: &Path) -> Result<()> {
+    no_link(path).with_context(|| {
+        format!(
+            "{} is a link to another folder. Save folders have to hold the real files",
+            path.display()
+        )
+    })
+}
+
+fn ensure_plain_path(base: &Path, rel: &Path) -> Result<()> {
+    no_save_link(base)?;
+    let mut path = base.to_path_buf();
+    for part in rel.components() {
+        ensure!(
+            matches!(part, std::path::Component::Normal(name) if !is_protected_name(name)),
+            "{} is not a save path",
+            rel.display()
+        );
+        path.push(part);
+        no_save_link(&path)?;
     }
     Ok(())
+}
+
+fn copy_save(from: &Path, to: &mut fs::File) -> Result<u64> {
+    let mut source =
+        fs::File::open(from).with_context(|| format!("Cannot read {}", from.display()))?;
+    let expected = source.metadata()?;
+    let copied = std::io::copy(&mut source, to)?;
+    ensure!(
+        copied == expected.len(),
+        "{} changed while it was being copied",
+        from.display()
+    );
+    if let Ok(modified) = expected.modified() {
+        let _ = to.set_modified(modified);
+    }
+    to.sync_all()?;
+    Ok(copied)
 }
 
 /// Create an automatic timestamped backup under `data/<title_id>/save-backups/<YYYYMMDD-HHMMSS>/`
@@ -334,11 +379,8 @@ pub fn backup_saves_with_prefix(
 ) -> Result<Option<PathBuf>> {
     ensure!(discover::valid_title_id(title_id), "Invalid title ID");
     let saves_dir = inside(root, Path::new(&format!("data/{title_id}/saves")))?;
-    if !saves_dir.try_exists()? || !saves_dir.is_dir() {
-        return Ok(None);
-    }
-    let (count, _, _) = summarize_dir(&saves_dir);
-    if count == 0 {
+    let files = save_files(&saves_dir)?;
+    if files.is_empty() {
         return Ok(None);
     }
     let backups_root = inside(root, Path::new(&format!("data/{title_id}/save-backups")))?;
@@ -350,16 +392,19 @@ pub fn backup_saves_with_prefix(
         dst = backups_root.join(format!("{slug}-{n}"));
         n += 1;
     }
-    let (mut copied, mut skipped, mut bytes) = (0, 0, 0);
-    copy_tree_no_links(
-        &saves_dir,
-        &dst,
-        false,
-        &mut copied,
-        &mut skipped,
-        &mut bytes,
-    )?;
+    for rel in &files {
+        let target = dst.join(rel);
+        fs::create_dir_all(target.parent().context("Save has no folder")?)?;
+        copy_save(&saves_dir.join(rel), &mut fs::File::create_new(&target)?)?;
+    }
     Ok(Some(dst))
+}
+
+/// Take the launch lock, finish any interrupted save replacement, then back up the saves.
+pub fn backup_saves_now(root: &Path, title_id: &str) -> Result<Option<PathBuf>> {
+    let _lock = lock(root, ".launcher-start.lock").context(LAUNCH_IN_PROGRESS)?;
+    transaction::recover_interrupted_locked(root)?;
+    backup_saves(root, title_id)
 }
 
 /// Returns `true` if a backup directory starting with `prefix` already exists for `title_id`.
@@ -383,100 +428,249 @@ pub fn import_saves(
 ) -> Result<ImportResult> {
     let saves_rel = import_destination(title_id)?;
     let dst_saves = inside(root, &saves_rel)?;
-    if !is_zip(source) {
+    if is_zip(source) {
+        let mut archive = zip::ZipArchive::new(fs::File::open(source)?)?;
+        let plan = plan_zip(&mut archive, title_id)?;
+        let _lock = lock_saves(root)?;
+        let mut incoming = Incoming::new(root, title_id, merge)?;
+        incoming.stage_zip(&mut archive, &plan)?;
+        return incoming.publish(root, title_id, Replace::SameNames);
+    }
+    ensure!(
+        source.is_dir(),
+        "Save source must be a directory or .zip archive"
+    );
+    let picked = source.canonicalize()?;
+    let layout = dir_layout(&picked, title_id)?;
+    let inner = layout.from.strip_prefix(&picked)?;
+    for path in inner.ancestors().filter(|p| !p.as_os_str().is_empty()) {
         ensure!(
-            source.is_dir(),
-            "Save source must be a directory or .zip archive"
-        );
-        let picked = source.canonicalize()?;
-        let layout = dir_layout(&picked, title_id)?;
-        let from = layout.from.canonicalize()?;
-        ensure!(
-            from.starts_with(&picked),
+            no_link(&picked.join(path)).is_ok(),
             "Saves in this folder link outside it. Select the real saves folder"
         );
-        let target = match &layout.keep {
-            Some(name) => inside(root, &saves_rel.join(name))?,
-            None => dst_saves,
-        };
-        return import_dir(root, title_id, &from, &target, merge);
     }
-    let backup_dir = backup_saves(root, title_id)?;
-    fs::create_dir_all(&dst_saves)?;
+    let keep = layout
+        .keep
+        .as_deref()
+        .map(Path::new)
+        .unwrap_or(Path::new(""));
+    ensure_apart(&layout.from, &inside(root, &saves_rel.join(keep))?)?;
+    let files = save_files(&layout.from)?;
+    for rel in &files {
+        ensure_plain_path(&dst_saves, &keep.join(rel))?;
+    }
+    let _lock = lock_saves(root)?;
+    let mut incoming = Incoming::new(root, title_id, merge)?;
+    incoming.stage_folder(&layout.from, keep, &files)?;
+    incoming.publish(root, title_id, Replace::SameNames)
+}
 
-    let mut copied_files = 0usize;
-    let mut skipped_existing = 0usize;
-    let mut total_bytes = 0u64;
+fn lock_saves(root: &Path) -> Result<fs::File> {
+    let guard = lock(root, ".launcher-start.lock").context(LAUNCH_IN_PROGRESS)?;
+    launch::ensure_idle(root)?;
+    transaction::recover_interrupted_locked(root)?;
+    Ok(guard)
+}
 
-    let file = fs::File::open(source)?;
-    let mut archive = zip::ZipArchive::new(file)?;
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i)?;
-        if !entry.is_file() {
-            continue;
-        }
-        let Some(rel) = entry.enclosed_name() else {
-            bail!("Refusing unsafe zip entry path");
-        };
-        // Never allow lmb.toml or cache components in save archive
-        if rel.components().any(|c| {
-            let s = c.as_os_str().to_string_lossy();
-            s.eq_ignore_ascii_case("lmb.toml") || s.eq_ignore_ascii_case("cache")
-        }) {
-            continue;
-        }
-        // If zip entries have leading data/<id>/saves/ or saves/, strip it cleanly
-        let stripped = strip_save_prefix(&rel, title_id);
-        let target = inside(&dst_saves, &stripped)?;
-        if merge && target.exists() {
-            skipped_existing += 1;
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut buf = Vec::new();
-        entry.take(64 << 20).read_to_end(&mut buf)?;
-        atomic(&target, &buf)?;
-        total_bytes = total_bytes.saturating_add(buf.len() as u64);
-        copied_files += 1;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replace {
+    SameNames,
+    Everything,
+}
+
+struct Incoming {
+    staging: transaction::Staging,
+    saves: PathBuf,
+    merge: bool,
+    result: ImportResult,
+}
+
+impl Incoming {
+    fn new(root: &Path, title_id: &str, merge: bool) -> Result<Self> {
+        let title_dir = inside(root, Path::new(&format!("data/{title_id}")))?;
+        let saves = title_dir.join("saves");
+        save_files(&saves)?;
+        Ok(Self {
+            saves,
+            staging: transaction::Staging::new(&title_dir)?,
+            merge,
+            result: ImportResult::default(),
+        })
     }
 
-    Ok(ImportResult {
-        backup_dir,
-        copied_files,
-        skipped_existing,
-        total_bytes,
-    })
+    fn skips(&mut self, rel: &Path) -> Result<bool> {
+        let skip = self.merge && self.saves.join(rel).try_exists()?;
+        self.result.skipped_existing += usize::from(skip);
+        Ok(skip)
+    }
+
+    fn stage_folder(&mut self, from: &Path, keep: &Path, files: &[PathBuf]) -> Result<()> {
+        for file in files {
+            let rel = keep.join(file);
+            if self.skips(&rel)? {
+                continue;
+            }
+            self.result.total_bytes +=
+                copy_save(&from.join(file), &mut self.staging.create(&rel)?)?;
+            self.result.copied_files += 1;
+        }
+        Ok(())
+    }
+
+    fn stage_zip(
+        &mut self,
+        archive: &mut zip::ZipArchive<fs::File>,
+        plan: &[ZipSave],
+    ) -> Result<()> {
+        let mut left = MAX_ZIP_TOTAL_BYTES;
+        for save in plan {
+            if self.skips(&save.rel)? {
+                continue;
+            }
+            let entry = archive.by_index(save.index)?;
+            let limit = save.bytes.min(left);
+            let mut file = self.staging.create(&save.rel)?;
+            let written = std::io::copy(&mut entry.take(limit + 1), &mut file)
+                .with_context(|| format!("Cannot read {} in this .zip", save.rel.display()))?;
+            ensure!(
+                written == save.bytes && written <= left,
+                "{} in this .zip is not the size the .zip says it is",
+                save.rel.display()
+            );
+            file.sync_all()?;
+            left -= written;
+            self.result.total_bytes += written;
+            self.result.copied_files += 1;
+        }
+        Ok(())
+    }
+
+    fn publish(mut self, root: &Path, title_id: &str, replace: Replace) -> Result<ImportResult> {
+        if self.staging.is_empty() {
+            return Ok(self.result);
+        }
+        self.result.backup_dir = backup_saves(root, title_id)?;
+        let displaced = match replace {
+            Replace::Everything => save_files(&self.saves)?,
+            Replace::SameNames => {
+                let mut same = Vec::new();
+                for rel in self.staging.files() {
+                    if self.saves.join(rel).is_file() {
+                        same.push(rel.clone());
+                    }
+                }
+                same
+            }
+        };
+        self.staging.publish(displaced)?;
+        Ok(self.result)
+    }
+}
+
+struct ZipSave {
+    index: usize,
+    rel: PathBuf,
+    bytes: u64,
+}
+
+fn plan_zip(archive: &mut zip::ZipArchive<fs::File>, title_id: &str) -> Result<Vec<ZipSave>> {
+    ensure!(
+        archive.len() <= MAX_ZIP_ENTRIES,
+        "This .zip holds {} files. A save .zip has at most {MAX_ZIP_ENTRIES}",
+        archive.len()
+    );
+    let mut plan = Vec::new();
+    let mut names = ZipNames::default();
+    let mut total = 0u64;
+    for index in 0..archive.len() {
+        let entry = archive.by_index_raw(index)?;
+        let rel = zip_entry_path(entry.name())?;
+        ensure!(
+            !entry.is_symlink(),
+            "{} in this .zip is a link. Remove it from the .zip and import again",
+            rel.display()
+        );
+        if entry.is_dir() || rel.iter().any(is_protected_name) {
+            continue;
+        }
+        ensure!(entry.size() <= MAX_ZIP_SAVE_BYTES, zip_save_too_large(&rel));
+        total = total
+            .checked_add(entry.size())
+            .filter(|total| *total <= MAX_ZIP_TOTAL_BYTES)
+            .with_context(|| {
+                format!(
+                    "The saves in this .zip add up to more than {} MB. Import a smaller .zip",
+                    MAX_ZIP_TOTAL_BYTES >> 20
+                )
+            })?;
+        let rel = strip_save_prefix(&rel, title_id);
+        names.claim(&rel)?;
+        plan.push(ZipSave {
+            index,
+            rel,
+            bytes: entry.size(),
+        });
+    }
+    ensure!(!plan.is_empty(), "This .zip has no save files");
+    Ok(plan)
+}
+
+#[derive(Default)]
+struct ZipNames {
+    files: BTreeSet<String>,
+    folders: BTreeSet<String>,
+}
+
+impl ZipNames {
+    fn claim(&mut self, rel: &Path) -> Result<()> {
+        let folded = |path: &Path| path.to_string_lossy().to_lowercase();
+        let file = folded(rel);
+        let folders: Vec<_> = rel
+            .ancestors()
+            .skip(1)
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .map(folded)
+            .collect();
+        let taken = self.folders.contains(&file)
+            || folders.iter().any(|folder| self.files.contains(folder))
+            || !self.files.insert(file);
+        ensure!(
+            !taken,
+            "This .zip has more than one save for {}",
+            rel.display()
+        );
+        self.folders.extend(folders);
+        Ok(())
+    }
+}
+
+fn zip_entry_path(name: &str) -> Result<PathBuf> {
+    let unsafe_path = || format!("Refusing unsafe zip entry path {name:?}");
+    let name = name.replace('\\', "/");
+    ensure!(!name.starts_with('/'), unsafe_path());
+    let parts = name
+        .trim_end_matches('/')
+        .split('/')
+        .filter(|part| *part != ".");
+    mods::safe_rel_path(&parts.collect::<PathBuf>()).with_context(unsafe_path)
+}
+
+fn is_protected_name(name: &OsStr) -> bool {
+    name.eq_ignore_ascii_case("lmb.toml") || name.eq_ignore_ascii_case("cache")
+}
+
+fn zip_save_too_large(rel: &Path) -> String {
+    format!(
+        "{} in this .zip is larger than {} MB, so it is not a save file. Remove it from the .zip and import again",
+        rel.display(),
+        MAX_ZIP_SAVE_BYTES >> 20
+    )
 }
 
 fn import_destination(title_id: &str) -> Result<PathBuf> {
     ensure!(discover::valid_title_id(title_id), "Invalid title ID");
     ensure!(title_id != discover::UNSET_TITLE_ID, PICK_GAME_FIRST);
     Ok(PathBuf::from(format!("data/{title_id}/saves")))
-}
-
-fn import_dir(
-    root: &Path,
-    title_id: &str,
-    from: &Path,
-    target: &Path,
-    merge: bool,
-) -> Result<ImportResult> {
-    ensure_apart(from, target)?;
-    let mut result = ImportResult {
-        backup_dir: backup_saves(root, title_id)?,
-        ..Default::default()
-    };
-    copy_tree_no_links(
-        from,
-        target,
-        merge,
-        &mut result.copied_files,
-        &mut result.skipped_existing,
-        &mut result.total_bytes,
-    )?;
-    Ok(result)
 }
 
 fn ensure_apart(from: &Path, target: &Path) -> Result<()> {
@@ -724,7 +918,15 @@ pub fn restore_backup(root: &Path, title_id: &str, backup_dir: &Path) -> Result<
         "Backup must reside under data/{title_id}/save-backups"
     );
     let dst_saves = inside(root, &import_destination(title_id)?)?;
-    import_dir(root, title_id, &canon_b, &dst_saves, false)
+    ensure_apart(&canon_b, &dst_saves)?;
+    let files = save_files(&canon_b).context("Cannot read this backup")?;
+    ensure!(!files.is_empty(), "This backup has no save files");
+    let _lock = lock_saves(root)?;
+    let mut incoming = Incoming::new(root, title_id, false)?;
+    incoming
+        .stage_folder(&canon_b, Path::new(""), &files)
+        .context("Cannot read this backup")?;
+    incoming.publish(root, title_id, Replace::Everything)
 }
 
 #[cfg(test)]
@@ -732,17 +934,17 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    const TID: &str = "1234ABCD";
+    pub(super) const TID: &str = "1234ABCD";
     const XUID: &str = "0009000000000001";
 
-    fn seed(saves: &Path) -> Result<()> {
+    pub(super) fn seed(saves: &Path) -> Result<()> {
         fs::create_dir_all(saves.join(XUID).join("default"))?;
         fs::write(saves.join(XUID).join("slot1.sav"), b"slot-one")?;
         fs::write(saves.join(XUID).join("default/blob.bin"), b"blob")?;
         Ok(())
     }
 
-    fn files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+    pub(super) fn files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut found = BTreeMap::new();
         let mut pending = vec![dir.to_path_buf()];
         while let Some(current) = pending.pop() {
@@ -1126,6 +1328,363 @@ mod tests {
             "[meta]\nprofile = \"ps5-pro\"\n"
         );
         assert_eq!(list_backups(&root, tid)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_replaces_newer_saves_and_keeps_them_in_the_safety_backup() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("install");
+        let saves = root.join(format!("data/{TID}/saves"));
+        seed(&saves)?;
+        let original = files(&saves)?;
+        let backup = backup_saves(&root, TID)?.context("backup")?;
+
+        fs::write(saves.join(XUID).join("slot1.sav"), b"slot-one-newer")?;
+        fs::create_dir_all(saves.join(XUID).join("extra"))?;
+        fs::write(saves.join(XUID).join("extra/slot9.sav"), b"newer extra")?;
+        let newer = files(&saves)?;
+
+        let restored = restore_backup(&root, TID, &backup)?;
+        let safety = restored.backup_dir.context("safety backup")?;
+        assert_eq!(files(&saves)?, original);
+        assert!(!saves.join(XUID).join("extra").exists());
+        assert_eq!(files(&safety)?, newer);
+        assert_eq!(files(&backup)?, original);
+        assert_eq!(restored.copied_files, original.len());
+        let leftovers: Vec<_> = fs::read_dir(root.join(format!("data/{TID}")))?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<_>>()?;
+        assert_eq!(leftovers.len(), 2, "{leftovers:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn restore_leaves_files_a_backup_never_holds() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("install");
+        let saves = root.join(format!("data/{TID}/saves"));
+        seed(&saves)?;
+        let backup = backup_saves(&root, TID)?.context("backup")?;
+        fs::create_dir_all(saves.join("cache"))?;
+        fs::write(saves.join("cache/entry.bin"), b"cached")?;
+        fs::write(saves.join("lmb.toml"), b"kept = true")?;
+        restore_backup(&root, TID, &backup)?;
+        assert_eq!(fs::read(saves.join("cache/entry.bin"))?, b"cached");
+        assert_eq!(fs::read(saves.join("lmb.toml"))?, b"kept = true");
+        Ok(())
+    }
+
+    #[test]
+    fn empty_backup_never_clears_the_current_saves() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("install");
+        let saves = root.join(format!("data/{TID}/saves"));
+        seed(&saves)?;
+        let before = files(&saves)?;
+        let empty = root.join(format!("data/{TID}/save-backups/20260101-000000"));
+        fs::create_dir_all(&empty)?;
+        assert!(restore_backup(&root, TID, &empty).is_err());
+        assert_eq!(files(&saves)?, before);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn assert_refused_link(result: Result<ImportResult>, case: &str) {
+        let reason = format!("{:#}", result.expect_err(case));
+        assert!(reason.contains("is a link"), "{case}: {reason}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_data_folder_works_but_no_link_below_it_is_followed() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = fresh_root(d.path(), "install")?;
+        let shared = fresh_root(d.path(), "shared")?;
+        std::os::unix::fs::symlink(&shared, &root.join("data"))?;
+        let source = d.path().join("source");
+        seed(&source)?;
+        let zip = d.path().join("saves.zip");
+        zip_with(&zip, &[&format!("saves/{XUID}/slot1.sav")])?;
+
+        import_saves(&root, TID, &source, false)?;
+        import_saves(&root, TID, &zip, false)?;
+        let backup = backup_saves(&root, TID)?.context("backup")?;
+        restore_backup(&root, TID, &backup)?;
+        let saves = shared.join(TID).join("saves");
+        assert_eq!(
+            fs::read(saves.join(XUID).join("slot1.sav"))?,
+            b"zip-save-data"
+        );
+        let before = files(&shared)?;
+
+        let outside = d.path().join("outside");
+        seed(&outside)?;
+        let untouched = files(&outside)?;
+        for (link, place) in [
+            (saves.join(XUID), "account"),
+            (saves.join(XUID).join("default"), "container"),
+            (saves.join("unrelated"), "sibling"),
+        ] {
+            let parked = d.path().join("parked");
+            let existed = link.exists();
+            if existed {
+                fs::rename(&link, &parked)?;
+            }
+            std::os::unix::fs::symlink(&outside, &link)?;
+            assert_refused_link(import_saves(&root, TID, &source, false), place);
+            assert_refused_link(import_saves(&root, TID, &source, true), place);
+            assert_refused_link(import_saves(&root, TID, &zip, false), place);
+            assert_refused_link(restore_backup(&root, TID, &backup), place);
+            assert!(backup_saves(&root, TID).is_err(), "{place}");
+            fs::remove_file(&link)?;
+            if existed {
+                fs::rename(&parked, &link)?;
+            }
+            assert_eq!(files(&shared)?, before, "{place}");
+            assert_eq!(files(&outside)?, untouched, "{place}");
+        }
+        import_saves(&root, TID, &source, false)?;
+        assert_eq!(fs::read(saves.join(XUID).join("slot1.sav"))?, b"slot-one");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_an_import_or_backup_is_refused_before_anything_changes() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = fresh_root(d.path(), "install")?;
+        let saves = root.join("data").join(TID).join("saves");
+        seed(&saves)?;
+        let backup = backup_saves(&root, TID)?.context("backup")?;
+        let source = d.path().join("source");
+        seed(&source)?;
+        let outside = d.path().join("outside");
+        seed(&outside)?;
+
+        std::os::unix::fs::symlink(&outside, &source.join(XUID).join("linked"))?;
+        std::os::unix::fs::symlink(&outside, &backup.join(XUID).join("linked"))?;
+        let before = files(&root)?;
+        assert_refused_link(import_saves(&root, TID, &source, false), "import");
+        assert_refused_link(restore_backup(&root, TID, &backup), "restore");
+        assert_eq!(files(&root)?, before);
+        assert_eq!(list_backups(&root, TID)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_with_only_protected_files_never_replaces_saves() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = fresh_root(d.path(), "install")?;
+        let title = root.join("data").join(TID);
+        seed(&title.join("saves"))?;
+        let protected = title.join("save-backups/20260101-000000");
+        fs::create_dir_all(protected.join("cache"))?;
+        fs::write(protected.join("lmb.toml"), b"[meta]")?;
+        fs::write(protected.join("cache/entry.bin"), b"cached")?;
+        let before = files(&root)?;
+        let refused = restore_backup(&root, TID, &protected).unwrap_err();
+        assert!(format!("{refused:#}").contains("no save files"));
+        assert_eq!(files(&root)?, before);
+
+        fs::write(protected.join("slot1.sav"), b"real")?;
+        restore_backup(&root, TID, &protected)?;
+        assert_eq!(
+            files(&title.join("saves"))?,
+            BTreeMap::from([("slot1.sav".into(), b"real".to_vec())])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_launch_in_progress_blocks_every_save_change() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = fresh_root(d.path(), "install")?;
+        let saves = root.join("data").join(TID).join("saves");
+        seed(&saves)?;
+        let backup = backup_saves(&root, TID)?.context("backup")?;
+        fs::write(saves.join(XUID).join("slot1.sav"), b"newer")?;
+        let source = d.path().join("source");
+        seed(&source)?;
+        let zip = d.path().join("saves.zip");
+        zip_with(&zip, &[&format!("saves/{XUID}/slot1.sav")])?;
+        let before = files(&root.join("data"))?;
+        let launch = lock(&root, ".launcher-start.lock")?;
+        for refused in [
+            restore_backup(&root, TID, &backup).unwrap_err(),
+            import_saves(&root, TID, &source, false).unwrap_err(),
+            import_saves(&root, TID, &zip, false).unwrap_err(),
+        ] {
+            let reason = format!("{refused:#}");
+            assert!(reason.contains(LAUNCH_IN_PROGRESS), "{reason}");
+        }
+        assert!(backup_saves_now(&root, TID).is_err());
+        assert_eq!(files(&root.join("data"))?, before);
+        drop(launch);
+
+        restore_backup(&root, TID, &backup)?;
+        assert_eq!(fs::read(saves.join(XUID).join("slot1.sav"))?, b"slot-one");
+        Ok(())
+    }
+
+    #[test]
+    fn a_zip_over_the_total_or_entry_budget_changes_nothing() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = fresh_root(d.path(), "install")?;
+        seed(&root.join("data").join(TID).join("saves"))?;
+        let before = files(&root.join("data"))?;
+        let zip = d.path().join("saves.zip");
+        let names: Vec<_> = (0..5)
+            .map(|n| format!("saves/{XUID}/slot{n}.sav"))
+            .collect();
+        let sized = |last: u64| -> Vec<(&str, u64)> {
+            names
+                .iter()
+                .enumerate()
+                .map(|(n, name)| (name.as_str(), if n < 4 { MAX_ZIP_SAVE_BYTES } else { last }))
+                .collect()
+        };
+        zip_sized(&zip, &sized(1))?;
+        let refused = import_saves(&root, TID, &zip, false).unwrap_err();
+        assert!(format!("{refused:#}").contains("256 MB"), "{refused:#}");
+        assert_eq!(files(&root.join("data"))?, before);
+
+        zip_sized(&zip, &sized(0))?;
+        assert_eq!(import_saves(&root, TID, &zip, false)?.copied_files, 5);
+
+        let root = fresh_root(d.path(), "entries")?;
+        let many = |count: usize| -> Result<()> {
+            let names: Vec<_> = (0..count).map(|n| format!("saves/{n}.sav")).collect();
+            zip_with(&zip, &names.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        many(MAX_ZIP_ENTRIES + 1)?;
+        let refused = import_saves(&root, TID, &zip, false).unwrap_err();
+        assert!(format!("{refused:#}").contains("4097 files"), "{refused:#}");
+        assert!(!root.join("data").exists());
+        many(MAX_ZIP_ENTRIES)?;
+        assert_eq!(
+            import_saves(&root, TID, &zip, false)?.copied_files,
+            MAX_ZIP_ENTRIES
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_zip_that_breaks_partway_changes_nothing() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = fresh_root(d.path(), "install")?;
+        seed(&root.join("data").join(TID).join("saves"))?;
+        let before = files(&root.join("data"))?;
+        let path = d.path().join("saves.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path)?);
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, body) in [("slot1.sav", b"first-save"), ("slot2.sav", b"other-save")] {
+            zip.start_file(format!("saves/{XUID}/{name}"), stored)?;
+            zip.write_all(body)?;
+        }
+        zip.finish()?;
+        let good = fs::read(&path)?;
+        let at = good
+            .windows(10)
+            .position(|bytes| bytes == b"other-save")
+            .context("second save")?;
+
+        let mut corrupt = good.clone();
+        corrupt[at] ^= 1;
+        fs::write(&path, &corrupt)?;
+        let refused = import_saves(&root, TID, &path, false).unwrap_err();
+        assert!(format!("{refused:#}").contains("slot2.sav"), "{refused:#}");
+        assert_eq!(files(&root.join("data"))?, before);
+
+        fs::write(&path, &good)?;
+        assert_eq!(import_saves(&root, TID, &path, false)?.copied_files, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_zip_with_unsafe_or_clashing_names_changes_nothing() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = fresh_root(d.path(), "install")?;
+        let zip = d.path().join("saves.zip");
+        for names in [
+            vec!["saves/ok.sav", "saves/../../../escape.sav"],
+            vec!["saves/ok.sav", "saves\\..\\..\\escape.sav"],
+            vec!["saves/ok.sav", "/etc/escape.sav"],
+            vec!["saves/ok.sav", "C:/escape.sav"],
+            vec!["saves/ok.sav", "saves/ok.sav:stream"],
+            vec!["saves/ok.sav", "saves/nul"],
+            vec!["saves/ok.sav", "saves/ok2.sav."],
+            vec!["saves/slot.sav", "saves/SLOT.sav"],
+            vec!["saves/slot.sav", "wrapper/saves/slot.sav"],
+            vec!["saves/slot", "saves/Slot/inner.sav"],
+            vec!["saves/slot/inner.sav", "saves/SLOT"],
+            vec!["lmb.toml"],
+        ] {
+            zip_with(&zip, &names)?;
+            assert!(import_saves(&root, TID, &zip, false).is_err(), "{names:?}");
+            assert!(!root.join("data").exists(), "{names:?}");
+        }
+        assert!(!d.path().join("escape.sav").exists());
+
+        let mut linked = zip::ZipWriter::new(fs::File::create(&zip)?);
+        let options = zip::write::SimpleFileOptions::default();
+        linked.add_symlink("saves/link.sav", "/etc/passwd", options)?;
+        linked.start_file("saves/ok.sav", options)?;
+        linked.finish()?;
+        let refused = import_saves(&root, TID, &zip, false).unwrap_err();
+        assert!(format!("{refused:#}").contains("is a link"));
+        assert!(!root.join("data").exists());
+
+        zip_with(&zip, &["saves\\slot\\one.sav", "saves/slot/two.sav"])?;
+        assert_eq!(import_saves(&root, TID, &zip, false)?.copied_files, 2);
+        assert!(
+            root.join("data")
+                .join(TID)
+                .join("saves/slot/one.sav")
+                .is_file()
+        );
+        Ok(())
+    }
+
+    fn zip_sized(path: &Path, entries: &[(&str, u64)]) -> Result<()> {
+        let mut zip = zip::ZipWriter::new(fs::File::create(path)?);
+        for (name, size) in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())?;
+            std::io::copy(&mut std::io::repeat(7).take(*size), &mut zip)?;
+        }
+        zip.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_zip_save_is_refused_before_anything_changes() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("install");
+        let saves = root.join(format!("data/{TID}/saves"));
+        seed(&saves)?;
+        let before = files(&saves)?;
+        let zip = d.path().join("saves.zip");
+        let small = format!("saves/{XUID}/slot1.sav");
+        let large = format!("saves/{XUID}/movie.bin");
+
+        zip_sized(&zip, &[(&small, 9), (&large, MAX_ZIP_SAVE_BYTES + 1)])?;
+        let error = import_saves(&root, TID, &zip, false).unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(
+            reason.contains("movie.bin") && reason.contains("64 MB"),
+            "{reason}"
+        );
+        assert_eq!(files(&saves)?, before);
+        assert!(list_backups(&root, TID)?.is_empty());
+
+        zip_sized(&zip, &[(&small, 9), (&large, MAX_ZIP_SAVE_BYTES)])?;
+        let imported = import_saves(&root, TID, &zip, false)?;
+        assert_eq!(imported.copied_files, 2);
+        assert_eq!(
+            fs::metadata(saves.join(XUID).join("movie.bin"))?.len(),
+            MAX_ZIP_SAVE_BYTES
+        );
         Ok(())
     }
 

@@ -107,21 +107,135 @@ pub fn named_shaders() -> HashSet<String> {
     named
 }
 
-fn recipe_inputs(shaders: &[Arc<Shader>], programs: &mut HashMap<*const Shader, [u8; 32]>) -> [u8; 32] {
-    recipe_digest(shaders.iter().map(|shader| {
-        let inputs = *programs
-            .entry(Arc::as_ptr(shader))
-            .or_insert_with(|| crate::shader_cache::program_inputs(shader.container.as_slice()));
-        (shader.stage, inputs)
-    }))
+const NVIDIA_SHADOW_REPLACE_HASH: &str = "191ecaed66eea3b1";
+
+/// Normalized `LARP_NVIDIA_SHADOW_REPLACE` selector for `191ecaed66eea3b1`
+/// (`CS_ShadowRenderTiledCascades`) matching `shader_replace::nvidia_shadow_policy`.
+fn nvidia_shadow_replace_mode(value: Option<&str>) -> u8 {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "o3" | "on") => 1,
+        Some("od") => 2,
+        Some("0" | "off" | "skip") => 3,
+        _ => 0,
+    }
 }
 
+fn shader_skipped_by_replace_env(hash: &str, skip_env: Option<&str>) -> bool {
+    let Some(raw) = skip_env else {
+        return false;
+    };
+    let lower = hash.to_ascii_lowercase();
+    raw.split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase())
+        .any(|entry| entry == lower)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StageReplaceSelection {
+    uses_replacement: bool,
+    skipped_by_env: bool,
+    nvidia_shadow_mode: Option<u8>,
+}
+
+/// Computes a per-stage replacement salt for a recipe. Returns `None` when no
+/// stage in the recipe interacts with shader replacement (so unrelated recipes
+/// keep identical markers across edits to other replacements). Otherwise hashes
+/// every stage's index and effective selection (`uses_replacement`,
+/// `LARP_SHADER_REPLACE_SKIP`, and `LARP_NVIDIA_SHADOW_REPLACE` for
+/// `191ecaed66eea3b1`) plus `replace_identity` when any stage uses a replacement.
+fn effective_replace_salt(
+    stages: &[StageReplaceSelection],
+    replace_identity: &[u8; 32],
+) -> Option<[u8; 32]> {
+    let any_relevant = stages
+        .iter()
+        .any(|s| s.uses_replacement || s.skipped_by_env || s.nvidia_shadow_mode.is_some());
+    if !any_relevant {
+        return None;
+    }
+    let any_active = stages.iter().any(|s| s.uses_replacement && !s.skipped_by_env);
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"larp-recipe-replace-v3\0");
+    hash.update(&[u8::from(any_active)]);
+    if any_active {
+        hash.update(replace_identity);
+    }
+    for (stage_idx, sel) in stages.iter().enumerate() {
+        hash.update(&(stage_idx as u32).to_le_bytes());
+        hash.update(&[
+            u8::from(sel.uses_replacement),
+            u8::from(sel.skipped_by_env),
+            sel.nvidia_shadow_mode.map_or(0, |mode| mode + 1),
+        ]);
+    }
+    Some(*hash.finalize().as_bytes())
+}
+
+fn shader_uses_replacement(shader: &Shader) -> bool {
+    crate::shader_replace::has_active_replacement(&shader.hash, shader.stage)
+        || crate::shader_replace::quad_fallback(&shader.hash, shader.stage)
+        || crate::shader_replace::layer_constants(&shader.hash)
+        || crate::shader_replace::heap_structures(&shader.hash)
+}
+
+fn recipe_inputs(shaders: &[Arc<Shader>], programs: &mut HashMap<*const Shader, [u8; 32]>) -> [u8; 32] {
+    let skip_env = std::env::var("LARP_SHADER_REPLACE_SKIP").ok();
+    let has_nvidia_shadow = shaders
+        .iter()
+        .any(|shader| shader.stage == "compute" && shader.hash == NVIDIA_SHADOW_REPLACE_HASH);
+    let nvidia_shadow_env = has_nvidia_shadow
+        .then(|| std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok())
+        .flatten();
+    let stage_selections: Vec<StageReplaceSelection> = shaders
+        .iter()
+        .map(|shader| {
+            let uses_replacement = shader_uses_replacement(shader);
+            let skipped_by_env = shader_skipped_by_replace_env(&shader.hash, skip_env.as_deref());
+            let nvidia_shadow_mode = (shader.stage == "compute" && shader.hash == NVIDIA_SHADOW_REPLACE_HASH)
+                .then(|| nvidia_shadow_replace_mode(nvidia_shadow_env.as_deref()));
+            StageReplaceSelection {
+                uses_replacement,
+                skipped_by_env,
+                nvidia_shadow_mode,
+            }
+        })
+        .collect();
+    let replace_identity = if stage_selections.iter().any(|s| s.uses_replacement && !s.skipped_by_env) {
+        crate::shader_replace::identity()
+    } else {
+        [0u8; 32]
+    };
+    let replace = effective_replace_salt(&stage_selections, &replace_identity);
+    recipe_digest_with_replace(
+        shaders.iter().map(|shader| {
+            let inputs = *programs
+                .entry(Arc::as_ptr(shader))
+                .or_insert_with(|| crate::shader_cache::program_inputs(shader.container.as_slice()));
+            (shader.stage, inputs)
+        }),
+        replace.as_ref(),
+    )
+}
+
+#[cfg(test)]
 fn recipe_digest<'a>(programs: impl IntoIterator<Item = (&'a str, [u8; 32])>) -> [u8; 32] {
+    recipe_digest_with_replace(programs, None)
+}
+
+fn recipe_digest_with_replace<'a>(
+    programs: impl IntoIterator<Item = (&'a str, [u8; 32])>,
+    replace_identity: Option<&[u8; 32]>,
+) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     for (stage, inputs) in programs {
         hash.update(&(stage.len() as u64).to_le_bytes());
         hash.update(stage.as_bytes());
         hash.update(&inputs);
+    }
+    if let Some(replace) = replace_identity {
+        hash.update(b"larp-recipe-replace-v1\0");
+        hash.update(replace);
     }
     *hash.finalize().as_bytes()
 }
@@ -255,16 +369,51 @@ impl ScopeHold {
     }
 }
 
+const COMPILED_PARALLEL_MIN: usize = 256;
+const COMPILED_PARALLEL_MAX_THREADS: usize = 8;
+
 fn compiled_in(
     store: &larp_pipeline::PackfileStore,
     identity: &[u8; 32],
     quads: &HashSet<String>,
     records: &[(&str, [u8; 32])],
 ) -> Vec<bool> {
-    records
-        .iter()
-        .map(|(key, inputs)| super::blobs::recorded(store, identity, quads.contains(*key), key, inputs))
-        .collect()
+    let threads = if records.len() >= COMPILED_PARALLEL_MIN {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .clamp(1, COMPILED_PARALLEL_MAX_THREADS)
+    } else {
+        1
+    };
+    compiled_in_with_threads(store, identity, quads, records, threads)
+}
+
+fn compiled_in_with_threads(
+    store: &larp_pipeline::PackfileStore,
+    identity: &[u8; 32],
+    quads: &HashSet<String>,
+    records: &[(&str, [u8; 32])],
+    threads: usize,
+) -> Vec<bool> {
+    let threads = threads.clamp(1, records.len().max(1));
+    if threads <= 1 {
+        return records
+            .iter()
+            .map(|(key, inputs)| super::blobs::recorded(store, identity, quads.contains(*key), key, inputs))
+            .collect();
+    }
+    let mut found = vec![false; records.len()];
+    let chunk_size = records.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (in_chunk, out_chunk) in records.chunks(chunk_size).zip(found.chunks_mut(chunk_size)) {
+            scope.spawn(move || {
+                for ((key, inputs), slot) in in_chunk.iter().zip(out_chunk.iter_mut()) {
+                    *slot = super::blobs::recorded(store, identity, quads.contains(*key), key, inputs);
+                }
+            });
+        }
+    });
+    found
 }
 
 fn identity_from(build: &[u8; 32], shader_replace: &[u8; 32], hdr_enabled: bool) -> [u8; 32] {
@@ -276,10 +425,22 @@ fn identity_from(build: &[u8; 32], shader_replace: &[u8; 32], hdr_enabled: bool)
     *hash.finalize().as_bytes()
 }
 
+/// Global replacement salt for recipes without a direct shader replacement:
+/// depends only on global RT triangle-position usage, while recipes referencing
+/// an actively replaced shader additionally fold `shader_replace::identity()`
+/// into their per-recipe `inputs` digest. Updating 1 replacement shader thus
+/// invalidates only the recipes that reference it rather than all 84k recipes.
+fn global_replace_salt(replacements_read_positions: bool) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"larp-precompile-global-replace-v2\0");
+    hash.update(&[u8::from(replacements_read_positions)]);
+    *hash.finalize().as_bytes()
+}
+
 fn identity() -> [u8; 32] {
     identity_from(
         crate::shader_cache::build(),
-        &crate::shader_replace::identity(),
+        &global_replace_salt(crate::shader_replace::replacements_read_positions()),
         crate::hdr::hdr_enabled(),
     )
 }
@@ -843,5 +1004,154 @@ mod tests {
         assert_ne!(sdr, hdr, "HDR precompile markers must carry the HDR salt");
         assert_eq!(sdr, identity_from(&build, &replace, false));
         assert_eq!(hdr, identity_from(&build, &replace, true));
+    }
+
+    #[test]
+    fn single_shader_replacement_invalidates_only_replaced_recipes_not_unrelated_ones() {
+        let build = [0x11; 32];
+        let base_id = identity_from(&build, &global_replace_salt(false), false);
+        let pos_changed_id = identity_from(&build, &global_replace_salt(true), false);
+        assert_ne!(base_id, pos_changed_id);
+
+        let unaffected_before = recipe_digest_with_replace([("vertex", [1u8; 32]), ("pixel", [2u8; 32])], None);
+        let unaffected_after = recipe_digest_with_replace([("vertex", [1u8; 32]), ("pixel", [2u8; 32])], None);
+        assert_eq!(unaffected_before, unaffected_after);
+
+        let replaced_v1 = recipe_digest_with_replace(
+            [("vertex", [1u8; 32]), ("pixel", [9u8; 32])],
+            Some(&[0xAA; 32]),
+        );
+        let replaced_v2 = recipe_digest_with_replace(
+            [("vertex", [1u8; 32]), ("pixel", [9u8; 32])],
+            Some(&[0xBB; 32]),
+        );
+        let unreplaced_same_shader = recipe_digest_with_replace(
+            [("vertex", [1u8; 32]), ("pixel", [9u8; 32])],
+            None,
+        );
+        assert_ne!(replaced_v1, unreplaced_same_shader);
+        assert_ne!(replaced_v1, replaced_v2);
+    }
+
+    #[test]
+    fn nvidia_shadow_replace_mode_and_per_stage_skip_swap_produce_distinct_markers() {
+        let replace_id = [0xAA; 32];
+        let shadow_stage = |env: Option<&str>| {
+            [StageReplaceSelection {
+                uses_replacement: true,
+                skipped_by_env: false,
+                nvidia_shadow_mode: Some(nvidia_shadow_replace_mode(env)),
+            }]
+        };
+        let key_for_compute = |salt: Option<[u8; 32]>| {
+            recipe_digest_with_replace([("compute", [7u8; 32])], salt.as_ref())
+        };
+        let shadow_off = effective_replace_salt(&shadow_stage(Some("off")), &replace_id);
+        let shadow_od = effective_replace_salt(&shadow_stage(Some("od")), &replace_id);
+        let shadow_o3 = effective_replace_salt(&shadow_stage(Some("o3")), &replace_id);
+        let shadow_auto = effective_replace_salt(&shadow_stage(None), &replace_id);
+
+        let keys = [
+            key_for_compute(shadow_off),
+            key_for_compute(shadow_od),
+            key_for_compute(shadow_o3),
+            key_for_compute(shadow_auto),
+        ];
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len() {
+                assert_ne!(keys[i], keys[j], "mode {i} collided with mode {j}");
+            }
+        }
+        assert_eq!(
+            key_for_compute(effective_replace_salt(&shadow_stage(Some("0")), &replace_id)),
+            key_for_compute(shadow_off)
+        );
+        assert_eq!(
+            key_for_compute(effective_replace_salt(&shadow_stage(Some("1")), &replace_id)),
+            key_for_compute(shadow_o3)
+        );
+
+        // Unrelated non-replaced recipes produce None regardless of replace_id.
+        let clean_stage = StageReplaceSelection {
+            uses_replacement: false,
+            skipped_by_env: false,
+            nvidia_shadow_mode: None,
+        };
+        assert_eq!(effective_replace_salt(&[clean_stage, clean_stage], &replace_id), None);
+
+        // 2-replacement recipe: skipping stage A vs stage B vs neither vs both
+        // must produce 4 distinct marker keys.
+        let active = StageReplaceSelection {
+            uses_replacement: true,
+            skipped_by_env: false,
+            nvidia_shadow_mode: None,
+        };
+        let skipped = StageReplaceSelection {
+            uses_replacement: true,
+            skipped_by_env: true,
+            nvidia_shadow_mode: None,
+        };
+        let key_for_gfx = |stages: &[StageReplaceSelection]| {
+            let salt = effective_replace_salt(stages, &replace_id);
+            recipe_digest_with_replace([("vertex", [1u8; 32]), ("pixel", [2u8; 32])], salt.as_ref())
+        };
+        let two_stage_keys = [
+            key_for_gfx(&[active, active]),
+            key_for_gfx(&[skipped, active]),
+            key_for_gfx(&[active, skipped]),
+            key_for_gfx(&[skipped, skipped]),
+        ];
+        for i in 0..two_stage_keys.len() {
+            for j in (i + 1)..two_stage_keys.len() {
+                assert_ne!(
+                    two_stage_keys[i], two_stage_keys[j],
+                    "2-stage replacement skip case {i} collided with case {j}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_compiled_in_matches_single_threaded_results() {
+        use super::super::blobs::{made_marker, none_marker};
+        let scope = base("compiled-parallel").join("blobs-x");
+        let id = [0x33; 32];
+        let quads: HashSet<String> = ["r-0003".to_owned(), "r-0010".to_owned()].into();
+        let store = super::super::blobs::open_scope(&scope).unwrap();
+        let inputs = recipe_digest([("compute", [4u8; 32])]);
+        let keys: Vec<String> = (0..64).map(|i| format!("r-{i:04}")).collect();
+        let records: Vec<(&str, [u8; 32])> = keys.iter().map(|k| (k.as_str(), inputs)).collect();
+
+        store.put(*blake3::hash(b"ok-blob").as_bytes(), b"payload".to_vec()).unwrap();
+        let put_marker = |quad: bool, key: &str, payload: Vec<u8>| {
+            let mut h = blake3::Hasher::new();
+            h.update(b"larp-precompile-record-v4\0");
+            h.update(&id);
+            h.update(&[u8::from(quad)]);
+            h.update(&inputs);
+            h.update(key.as_bytes());
+            store.put(*h.finalize().as_bytes(), payload).unwrap();
+        };
+        for (i, key) in keys.iter().enumerate() {
+            if i % 3 == 0 {
+                put_marker(quads.contains(key), key, made_marker(["ok-blob"]));
+            } else if i % 5 == 0 {
+                put_marker(quads.contains(key), key, none_marker().to_vec());
+            } else if i % 7 == 0 {
+                put_marker(quads.contains(key), key, made_marker(["missing-blob"]));
+            }
+        }
+        store.flush().unwrap();
+
+        let single = compiled_in_with_threads(&store, &id, &quads, &records, 1);
+        let multi = compiled_in_with_threads(&store, &id, &quads, &records, 4);
+        assert_eq!(single, multi);
+        assert!(single[0]);
+        assert!(!single[1]);
+        assert!(single[5]);
+        assert!(!single[7]);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(scope.parent().unwrap());
     }
 }

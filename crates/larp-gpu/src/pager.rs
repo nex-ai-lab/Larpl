@@ -76,8 +76,7 @@
 //! pause a hand-out the lowered budget refuses raises the budget instead
 //! (a loan, [`Locked::lend`]): by what the hand-out needs and [`LOAN_STEP`]
 //! more, up to a ceiling of the pool's use and the card's room under its
-//! target, at most the title's own budget ([`loan_ceiling`]), which every
-//! new look at the card in the pause may lower ([`Locked::pause_ceiling`]).
+//! target, at most the title's own budget ([`loan_ceiling`]).
 //! The ceiling bounds all the pool's growth in the pause: the budget the
 //! title sees stands at most at it, never under the use ([`Locked::settle`]),
 //! so a hand-out under the lowered budget and the title's own reservations
@@ -165,7 +164,10 @@ pub struct Title {
     /// [`STREAMING_PAUSE`] is the one the loan goes by; 0: none known (no
     /// loan).
     pub pause: usize,
+    pub pressure: usize,
 }
+
+const DEADLOCK_LOOKS: usize = 0xdf0;
 
 /// The bit of `g_sys_pause_q` held while the title holds the game until
 /// the streaming around a point is in (module comment, **The loan**).
@@ -200,6 +202,8 @@ static CEILING: AtomicU64 = AtomicU64::new(0);
 /// The count of looks at the card ([`crate::cardmem::room`]) that
 /// [`CEILING`] was last set at.
 static CEILING_LOOK: AtomicU64 = AtomicU64::new(0);
+static PAUSE_USE: AtomicU64 = AtomicU64::new(0);
+static RESCUES: AtomicU64 = AtomicU64::new(0);
 /// Loans made since the start ([`Locked::lend`]).
 static LOANS: AtomicU64 = AtomicU64::new(0);
 /// What was said in the streaming pause held now ([`SAID_LENT`],
@@ -209,6 +213,7 @@ static PAUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 const SAID_LENT: u8 = 1;
 const SAID_HELD: u8 = 2;
 const SAID_BLIND: u8 = 4;
+const SAID_RESCUED: u8 = 8;
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
@@ -294,18 +299,6 @@ fn auto_stream_budget_for(asked: u64, process_budget: u64, physical: u64, fg_hig
 #[inline]
 fn stream_pool_12g_ram_allowed(total_ram: u64) -> bool {
     total_ram == 0 || total_ram >= STREAM_POOL_12G_MIN_RAM
-}
-
-fn host_total_physical_ram() -> u64 {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data filled by GlobalMemoryStatusEx.
-    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
-        mem.ullTotalPhys
-    } else {
-        0
-    }
 }
 
 fn is_highres_for_fg(size: Option<[u32; 2]>) -> bool {
@@ -507,18 +500,33 @@ const FREE_RAM_RESERVE: u64 = 12 << 30;
 const FREE_COMMIT_RESERVE: u64 = 14 << 30;
 const GROWTH_STEP: u64 = 256 << 20;
 
-fn available_system_memory() -> Option<(u64, u64)> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some((mem.ullAvailPhys, mem.ullAvailPageFile))
+#[derive(Clone, Copy)]
+struct SystemMemory {
+    total_phys: u64,
+    avail_phys: u64,
+    avail_commit: u64,
 }
 
-fn limit_growth_to_free_memory(asked: u64, own: u64, target: u64, ram_free: u64, commit_free: u64) -> u64 {
+fn available_system_memory() -> Option<SystemMemory> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data filled by GlobalMemoryStatusEx.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(SystemMemory {
+        total_phys: mem.ullTotalPhys,
+        avail_phys: mem.ullAvailPhys,
+        avail_commit: mem.ullAvailPageFile,
+    })
+}
+
+fn limit_growth_to_free_memory(
+    asked: u64, own: u64, target: u64, ram_free: u64, commit_free: u64, driver_cache_credit: u64,
+) -> u64 {
     if asked != 0 || own != SERIES_X_POOL {
         return target;
     }
     let room = ram_free
+        .saturating_add(driver_cache_credit)
         .saturating_sub(FREE_RAM_RESERVE)
         .min(commit_free.saturating_sub(FREE_COMMIT_RESERVE));
     let limit = own.saturating_add(room / 2);
@@ -560,7 +568,8 @@ fn lower_budget() {
         // SAFETY: the title's pool budget, eight bytes in its mapped image.
         let own = unsafe { (t.budget as *const u64).read_volatile() };
         if asked == 0 || asked > own {
-            let total_ram = host_total_physical_ram();
+            let memory = available_system_memory();
+            let total_ram = memory.map_or(0, |m| m.total_phys);
             if !stream_pool_12g_ram_allowed(total_ram) {
                 tracing::info!(
                     total_ram_mib = total_ram >> 20,
@@ -577,10 +586,20 @@ fn lower_budget() {
                 return;
             }
             let reserved = RESERVED.load(Relaxed);
-            let (ram_free, commit_free) = available_system_memory().unwrap_or((u64::MAX, u64::MAX));
-            let unlocked = resolve_unlocked_stream_budget(asked, own, reserved, physical, stream_pool_16g_cap_enabled())
-                .map(|target| limit_growth_to_free_memory(asked, own, target, ram_free, commit_free))
+            let target = resolve_unlocked_stream_budget(asked, own, reserved, physical, stream_pool_16g_cap_enabled());
+            let driver_cache_credit = if target.is_some() && asked == 0 && own == SERIES_X_POOL {
+                memory.map_or(0, |m| crate::drivercache::startup_ram_credit(m.total_phys, m.avail_phys))
+            } else {
+                0
+            };
+            let ram_free = memory.map_or(u64::MAX, |m| m.avail_phys);
+            let commit_free = memory.map_or(u64::MAX, |m| m.avail_commit);
+            let unlocked = target
+                .map(|target| limit_growth_to_free_memory(asked, own, target, ram_free, commit_free, driver_cache_credit))
                 .filter(|&target| target > own);
+            let avail_phys_mib = memory.map(|m| m.avail_phys >> 20);
+            let avail_commit_mib = memory.map(|m| m.avail_commit >> 20);
+            let driver_cache_credit_mib = driver_cache_credit >> 20;
             match unlocked {
                 Some(target) => {
                     STREAM_POOL_UNLOCK_APPLIED.store(true, std::sync::atomic::Ordering::Release);
@@ -605,6 +624,10 @@ fn lower_budget() {
                             .join(", ")
                     };
                     tracing::info!(
+                        avail_phys_mib,
+                        avail_commit_mib,
+                        driver_cache_credit_mib,
+                        budget_mib = target >> 20,
                         "streamed memory: unlocked pool budget from {} MB to {} MB (LARP_STREAM_POOL_12G=1, 0x20CF700 0x7FFF clamp active), category budgets from [{}] MB to [{}] MB",
                         own >> 20,
                         target >> 20,
@@ -618,6 +641,10 @@ fn lower_budget() {
                         own_mb = own >> 20,
                         reserved_mb = reserved >> 20,
                         physical_mb = physical >> 20,
+                        avail_phys_mib,
+                        avail_commit_mib,
+                        driver_cache_credit_mib,
+                        budget_mib = own >> 20,
                         "streamed memory: LARP_STREAM_POOL_12G=1 capped at or below title budget; keeping title budget"
                     );
                     return;
@@ -786,6 +813,38 @@ impl Locked {
         self.0.pause != 0 && unsafe { (self.0.pause as *const u8).read_volatile() } & STREAMING_PAUSE != 0
     }
 
+    fn near_deadlock(&self) -> bool {
+        if self.0.pressure == 0 {
+            return false;
+        }
+        let manager = unsafe { (self.0.pressure as *const usize).read_volatile() };
+        manager != 0 && unsafe { ((manager + DEADLOCK_LOOKS) as *const u32).read_volatile() } != 0
+    }
+
+    fn rescue(&self, asked: u64, room: u64) -> bool {
+        if !self.near_deadlock() {
+            return false;
+        }
+        let Some(to) = loan(self.used(), asked, self.budget(), OWN.load(Relaxed)) else {
+            return false;
+        };
+        CEILING.fetch_max(to, Relaxed);
+        self.set_budget(to);
+        LOANS.fetch_add(1, Relaxed);
+        RESCUES.fetch_add(1, Relaxed);
+        if PAUSE_SAID.fetch_or(SAID_RESCUED, Relaxed) & SAID_RESCUED == 0 {
+            tracing::warn!(
+                used_mb = self.used() >> 20,
+                asked_kb = asked >> 10,
+                budget_mb = to >> 20,
+                card_room_mb = room >> 20,
+                "streamed memory: the title is about to take its full pool for deadlocked; the hand-out is lent past \
+                 the card's room"
+            );
+        }
+        true
+    }
+
     /// A hand-out of `asked` bytes does not fit under the budget as the
     /// hand-out's settle left it. The budget is settled again first
     /// ([`Locked::settle`]): a look at the card or a change of the pause
@@ -824,7 +883,7 @@ impl Locked {
             Pause::Held { ceiling, room } => (ceiling, room),
         };
         let Some(to) = loan(self.used(), asked, self.budget(), ceiling) else {
-            return false;
+            return self.rescue(asked, room);
         };
         if PAUSE_SAID.fetch_or(SAID_LENT, Relaxed) & SAID_LENT == 0 {
             tracing::info!(
@@ -843,17 +902,6 @@ impl Locked {
         true
     }
 
-    /// The most the pool may hold in the title's streaming pause
-    /// ([`loan_ceiling`]), by the card's `room` at the `look` a settle took
-    /// ([`crate::cardmem::room`]): set at the pause's first hand-out or
-    /// release with figures of the card, then at every new look lowered to
-    /// what that look gives with the use then, never raised and never under
-    /// the use. A ceiling of one look would not see the room fall as the
-    /// card's other memory grows over a long pause. Taking a look's room
-    /// again with the use grown since would count that growth twice before
-    /// the card shows it, so only a new look moves the ceiling, and only
-    /// down: the pool's own loads, once on the card, take from the room what
-    /// they add to the use, and leave the sum where it was.
     fn pause_ceiling(&self, look: u64, room: u64) -> u64 {
         let ceiling = CEILING.load(Relaxed);
         if ceiling != 0 && CEILING_LOOK.load(Relaxed) == look {
@@ -861,7 +909,13 @@ impl Locked {
         }
         let used = self.used();
         let fresh = loan_ceiling(used, OWN.load(Relaxed), Some(room));
-        let ceiling = if ceiling == 0 { fresh } else { ceiling.min(fresh).max(used) };
+        let ceiling = if ceiling == 0 {
+            PAUSE_USE.store(used, Relaxed);
+            fresh
+        } else {
+            let regained = loan_ceiling(PAUSE_USE.load(Relaxed), OWN.load(Relaxed), Some(room));
+            fresh.min(ceiling.max(LOWERED.load(Relaxed)).max(regained)).max(used)
+        };
         CEILING.store(ceiling, Relaxed);
         CEILING_LOOK.store(look, Relaxed);
         ceiling
@@ -922,6 +976,7 @@ impl Locked {
             if PAUSE_SAID.swap(0, Relaxed) != 0 {
                 tracing::info!(
                     loans = LOANS.load(Relaxed),
+                    rescues = RESCUES.load(Relaxed),
                     "streamed memory: the title's streaming pause is over with the budget at {} MB (in use {} MB); \
                      it goes back to {} MB{}",
                     mb(budget),
@@ -947,20 +1002,21 @@ impl Locked {
         let ceiling = self.pause_ceiling(look, room);
         let used = self.used();
         // In 64 KiB, as every budget: the ceiling down to one, the use up.
-        let held = (ceiling & !0xFFFF).max(used.saturating_add(0xFFFF) & !0xFFFF);
+        let ceiling_floor = ceiling & !0xFFFF;
+        let held = ceiling_floor.max(used.saturating_add(0xFFFF) & !0xFFFF).max(lowered);
         if budget > held {
             self.set_budget(held);
-            if held < lowered && PAUSE_SAID.fetch_or(SAID_HELD, Relaxed) & SAID_HELD == 0 {
-                tracing::info!(
-                    card_room_mb = mb(room),
-                    "streamed memory: the title holds the game for the streaming around a point with {} MB of its \
-                     pool in use: its budget stands at {} MB in this pause, under the {} MB asked for, so that the \
-                     pool does not grow past the card's room",
-                    mb(used),
-                    mb(held),
-                    mb(lowered)
-                );
-            }
+        }
+        if ceiling_floor < lowered && PAUSE_SAID.fetch_or(SAID_HELD, Relaxed) & SAID_HELD == 0 {
+            tracing::info!(
+                card_room_mb = mb(room),
+                "streamed memory: the title holds the game for the streaming around a point with {} MB of its pool \
+                 in use and room on the card for {} MB of it: its budget stays at the {} MB asked for until the card \
+                 has room again",
+                mb(used),
+                mb(ceiling_floor),
+                mb(lowered)
+            );
         }
         Pause::Held { ceiling, room }
     }
@@ -2373,20 +2429,20 @@ mod tests {
         const GIB: u64 = 1 << 30;
         let own = SERIES_X_POOL;
         let target = 12 * GIB;
-        assert_eq!(limit_growth_to_free_memory(0, own, target, 64 * GIB, 80 * GIB), target);
-        assert_eq!(limit_growth_to_free_memory(0, own, target, u64::MAX, u64::MAX), target);
+        assert_eq!(limit_growth_to_free_memory(0, own, target, 64 * GIB, 80 * GIB, 0), target);
+        assert_eq!(limit_growth_to_free_memory(0, own, target, u64::MAX, u64::MAX, 0), target);
         for odd in [target + 1, target - 1, target + (1 << 20), 8 * GIB + 12345] {
-            assert_eq!(limit_growth_to_free_memory(0, own, odd, 64 * GIB, 80 * GIB), odd);
-            assert_eq!(limit_growth_to_free_memory(0, own, odd, u64::MAX, u64::MAX), odd);
+            assert_eq!(limit_growth_to_free_memory(0, own, odd, 64 * GIB, 80 * GIB, 0), odd);
+            assert_eq!(limit_growth_to_free_memory(0, own, odd, u64::MAX, u64::MAX, 0), odd);
         }
-        assert_eq!(limit_growth_to_free_memory(0, own, target, 20 * GIB, 80 * GIB), (own + 4 * GIB) & !(GROWTH_STEP - 1));
-        assert_eq!(limit_growth_to_free_memory(0, own, target, 64 * GIB, 22 * GIB), (own + 4 * GIB) & !(GROWTH_STEP - 1));
+        assert_eq!(limit_growth_to_free_memory(0, own, target, 20 * GIB, 80 * GIB, 0), (own + 4 * GIB) & !(GROWTH_STEP - 1));
+        assert_eq!(limit_growth_to_free_memory(0, own, target, 64 * GIB, 22 * GIB, 0), (own + 4 * GIB) & !(GROWTH_STEP - 1));
         for (ram, commit) in [(0, 0), (12 * GIB, 80 * GIB), (64 * GIB, 14 * GIB), (11 * GIB, 13 * GIB)] {
-            assert_eq!(limit_growth_to_free_memory(0, own, target, ram, commit), own);
+            assert_eq!(limit_growth_to_free_memory(0, own, target, ram, commit, 0), own);
         }
         let mut last = 0;
         for ram in (0..=40).map(|g| g * GIB) {
-            let got = limit_growth_to_free_memory(0, own, target, ram, 80 * GIB);
+            let got = limit_growth_to_free_memory(0, own, target, ram, 80 * GIB, 0);
             assert!(got >= own && got <= target && got >= last, "{ram}");
             assert_eq!(got % GROWTH_STEP == 0 || got == own, true);
             last = got;
@@ -2394,11 +2450,32 @@ mod tests {
     }
 
     #[test]
+    fn first_boot_cache_credit_matches_the_warm_boot_budget() {
+        const GIB: u64 = 1 << 30;
+        let cold_avail = 164 * GIB / 10;
+        let warm_avail = 241 * GIB / 10;
+        let credit = warm_avail - cold_avail;
+        let target = 12 * GIB;
+        let budget = |ram, credit| limit_growth_to_free_memory(0, SERIES_X_POOL, target, ram, 50 * GIB, credit);
+        assert!(budget(cold_avail, 0) < target);
+        assert_eq!(budget(cold_avail, credit), budget(warm_avail, 0));
+        assert_eq!(budget(cold_avail, credit), 12_288 << 20);
+    }
+
+    #[test]
+    fn driver_cache_credit_leaves_commit_as_the_tighter_bound() {
+        const GIB: u64 = 1 << 30;
+        let budget = |credit| limit_growth_to_free_memory(0, SERIES_X_POOL, 12 * GIB, 16 * GIB, 16 * GIB, credit);
+        assert_eq!(budget(8 * GIB), budget(0));
+        assert_eq!(budget(8 * GIB), 7168 << 20);
+    }
+
+    #[test]
     fn free_memory_never_overrides_an_explicit_ask_or_another_title_layout() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(limit_growth_to_free_memory(10 * GIB, SERIES_X_POOL, 10 * GIB, 0, 0), 10 * GIB);
-        assert_eq!(limit_growth_to_free_memory(0, 4 * GIB, 12 * GIB, 0, 0), 12 * GIB);
-        assert_eq!(limit_growth_to_free_memory(0, SERIES_X_POOL + 1, 12 * GIB, 0, 0), 12 * GIB);
+        assert_eq!(limit_growth_to_free_memory(10 * GIB, SERIES_X_POOL, 10 * GIB, 0, 0, 0), 10 * GIB);
+        assert_eq!(limit_growth_to_free_memory(0, 4 * GIB, 12 * GIB, 0, 0, 0), 12 * GIB);
+        assert_eq!(limit_growth_to_free_memory(0, SERIES_X_POOL + 1, 12 * GIB, 0, 0, 0), 12 * GIB);
     }
 
     #[test]
@@ -2854,6 +2931,7 @@ mod tests {
     static T_PEAK: AtomicU64 = AtomicU64::new(0);
     static T_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
     static T_PAUSE: AtomicU8 = AtomicU8::new(0);
+    static T_PRESSURE: AtomicU64 = AtomicU64::new(0);
     static SERIAL: Mutex<()> = Mutex::new(());
 
     thread_local! {
@@ -2933,6 +3011,7 @@ mod tests {
             peak: T_PEAK.as_ptr() as usize,
             categories: T_CATEGORIES.as_ptr() as usize,
             pause: T_PAUSE.as_ptr() as usize,
+            pressure: T_PRESSURE.as_ptr() as usize,
         });
         T_USED.store(used, Relaxed);
         T_BUDGET.store(lowered, Relaxed);
@@ -2942,8 +3021,11 @@ mod tests {
         LOWERED.store(lowered, Relaxed);
         CEILING.store(0, Relaxed);
         LOANS.store(0, Relaxed);
+        RESCUES.store(0, Relaxed);
+        PAUSE_USE.store(0, Relaxed);
         PAUSE_SAID.store(0, Relaxed);
         PAUSE_ACTIVE.store(false, Relaxed);
+        T_PRESSURE.store(0, Relaxed);
         unarm_lend();
         unarm_chunk();
         crate::cardmem::set_room(Some(4096 * MIB));
@@ -3109,8 +3191,6 @@ mod tests {
         assert_eq!(T_USED.load(Relaxed), 2 * page, "the CPU's pages are kept");
         assert_eq!(LOANS.load(Relaxed), 0);
 
-        // A ceiling never rises within a pause: the next pause, with room
-        // for two pages, lends for it, up to the use and the room.
         T_PAUSE.store(0, Relaxed);
         Locked::take().settle();
         T_PAUSE.store(STREAMING_PAUSE, Relaxed);
@@ -3134,10 +3214,9 @@ mod tests {
 
     /// Over a long pause the card's room can fall as its other memory
     /// grows: a new look lowers the ceiling and a budget lent past it comes
-    /// back to it, never under the use; a look with more room does not raise
-    /// it again within the pause.
+    /// back to it, never under the use.
     #[test]
-    fn the_pause_ceiling_follows_a_falling_card_room_and_never_rises() {
+    fn the_pause_ceiling_follows_the_card_room_down_and_back_up() {
         let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
         T_PAUSE.store(STREAMING_PAUSE, Relaxed);
         crate::cardmem::set_room(Some(400 * MIB));
@@ -3152,11 +3231,10 @@ mod tests {
         t.settle();
         assert_eq!(CEILING.load(Relaxed), 2100 * MIB);
         assert_eq!(T_BUDGET.load(Relaxed), 2100 * MIB);
-        // Room again: the ceiling stays where it fell in this pause.
         crate::cardmem::set_room(Some(1000 * MIB));
-        assert!(!t.lend(64 * MIB));
-        assert_eq!(CEILING.load(Relaxed), 2100 * MIB);
-        assert_eq!(T_BUDGET.load(Relaxed), 2100 * MIB);
+        assert!(t.lend(64 * MIB));
+        assert_eq!(CEILING.load(Relaxed), 3000 * MIB);
+        assert_eq!(T_BUDGET.load(Relaxed), 2228 * MIB);
 
         // Over: back down with the use, to the lowered budget.
         T_PAUSE.store(0, Relaxed);
@@ -3183,15 +3261,8 @@ mod tests {
         assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB);
     }
 
-    /// The review's case on 62316b7 (#2203): a budget of three pages with
-    /// one held by a CPU chunk, and room on the card for one more page. A
-    /// GPU chunk of two pages fits the lowered budget (three pages), but in
-    /// the pause the budget stands at the use and the room (two pages), and
-    /// it is refused with nothing lent and the CPU's page kept. Once the
-    /// pause is over the budget is the lowered one again, and in a pause with
-    /// room for two pages the chunk goes in under the budget, with no loan.
     #[test]
-    fn in_the_pause_a_hand_out_under_the_budget_is_held_to_the_cards_room() {
+    fn in_the_pause_a_hand_out_under_the_lowered_budget_goes_in_past_the_cards_room() {
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         let page = PAGE as u64;
         let _serial = title_of_statics(0, 3 * page);
@@ -3209,21 +3280,17 @@ mod tests {
         crate::cardmem::set_room(Some(page));
         let mut gpu = map_of_kinds(&[], &[2 * page]);
         // SAFETY: as above.
-        assert!(!unsafe { alloc_map(gpu.as_mut_ptr()) });
-        assert_eq!(T_BUDGET.load(Relaxed), 2 * page, "the budget the title sees is the use and the room");
-        assert_eq!(T_USED.load(Relaxed), page, "the CPU's page is kept");
-        assert_eq!(LOANS.load(Relaxed), 0);
-
-        T_PAUSE.store(0, Relaxed);
-        Locked::take().settle();
-        assert_eq!(T_BUDGET.load(Relaxed), 3 * page, "back to the lowered budget");
-        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
-        crate::cardmem::set_room(Some(2 * page));
-        // SAFETY: as above.
         assert!(unsafe { alloc_map(gpu.as_mut_ptr()) });
+        assert_eq!(T_BUDGET.load(Relaxed), 3 * page, "the lowered budget stands over the card's room");
         assert_eq!(T_USED.load(Relaxed), 3 * page);
-        assert_eq!(T_BUDGET.load(Relaxed), 3 * page);
-        assert_eq!(LOANS.load(Relaxed), 0, "under the budget: no loan");
+        assert_eq!(LOANS.load(Relaxed), 0, "under the lowered budget: no loan");
+
+        let mut past = map_of_kinds(&[page], &[]);
+        // SAFETY: as above.
+        assert!(!unsafe { alloc_map(past.as_mut_ptr()) });
+        assert_eq!(T_BUDGET.load(Relaxed), 3 * page, "nothing lent past the lowered budget and the card's room");
+        assert_eq!(T_USED.load(Relaxed), 3 * page);
+        assert_eq!(LOANS.load(Relaxed), 0);
 
         // SAFETY: as above, each map handed out once.
         unsafe {
@@ -3246,7 +3313,7 @@ mod tests {
     fn in_the_pause_a_new_small_page_past_the_cards_room_is_refused_and_rolled_back() {
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         let page = PAGE as u64;
-        let _serial = title_of_statics(0, 10 * page);
+        let _serial = title_of_statics(0, 3 * page);
         // SAFETY: a new reservation, the test's own.
         let base = unsafe { VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
         assert_ne!(base, 0, "the test's arena was reserved");
@@ -3261,7 +3328,7 @@ mod tests {
         let mut small = map_of(&[36 << 10, 36 << 10, 36 << 10]);
         // SAFETY: as above.
         assert!(!unsafe { alloc_map(small.as_mut_ptr()) });
-        assert_eq!(T_BUDGET.load(Relaxed), 3 * page, "held at the use and the room");
+        assert_eq!(T_BUDGET.load(Relaxed), 3 * page, "the lowered budget, the use and the room");
         assert_eq!(T_USED.load(Relaxed), page, "the small pages went back with the map");
         assert_eq!(LOANS.load(Relaxed), 0);
         assert!(state().as_ref().is_some_and(|s| s.small.is_empty()));
@@ -3305,12 +3372,6 @@ mod tests {
         assert_eq!(LOANS.load(Relaxed), 1);
     }
 
-    /// The same end to end: a look that takes the card's room comes between
-    /// a map's settle and its loan. The loan is decided by it, and the map,
-    /// which does not fit, is refused with the budget held to its ceiling,
-    /// not left over it for the title's own reservations until the next
-    /// hand-out or release. The same where the pause itself begins between
-    /// them.
     #[test]
     fn a_look_between_a_maps_settle_and_its_loan_holds_the_budget_it_leaves() {
         let _serial = title_of_statics(1500 * MIB, 2000 * MIB);
@@ -3323,7 +3384,7 @@ mod tests {
         assert!(!unsafe { alloc_map(map.as_mut_ptr()) });
         assert!(!unarm_lend(), "the look came as the loan started");
         assert_eq!(CEILING.load(Relaxed), 1500 * MIB, "no room on the card: the use");
-        assert_eq!(T_BUDGET.load(Relaxed), 1500 * MIB, "the budget the title sees is held to it");
+        assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB, "never under the lowered budget");
         assert_eq!(T_USED.load(Relaxed), 1500 * MIB);
         assert_eq!(LOANS.load(Relaxed), 0);
 
@@ -3342,8 +3403,120 @@ mod tests {
         assert!(!unsafe { alloc_map(map.as_mut_ptr()) });
         assert!(!unarm_lend(), "the pause began as the loan started");
         assert_eq!(CEILING.load(Relaxed), 1800 * MIB);
-        assert_eq!(T_BUDGET.load(Relaxed), 1800 * MIB);
+        assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB);
         assert_eq!(LOANS.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn zevca_a_small_card_room_in_the_pause_never_takes_the_budget_under_the_lowered_one() {
+        let lowered = 3200 * MIB;
+        let _serial = title_of_statics(572 * MIB, lowered);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(227 * MIB));
+        let t = Locked::take();
+        assert_eq!(t.settle(), Pause::Held { ceiling: 799 * MIB, room: 227 * MIB });
+        assert_eq!(T_BUDGET.load(Relaxed), lowered, "the card's room does not collapse the lowered budget");
+        assert!(t.lend(1000 * MIB), "a hand-out under the lowered budget goes in");
+        assert_eq!(LOANS.load(Relaxed), 0);
+        T_USED.store(3190 * MIB, Relaxed);
+        assert!(!t.lend(64 * MIB), "past the lowered budget the card's room still decides");
+        assert_eq!(T_BUDGET.load(Relaxed), lowered);
+        assert_eq!(LOANS.load(Relaxed), 0);
+        T_PAUSE.store(0, Relaxed);
+        T_USED.store(572 * MIB, Relaxed);
+        t.settle();
+        assert_eq!(T_BUDGET.load(Relaxed), lowered);
+    }
+
+    #[test]
+    fn the_pause_ceiling_recovers_past_the_lowered_budget_as_the_cards_room_returns() {
+        let lowered = 2000 * MIB;
+        let _serial = title_of_statics(1500 * MIB, lowered);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(100 * MIB));
+        let t = Locked::take();
+        t.settle();
+        assert_eq!(CEILING.load(Relaxed), 1600 * MIB);
+        assert_eq!(T_BUDGET.load(Relaxed), lowered);
+        crate::cardmem::set_room(Some(300 * MIB));
+        t.settle();
+        assert_eq!(CEILING.load(Relaxed), 1800 * MIB, "a look with more room raises a ceiling under the lowered budget");
+        crate::cardmem::set_room(Some(1000 * MIB));
+        t.settle();
+        assert_eq!(CEILING.load(Relaxed), 2500 * MIB, "the use the pause began with and the room now");
+        assert!(t.lend(600 * MIB), "lent into the room that came back");
+        assert_eq!(T_BUDGET.load(Relaxed), 2164 * MIB);
+        crate::cardmem::set_room(Some(200 * MIB));
+        t.settle();
+        assert_eq!(CEILING.load(Relaxed), 1700 * MIB, "a falling room lowers it again");
+        assert_eq!(T_BUDGET.load(Relaxed), lowered);
+    }
+
+    #[test]
+    fn a_hold_begun_over_the_cards_target_lends_once_the_card_has_room() {
+        let lowered = 2600 * MIB;
+        let _serial = title_of_statics(2599 * MIB, lowered);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(0));
+        let t = Locked::take();
+        assert!(!t.lend(8 * MIB));
+        assert_eq!(T_BUDGET.load(Relaxed), lowered);
+        crate::cardmem::set_room(Some(1066 * MIB));
+        assert!(t.lend(8 * MIB), "the room the upscaler's reset gave back is lent in the same hold");
+        assert_eq!(T_BUDGET.load(Relaxed), 2671 * MIB);
+        assert_eq!(LOANS.load(Relaxed), 1);
+        assert_eq!(RESCUES.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn looks_that_do_not_yet_show_the_loads_never_raise_the_ceiling_with_them() {
+        let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        let t = Locked::take();
+        for used in [2000, 2100, 2300, 2500] {
+            T_USED.store(used * MIB, Relaxed);
+            crate::cardmem::set_room(Some(500 * MIB));
+            t.settle();
+            assert_eq!(CEILING.load(Relaxed), 2500 * MIB, "{used}");
+        }
+        assert!(!t.lend(4 * MIB));
+    }
+
+    #[test]
+    fn a_full_card_lends_only_when_the_title_counts_a_deadlock() {
+        let lowered = 2600 * MIB;
+        let _serial = title_of_statics(lowered, lowered);
+        let mut manager = vec![0u8; DEADLOCK_LOOKS + 4];
+        crate::cardmem::set_room(Some(0));
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        let t = Locked::take();
+        assert!(!t.lend(4 * MIB), "no manager yet");
+        T_PRESSURE.store(manager.as_ptr() as u64, Relaxed);
+        assert!(!t.lend(4 * MIB), "the title still has levels to thin");
+
+        manager[DEADLOCK_LOOKS] = 1;
+        assert!(t.lend(4 * MIB));
+        assert_eq!(T_BUDGET.load(Relaxed), 2668 * MIB);
+        assert_eq!((LOANS.load(Relaxed), RESCUES.load(Relaxed)), (1, 1));
+        T_USED.store(2604 * MIB, Relaxed);
+        t.settle();
+        assert_eq!(T_BUDGET.load(Relaxed), 2668 * MIB, "the step stands for the title's own reservations until the next look");
+        crate::cardmem::set_room(Some(0));
+        t.settle();
+        assert_eq!(T_BUDGET.load(Relaxed), 2604 * MIB, "then the card's room decides again");
+
+        manager[DEADLOCK_LOOKS] = 0;
+        assert!(!t.lend(4 * MIB), "the title's count went back: refused again");
+        manager[DEADLOCK_LOOKS] = 3;
+        T_USED.store(3976 * MIB, Relaxed);
+        assert!(!t.lend(4 * MIB), "never past the title's own budget");
+
+        T_PAUSE.store(0, Relaxed);
+        T_USED.store(lowered, Relaxed);
+        t.settle();
+        assert_eq!(T_BUDGET.load(Relaxed), lowered);
+        assert!(!t.lend(4 * MIB), "out of the hold nothing is lent");
+        T_PRESSURE.store(0, Relaxed);
     }
 
     /// Second pass on 8b8fe71 (#2203): a look that takes the card's room
@@ -3472,7 +3645,7 @@ mod tests {
     ///   most at the ceiling or the use, and the ceiling at most at the use
     ///   and the room of the last look (the most the pool held since that
     ///   look, any settle that read it saw no more), at most the title's own
-    ///   budget; it never rises within a pause;
+    ///   budget;
     /// - out of it, the budget is the lowered one, or steps back to it with
     ///   the use;
     /// - nothing is lent while the pause is not held, nor with no figures;
@@ -3634,14 +3807,19 @@ mod tests {
                 }
                 if paused {
                     let Some(r) = room else { continue };
-                    assert!(budget <= (ceiling & !0xFFFF).max(up(used)), "{at}: the budget over the ceiling");
+                    assert!(budget >= lowered, "{at}: under the lowered budget in the pause");
+                    assert!(
+                        budget <= (ceiling & !0xFFFF).max(up(used)).max(lowered),
+                        "{at}: the budget over the ceiling and the lowered budget"
+                    );
                     let most = (own.min(held_since_look + r) & !0xFFFF).max(held_since_look);
                     assert!(ceiling != 0 && ceiling <= most, "{at}: the ceiling past the use and the room ({most:#x})");
                     if last.0 == run {
-                        assert!(ceiling <= last.1, "{at}: the ceiling rose within a pause");
+                        let regained = PAUSE_USE.load(Relaxed) + r;
+                        assert!(ceiling <= last.1.max(lowered).max(regained), "{at}: the ceiling rose past the room regained");
                     }
                     last = (run, ceiling);
-                    held += u64::from(budget < lowered);
+                    held += u64::from((ceiling & !0xFFFF) < lowered);
                 } else {
                     assert_eq!(ceiling, 0, "{at}: a ceiling out of the pause");
                     assert!(budget == lowered || (budget > lowered && budget <= up(used)), "{at}: out of the pause");
@@ -3662,7 +3840,7 @@ mod tests {
         for (n, what) in [
             (lent, "loans"),
             (refused, "refused maps"),
-            (held, "budgets held under the lowered one"),
+            (held, "ceilings under the lowered budget"),
             (stepping, "budgets stepping back"),
             (between_looks, "looks between a settle and a loan"),
             (between_pauses, "pauses changed between a settle and a loan"),
@@ -3677,4 +3855,10 @@ mod tests {
         f();
         unarm_lend()
     }
+}
+
+pub fn hooks_ready() -> bool {
+    TITLE.get().is_some()
+        && LOWER_CAPS_HOOKED.load(Relaxed)
+        && MIP_JOB_CLAMP_INSTALLED.load(std::sync::atomic::Ordering::Acquire) == stream_pool_12g_enabled()
 }

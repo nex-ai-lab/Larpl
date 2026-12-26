@@ -2,9 +2,7 @@
 
 use super::*;
 use larp_settings::{
-    lmb_config::{
-        ADDON_ULTIMATE_EDITION, ADDON_VICE_CITY_PACK, CANONICAL_GAME_KEYS, LmbConfig, TomlValue,
-    },
+    lmb_config::{CANONICAL_GAME_KEYS, LmbConfig, TomlValue, is_retired_ownership_override},
     store::Ini,
 };
 use serde::{Deserialize, Serialize};
@@ -86,11 +84,8 @@ pub fn is_dead_option_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
     DEAD_OPTION_KEYS.contains(&lower.as_str())
         || lower == "_console"
-        || (lower.starts_with("dlc_")
-            && !matches!(
-                lower.as_str(),
-                "dlc_ultimate_edition" | "dlc_vice_city_pack"
-            ))
+        || lower.starts_with("dlc_")
+        || lower == "owned_addons"
         || (lower.starts_with("launcher_")
             && !matches!(
                 lower.as_str(),
@@ -109,6 +104,10 @@ pub struct MigrationReport {
     pub migrated: bool,
     pub tree_tess_carryover: bool,
     pub movies_off_warning: bool,
+    #[serde(default)]
+    pub shader_replace_normalized: bool,
+    #[serde(default)]
+    pub ignored_env_ini: bool,
     pub migrated_keys: Vec<String>,
     pub dropped_dead_keys: usize,
     pub archived_dir: Option<PathBuf>,
@@ -157,6 +156,7 @@ pub fn parse_legacy_env_ini(text: &str) -> Map<String> {
         };
         let k = k.trim();
         if k.is_empty()
+            || is_retired_ownership_override(k)
             || !k
                 .bytes()
                 .enumerate()
@@ -213,6 +213,140 @@ fn unique_dir(parent: &Path, base_name: &str) -> PathBuf {
     parent.join(format!("{base_name}-{}", nonce()))
 }
 
+pub(crate) const HOSTED_MARKERS: [&str; 2] =
+    ["larp-hosted-legacy.json", "native-vi-hosted-legacy.json"];
+
+fn hosted_marker(root: &Path) -> &'static Path {
+    let present = HOSTED_MARKERS
+        .into_iter()
+        .find(|name| root.join(name).is_file());
+    Path::new(present.unwrap_or(HOSTED_MARKERS[0]))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostedMigrationState {
+    #[default]
+    LegacyAvailable,
+    Superseded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedInstall {
+    pub version: Option<String>,
+    pub legacy_exes: Vec<PathBuf>,
+    pub state: HostedMigrationState,
+}
+
+fn supported_hosted_version(version: &str) -> bool {
+    larp_settings::legacy::parse_engine_version(version)
+        .is_some_and(|v| v.major == 0 && v.minor == 8 && v.patch <= 1)
+}
+
+fn has_native_setup_files(root: &Path) -> Result<bool> {
+    for names in crate::native_setup::GENERATIONS {
+        if inside(root, Path::new(names.exe))?.is_file()
+            && inside(root, Path::new(names.manifest))?.is_file()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn hosted_migration_pending(root: &Path) -> bool {
+    let marker = root.join(hosted_marker(root));
+    marker.is_file()
+        && !read(&marker, 1 << 20)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<HostedInstall>(&raw).ok())
+            .is_some_and(|hosted| hosted.state == HostedMigrationState::Superseded)
+}
+
+/// Detect a hosted 0.8.0/0.8.1 install and list its legacy game binaries.
+/// The hosted layout also works when older packages omit bin/version.json.
+pub fn detect_hosted_install(root: &Path) -> Result<Option<HostedInstall>> {
+    if !inside(root, Path::new("lmb.toml"))?.is_file()
+        || !inside(root, Path::new("bin/larp.exe"))?.is_file()
+    {
+        return Ok(None);
+    }
+    let marker = inside(root, hosted_marker(root))?;
+    let previous: Option<HostedInstall> = marker
+        .try_exists()?
+        .then(|| {
+            serde_json::from_slice(&read(&marker, 1 << 20)?).context("Read hosted migration state")
+        })
+        .transpose()?;
+
+    let version_path = inside(root, Path::new("bin/version.json"))?;
+    let installed = version_path
+        .try_exists()?
+        .then(|| discover::read_hosted_version_manifest(root))
+        .transpose()?
+        .map(|version| version.version);
+    let version = match installed {
+        Some(v) if supported_hosted_version(&v) => Some(v),
+        Some(_) if previous.is_none() => return Ok(None),
+        _ => previous
+            .as_ref()
+            .and_then(|previous| previous.version.clone()),
+    };
+    let mut legacy_exes = Vec::new();
+    for entry in fs::read_dir(inside(root, Path::new("bin"))?)? {
+        let entry = entry?;
+        if crate::updater::is_hosted_game_exe(&entry.file_name()) && entry.file_type()?.is_file() {
+            legacy_exes.push(Path::new("bin").join(entry.file_name()));
+        }
+    }
+    legacy_exes.sort();
+    let state = if previous
+        .is_some_and(|previous| previous.state == HostedMigrationState::Superseded)
+        && has_native_setup_files(root)?
+    {
+        HostedMigrationState::Superseded
+    } else {
+        HostedMigrationState::LegacyAvailable
+    };
+    Ok(Some(HostedInstall {
+        version,
+        legacy_exes,
+        state,
+    }))
+}
+
+/// Preserve the hosted installation as a rollback option and migrate its
+/// settings document. Call with `native_setup_verified` only after setup has
+/// validated the converted EXE and manifest. The marker is safe to update on retry.
+pub fn migrate_hosted_to_native(
+    root: &Path,
+    native_setup_verified: bool,
+) -> Result<Option<HostedInstall>> {
+    let _guard = lock(root, ".launcher-start.lock")?;
+    let _setup = crate::updater::lock_native_setup_for_update(root)?;
+    crate::updater::ensure_game_and_setup_marker_idle(root)?;
+    let Some(mut hosted) = detect_hosted_install(root)? else {
+        return Ok(None);
+    };
+    if native_setup_verified {
+        ensure!(
+            has_native_setup_files(root)?,
+            "Verified game setup files are missing"
+        );
+    }
+    store::recover_for_play(root)?;
+    store::migrate_lmb_locked(root)?;
+    hosted.state = if native_setup_verified {
+        HostedMigrationState::Superseded
+    } else {
+        HostedMigrationState::LegacyAvailable
+    };
+    atomic(
+        &inside(root, hosted_marker(root))?,
+        &serde_json::to_vec_pretty(&hosted)?,
+    )?;
+    Ok(Some(hosted))
+}
+
 /// Run the one-time v0.6 -> v0.7 migration if `lmb.toml` does not yet exist.
 /// If `lmb.toml` already exists, loads it cleanly without modifying legacy files.
 pub fn migrate_if_needed(root: &Path) -> Result<(LmbConfig, MigrationReport)> {
@@ -242,9 +376,47 @@ pub(crate) fn migrate_if_needed_locked_with_hardware(
     migrate_from_legacy_locked(root, true, guard, hw)
 }
 
+/// Auto-normalize `shader_replace = "on"` to `"auto"` when `bin/shader-replace`
+/// is missing or has no `.dxil` files (fixes v0.6.3 overlay crash `Exit 1`).
+pub fn normalize_missing_shader_replace(root: &Path, cfg: &mut LmbConfig) -> Option<String> {
+    if cfg.graphics.shader_replace.trim().eq_ignore_ascii_case("on")
+        && !frontier::holds_dxil(&root.join("bin/shader-replace"))
+    {
+        cfg.edit_document(|doc| doc.set("graphics", "shader_replace", "auto"));
+        return Some(
+            "shader_replace was set to on with no .dxil files in bin/shader-replace; auto-switched to auto to prevent startup crashes."
+                .into(),
+        );
+    }
+    None
+}
+
+pub const IGNORED_ENV_INI_WARNING: &str =
+    "env.ini is ignored once lmb.toml exists; add overrides under Advanced -> Overrides";
+
 fn existing_config(root: &Path) -> Result<(LmbConfig, MigrationReport)> {
-    let cfg = store::migrate_lmb_locked(root)?;
+    let mut cfg = store::migrate_lmb_locked(root)?;
     let mut report = MigrationReport::default();
+    let upgrade_preset =
+        preset_library::preset_stamp(&cfg.document()) == preset_library::PresetStamp::Legacy;
+    if let Some(msg) = normalize_missing_shader_replace(root, &mut cfg) {
+        report.shader_replace_normalized = true;
+        report.warnings.push(msg);
+    }
+    if upgrade_preset {
+        cfg.edit_document(preset_library::stamp_settings);
+    }
+    if (upgrade_preset || report.shader_replace_normalized)
+        && let Some(edit) = store::preview_lmb(root, &cfg)?
+    {
+        store::save_locked(root, &[edit])?;
+    }
+    if let Ok(env_path) = inside(root, Path::new("env.ini"))
+        && env_path.try_exists()?
+    {
+        report.ignored_env_ini = true;
+        report.warnings.push(IGNORED_ENV_INI_WARNING.into());
+    }
     if cfg.graphics.tree_tessellation_enabled {
         report.tree_tess_carryover = true;
         report.warnings.push(
@@ -675,6 +847,7 @@ fn migrate_from_legacy_locked(
                 }
                 "launcher_prewarm_tier" | "prewarm_tier" => {
                     let s = match v.to_ascii_lowercase().as_str() {
+                        "smart" => "smart",
                         "essential" | "fast" => "fast",
                         "off" | "0" => "off",
                         _ => "full",
@@ -686,6 +859,10 @@ fn migrate_from_legacy_locked(
                     let s = v.to_ascii_lowercase();
                     if matches!(s.as_str(), "auto" | "on" | "off") {
                         cfg.graphics.shader_replace = s;
+                        if let Some(msg) = normalize_missing_shader_replace(root, &mut cfg) {
+                            report.shader_replace_normalized = true;
+                            report.warnings.push(msg);
+                        }
                         report.migrated_keys.push("graphics.shader_replace".into());
                     }
                 }
@@ -788,21 +965,6 @@ fn migrate_from_legacy_locked(
                         report.migrated_keys.push("controls.ds_lightbar".into());
                     }
                 }
-                "owned_addons" => {
-                    frontier::grant_addons(&mut cfg, v);
-                    report.migrated_keys.push("addons".into());
-                }
-                "dlc_ultimate_edition" | "dlc_vice_city_pack" => {
-                    if parse_bool_str(v) == Some(true) {
-                        let addon = if k == "dlc_ultimate_edition" {
-                            ADDON_ULTIMATE_EDITION
-                        } else {
-                            ADDON_VICE_CITY_PACK
-                        };
-                        frontier::grant_addons(&mut cfg, addon);
-                        report.migrated_keys.push("addons".into());
-                    }
-                }
                 "frame_rate" => {
                     if let Ok(n) = v.parse::<u32>() {
                         cfg.display.frame_rate = n;
@@ -835,9 +997,6 @@ fn migrate_from_legacy_locked(
             if k == "LARP_CACHE_DIR" && !v.is_empty() {
                 cfg.meta.cache_dir = v;
                 report.migrated_keys.push("meta.cache_dir".into());
-            } else if k == frontier::OWNED_OVERRIDE {
-                frontier::grant_addons(&mut cfg, &v);
-                report.migrated_keys.push("addons".into());
             } else {
                 cfg.overrides.insert(k.clone(), v);
                 report.migrated_keys.push(format!("overrides.{k}"));
@@ -969,10 +1128,7 @@ fn migrate_from_legacy_locked(
                     }
                 }
                 "overlay_style" => {
-                    cfg.ui.overlay_style = match v.to_ascii_lowercase().as_str() {
-                        "quick" => "quick".into(),
-                        _ => "full".into(),
-                    };
+                    cfg.ui.overlay_style = larp_settings::lmb_config::normalize_overlay_style(v);
                     report.migrated_keys.push("ui.overlay_style".into());
                 }
                 "pad_first_person" => {
@@ -1045,11 +1201,7 @@ fn migrate_from_legacy_locked(
                     report.migrated_keys.push("ui.panel_color".into());
                 }
                 "style" | "overlay_style" => {
-                    cfg.ui.overlay_style = if v.eq_ignore_ascii_case("quick") {
-                        "quick".into()
-                    } else {
-                        "full".into()
-                    };
+                    cfg.ui.overlay_style = larp_settings::lmb_config::normalize_overlay_style(v);
                     report.migrated_keys.push("ui.overlay_style".into());
                 }
                 "overlay_pad_chord" | "pad_chord" => {
@@ -1313,6 +1465,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hosted_migration_preserves_files_and_stages_supersession() -> Result<()> {
+        for (version, names) in ["v0.8.0", "v0.8.1"]
+            .into_iter()
+            .zip(crate::native_setup::GENERATIONS)
+        {
+            let root = tempfile::tempdir()?;
+            let root = root.path();
+            let paths = [
+                "bin/larp.exe",
+                "bin/larp-alderlake.exe",
+                "bin/larp-launcher.exe",
+                "saves/world.sav",
+                "mods/addon.ini",
+                "data/user/blob",
+                "logs/play.log",
+            ];
+            for rel in paths {
+                let path = root.join(rel);
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(path, rel)?;
+            }
+            fs::write(
+                root.join("bin/version.json"),
+                serde_json::to_vec(&serde_json::json!({"version": version}))?,
+            )?;
+            fs::write(
+                root.join("lmb.toml"),
+                r#"[graphics]
+movies = "off"
+dlc_extra = true
+
+[addons]
+extra = true
+
+[personal]
+saved_setting = "keep"
+"#,
+            )?;
+            let detected = detect_hosted_install(root)?.unwrap();
+            assert_eq!(detected.version.as_deref(), Some(version));
+            assert_eq!(
+                detected.legacy_exes,
+                [
+                    PathBuf::from("bin/larp-alderlake.exe"),
+                    PathBuf::from("bin/larp.exe")
+                ]
+            );
+            assert!(migrate_hosted_to_native(root, true).is_err());
+            assert_eq!(
+                migrate_hosted_to_native(root, false)?.unwrap().state,
+                HostedMigrationState::LegacyAvailable
+            );
+            let settings = fs::read_to_string(root.join("lmb.toml"))?;
+            assert!(settings.contains("movies = \"off\""));
+            assert!(settings.contains("saved_setting = \"keep\""));
+            assert!(!settings.contains("dlc_extra"));
+            assert!(!settings.contains("[addons]"));
+            assert!(root.join("lmb.toml.bak").is_file());
+            fs::write(root.join("bin/version.json"), br#"{"version":"v0.8.3"}"#)?;
+            fs::write(root.join("larp.exe"), b"hosted engine")?;
+            assert!(migrate_hosted_to_native(root, true).is_err());
+            fs::remove_file(root.join("larp.exe"))?;
+            let old_marker = root.join(HOSTED_MARKERS[1]);
+            fs::rename(root.join(HOSTED_MARKERS[0]), &old_marker)?;
+            fs::write(root.join(names.exe), b"converted")?;
+            fs::write(root.join(names.manifest), b"{}")?;
+            let superseded = migrate_hosted_to_native(root, true)?.unwrap();
+            assert_eq!(superseded.state, HostedMigrationState::Superseded);
+            assert_eq!(superseded.version.as_deref(), Some(version));
+            assert_eq!(detect_hosted_install(root)?, Some(superseded));
+            assert_eq!(settings, fs::read_to_string(root.join("lmb.toml"))?);
+            for rel in paths {
+                assert_eq!(fs::read(root.join(rel))?, rel.as_bytes());
+            }
+            assert!(old_marker.is_file() && !root.join(HOSTED_MARKERS[0]).exists());
+            fs::remove_file(root.join(names.manifest))?;
+            assert_eq!(
+                detect_hosted_install(root)?.unwrap().state,
+                HostedMigrationState::LegacyAvailable
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hosted_detection_handles_unversioned_and_other_releases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir(root.join("bin"))?;
+        fs::write(root.join("bin/larp.exe"), b"hosted")?;
+        assert!(detect_hosted_install(root)?.is_none());
+        fs::write(root.join("lmb.toml"), b"[graphics]\nmovies = \"off\"\n")?;
+        assert_eq!(detect_hosted_install(root)?.unwrap().version, None);
+        fs::write(root.join("bin/version.json"), br#"{"version":"v0.8.2"}"#)?;
+        assert!(detect_hosted_install(root)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn migrates_legacy_v06_strips_dead_keys_and_preserves_saves() -> Result<()> {
         let d = tempfile::tempdir()?;
         let root = d.path();
@@ -1337,7 +1588,6 @@ hdr_tonemap = game
 movies = off
 ds_speaker = off
 ds_police_radio = off
-owned_addons = 9PN4LLBR8RCH, CUSTOM99
 ; dead placebo keys
 nv_vsync = 0x60925292
 lumasharpen = on
@@ -1403,8 +1653,6 @@ dlc_old = 1
         assert!(!cfg.controls.ds_police_radio);
         assert!(cfg.controls.keyboard_driving);
         assert_eq!(cfg.controls.bindings["Y"], "F");
-        assert!(cfg.addons.ultimate_edition);
-        assert_eq!(cfg.addons.extra_ids, vec!["CUSTOM99"]);
         assert_eq!(cfg.overrides["LARP_CUSTOM_FLAG"], "hello");
 
         // Saves must be 100% untouched!
@@ -1449,88 +1697,6 @@ dlc_old = 1
                 "ini={ini_body:?}"
             );
             assert!(!is_dead_option_key("dark_edges"));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn legacy_dlc_switches_and_env_owned_ids_migrate_into_addons() -> Result<()> {
-        for live in ["dlc_ultimate_edition", "DLC_Vice_City_Pack"] {
-            assert!(!is_dead_option_key(live), "{live}");
-        }
-        for dead in ["dlc_old", "dlc_", "dlc_vice_city_pack_2"] {
-            assert!(is_dead_option_key(dead), "{dead}");
-        }
-        for (options, env, ultimate, vice_city, extras) in [
-            (
-                "owned_addons = none\ndlc_vice_city_pack = on\n",
-                "LARP_CUSTOM_FLAG = hello\n",
-                false,
-                true,
-                vec![],
-            ),
-            (
-                "owned_addons = none\ndlc_ultimate_edition = on\ndlc_vice_city_pack = off\n",
-                "",
-                true,
-                false,
-                vec![],
-            ),
-            (
-                "dlc_vice_city_pack = on\n",
-                "LARP_OWNED = 9pn4llbr8rch, custom77\nLARP_CUSTOM_FLAG = hello\n",
-                true,
-                true,
-                vec!["CUSTOM77"],
-            ),
-            (
-                "owned_addons = 9PLVSSH8849X\n",
-                "LARP_OWNED =\n",
-                false,
-                true,
-                vec![],
-            ),
-            (
-                "dlc_ultimate_edition = off\ndlc_vice_city_pack = 0\n",
-                "larp_owned = \"9PLVSSH8849X\"\n",
-                false,
-                true,
-                vec![],
-            ),
-        ] {
-            let d = tempfile::tempdir()?;
-            let root = d.path();
-            fs::write(root.join("options.ini"), options)?;
-            if !env.is_empty() {
-                fs::write(root.join("env.ini"), env)?;
-            }
-            let (cfg, report) = migrate_from_legacy(root, false)?;
-            let case = format!("options={options:?} env={env:?}");
-            assert_eq!(cfg.addons.ultimate_edition, ultimate, "{case}");
-            assert_eq!(cfg.addons.vice_city_pack, vice_city, "{case}");
-            assert_eq!(cfg.addons.extra_ids, extras, "{case}");
-            assert!(
-                !cfg.overrides
-                    .keys()
-                    .any(|key| key.eq_ignore_ascii_case("LARP_OWNED")),
-                "{case}"
-            );
-            assert_eq!(
-                cfg.overrides.get("LARP_CUSTOM_FLAG").map(String::as_str),
-                env.contains("LARP_CUSTOM_FLAG").then_some("hello"),
-                "{case}"
-            );
-            assert!(report.migrated_keys.iter().any(|k| k == "addons"), "{case}");
-            assert!(frontier::owned_override(&cfg).is_none(), "{case}");
-            let mut owned = Vec::new();
-            if ultimate {
-                owned.push(ADDON_ULTIMATE_EDITION.to_owned());
-            }
-            if vice_city {
-                owned.push(ADDON_VICE_CITY_PACK.to_owned());
-            }
-            owned.extend(extras.iter().map(|id| id.to_string()));
-            assert_eq!(cfg.owned_addon_ids(), owned, "{case}");
         }
         Ok(())
     }
@@ -1779,6 +1945,34 @@ dlc_old = 1
     }
 
     #[test]
+    fn migration_keeps_a_classic_f10_menu_and_sends_everything_else_to_modern() -> Result<()> {
+        for (file, text, expected) in [
+            ("settings.ini", "[picture]\noverlay_style = quick\n", "modern"),
+            ("settings.ini", "[picture]\noverlay_style = classic\n", "classic"),
+            ("settings.ini", "[picture]\noverlay_style = Classic\n", "classic"),
+            ("settings.ini", "[picture]\noverlay_style = sideways\n", "modern"),
+            ("menu_style.ini", "style = quick\n", "modern"),
+            ("menu_style.ini", "style = new\n", "modern"),
+            ("menu_style.ini", "style = classic\n", "classic"),
+            ("menu_style.ini", "overlay_style = classic\n", "classic"),
+        ] {
+            let d = tempfile::tempdir()?;
+            let root = d.path();
+            let title_id = discover::title_id(root, None);
+            let path = root.join("data").join(title_id).join(file);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, text)?;
+
+            let (cfg, report) = migrate_if_needed(root)?;
+            assert!(report.migrated, "{file}: {text:?}");
+            assert_eq!(cfg.ui.overlay_style, expected, "{file}: {text:?}");
+            assert_eq!(store::load_lmb(root)?.ui.overlay_style, expected, "{file}: {text:?}");
+            assert!(report.migrated_keys.iter().any(|k| k == "ui.overlay_style"), "{file}: {text:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn shader_replace_quarantine_and_restore() -> Result<()> {
         let d = tempfile::tempdir()?;
         let root = d.path();
@@ -1937,6 +2131,34 @@ dlc_old = 1
         let (cfg2, rep2) = migrate_from_legacy_with_hardware(d2.path(), false, Some(&hw_1440p))?;
         assert_eq!(cfg2.display.resolution, "1920x1080");
         assert!(!rep2.warnings.iter().any(|w| w.contains("match_monitor")));
+        Ok(())
+    }
+
+    #[test]
+    fn existing_config_normalizes_missing_shader_replace_and_warns_on_env_ini() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        fs::write(root.join("lmb.toml"), "[graphics]\nshader_replace = \"on\"\n")?;
+        fs::write(root.join("env.ini"), "LARP_MOUSE_CAMERA=off\n")?;
+
+        let (cfg, report) = migrate_if_needed(root)?;
+        assert_eq!(cfg.graphics.shader_replace, "auto");
+        assert!(report.shader_replace_normalized);
+        assert!(report.ignored_env_ini);
+        assert!(report.warnings.iter().any(|w| w == IGNORED_ENV_INI_WARNING));
+        let reloaded = store::load_lmb(root)?;
+        assert_eq!(reloaded.graphics.shader_replace, "auto");
+
+        // When bin/shader-replace contains a .dxil file, shader_replace = "on" is kept.
+        let d2 = tempfile::tempdir()?;
+        let r2 = d2.path();
+        fs::create_dir_all(r2.join("bin/shader-replace"))?;
+        fs::write(r2.join("bin/shader-replace/test.dxil"), b"dxil")?;
+        fs::write(r2.join("lmb.toml"), "[graphics]\nshader_replace = \"on\"\n")?;
+        let (cfg2, rep2) = migrate_if_needed(r2)?;
+        assert_eq!(cfg2.graphics.shader_replace, "on");
+        assert!(!rep2.shader_replace_normalized);
+        assert!(!rep2.ignored_env_ini);
         Ok(())
     }
 }

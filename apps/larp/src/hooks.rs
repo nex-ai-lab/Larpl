@@ -133,41 +133,6 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
 }
 
-/// Patches the title's constant buffer uploads in the image at `base` to
-/// allocate on 256 bytes of the transient pool, if it is a build we have
-/// them for (`larp_game::hooks::Hooks::constant_alignments`): a table's
-/// constant view in the fed graphics heap is then on 256 bytes of its card
-/// buffer, and bound where it is with no copy where no heap view reads it
-/// (`larp_gpu`'s `draw::table_constants`). Without them such a view is
-/// copied into the list's scratch memory there, as any view off 256 bytes
-/// is. Call before the title runs.
-pub fn constant_uploads(blake3_hex: &str, base: usize) {
-    let Some(hooks) = larp_game::hooks::hooks(blake3_hex).filter(|h| !h.constant_alignments.is_empty()) else {
-        tracing::warn!("hook: none for this build (constant buffer uploads): tables' constant views are copied");
-        return;
-    };
-    let placed = hooks
-        .constant_alignments
-        .iter()
-        // SAFETY: the table is for this exact image (its hash), mapped at
-        // `base`, and no title code runs yet; `mov r8d, 10h` becomes
-        // `mov r8d, 100h`.
-        .filter(|&&rva| match unsafe {
-            larp_loader::patch(base + rva, &[0x41, 0xB8, 0x10, 0, 0, 0], &[0x41, 0xB8, 0, 1, 0, 0])
-        } {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!("hook: constant alignment at title+{rva:#x} not patched: {e}");
-                false
-            }
-        })
-        .count();
-    tracing::debug!(
-        "hook: {placed} of {} constant buffer uploads allocate on 256 bytes of the transient pool (bound in place)",
-        hooks.constant_alignments.len()
-    );
-}
-
 /// Whether the title is in its mode without an audio output, as the last
 /// [`audio_output_mode`] saw it.
 static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1490,8 +1455,9 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             peak: base + p.peak,
             categories: base + p.categories,
             pause: base + p.pause,
+            pressure: base + p.pressure,
         },
-        larp_hle::modules::dstorage::destination_in_flight,
+        larp_hle::modules::hosted_dstorage::destination_in_flight,
         budget,
     );
     for (name, f, hook) in replacements {
@@ -3348,7 +3314,9 @@ fn global_table_bound_with_mode(
         let drained = larp_hle::thin_drain();
         let _inside = InsideGuard { entered: true };
         GLOBAL_TABLE_INSIDE.set(true);
+        let rewriting = larp_hle::tablefill::rewriting();
         let result = original(context, block);
+        drop(rewriting);
         drop(_inside);
         drop(drained);
         drop(held);
@@ -3372,7 +3340,9 @@ fn global_table_bound_with_mode(
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     HELD_GLOBAL_SHARDS.set(held_mask | bit);
     let _mask_guard = ShardMaskGuard { bit };
+    let rewriting = larp_hle::tablefill::rewriting();
     let result = original(context, block);
+    drop(rewriting);
     drop(_mask_guard);
     drop(held);
     result
@@ -3435,7 +3405,7 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
-    let result = original(block, layout, table);
+    let result = if crate::pc_binds::filled(N == 1, block, layout, table) { 0 } else { original(block, layout, table) };
     larp_hle::tablefill::filled(table, layout);
     result
 }
@@ -3841,10 +3811,6 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
     let answered = map_upscaler_mode(picked, caps, larp_hle::dlss::answers());
     larp_hle::dlss::mode_picked(picked, answered);
-    if !larp_hle::rrtitle::route_picked(answered) {
-        tracing::error!(answered, "Beer RR raw lost the FidelityFX route and requires a restart");
-        std::process::exit(1);
-    }
     answered
 }
 
@@ -3993,12 +3959,13 @@ pub fn frame_reset_for_hud(base: usize, mode: &larp_game::hooks::UpscalerMode) -
 /// itself, which asks the upscaler's pick and render size, as does every
 /// callback of the reset after it.
 extern "system" fn reset_sizes() {
-    larp_hle::dlss::resetting();
-    crate::hud_virtual::resetting();
-    // SAFETY: what the detour stored before this could be reached: the
-    // function as it was, which takes nothing and returns nothing.
-    let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
-    original()
+    crate::subrender::reset_frame(|| {
+        larp_hle::dlss::resetting();
+        crate::hud_virtual::resetting();
+        // SAFETY: what the detour stored, which takes and returns nothing.
+        let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
+        original();
+    });
 }
 
 /// In place of `frame_upscaler_fsr_render_size`: the function itself, then
@@ -4289,13 +4256,15 @@ static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
 /// function applies it. Every reader of the settings reads them from the
 /// block this makes current.
 extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
-    // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
-    // read whole on this thread.
-    unsafe { larp_hle::settings::applying(settings as *mut u8) };
-    // SAFETY: the function as it was, with its own arguments.
-    let original: extern "system" fn(usize, usize, u32) -> u64 =
-        unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
-    original(manager, settings, flag)
+    crate::subrender::reset_frame(|| {
+        // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
+        // read whole on this thread.
+        unsafe { larp_hle::settings::applying(settings as *mut u8) };
+        // SAFETY: the function as it was, with its own arguments.
+        let original: extern "system" fn(usize, usize, u32) -> u64 =
+            unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
+        original(manager, settings, flag)
+    })
 }
 
 /// In place of `frame_settings_mgr_update(manager)`, in a diagnostics
@@ -4535,15 +4504,12 @@ pub fn rt_ultra(blake3_hex: &str, base: usize) -> anyhow::Result<()> {
         .is_none()
     {
         tracing::warn!("RT Ultra: skipped (not the retail build)");
-        larp_hle::rrtitle::refuse_at_boot("not_retail_build");
         return Ok(());
     }
-    let reset_hooked = larp_hle::rtultra::install(base);
-    larp_hle::rrtitle::arm_at_boot(base, reset_hooked).map_err(anyhow::Error::msg)?;
+    larp_hle::rtultra::install(base);
     if larp_hle::settings::live() {
         return Ok(());
     }
-    larp_hle::rrtitle::probe_unavailable("no_frame_hook");
     let started = std::thread::Builder::new()
         .name("larp-rt-ultra".to_owned())
         .spawn(|| loop {
@@ -5725,7 +5691,15 @@ extern "system" fn frameheap_alloc_hook(
         )
     };
 
-    match frameheap_bump_cas(state_slot, size as u32, (is_reverse as u8) != 0, delta, lcm) {
+    let is_reverse_alloc = (is_reverse as u8) != 0;
+    if crate::constant_slab::serves(heap, class, is_reverse_alloc)
+        && let Some(offset) =
+            crate::constant_slab::take(size as u32, |cursor| frameheap_align_up_exact(cursor, delta, lcm))
+    {
+        return u64::from(offset).wrapping_add(heap_base);
+    }
+
+    match frameheap_bump_cas(state_slot, size as u32, is_reverse_alloc, delta, lcm) {
         Some(offset) => (offset as u64).wrapping_add(heap_base),
         None => frameheap_fallback(size, is_reverse, class_idx, caller_align, heap_idx),
     }

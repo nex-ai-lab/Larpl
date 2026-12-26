@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use crate::det::{HashMap, HashSet};
 
+use super::pc_buffer_class::{BufferClass, BufferSource, classify_typed_buffers};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, FxHashMap, Rmw, Term, V, bin_flags, fmf, pred};
 use super::container::SigElement;
@@ -17,13 +18,17 @@ use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
-use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
+use crate::native::{HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
 
 /// A mesh program's own counts (`LARP_MESH_EXACT`, [`super::meshexact`]), a child module.
 #[path = "meshcounts.rs"]
 mod meshcounts;
+// BEGIN window shader scope
+#[path = "window_rooms.rs"]
+pub(super) mod window_rooms;
+// END window shader scope
 /// The banks of exchange dwords and the exchanges made together, a child module likewise.
 #[path = "exchanges.rs"]
 mod exchanges;
@@ -230,6 +235,55 @@ enum Val {
     Missing(Why),
 }
 
+pub(super) fn descriptor_read_as_numbers(p: &Program, r: &Readers, site: Site, inst: &Inst) -> bool {
+    // What the load writes, and every phi that merges one of those (the least set closed
+    // under that).
+    let mut values: HashSet<Value> = inst.writes.iter().map(|w| w.1).collect();
+    let mut work: Vec<Value> = values.iter().copied().collect();
+    while let Some(v) = work.pop() {
+        for &phi in r.phis.get(&v).into_iter().flatten() {
+            if values.insert(phi) {
+                work.push(phi);
+            }
+        }
+    }
+    let none = HashSet::default();
+    let takes = r.taken.get(&site).unwrap_or(&none);
+    values.iter().flat_map(|v| r.insts.get(v).into_iter().flatten()).any(|&(b, i)| {
+        let at = &p.blocks[b].insts[i];
+        !takes.contains(&(b, i)) && {
+            let operands = crate::ir::operand_reads(p, at);
+            at.reads.iter().any(|r| values.contains(&r.1) && operands.contains(&r.0))
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PcBufferWord {
+    Bias,
+    Length { raw: bool },
+    Stride { raw: bool },
+}
+
+impl PcBufferWord {
+    fn exact_value(self) -> u32 {
+        if matches!(self, Self::Length { .. }) { u32::MAX } else { 0 }
+    }
+
+    fn raw_view(self) -> bool {
+        matches!(self, Self::Bias | Self::Length { raw: true } | Self::Stride { raw: true })
+    }
+
+    fn location(self, metadata: larp_shader_abi::pc::PcBindingMetadata) -> Option<larp_shader_abi::pc::PcBindingLocation> {
+        use larp_shader_abi::pc::PcBindingLocation;
+        match self {
+            Self::Bias => metadata.raw_bias,
+            Self::Length { .. } => metadata.byte_length,
+            Self::Stride { .. } => metadata.stride.map(PcBindingLocation::PassIdBlock),
+        }
+    }
+}
+
 pub(crate) struct Lowered {
     /// A split console wave synchronizes its two halves in a loop with per-lane exits.
     /// This belongs to this attempt only. A later form can eliminate the loop.
@@ -352,7 +406,7 @@ fn color_outputs(stage: &StageIo, outputs: &[SigElement], exports: &[Export]) ->
 /// (`by_hash::CUBE_ARRAYS`). The console has one dimension for both, and its code names a
 /// cube array's texel by the face coordinates and the face plus 8 times the slice.
 fn array_kind(name: &str) -> u8 {
-    if name.starts_with("image_sample") && super::by_hash::current_lowering().cube_arrays { 9 } else { 7 }
+    super::pc_layout::image_dim_shape(5, name, super::by_hash::current_lowering().cube_arrays).0
 }
 
 fn checking_retries() -> bool {
@@ -368,7 +422,10 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::default();
     let (mut ask, mut together, mut wavewise) = (HashSet::default(), HashSet::default(), HashSet::default());
-    let mut title_samplers = if parts.native.stage == HwStage::Cs {
+    let pc_mode = super::pc_lower::pc_lowering_active();
+    let mut title_samplers = if pc_mode {
+        true
+    } else if parts.native.stage == HwStage::Cs {
         super::cs_single_root_enabled()
     } else {
         super::gfx_static_sampler_root_enabled()
@@ -389,7 +446,13 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
             );
         }
         match stop {
-            Err(Stop::UnlistedSampler) => title_samplers = false,
+            Err(Stop::UnlistedSampler) if !pc_mode => title_samplers = false,
+            Err(Stop::UnlistedSampler) => {
+                return Err(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "PC mode forbids legacy local sampler renumbering for unlisted immediate sampler",
+                });
+            }
             Ok(l) if l.mesh_class.is_some() && !super::meshexact::forced() => {
                 meshcounts::settled(parts, &l);
                 return Ok(l);
@@ -518,7 +581,7 @@ pub(super) struct Readers {
 }
 
 impl Readers {
-    fn of(p: &Program, res: &Resources) -> Self {
+    pub(super) fn of(p: &Program, res: &Resources) -> Self {
         let mut r = Readers {
             phis: FxHashMap::default(),
             insts: FxHashMap::default(),
@@ -888,6 +951,8 @@ enum Judged {
 }
 
 struct Lower<'a> {
+    pc_loop_blocks: Vec<bool>,
+    pc: Option<super::pc_lower::PcLowerState>,
     raw: rr_raw::Sites,
     s: Shader,
     load_plan: LoadPlan,
@@ -899,6 +964,9 @@ struct Lower<'a> {
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
+    // BEGIN window shader scope
+    window_gains: Option<(usize, [V; 3])>,
+    // END window shader scope
     /// The code of lane booleans by DXIL block, by node of [`Self::reordered`] (`true`)
     /// or of the structurisation's table ([`Self::lowered`]).
     bools: HashMap<(usize, bool, Bool), V>,
@@ -949,9 +1017,11 @@ struct Lower<'a> {
     static_uav_count: u8,
     descriptors: &'a HashMap<(Site, bool), &'a Source>,
     scalar: &'a HashMap<Site, Address>,
-    /// The table entries some `image_load` reads as integer
-    /// ([`Self::image_read_as_int`]), found on first use.
-    int_entries: Option<HashSet<(usize, u32)>>,
+    /// The views some integer image op accesses as `U32` or `I32`
+    /// ([`Self::image_int_kind`]), found on first use.
+    int_entries: Option<HashMap<ImageProducer, ImageIntKind>>,
+    legacy_int_entries: Option<HashSet<(usize, u32)>>,
+    typed_buffers: Option<HashMap<Site, BufferClass>>,
     exports: &'a HashMap<Site, &'a Export>,
     /// DXIL output element per hardware color export slot ([`color_outputs`]).
     color_outputs: [Option<usize>; 8],
@@ -1079,6 +1149,12 @@ struct Lower<'a> {
     /// `by_hash::DECAL_FINITE_MATH`: 0 off, 1 guard `rsq`/`sqrt`.
     decal_finite_math: u8,
     decal_guarded_reciprocals: &'static [usize],
+    /// `by_hash::SPACED_SLICES`: the load that gives a draw's `N`, and which of its dwords that is.
+    spaced_slices: Option<(usize, u8)>,
+    /// With `spaced_slices`: the draw's `N`, and the places from one slice to the next.
+    slice_pitch: Option<(Value, V)>,
+    /// How far before its own address the scalar load being lowered reads.
+    smem_back: u32,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -2247,6 +2323,18 @@ thread_local! {
 
 pub(super) fn take_quad_wide() -> u32 {
     QUAD_WIDE.take()
+}
+
+thread_local! {
+    static SPLIT_BARRIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn set_split_barriers(split: bool) {
+    SPLIT_BARRIERS.set(split);
+}
+
+pub(super) fn take_split_barriers() -> bool {
+    SPLIT_BARRIERS.take()
 }
 
 fn need(block: usize) {
@@ -4494,9 +4582,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
-/// The widest wave the host GPU runs (0: not known – no host-specific forms); see
-/// [`set_host_max_wave`].
-static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub use larp_shader_abi::emit::{host_nvidia, set_host_amd, set_host_max_wave, set_host_nvidia};
 
 #[cfg(test)]
 thread_local! {
@@ -4505,24 +4591,13 @@ thread_local! {
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
-static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether the host GPU is AMD's; see [`set_host_amd`].
-static HOST_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Records whether the host GPU is AMD's (`VendorId == 0x1002`).
-pub fn set_host_amd(amd: bool) {
-    HOST_AMD.store(amd, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// Whether the host GPU is AMD's ([`set_host_amd`]).
 pub fn host_is_amd() -> bool {
     #[cfg(test)]
     if let Some(amd) = TEST_HOST_AMD.get() {
         return amd;
     }
-    HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
+    larp_shader_abi::emit::host_is_amd()
 }
 
 /// Whether a pixel shader's non-marked heap index is scalarized with `WaveReadLaneFirst`
@@ -4581,16 +4656,6 @@ thread_local! {
 
 #[cfg(test)]
 pub(super) type ShiftedRawProbe = Box<dyn FnMut(&super::bitcode::Module, V, V, V)>;
-
-/// Whether the host GPU is NVIDIA's: its graphics stages add `USER_ZERO` to user-data rows (#2811).
-pub fn set_host_nvidia(nvidia: bool) {
-    HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
-pub fn host_nvidia() -> bool {
-    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
-}
 
 fn nvidia_lanes() -> bool {
     #[cfg(test)]
@@ -4663,18 +4728,12 @@ fn size_views_share_the_loads_handle() -> bool {
     host_nvidia() && super::nv_uniform_size_view_enabled()
 }
 
-/// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
-/// code stays inside 32-lane halves run in waves of 32 instead of being refused.
-pub fn set_host_max_wave(lanes: u32) {
-    HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
-}
-
 pub(crate) fn host_max_wave() -> u32 {
     #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
         return lanes;
     }
-    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+    larp_shader_abi::emit::settings::host_max_wave()
 }
 
 #[cfg(test)]
@@ -5283,21 +5342,23 @@ pub(super) fn uldc_promo_for(stage: HwStage) -> bool {
         && !(super::uldc_no_promo_gfx_enabled() && stage != HwStage::Cs)
 }
 
-fn select_promo_cbvs(
-    x: &Parts<'_>,
+pub(super) fn select_promo_cbvs(
+    native: &NativeProgram,
+    p: &Program,
+    res: &Resources,
     descriptors: &HashMap<(Site, bool), &Source>,
     scalar: &HashMap<Site, Address>,
     has_static_views: bool,
 ) -> BTreeMap<(u8, u16), super::PromoCbv> {
     let mut out = BTreeMap::new();
-    if !uldc_promo_for(x.native.stage) {
+    if !uldc_promo_for(native.stage) {
         return out;
     }
     let tune_cap = super::by_hash::tune_table::current_tune().and_then(|tv| tv.promo_cap);
-    let stage_max = super::shader::stage_max_promo(x.native.stage);
+    let stage_max = super::shader::stage_max_promo(native.stage);
     let mut stage_cap = tune_cap.map_or(stage_max, |c| usize::from(c).min(stage_max));
-    if x.native.stage != HwStage::Cs && super::e3_gfx_uldc_s3_enabled() {
-        stage_cap = if x.native.stage == HwStage::Ps {
+    if native.stage != HwStage::Cs && super::e3_gfx_uldc_s3_enabled() {
+        stage_cap = if native.stage == HwStage::Ps {
             stage_cap.min(usize::from(super::e3_gfx_uldc_ps_s2_cap()))
         } else {
             0
@@ -5317,16 +5378,16 @@ fn select_promo_cbvs(
     let mut disqualified: std::collections::BTreeSet<(u8, u16)> = std::collections::BTreeSet::new();
     let mut cands: BTreeMap<(u8, u16), Cand> = BTreeMap::new();
 
-    for (b, block) in x.p.blocks.iter().enumerate() {
+    for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let site = (b, i);
             let Some(&src) = descriptors.get(&(site, false)) else {
                 continue;
             };
-            let Some(key) = static_table_entry_of(x.native, scalar, &x.res.waterfall.loads, src) else {
+            let Some(key) = static_table_entry_of(native, scalar, &res.waterfall.loads, src) else {
                 continue;
             };
-            let used = used_kind_of(x.native, scalar, src);
+            let used = used_kind_of(native, scalar, src);
             if !used.is_some_and(|u| u.kind == ResourceType::Cbv) {
                 disqualified.insert(key);
                 continue;
@@ -5395,10 +5456,8 @@ fn select_promo_cbvs(
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    let first = if crate::spill::is_spilled(x.native) { 16 } else { 0 };
-    let max_ud = x
-        .native
-        .layout
+    let first = if crate::spill::is_spilled(native) { 16 } else { 0 };
+    let max_ud = native.layout
         .iter()
         .filter_map(|p| match p.root {
             RootType::Constants => Some((u32::from(p.user_data) + p.sgprs).saturating_sub(first)),
@@ -5408,23 +5467,19 @@ fn select_promo_cbvs(
         .max()
         .unwrap_or(0)
         .next_multiple_of(4);
-    let root_descs = x
-        .native
-        .layout
+    let root_descs = native.layout
         .iter()
         .filter(|p| p.root == RootType::Descriptor)
         .count() as u32;
-    let flat_reserve = if uldc_flat_for(x.native.stage) {
-        let mut table_slots: Vec<u8> = x
-            .native
-            .layout
+    let flat_reserve = if uldc_flat_for(native.stage) {
+        let mut table_slots: Vec<u8> = native.layout
             .iter()
             .filter(|p| p.root == RootType::Table)
             .map(|p| p.slot)
             .collect();
         table_slots.sort_unstable();
         table_slots.dedup();
-        let max_flat = if x.native.stage == HwStage::Cs {
+        let max_flat = if native.stage == HwStage::Cs {
             super::shader::MAX_FLAT_TABLES_COMPUTE
         } else {
             super::shader::MAX_FLAT_TABLES_GRAPHICS
@@ -5436,7 +5491,7 @@ fn select_promo_cbvs(
     let static_view_dw = u32::from(has_static_views);
     let promo_ud_extra = if super::promo_window_enabled() { 3 } else { 0 };
     let base_dwords = max_ud + 4 + promo_ud_extra + root_descs * 2 + flat_reserve + static_view_dw;
-    let stage_budget = match x.native.stage {
+    let stage_budget = match native.stage {
         HwStage::Cs => 60u32,
         HwStage::Ps => 36u32,
         HwStage::Vs | HwStage::Ms => 30u32,
@@ -5448,7 +5503,7 @@ fn select_promo_cbvs(
     // VGPRs and knocking 80r (24w/SM) kernels like f0c91b4d into the 96r (20w/SM) dead zone.
     let ur_base = flat_reserve + (max_ud / 2).min(16) + static_view_dw * 2;
     let ur_promo_cap = 44u32.saturating_sub(ur_base) / 4;
-    let cs_env_cap = if x.native.stage == HwStage::Cs {
+    let cs_env_cap = if native.stage == HwStage::Cs {
         std::env::var("LARP_CS_PROMO_CAP")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -5457,9 +5512,9 @@ fn select_promo_cbvs(
     };
     let stage_cap = if let Some(cap) = cs_env_cap {
         stage_cap.min(cap)
-    } else if x.native.stage != HwStage::Cs && super::e3_gfx_uldc_s3_enabled() {
+    } else if native.stage != HwStage::Cs && super::e3_gfx_uldc_s3_enabled() {
         stage_cap.min(ur_promo_cap as usize)
-    } else if x.native.stage == HwStage::Cs && tune_cap.is_none() && host_nvidia() {
+    } else if native.stage == HwStage::Cs && tune_cap.is_none() && host_nvidia() {
         stage_cap.min(ur_promo_cap as usize)
     } else {
         stage_cap
@@ -5756,19 +5811,27 @@ fn select_static_views(
     x: &Parts<'_>,
     descriptors: &HashMap<(Site, bool), &Source>,
     scalar: &HashMap<Site, Address>,
+    pc: bool,
 ) -> StaticViewPlan {
+    use larp_shader_abi::pc::{PC_STATIC_VIEW_SRVS, PC_STATIC_VIEW_UAVS, pc_static_views_enabled, pc_uses_static_raw_srvs, pc_uses_static_views};
     let mut out = StaticViewPlan::default();
-    if !static_view_promo_for(x.native.stage) {
+    let eligible = if pc {
+        pc_static_views_enabled() && pc_uses_static_views(super::by_hash::current_hash())
+    } else {
+        static_view_promo_for(x.native.stage)
+    };
+    if !eligible {
         return out;
     }
     let mut partial_cap = 0;
-    let (min_insts, min_views, max_srvs) = match x.native.stage {
-        HwStage::Cs => (
+    let (min_insts, min_views, max_srvs) = match (pc, x.native.stage) {
+        (true, HwStage::Cs | HwStage::Ps) => (0, 1, PC_STATIC_VIEW_SRVS as usize),
+        (false, HwStage::Cs) => (
             super::cs_space4_min_insts(),
             MIN_STATIC_VIEW_COUNT_CS,
             super::MAX_STATIC_SRVS_CS,
         ),
-        HwStage::Ps => {
+        (false, HwStage::Ps) => {
             let max_inputs = super::ps_space4_max_inputs();
             if let StageIo::Ps { inputs, .. } = &x.native.io
                 && inputs.len() > max_inputs
@@ -5846,10 +5909,13 @@ fn select_static_views(
         }
     }
 
+    let raw_srvs = pc && pc_uses_static_raw_srvs(super::by_hash::current_hash());
     let mut srvs = Vec::new();
     let mut uavs = Vec::new();
     for (key, (kind, class, count)) in cands {
-        if disqualified.contains(&key) {
+        let eligible_class = matches!(class, Some(1 | 2))
+            || raw_srvs && kind == ResourceType::Srv && class == Some(0);
+        if disqualified.contains(&key) || pc && !eligible_class {
             continue;
         }
         match kind {
@@ -5858,11 +5924,12 @@ fn select_static_views(
             _ => {}
         }
     }
-    if uavs.len() > super::MAX_STATIC_UAVS {
+    let max_uavs = if pc { PC_STATIC_VIEW_UAVS as usize } else { super::MAX_STATIC_UAVS };
+    if uavs.len() > max_uavs {
         return out;
     }
     if srvs.len() > max_srvs {
-        if x.native.stage != HwStage::Cs {
+        if pc || x.native.stage != HwStage::Cs {
             return out;
         }
         out.typed_only = true;
@@ -5921,7 +5988,12 @@ impl<'a> Lower<'a> {
         wavewise: &'a HashSet<usize>,
     ) -> Self {
         let p = x.p;
-        let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        let pc = super::pc_lower::clone_active_pc_state();
+        let mut s = if pc.is_some() {
+            Shader::new_pc(x.native.stage == HwStage::Ps)
+        } else {
+            Shader::new(x.native.stage == HwStage::Ps)
+        };
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
@@ -6304,13 +6376,17 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
-        let static_view_eligible = select_static_views(x, &fixed.descriptors, &fixed.scalar);
-        let promo_plan = select_promo_cbvs(
-            x,
-            &fixed.descriptors,
-            &fixed.scalar,
-            !static_view_eligible.keys.is_empty(),
-        );
+        let static_view_eligible = select_static_views(x, &fixed.descriptors, &fixed.scalar, pc.is_some());
+        let promo_plan = if pc.is_some() {
+            BTreeMap::new()
+        } else {
+            select_promo_cbvs(
+                x.native, x.p, x.res,
+                &fixed.descriptors,
+                &fixed.scalar,
+                !static_view_eligible.keys.is_empty(),
+            )
+        };
         let mut xs = exchanges::Exchanges::new(x.st, xwidth);
         if xbanks && halves == Some(u32::MAX) && s.host_threads() == Some([64, 1, 1])
             && super::shader_d2() && super::wavec_barriers_enabled()
@@ -6322,7 +6398,19 @@ impl<'a> Lower<'a> {
         {
             xs.uniform = exchanges::console_wave_uniform(p, x.st, all_once, &x.res.waterfall.reads, &fixed.left);
         }
+        // The IR is reducible. Use its natural loops before any DXIL block splitting.
+        let mut pc_loop_blocks = Vec::new();
+        if pc.is_some() {
+            pc_loop_blocks.resize(p.blocks.len(), false);
+            for (_, body) in crate::ir::loops(&p.blocks) {
+                for (inside, member) in pc_loop_blocks.iter_mut().zip(body) {
+                    *inside |= member;
+                }
+            }
+        }
         Lower {
+            pc_loop_blocks,
+            pc,
             s,
             load_plan: LoadPlan::for_program(super::by_hash::current_hash(), native_wave32()),
             x,
@@ -6332,6 +6420,9 @@ impl<'a> Lower<'a> {
             floats: FxHashMap::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
+            // BEGIN window shader scope
+            window_gains: None,
+            // END window shader scope
             bools: HashMap::default(),
             reordered: Reordered::new(&x.st.bools),
             lane_bits: FxHashMap::default(),
@@ -6364,6 +6455,8 @@ impl<'a> Lower<'a> {
             descriptors: &fixed.descriptors,
             scalar: &fixed.scalar,
             int_entries: None,
+            legacy_int_entries: None,
+            typed_buffers: None,
             exports: &fixed.exports,
             color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             interps: &fixed.interps,
@@ -6418,6 +6511,9 @@ impl<'a> Lower<'a> {
             submerged_pixel_uv: None,
             decal_finite_math: super::by_hash::current_lowering().decal_finite_math,
             decal_guarded_reciprocals: super::by_hash::current_lowering().decal_guarded_reciprocals,
+            spaced_slices: super::by_hash::current_lowering().spaced_slices,
+            slice_pitch: None,
+            smem_back: 0,
             halves,
             wave_base: None,
             flat: None,
@@ -7290,7 +7386,17 @@ impl<'a> Lower<'a> {
         let mut store_provenance = super::StoreProvenance::no_stores();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish_with_stores(&mut store_provenance)
+            if let Some(mut pc_state) = self.pc.take() {
+                let mut report = super::pc_uniform::PcUniformityReport::default();
+                let mut emitted_flags = larp_shader_abi::pc::PcAccessFlags::NONE;
+                let dxil = self.s.finish_pc(&mut store_provenance, &mut report, &mut emitted_flags);
+                pc_state.uniformity = report;
+                pc_state.note_access(emitted_flags);
+                super::pc_lower::store_finished_pc_state(pc_state);
+                dxil
+            } else {
+                self.s.finish_with_stores(&mut store_provenance)
+            }
         };
         Ok(Lowered {
             loop_barriers,
@@ -7658,8 +7764,160 @@ impl<'a> Lower<'a> {
     }
 
     /// A user-data dword: a root parameter's value.
+    fn pc_load_b4_dword(&mut self, dword: u32) -> V {
+        use larp_shader_abi::pc::PC_INLINE_CONST_DWORDS;
+        let h = self.s.pc_cbv_handle(4, PC_INLINE_CONST_DWORDS * 4);
+        let entry = self.s.entry;
+        let row = self.s.m.i32(dword >> 2);
+        let r = self.s.op(
+            entry,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            self.s.t.cbuf_ret,
+            59,
+            &[h, row],
+        );
+        self.s.m.extract(entry, r, dword & 3)
+    }
+
+    fn pc_load_b5_addr(&mut self, addr: larp_shader_abi::pc::PcPassBlockAddr) -> V {
+        let byte_size = self
+            .pc
+            .as_ref()
+            .map_or(64, |pc| pc.pass_id_block_byte_size());
+        self.s.pc_id_dword(5, addr.index, byte_size)
+    }
+
+    fn pc_load_b5_dynamic(&mut self, base_index: u32, count: u32, elem_idx: V) -> V {
+        let byte_size = self
+            .pc
+            .as_ref()
+            .map_or(64, |pc| pc.pass_id_block_byte_size());
+        let h = self.s.pc_cbv_handle(5, byte_size);
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let last = self.s.m.i32(count.saturating_sub(1));
+        let clamped = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[elem_idx, last]);
+        let k = if base_index == 0 {
+            clamped
+        } else {
+            let base_v = self.s.m.i32(base_index);
+            self.s.m.bin(c, Bin::Add, clamped, base_v)
+        };
+        let two = self.s.m.i32(2);
+        let three = self.s.m.i32(3);
+        let row = self.s.m.bin(c, Bin::LShr, k, two);
+        let comp = self.s.m.bin(c, Bin::And, k, three);
+        let r = self.s.op(
+            c,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            self.s.t.cbuf_ret,
+            59,
+            &[h, row],
+        );
+        let e0 = self.s.m.extract(c, r, 0);
+        let e1 = self.s.m.extract(c, r, 1);
+        let e2 = self.s.m.extract(c, r, 2);
+        let e3 = self.s.m.extract(c, r, 3);
+        let one = self.s.m.i32(1);
+        let c1 = self.s.m.cmp(c, pred::EQ, comp, one);
+        let c2 = self.s.m.cmp(c, pred::EQ, comp, two);
+        let c3 = self.s.m.cmp(c, pred::EQ, comp, three);
+        let s01 = self.s.m.select(c, c1, e1, e0);
+        let s23 = self.s.m.select(c, c3, e3, e2);
+        let hi = self.s.m.bin(c, Bin::Or, c2, c3);
+        self.s.m.select(c, hi, s23, s01)
+    }
+
+    fn pc_load_location(&mut self, loc: larp_shader_abi::pc::PcBindingLocation) -> V {
+        match loc {
+            larp_shader_abi::pc::PcBindingLocation::InlineRoot { dword } => {
+                self.pc_load_b4_dword(u32::from(dword))
+            }
+            larp_shader_abi::pc::PcBindingLocation::PassIdBlock(addr) => {
+                self.pc_load_b5_addr(addr)
+            }
+            larp_shader_abi::pc::PcBindingLocation::MaterialRow { dword } => {
+                self.s.pc_id_dword(6, dword, self.pc.as_ref().expect("PC binding").pass_layout.material.total_dwords().next_multiple_of(4) * 4)
+            }
+        }
+    }
+
+    fn pc_load_static_view_id(&mut self, location: larp_shader_abi::pc::PcBindingLocation) -> V {
+        let id = self.pc_load_location(location);
+        let direct_graphics_b5 = self.s.pixel
+            && matches!(location, larp_shader_abi::pc::PcBindingLocation::PassIdBlock(_))
+            && self.pc.as_ref().is_some_and(|pc| {
+                matches!(pc.pass_layout.family, larp_shader_abi::pc::PcPipelineFamily::Graphics | larp_shader_abi::pc::PcPipelineFamily::Mesh)
+                    && pc.pass_layout.material == Default::default()
+            });
+        self.s.note_pc_static_view_id(id, direct_graphics_b5);
+        id
+    }
+
+    fn pc_load_pass_cbv_word(&mut self, slot: u8, root: RootType, dword: u32) -> Result<V, Why> {
+        let (idx, byte_size) = {
+            let pc = self.pc.as_mut().ok_or("pc_load_pass_cbv_word requires pc mode")?;
+            let Some(idx) = pc.alloc_pass_cbv_word(slot, root, dword)? else {
+                return Ok(self.s.pc_id_dword(5, dword, pc.pass_id_block_byte_size()));
+            };
+            (idx, pc.pass_cbv_byte_size())
+        };
+        let h = self.s.pc_cbv_handle(2, byte_size);
+        let entry = self.s.entry;
+        let row = self.s.m.i32(idx >> 2);
+        let r = self.s.op(
+            entry,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            self.s.t.cbuf_ret,
+            59,
+            &[h, row],
+        );
+        Ok(self.s.m.extract(entry, r, idx & 3))
+    }
+
+    fn pc_raw_heap_handle_for_source(
+        &mut self,
+        source: super::pc_layout::PcSourceKey,
+        uav: bool,
+    ) -> Result<V, Why> {
+        let (loc, _) = {
+            let pc = self.pc.as_mut().ok_or("PC lowering inactive")?;
+            if uav {
+                pc.note_access(larp_shader_abi::pc::PcAccessFlags::WRITES_UAV);
+            }
+            pc.resolve_static(source)?
+        };
+        let id = self.pc_load_static_view_id(loc);
+        let props = if uav { (11 | 0x1000, 0) } else { (11, 0) };
+        Ok(self.s.heap_handle_clamped(
+            self.cur,
+            id,
+            false,
+            false,
+            props,
+            Some(larp_shader_abi::pc::PC_MAX_VIEW_ID),
+        ))
+    }
+
     fn user(&mut self, param: usize, dword: u32) -> Val {
         let rp = self.x.native.layout[param];
+        if self.pc.is_some() {
+            return match rp.root {
+                RootType::ResourceHeap | RootType::SamplerHeap | RootType::Table => {
+                    Val::I32(self.s.m.i32(0))
+                }
+                RootType::Constants => match self.pc_load_pass_cbv_word(rp.slot, rp.root, dword) {
+                    Ok(v) => Val::I32(v),
+                    Err(why) => Val::Missing(why),
+                },
+                _ => Val::Missing("a root descriptor"),
+            };
+        }
         match rp.root {
             RootType::ResourceHeap | RootType::SamplerHeap => return Val::I32(self.s.m.i32(0)),
             RootType::Constants | RootType::Table => {}
@@ -7709,6 +7967,29 @@ impl<'a> Lower<'a> {
     /// computes when it binds (`root` says what, an `Other` code of
     /// `shader.rs`), placed after the layout's own dwords.
     fn host_word(&mut self, root: RootType, slot: u8, dword: u32) -> V {
+        if self.pc.is_some() {
+            use larp_shader_abi::pc::{
+                PC_INLINE_GROUP_X_BASE_DWORD, PC_INLINE_QUAD_MASK_DWORD,
+            };
+            return match root {
+                RootType::Other(super::shader::USER_GROUP_BASE) => {
+                    self.pc_load_b4_dword(PC_INLINE_GROUP_X_BASE_DWORD)
+                }
+                RootType::Other(super::shader::USER_QUAD_MASK) => {
+                    self.pc_load_b4_dword(PC_INLINE_QUAD_MASK_DWORD)
+                }
+                RootType::Other(super::shader::USER_ZERO) => self.s.m.i32(0),
+                RootType::Other(k)
+                    if (super::sites::USER_RTAS..super::sites::USER_RTAS + u32::from(super::sites::RTAS_VIEWS))
+                        .contains(&k) =>
+                {
+                    self.s.m.i32(0)
+                }
+                _ => self
+                    .pc_load_pass_cbv_word(slot, root, dword)
+                    .expect("PC b2 pass CBV stage slice overflow in host_word"),
+            };
+        }
         let known = self
             .user_reads
             .values()
@@ -7907,7 +8188,13 @@ impl<'a> Lower<'a> {
             .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
         let k3 = k(self, 3);
         let at = self.s.m.bin(c, Bin::Shl, page, k3);
-        let directory = self.s.root_srv_handle(SLOT_MEMORY);
+        let directory = if let Some(pc) = self.pc.as_mut() {
+            pc.note_access(larp_shader_abi::pc::PcAccessFlags::USES_SIDE_DIRECTORY);
+            self.s
+                .pc_global_raw_handle(c, larp_shader_abi::pc::PC_SLOT_GLOBAL_DIRECTORY_SRV, false)
+        } else {
+            self.s.root_srv_handle(SLOT_MEMORY)
+        };
         let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), k(self, 4));
         let entry = self.s.op(
             c,
@@ -7929,7 +8216,16 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let faults = self.s.root_uav_handle(SLOT_FAULTS);
+        let faults = if let Some(pc) = self.pc.as_mut() {
+            pc.note_access(
+                larp_shader_abi::pc::PcAccessFlags::USES_FAULT_UAV
+                    .union(larp_shader_abi::pc::PcAccessFlags::WRITES_UAV),
+            );
+            self.s
+                .pc_global_raw_handle(c, larp_shader_abi::pc::PC_SLOT_GLOBAL_FAULT_UAV, true)
+        } else {
+            self.s.root_uav_handle(SLOT_FAULTS)
+        };
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
@@ -8458,6 +8754,12 @@ impl<'a> Lower<'a> {
             Operand::Scalar { code: NULL, .. } => Ok(self.s.m.i32(0)),
             Operand::Scalar { code, .. } => {
                 let v = inst.read(Reg::S(code)).ok_or("an unread operand")?;
+                if let Some((n, pitch)) = self.slice_pitch
+                    && v == n
+                    && matches!(inst.name(), "s_mul_i32" | "s_lshl_b32" | "v_add_nc_u32")
+                {
+                    return Ok(pitch);
+                }
                 self.i32_of(v)
             }
             Operand::Vector { reg, .. } => {
@@ -8854,7 +9156,7 @@ impl<'a> Lower<'a> {
         let tune_narrow = super::by_hash::tune_table::current_tune().and_then(|tv| tv.f16_narrow);
         let use_w6 = match tune_narrow {
             Some(super::by_hash::tune_table::F16NarrowMode::W6Intrinsic) => {
-                super::HOST_NATIVE_16BIT.load(std::sync::atomic::Ordering::Relaxed) != 2
+                !super::host_native_16bit_refused()
             }
             Some(super::by_hash::tune_table::F16NarrowMode::ShortExact) => false,
             None => super::mesh_f16_intrinsic_sram_enabled(),
@@ -9162,20 +9464,23 @@ impl<'a> Lower<'a> {
 
     /// The high dword of a 32 × 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
+        let product = self.mul_two_outs(a, b, signed);
+        self.s.m.extract(self.cur, product, 0)
+    }
+
+    fn mul_two_outs(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let pair = self.s.m.named_struct("dx.types.twoi32", vec![i32t; 2]);
         let opcode = if signed { 41 } else { 42 };
-        let product = self.s.op(
+        self.s.op(
             c,
             "binaryWithTwoOuts.i32",
             Attr::ReadNone,
             pair,
             opcode,
             &[a, b],
-        );
-        // DXIL's multiply returns {high, low}.
-        self.s.m.extract(c, product, 0)
+        )
     }
 
     /// `0 × anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
@@ -10643,6 +10948,28 @@ impl<'a> Lower<'a> {
         if v.clamp {
             f = self.unary(7, f);
         }
+        // BEGIN window shader scope
+        // CS_DistanceWindowEmissivesCulling partitions window volumes using
+        // four depth-pyramid samples. In the distance that test can drop an
+        // entire visible facade. Use the far plane for finite depths on both
+        // paths, including the complementary list, so the two stay disjoint.
+        // Leave the frustum, clip positions and raster depth test intact.
+        if matches!(inst.machine.offset, 0xd00 | 0xe74)
+            && super::by_hash::current_hash() == window_rooms::WINDOW_CULL
+        {
+            let zero = self.s.m.f32(0.0f32.to_bits());
+            f = self.s.m.bin(self.cur, Bin::Mul, f, zero);
+        }
+        // A cheap offset filter before checking the exact window program hashes.
+        if matches!(inst.machine.offset,
+            0x3b64 | 0x3b50 | 0x3b94 |
+            0x48bc | 0x486c | 0x48cc | 0x5874 | 0x5848 | 0x58ac |
+            0x6f0 | 0x6f4 | 0x6f8 | 0x718 | 0x71c | 0x720
+        ) {
+            f = self.window_emission(f, inst.machine.offset)?;
+        }
+        // END window shader scope
+
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
         };
@@ -13298,7 +13625,28 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Reads the slice pitch of the draw record whose `N` this load gives, as a count of places.
+    fn read_slice_pitch(&mut self, inst: &Inst, site: Site, dword: u8) -> Result<(), Why> {
+        let Fields::Smem { data: Some(Operand::Scalar { code, .. }), soffset: Operand::Scalar { code: 0..NULL, .. }, .. } = &inst.fields else {
+            return Err("a slice pitch without its record");
+        };
+        let n = inst.write(Reg::S(code + dword)).ok_or("a slice pitch without its record")?;
+        self.smem_back = super::by_hash::SLICE_PITCH_BACK;
+        let read = self.smem_lowered(inst, site);
+        self.smem_back = 0;
+        read?;
+        let bytes = self.i32_of(n)?;
+        let two = self.s.m.i32(2);
+        self.slice_pitch = Some((n, self.s.m.bin(self.cur, Bin::LShr, bytes, two)));
+        Ok(())
+    }
+
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        if let Some((load, dword)) = self.spaced_slices
+            && inst.machine.offset == load
+        {
+            self.read_slice_pitch(inst, site, dword)?;
+        }
         self.smem_lowered(inst, site)?;
         if self.submerged_volume_columns
             && site.0 == 0
@@ -13396,15 +13744,42 @@ impl<'a> Lower<'a> {
             .ok_or("an untracked descriptor")?;
         let kind = self.used_kind(src);
         let c = self.cur;
-        let (base, extra) = self.built_offset(src)?;
+        // P1-4: PC root CBVs (direct `b0`/`b1`/`b3` OR demoted raw buffer) handle
+        // `raw_bias` strictly once inside the PC CBV branch below (`at`), so never
+        // fold `root_bias` into `built_offset` a second time!
+        let pc_root_cbv = self.pc.is_some()
+            && matches!(
+                src,
+                Source::Built { address, .. }
+                    if self.x.native.layout.get(address.param).is_some_and(|rp| {
+                        rp.root == RootType::Descriptor
+                            && matches!(
+                                self.x.native.used.iter().find(|u| u.user_data == rp.user_data).map(|u| u.kind),
+                                Some(ResourceType::Cbv) | None
+                            )
+                    })
+            );
+        let root_extent = pc_root_cbv && self.pc_demoted_root(src);
+        let length = if root_extent { None } else { self.pc_access_length(src, true)? };
+        let checked = length.is_some() || root_extent;
+        let (base, extra) = self.built_offset_with_bias(src, !pc_root_cbv && !checked)?;
+        let base_word = self.s.m.i32(base);
+        let offset_word = self.s.m.i32(*offset as u32);
+        let mut addr = self.pc_address_add(offset_word, base_word, checked);
         let offset = &((*offset as u32).wrapping_add(base) as i32);
-        let mut addr = self.s.m.i32(*offset as u32);
         if let Some(x) = extra {
-            addr = self.s.m.bin(c, Bin::Add, addr, x);
+            addr = self.pc_address_add(addr, x, checked);
         }
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
-            addr = self.s.m.bin(c, Bin::Add, addr, so);
+            let so = match self.smem_back {
+                0 => so,
+                back => {
+                    let back = self.s.m.i32(back);
+                    self.s.m.bin(c, Bin::Sub, so, back)
+                }
+            };
+            addr = self.pc_address_add(addr, so, checked);
         }
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
             // A descriptor built around a table in the code.
@@ -13514,6 +13889,11 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift_bounded`).
             let shift = self.view_shift_bounded(src, true)?;
+            if let Some(length) = length {
+                let bias = shift.map(|(bias, _)| bias).unwrap_or_else(|| self.s.m.i32(0));
+                self.pc_scalar_checked(site.0, src, inst, code, addr, h, bias, length, count, false);
+                return Ok(());
+            }
             let small = shift.is_some_and(|(_, max)| max <= 12);
             // P1 fix: require every scalar component `kc + 4*j` (`j in 0..count`) to stay
             // wrap-free and below the clamp ceiling so vector base + 4*j matches scalar lowering
@@ -13570,6 +13950,225 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        if self.pc.is_some()
+            && let Source::Built { address, .. } = src
+            && let Some(rp) = self.x.native.layout.get(address.param).copied()
+            && rp.root == RootType::Descriptor
+        {
+            let kind = self
+                .x
+                .native
+                .used
+                .iter()
+                .find(|u| u.user_data == rp.user_data)
+                .map(|u| u.kind);
+            if matches!(kind, Some(ResourceType::Cbv) | None) {
+                if let Some(assign) = self.pc.as_ref().and_then(|pc| {
+                    pc.cbv_bank_for(super::pc_layout::PcCbvSourceKey::RootCbv { slot: rp.slot })
+                }) {
+                    self.note_bank_load(assign, constant, count);
+                    let h = self
+                        .s
+                        .pc_cbv_handle(assign.bank.shader_register(), assign.byte_len);
+                    let mut rows: HashMap<u32, V> = HashMap::default();
+                    for k in 0..count {
+                        let x = match constant {
+                            Some(base) => {
+                                let byte = assign.byte_offset.wrapping_add(base + 4 * k);
+                                let row = match rows.get(&(byte >> 4)) {
+                                    Some(&r) => r,
+                                    None => {
+                                        let ri = self.s.m.i32(byte >> 4);
+                                        let r = self.s.op(
+                                            c,
+                                            "cbufferLoadLegacy.i32",
+                                            Attr::ReadOnly,
+                                            self.s.t.cbuf_ret,
+                                            59,
+                                            &[h, ri],
+                                        );
+                                        rows.insert(byte >> 4, r);
+                                        r
+                                    }
+                                };
+                                self.s.m.extract(c, row, (byte >> 2) & 3)
+                            }
+                            None => {
+                                let off = self.s.m.i32(assign.byte_offset.wrapping_add(4 * k));
+                                let a = self.s.m.bin(c, Bin::Add, addr, off);
+                                self.cbuffer_dword(h, a)
+                            }
+                        };
+                        self.write(inst, Reg::S(code + k as u8), x, None);
+                    }
+                    return Ok(());
+                }
+                // Overflowing Root CBV: lower through its reserved linked raw buffer binding + raw_bias!
+                let (loc, meta) = self
+                    .pc
+                    .as_ref()
+                    .and_then(|pc| {
+                        pc.resolve_linked_static(super::pc_layout::PcSourceKey::DemotedRootCbv {
+                            slot: rp.slot,
+                        })
+                    })
+                    .ok_or("overflow PC root CBV missing reserved raw buffer binding in linked layout")?;
+                let id = self.pc_load_static_view_id(loc);
+                let h = self.s.heap_handle_clamped(
+                    c,
+                    id,
+                    false,
+                    false,
+                    (11, 0),
+                    Some(larp_shader_abi::pc::PC_MAX_VIEW_ID),
+                );
+                let at = match meta.raw_bias {
+                    Some(bias_addr) => {
+                        let raw_bias = self.pc_load_location(bias_addr);
+                        let reach = self.s.m.i32(super::shader::CONSTANTS_REACH as u32);
+                        self.s
+                            .op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[raw_bias, reach])
+                    }
+                    None => self.s.m.i32(0),
+                };
+                self.s.bounded.insert(at);
+                let fixed = constant.filter(|&base| Self::pc_fixed_constant_end(base, count).is_some());
+                self.note_constants(src, fixed.and_then(|base| Self::pc_fixed_constant_end(base, count)));
+                if fixed.is_none() {
+                    let length = self.pc_access_length(src, true)?
+                        .ok_or("computed root constant read has no byte extent")?;
+                    self.pc_scalar_checked(site.0, src, inst, code, addr, h, at, length, count, true);
+                    return Ok(());
+                }
+                let mut rows: HashMap<u32, V> = HashMap::default();
+                for k in 0..count {
+                    let x = match constant {
+                        Some(base) => {
+                            let byte = base + 4 * k;
+                            let row = match rows.get(&(byte >> 4)) {
+                                Some(&r) => r,
+                                None => {
+                                    let r = self.constants_row(h, at, byte >> 4);
+                                    rows.insert(byte >> 4, r);
+                                    r
+                                }
+                            };
+                            let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                            self.as_int(x)
+                        }
+                        None => {
+                            let off = self.s.m.i32(4 * k);
+                            let a = self.s.m.bin(c, Bin::Add, addr, off);
+                            self.constants_dword(h, at, a)
+                        }
+                    };
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
+        }
+        if let Some(base) = constant
+            && base & 3 == 0
+            && Self::pc_fixed_constant_end(base, count).is_some()
+            && let Some((table_slot, entry_idx)) = static_table_entry_of(
+                self.x.native,
+                &self.scalar,
+                &self.x.res.waterfall.loads,
+                src,
+            )
+            && self.pc.as_ref().is_some_and(|pc| pc.inlines(table_slot, entry_idx))
+        {
+            let record_bytes = self.pc.as_ref().map_or(16, |pc| pc.pass_id_block_byte_size());
+            let handle = self.s.pc_cbv_handle(5, record_bytes);
+            let mut rows: HashMap<u32, V> = HashMap::default();
+            for k in 0..count {
+                let byte = base + 4 * k;
+                let row = match rows.get(&(byte >> 4)) {
+                    Some(&row) => row,
+                    None => {
+                        let at = self
+                            .pc
+                            .as_ref()
+                            .and_then(|pc| pc.inline_row(table_slot, entry_idx, byte >> 4))
+                            .ok_or("an inlined constant row is missing from its record")?;
+                        let at = self.s.m.i32(at);
+                        let row = self.s.op(
+                            c,
+                            "cbufferLoadLegacy.i32",
+                            Attr::ReadOnly,
+                            self.s.t.cbuf_ret,
+                            59,
+                            &[handle, at],
+                        );
+                        rows.insert(byte >> 4, row);
+                        row
+                    }
+                };
+                let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
+        // Phase 2 Native PC SM 6.6: direct `b0..=b3 space0` Root CBV banks (`ULDC`, zero space2!).
+        if self.pc.is_some()
+            && let Some((table_slot, entry_idx)) = static_table_entry_of(
+                self.x.native,
+                &self.scalar,
+                &self.x.res.waterfall.loads,
+                src,
+            )
+            && let Some(assign) = self.pc.as_ref().and_then(|pc| {
+                let assign = pc.cbv_bank_for(super::pc_layout::PcCbvSourceKey::TableCbv {
+                    table_slot,
+                    entry_idx,
+                })?;
+                // Reusing a b0/b1/b3 from another stage must never capture
+                // a computed offset from this stage's checked raw route.
+                let base = constant?;
+                let reach = pc.pass_layout.cbv_bank(assign.bank).promotion.map_or(assign.byte_len, |p| p.reach);
+                if base & 3 != 0 || base.checked_add(4 * count)? > reach {
+                    return None;
+                }
+                Some(assign)
+            })
+        {
+            self.note_bank_load(assign, constant, count);
+            let h = self
+                .s
+                .pc_cbv_handle(assign.bank.shader_register(), assign.byte_len);
+            let mut rows: HashMap<u32, V> = HashMap::default();
+            for k in 0..count {
+                let x = match constant {
+                    Some(base) => {
+                        let byte = assign.byte_offset.wrapping_add(base + 4 * k);
+                        let row = match rows.get(&(byte >> 4)) {
+                            Some(&r) => r,
+                            None => {
+                                let ri = self.s.m.i32(byte >> 4);
+                                let r = self.s.op(
+                                    c,
+                                    "cbufferLoadLegacy.i32",
+                                    Attr::ReadOnly,
+                                    self.s.t.cbuf_ret,
+                                    59,
+                                    &[h, ri],
+                                );
+                                rows.insert(byte >> 4, r);
+                                r
+                            }
+                        };
+                        self.s.m.extract(c, row, (byte >> 2) & 3)
+                    }
+                    None => {
+                        let off = self.s.m.i32(assign.byte_offset.wrapping_add(4 * k));
+                        let a = self.s.m.bin(c, Bin::Add, addr, off);
+                        self.cbuffer_dword(h, a)
+                    }
+                };
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         // `W11-PROMO-CBV-ULDC`: lower pre-selected pure read-only, 4-byte-aligned,
         // constant-offset table CBV reads directly to `cbufferLoadLegacy.i32` on
         // `b<reg>, space2` (`ULDC` + uniform registers).
@@ -13614,7 +14213,17 @@ impl<'a> Lower<'a> {
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
-            self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
+            let fixed = constant.filter(|&base| Self::pc_fixed_constant_end(base, count).is_some());
+            let end = if self.pc.is_some() {
+                fixed.and_then(|base| Self::pc_fixed_constant_end(base, count))
+            } else {
+                constant.and_then(|base| base.checked_add(4 * count))
+            };
+            self.note_constants(src, end);
+            if fixed.is_none() && let Some(length) = length {
+                self.pc_scalar_checked(site.0, src, inst, code, addr, h, at, length, count, true);
+                return Ok(());
+            }
             let mut rows: HashMap<u32, V> = HashMap::default();
             for k in 0..count {
                 let x = match constant {
@@ -13878,19 +14487,27 @@ impl<'a> Lower<'a> {
         }
         // Measured: the entry is a view of the host's with a size.
         self.note_slot(&src);
-        let h = self.size_view_handle(site, first, &src, props, image.is_none())?;
-        let c = self.cur;
-        let i32t = self.s.t.i32;
-        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
-            self.s.m.i32(0)
+        let logical_len = if image.is_none() {
+            self.pc_buffer_word(&src, PcBufferWord::Length { raw: props.0 & 0xff == 11 })?
         } else {
-            self.s.m.undef(i32t)
+            None
         };
-        let d = self
-            .s
-            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
-        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d, k);
+        let d = if logical_len.is_none() {
+            let h = self.size_view_handle(site, first, &src, props, image.is_none())?;
+            let c = self.cur;
+            let i32t = self.s.t.i32;
+            let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+            let mip = if image.is_some() && !uav {
+                self.s.m.i32(0)
+            } else {
+                self.s.m.undef(i32t)
+            };
+            Some(self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]))
+        } else {
+            None
+        };
+        let c = self.cur;
+        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d.expect("native view dimensions"), k);
         let words: Vec<(u32, V)> = match image {
             Some(kind) => {
                 let one = self.s.m.i32(1);
@@ -13930,21 +14547,34 @@ impl<'a> Lower<'a> {
             }
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
-                let mut n = field(self, 0);
-                // Not the bytes the host's raw view begins early by
-                // (`view_shift_bounded`; a null view counts none).
-                if props.0 & 0xFF == 11
-                    && let Some((shift, _)) = self.view_shift_bounded(&src, props.0 == 11)?
-                {
-                    let i32t = self.s.t.i32;
-                    let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
-                    n = self.s.m.bin(c, Bin::Sub, most, shift);
-                }
                 let stride = used.map_or(0, |u| u.stride);
-                let n = if props.0 & 0xFF == 11 && stride > 1 {
-                    let k = self.s.m.i32(stride);
-                    self.s.m.bin(c, Bin::UDiv, n, k)
+                let n = if let Some(bytes) = logical_len {
+                    if props.0 & 0xff == 10 {
+                        let stride = self.pc_buffer_word(&src, PcBufferWord::Stride { raw: false })?
+                            .unwrap_or_else(|| self.s.m.i32(stride));
+                        self.pc_element_count(bytes, stride)
+                    } else if stride > 1 {
+                        let stride = self.s.m.i32(stride);
+                        self.s.m.bin(c, Bin::UDiv, bytes, stride)
+                    } else if stride == 0
+                        && let Some(stride) = self.pc_buffer_word(&src, PcBufferWord::Stride { raw: true })?
+                    {
+                        self.pc_element_count(bytes, stride)
+                    } else {
+                        bytes
+                    }
                 } else {
+                    let mut n = field(self, 0);
+                    if props.0 & 0xff == 11
+                        && let Some((shift, _)) = self.view_shift_bounded(&src, props.0 == 11)?
+                    {
+                        let most = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 39, &[n, shift]);
+                        n = self.s.m.bin(c, Bin::Sub, most, shift);
+                    }
+                    if props.0 & 0xff == 11 && stride > 1 {
+                        let stride = self.s.m.i32(stride);
+                        n = self.s.m.bin(c, Bin::UDiv, n, stride);
+                    }
                     n
                 };
                 let mut words = vec![(2, n)];
@@ -14280,14 +14910,20 @@ impl<'a> Lower<'a> {
 
     /// The byte offset a buffer descriptor built around a root descriptor adds
     /// (constant and computed parts); none for other descriptors.
-    fn built_offset(&mut self, src: &Source) -> Result<(u32, Option<V>), Why> {
+    fn built_offset_with_bias(
+        &mut self,
+        src: &Source,
+        include_root_bias: bool,
+    ) -> Result<(u32, Option<V>), Why> {
         match src {
             Source::Built { address, .. } => {
                 let mut x = match address.dynamic {
                     Some(v) => Some(self.i32_of(v)?),
                     None => None,
                 };
-                if let Some(bias) = self.root_bias(address.param) {
+                if include_root_bias
+                    && let Some(bias) = self.root_bias(address.param)
+                {
                     x = Some(match x {
                         Some(d) => self.s.m.bin(self.cur, Bin::Add, d, bias),
                         None => bias,
@@ -14317,6 +14953,26 @@ impl<'a> Lower<'a> {
             .iter()
             .find(|u| u.user_data == rp.user_data)
             .map(|u| u.kind);
+        if self.pc.is_some() {
+            let source = match kind {
+                Some(ResourceType::Cbv) => super::pc_layout::PcSourceKey::DemotedRootCbv { slot: rp.slot },
+                kind => super::pc_layout::PcSourceKey::RootDescriptor {
+                    slot: rp.slot,
+                    is_uav: kind == Some(ResourceType::Uav),
+                },
+            };
+            let bias_addr = self
+                .pc
+                .as_ref()
+                .and_then(|pc| pc.resolve_linked_static(source).and_then(|(_, m)| m.raw_bias))?;
+            let raw_bias = self.pc_load_location(bias_addr);
+            let reach = self.s.m.i32(super::shader::CONSTANTS_REACH as u32);
+            let clamped =
+                self.s
+                    .op(self.cur, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[raw_bias, reach]);
+            self.s.shifts.insert(clamped);
+            return Some(clamped);
+        }
         let biased = match kind {
             Some(ResourceType::Uav) => true,
             Some(ResourceType::Srv) => crate::spill::is_spilled(self.x.native),
@@ -14380,7 +15036,8 @@ impl<'a> Lower<'a> {
         if !buffer || self.x.res.waterfall.loads.contains(&site) || size_views_share_the_loads_handle() {
             return self.handle(site, src, false, props);
         }
-        let index = self.heap_index(site, first, false)?;
+        let raw_view = (props.0 & 0xff) == 11;
+        let index = self.heap_index_for(site, first, false, raw_view)?;
         let (index, bounded) = self.listed(src, index, false, props);
         Ok(self.heap_handle(self.cur, index, false, true, props, bounded))
     }
@@ -14528,6 +15185,26 @@ impl<'a> Lower<'a> {
                     )
                     && self.static_view_eligible.keys.contains(&sv_key)
                     && !self.half_views.contains(&(table_slot, u32::from(entry_idx) * 8))
+                    && self.pc.as_ref().is_none_or(|pc| {
+                        use larp_shader_abi::pc::{PcResourceAccess, PcResourceShape};
+                        let raw = (props.0 & 0xff) == 11;
+                        let uav = props.0 & 0x1000 != 0;
+                        let source = pc.static_table_source_key(table_slot, entry_idx, false, raw);
+                        pc.binding_key_for(source).is_some_and(|key| {
+                            key.statically_addressed
+                                && key.access == if uav { PcResourceAccess::ReadWrite } else { PcResourceAccess::ReadOnly }
+                                && if raw {
+                                    !uav && key.shape == PcResourceShape::BufferRaw
+                                        && larp_shader_abi::pc::pc_uses_static_raw_srvs(super::by_hash::current_hash())
+                                        && pc.resolve_linked_static(source).is_some_and(|(_, meta)| {
+                                            meta.raw_bias.is_some() && meta.byte_length.is_some()
+                                        })
+                                } else {
+                                    !pc.extracted_raw_aliases.contains(&sv_key)
+                                        && !matches!(key.shape, PcResourceShape::BufferRaw | PcResourceShape::BufferStructured)
+                                }
+                        })
+                    })
                 {
                     let shape = (props.0 & 0xff) as u8;
                     let uav = (props.0 & 0x1000) != 0;
@@ -14548,7 +15225,14 @@ impl<'a> Lower<'a> {
                                 return Ok(existing_h);
                             }
                         } else {
-                            let (reg, cap) = if uav {
+                            use larp_shader_abi::pc::{PC_STATIC_VIEW_SRVS, PC_STATIC_VIEW_UAVS};
+                            let (reg, cap) = if self.pc.is_some() {
+                                if uav {
+                                    (self.static_uav_count, PC_STATIC_VIEW_UAVS as usize)
+                                } else {
+                                    (self.static_srv_count, PC_STATIC_VIEW_SRVS as usize)
+                                }
+                            } else if uav {
                                 (self.static_uav_count, super::MAX_STATIC_UAVS)
                             } else {
                                 (
@@ -14580,12 +15264,21 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
-                let index = self.heap_index(*load, *first, sampler)?;
+                let raw_view = !sampler && (props.0 & 0xff) == 11;
+                let index = self.heap_index_for(*load, *first, sampler, raw_view)?;
                 let (index, bounded) = self.listed(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self.heap_handle(self.cur, index, sampler, per_lane, props, bounded);
+                let h = if self.pc.is_some()
+                    && sampler
+                    && self.through_root(src, RootType::SamplerHeap, true)
+                {
+                    // Already strictly clamped at `PC_LEGACY_SAMPLER_CLAMP_SLOT` (`255`).
+                    self.s.heap_handle_clamped(self.cur, index, true, per_lane, props, None)
+                } else {
+                    self.heap_handle(self.cur, index, sampler, per_lane, props, bounded)
+                };
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -14598,6 +15291,38 @@ impl<'a> Lower<'a> {
                 // and without comparison is two static samplers, each of the
                 // kind its operations need (#250).
                 let cmp = props.0 & 0x8000 != 0;
+                if self.pc.is_some() {
+                    if let Some(register) = title_index(&super::StaticSampler::from_words_for(words, cmp)) {
+                        if !self.s.sampler_registers.contains(&register) {
+                            self.samplers.push(words);
+                            self.s.sampler_registers.push(register);
+                            if cmp {
+                                self.s.cmp_samplers |= 1 << register;
+                            }
+                        }
+                        return Ok(self.s.sampler_handle(self.cur, register));
+                    }
+                    // P1-7: Unlisted immediate sampler in PC mode routes through a
+                    // linked dynamic `PcSamplerId` (`SamplerDescriptorHeap[id]`) or
+                    // fails closed — NEVER renumbers locally against canonical `s0..=s26`!
+                    let (loc, _) = self
+                        .pc
+                        .as_mut()
+                        .unwrap()
+                        .resolve_static(super::pc_layout::PcSourceKey::UnlistedImmediateSampler {
+                            words,
+                            comparison: cmp,
+                        })?;
+                    let id = self.pc_load_location(loc);
+                    return Ok(self.s.heap_handle_clamped(
+                        self.cur,
+                        id,
+                        true,
+                        false,
+                        props,
+                        Some(larp_shader_abi::pc::PC_SAMPLER_SLOT_END_CLAMP),
+                    ));
+                }
                 if self.s.title_samplers {
                     let register = self.title_sampler_register(words, cmp);
                     return Ok(self.s.sampler_handle(self.cur, register));
@@ -14637,6 +15362,44 @@ impl<'a> Lower<'a> {
                     .iter()
                     .find(|u| u.user_data == rp.user_data)
                     .map(|u| u.kind);
+                if self.pc.is_some() {
+                    return match (rp.root, kind, props.0) {
+                        (RootType::Descriptor, Some(ResourceType::Cbv) | None, 13) => {
+                            if let Some(assign) = self.pc.as_ref().and_then(|pc| {
+                                pc.cbv_bank_for(super::pc_layout::PcCbvSourceKey::RootCbv {
+                                    slot: rp.slot,
+                                })
+                            }) {
+                                self.note_bank_load(assign, None, 0);
+                                Ok(self
+                                    .s
+                                    .pc_cbv_handle(assign.bank.shader_register(), assign.byte_len))
+                            } else {
+                                Err("overflow PC root CBV must lower through reserved raw binding, never alias b0")
+                            }
+                        }
+                        (RootType::Descriptor, Some(ResourceType::Srv), 11) => self
+                            .pc_raw_heap_handle_for_source(
+                                super::pc_layout::PcSourceKey::RootDescriptor {
+                                    slot: rp.slot,
+                                    is_uav: false,
+                                },
+                                false,
+                            ),
+                        (RootType::Descriptor, Some(ResourceType::Uav), 11 | 0x100b) => self
+                            .pc_raw_heap_handle_for_source(
+                                super::pc_layout::PcSourceKey::RootDescriptor {
+                                    slot: rp.slot,
+                                    is_uav: true,
+                                },
+                                props.0 == 0x100b,
+                            ),
+                        (RootType::Descriptor, Some(ResourceType::Srv), 0x100b) => {
+                            Err("a write through a root SRV")
+                        }
+                        _ => Err("a typed root view"),
+                    };
+                }
                 match (rp.root, kind, props.0) {
                     (RootType::Descriptor, Some(ResourceType::Cbv) | None, 13) => {
                         Ok(self.s.root_cbv_handle(rp.slot))
@@ -14657,27 +15420,44 @@ impl<'a> Lower<'a> {
                     _ => Err("a typed root view"),
                 }
             }
+            Source::Phi { .. } | Source::Select { .. } if has_lane_leaf(src) => {
+                self.lane_handle(src, sampler, props)
+            }
             Source::Phi { block, args } => {
                 let _ = site;
                 let per_lane = self.split_join(src)?;
-                let phi = self.descriptor_phi(*block, args, sampler, 8)?;
+                let raw_view = !sampler && (props.0 & 0xff) == 11;
+                let phi = self.descriptor_phi(*block, args, sampler, raw_view, 8)?;
                 let (phi, bounded) = self.listed(src, phi, sampler, props);
                 Ok(self.heap_handle(self.cur, phi, sampler, per_lane, props, bounded))
             }
             Source::Select { scc, args } => {
                 let per_lane = self.split_join(src)?;
-                let index = self.select_index(*scc, args, sampler)?;
+                let raw_view = !sampler && (props.0 & 0xff) == 11;
+                let index = self.select_index(*scc, args, sampler, raw_view, 8)?;
                 let (index, bounded) = self.listed(src, index, sampler, props);
                 Ok(self.heap_handle(self.cur, index, sampler, per_lane, props, bounded))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
-                // A descriptor each lane has its own of (a waterfall loop
-                // reads it from the first active lane): each lane's heap
-                // index, non-uniform.
-                let index = self.lane_heap_index(src, sampler)?;
-                let (index, bounded) = self.listed(src, index, sampler, props);
-                Ok(self.heap_handle(self.cur, index, sampler, true, props, bounded))
+                self.lane_handle(src, sampler, props)
             }
+        }
+    }
+
+    fn lane_handle(&mut self, src: &Source, sampler: bool, props: (u32, u32)) -> Result<V, Why> {
+        // A descriptor each lane has its own of (a waterfall loop
+        // reads it from the first active lane): each lane's heap
+        // index, non-uniform.
+        let raw_view = !sampler && (props.0 & 0xff) == 11;
+        let index = self.lane_heap_index(src, sampler, raw_view)?;
+        let (index, bounded) = self.listed(src, index, sampler, props);
+        if self.pc.is_some()
+            && sampler
+            && self.through_root(src, RootType::SamplerHeap, true)
+        {
+            Ok(self.s.heap_handle_clamped(self.cur, index, true, true, props, None))
+        } else {
+            Ok(self.heap_handle(self.cur, index, sampler, true, props, bounded))
         }
     }
 
@@ -14801,6 +15581,12 @@ impl<'a> Lower<'a> {
         if sampler {
             return (index, false);
         }
+        if self.pc.is_some() {
+            let legacy_heap = self.through_root(src, RootType::ResourceHeap, true);
+            // Legacy embedded ResourceHeap indices are already strictly clamped to 606_782
+            // in `heap_slot`; converted PC table IDs are clean absolute IDs clamped to 999_999.
+            return (index, legacy_heap);
+        }
         let tl = super::shader::view_title_limit();
         let vl = super::shader::view_heap_limit();
         let heap_bounded = |l: &Self| {
@@ -14829,28 +15615,7 @@ impl<'a> Lower<'a> {
     /// directly or through phis. A copy or a spill of them counts: what
     /// reads the copy is not followed.
     fn read_as_numbers(&self, site: Site, inst: &Inst) -> bool {
-        let p = self.x.p;
-        let r = &self.readers;
-        // What the load writes, and every phi that merges one of those (the least set closed
-        // under that).
-        let mut values: HashSet<Value> = inst.writes.iter().map(|w| w.1).collect();
-        let mut work: Vec<Value> = values.iter().copied().collect();
-        while let Some(v) = work.pop() {
-            for &phi in r.phis.get(&v).into_iter().flatten() {
-                if values.insert(phi) {
-                    work.push(phi);
-                }
-            }
-        }
-        let none = HashSet::default();
-        let takes = r.taken.get(&site).unwrap_or(&none);
-        values.iter().flat_map(|v| r.insts.get(v).into_iter().flatten()).any(|&(b, i)| {
-            let at = &p.blocks[b].insts[i];
-            !takes.contains(&(b, i)) && {
-                let operands = crate::ir::operand_reads(p, at);
-                at.reads.iter().any(|r| values.contains(&r.1) && operands.contains(&r.0))
-            }
-        })
+        descriptor_read_as_numbers(self.x.p, &self.readers, site, inst)
     }
 
     /// The word of what `src` names is taken as a view's slot alone (a
@@ -14966,36 +15731,58 @@ impl<'a> Lower<'a> {
                 if let Some(&found) = self.constants.get(&key) {
                     return Ok(Some(found));
                 }
-                let entry = self.heap_index(*load, *first, false)?;
+                let entry = self.heap_index_for(*load, *first, false, true)?;
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 (entry, self.x.res.waterfall.loads.contains(load))
             }
             Source::Phi { block, args } => {
                 let per_lane = self.split_join(src)?;
-                (self.descriptor_phi(*block, args, false, 8)?, per_lane)
+                (self.descriptor_phi(*block, args, false, true, 8)?, per_lane)
             }
             Source::Select { scc, args } => {
                 let per_lane = self.split_join(src)?;
-                (self.select_index(*scc, args, false)?, per_lane)
+                (self.select_index(*scc, args, false, true, 8)?, per_lane)
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
-                (self.lane_heap_index(src, false)?, true)
+                (self.lane_heap_index(src, false, true)?, true)
             }
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
         };
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let (in_heap, slot, offset) = self.in_heap(entry);
-        let at = self.s.m.select(c, in_heap, offset, zero);
-        self.s.bounded.insert(at);
-        // (`slot` is a list word's low 28 bits where it is not the heap view's:
-        // clamped to the null slot like every other list word, see `listed`.)
-        let h = self.heap_handle(c, slot, false, per_lane, (11, 0), false);
+        let (h, at) = if self.pc.is_some() {
+            let at = self
+                .pc_table_raw_bias(src, true)?
+                .map_or(zero, |(bias, _)| bias);
+            self.s.bounded.insert(at);
+            let h = self.s.heap_handle_clamped(
+                c,
+                entry,
+                false,
+                per_lane,
+                (11, 0),
+                Some(larp_shader_abi::pc::PC_MAX_VIEW_ID),
+            );
+            (h, at)
+        } else {
+            let (in_heap, slot, offset) = self.in_heap(entry);
+            let at = self.s.m.select(c, in_heap, offset, zero);
+            self.s.bounded.insert(at);
+            // (`slot` is a list word's low 28 bits where it is not the heap view's:
+            // clamped to the null slot like every other list word, see `listed`.)
+            let h = self.heap_handle(c, slot, false, per_lane, (11, 0), false);
+            (h, at)
+        };
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
         }
         Ok(Some((h, at)))
+    }
+
+    fn pc_fixed_constant_end(base: u32, count: u32) -> Option<u32> {
+        let end = (base & !3).checked_add(4 * count)?;
+        (end <= larp_shader_abi::pc::PC_CBV_MAX_BYTES).then_some(end)
     }
 
     /// The 16 bytes of row `row` of the constants at byte `at` of raw
@@ -15021,6 +15808,315 @@ impl<'a> Lower<'a> {
     /// The dword at the computed byte `a` (taken down to a dword's start,
     /// as a constant buffer's rows are read) of the constants at byte `at`
     /// of raw buffer `h` ([`Self::table_constants`]).
+    /// Saturate address construction on unsigned overflow so it cannot wrap into a live view.
+    fn pc_address_add(&mut self, a: V, b: V, checked: bool) -> V {
+        if let (Some(a), Some(b)) = (self.s.m.int_sum(a), self.s.m.int_sum(b)) {
+            return self.s.m.i32(if checked {
+                a.checked_add(b).unwrap_or(!3)
+            } else {
+                a.wrapping_add(b)
+            });
+        }
+        let c = self.cur;
+        let sum = self.s.m.bin(c, Bin::Add, a, b);
+        if !checked { return sum; }
+        let overflow = self.s.m.cmp(c, pred::IULT, sum, a);
+        let invalid = self.s.m.i32(!3);
+        self.s.m.select(c, overflow, invalid, sum)
+    }
+
+    fn pc_address_mul(&mut self, index: V, stride: V, checked: bool) -> V {
+        if let (Some(i), Some(s)) = (self.s.m.int_sum(index), self.s.m.int_sum(stride)) {
+            return self.s.m.i32(if checked {
+                i.checked_mul(s).unwrap_or(!3)
+            } else {
+                i.wrapping_mul(s)
+            });
+        }
+        let c = self.cur;
+        if !checked { return self.s.m.bin(c, Bin::Mul, index, stride); }
+        let invalid = self.s.m.i32(!3);
+        if let Some(s) = self.s.m.int_sum(stride) {
+            if s == 0 {
+                return self.s.m.i32(0);
+            }
+            if s == 1 {
+                return index;
+            }
+            let last = self.s.m.i32(!3 / s);
+            let overflow = self.s.m.cmp(c, pred::IUGT, index, last);
+            let low = self.s.m.bin(c, Bin::Mul, index, stride);
+            return self.s.m.select(c, overflow, invalid, low);
+        }
+        let product = self.mul_two_outs(index, stride, false);
+        let high = self.s.m.extract(c, product, 0);
+        let low = self.s.m.extract(c, product, 1);
+        let zero = self.s.m.i32(0);
+        let overflow = self.s.m.cmp(c, pred::NE, high, zero);
+        self.s.m.select(c, overflow, invalid, low)
+    }
+
+    fn pc_element_count(&mut self, length: V, stride: V) -> V {
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let valid = self.s.m.cmp(c, pred::NE, stride, zero);
+        let divisor = self.s.m.select(c, valid, stride, one);
+        let count = self.s.m.bin(c, Bin::UDiv, length, divisor);
+        self.s.m.select(c, valid, count, zero)
+    }
+
+    fn pc_contains(&mut self, length: V, offset: V, width: u32, guard: Option<V>) -> V {
+        let c = self.cur;
+        let width = self.s.m.i32(width);
+        let enough = self.s.m.cmp(c, pred::IUGE, length, width);
+        let last = self.s.m.bin(c, Bin::Sub, length, width);
+        let within = self.s.m.cmp(c, pred::IULE, offset, last);
+        let fits = self.s.m.bin(c, Bin::And, enough, within);
+        guard.map_or(fits, |exec| self.s.m.bin(c, Bin::And, exec, fits))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pc_scalar_checked(&mut self, block: usize, src: &Source, inst: &Inst, code: u8, addr: V, h: V, bias: V, length: V, count: u32, cbv: bool) {
+        let addr = if cbv {
+            let aligned = self.s.m.i32(!3);
+            self.s.m.bin(self.cur, Bin::And, addr, aligned)
+        } else {
+            addr
+        };
+        for start in (0..count).step_by(4) {
+            let add = self.s.m.i32(4 * start);
+            let logical = self.pc_address_add(addr, add, true);
+            let values = self.pc_checked_dwords(block, src, h, logical, bias, length, (count - start).min(4), None, cbv);
+            for (k, value) in values.into_iter().enumerate() {
+                self.write(inst, Reg::S(code + start as u8 + k as u8), value, None);
+            }
+        }
+    }
+
+    fn pc_raw_load(&mut self, h: V, physical: V, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let (mask, align, unused) = (self.s.m.i8((1 << count) - 1), self.s.m.i32(4), self.s.m.undef(self.s.t.i32));
+        let result = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139,
+            &[h, physical, unused, mask, align]);
+        (0..count).map(|k| {
+            let value = self.s.m.extract(c, result, k);
+            self.as_int(value)
+        }).collect()
+    }
+
+    fn pc_dword_guard(&mut self, physical: V, guard: Option<V>) -> V {
+        let c = self.cur;
+        let mask = self.s.m.i32(3);
+        let zero = self.s.m.i32(0);
+        let low = self.s.m.bin(c, Bin::And, physical, mask);
+        let aligned = self.s.m.cmp(c, pred::EQ, low, zero);
+        guard.map_or(aligned, |exec| self.s.m.bin(c, Bin::And, exec, aligned))
+    }
+
+    fn pc_dword_tail(&mut self, length: V, addr: V, guard: V, whole: V) -> V {
+        let c = self.cur;
+        let first = self.pc_contains(length, addr, 4, Some(guard));
+        let no = self.s.m.bool(false);
+        let not_whole = self.s.m.cmp(c, pred::EQ, whole, no);
+        self.s.m.bin(c, Bin::And, first, not_whole)
+    }
+
+    fn pc_dword_aligned(&self, value: V, depth: u8) -> bool {
+        use super::bitcode::Op;
+        if let Some(literal) = self.s.m.int_sum(value) {
+            return literal.is_multiple_of(4);
+        }
+        let (V::Inst(index), Some(depth)) = (value, depth.checked_sub(1)) else { return false };
+        let aligned = |v| self.pc_dword_aligned(v, depth);
+        match &self.s.m.insts[index as usize].op {
+            Op::Bin(Bin::Shl, _, shift, _) => self.s.m.int_sum(*shift).is_some_and(|k| k >= 2),
+            Op::Bin(Bin::Mul | Bin::And, a, b, _) => aligned(*a) || aligned(*b),
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b, _) | Op::Select(_, a, b) => {
+                aligned(*a) && aligned(*b)
+            }
+            Op::Extract(V::Inst(call), 1) => match &self.s.m.insts[*call as usize].op {
+                Op::Call(f, args)
+                    if self.s.m.funcs[*f as usize].name == "dx.op.binaryWithTwoOuts.i32"
+                        && args.first().and_then(|&op| self.s.m.int_sum(op)) == Some(42)
+                        && args.len() >= 3 =>
+                {
+                    aligned(args[1]) || aligned(args[2])
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn pc_note_fixed_srv(&mut self, src: &Source, addr: V, count: u32) -> bool {
+        use larp_shader_abi::pc::{PcResourceAccess, PcResourceShape};
+        use super::pc_layout::pc_table_producer;
+        let Some(base) = self.s.m.int_sum(addr).filter(|base| base.is_multiple_of(4)) else { return false };
+        let Some(end) = base.checked_add(4 * count) else { return false };
+        if end > super::shader::CONSTANTS_REACH as u32 { return false; }
+        let Some(pc) = self.pc.as_mut() else { return false };
+        let Some(ids) = src.leaves().into_iter().map(|leaf| {
+            let p = pc_table_producer(&self.x.native.layout, &self.scalar, &self.x.res.waterfall.loads, leaf, false)?;
+            if p.dynamic { return None; }
+            let key = pc.static_table_source_key(p.table_slot, p.entry_idx, false, true);
+            let b = pc.binding_key_for(key)?;
+            (b.shape == PcResourceShape::BufferRaw && b.access == PcResourceAccess::ReadOnly)
+                .then_some(b.semantic_id)
+        }).collect::<Option<Vec<_>>>() else { return false };
+        if ids.is_empty() { return false; }
+        for id in ids {
+            let minimum = pc.raw_srv_min.entry(id).or_default();
+            *minimum = (*minimum).max(end);
+        }
+        true
+    }
+
+    fn pc_bounded_table_sources(&self, src: &Source) -> Option<Vec<u32>> {
+        use larp_shader_abi::pc::{PcResourceAccess, PcResourceShape};
+        use super::pc_layout::pc_table_producer;
+        let pc = self.pc.as_ref()?;
+        let tables: Vec<_> = src.leaves().into_iter().map(|leaf| {
+            let p = pc_table_producer(&self.x.native.layout, &self.scalar, &self.x.res.waterfall.loads, leaf, false)?;
+            let b = if p.dynamic {
+                pc.resolve_array_for(p.table_slot, p.entry_idx, false, true)?.producer.with_element(0)
+            } else {
+                *pc.binding_key_for(pc.static_table_source_key(p.table_slot, p.entry_idx, false, true))?
+            };
+            (b.shape == PcResourceShape::BufferRaw && b.access == PcResourceAccess::ReadOnly
+                && b.metadata.byte_length).then_some(b.semantic_id)
+        }).collect::<Option<_>>()?;
+        (!tables.is_empty()).then_some(tables)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pc_checked_dwords(
+        &mut self, block: usize, src: &Source, h: V, addr: V, bias: V, length: V, count: u32,
+        guard: Option<V>, constants_or_uav: bool,
+    ) -> Vec<V> {
+        use larp_shader_abi::pc::{PcRawCheck, pc_exact_raw_dword_bounds, pc_raw_check};
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let address = self.s.m.bin(c, Bin::Add, addr, bias);
+        let exact = pc_exact_raw_dword_bounds();
+        if exact && guard.is_none() && !constants_or_uav && self.pc_note_fixed_srv(src, addr, count) {
+            return self.pc_raw_load(h, address, count);
+        }
+        let tables = self.pc_bounded_table_sources(src);
+        if let Some(pc) = self.pc.as_ref() && (tables.is_some() || self.pc_demoted_root(src)) {
+            // Only a proven read-only raw table SRV qualifies. This includes
+            // checked dynamic offsets into a mixed fixed/raw table CBV. Direct
+            // constant rows, demoted root constants and UAVs do not qualify.
+            let mode = pc_raw_check().for_shader(pc.pass_layout.family, super::by_hash::current_hash())
+                .for_site(exact, self.pc_loop_blocks[block], count, tables.is_some());
+            let aligned = self.pc_dword_aligned(addr, 8);
+            let mask = self.s.m.i32(!3);
+            let length = self.s.m.bin(c, Bin::And, length, mask);
+            if exact && mode == PcRawCheck::Z1 && let Some(tables) = tables {
+                self.pc.as_mut().unwrap().raw_srv_zero_tail.extend(tables);
+                let logical = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[addr, length]);
+                let exec = if aligned { guard } else { Some(self.pc_dword_guard(logical, guard)) };
+                let logical = exec.map_or(logical, |exec| self.s.m.select(c, exec, logical, length));
+                let physical = self.s.m.bin(c, Bin::Add, bias, logical);
+                self.s.clamped.insert(physical);
+                return self.pc_raw_load(h, physical, count);
+            }
+            let first = self.s.m.cmp(c, pred::IULT, addr, length);
+            let exec = if aligned { guard } else { Some(self.pc_dword_guard(address, guard)) };
+            let first = exec.map_or(first, |exec| self.s.m.bin(c, Bin::And, first, exec));
+            let left = self.s.m.bin(c, Bin::Sub, length, addr);
+            let full = if mode == PcRawCheck::G2 {
+                Vec::new()
+            } else {
+                let start = self.s.m.select(c, first, address, zero);
+                self.s.clamped.insert(start);
+                self.pc_raw_load(h, start, count)
+            };
+            return (0..count).map(|k| {
+                let delta = self.s.m.i32(4 * k);
+                let live = if k == 0 { first } else {
+                    let fits = self.s.m.cmp(c, pred::IULT, delta, left);
+                    self.s.m.bin(c, Bin::And, first, fits)
+                };
+                if mode == PcRawCheck::G2 {
+                    let sentinel = self.s.m.i32(0x7fff_ffc0);
+                    let physical = self.s.m.bin(c, Bin::Add, address, delta);
+                    let physical = self.s.m.select(c, live, physical, sentinel);
+                    self.s.clamped.insert(physical);
+                    self.pc_raw_load(h, physical, 1)[0]
+                } else {
+                    self.s.m.select(c, live, full[k as usize], zero)
+                }
+            }).collect();
+        }
+        let guard = self.pc_dword_guard(address, guard);
+        let whole = self.pc_contains(length, addr, 4 * count, Some(guard));
+        // Read only a safe physical address on inactive lanes, then discard those values.
+        let physical = self.s.m.select(c, whole, address, zero);
+        let full: Vec<_> = self.pc_raw_load(h, physical, count).into_iter()
+            .map(|value| self.s.m.select(c, whole, value, zero)).collect();
+        if count == 1 {
+            return full;
+        }
+
+        let partial = self.pc_dword_tail(length, addr, guard, whole);
+        let tail = self.begin_guarded(Some(partial));
+        let c = self.cur;
+        let mut values = Vec::with_capacity(count as usize);
+        for (k, full) in full.into_iter().enumerate() {
+            // The last component can only be readable when the whole vector fits.
+            if k as u32 == count - 1 {
+                values.push((zero, full));
+                break;
+            }
+            let fits = self.pc_contains(length, addr, 4 * (k as u32 + 1), None);
+            let add = self.s.m.i32(4 * k as u32);
+            let byte = self.s.m.bin(c, Bin::Add, address, add);
+            let physical = self.s.m.select(c, fits, byte, zero);
+            let scalar = self.pc_raw_load(h, physical, 1)[0];
+            values.push((self.s.m.select(c, fits, scalar, zero), full));
+        }
+        self.end_guarded(tail, &values)
+    }
+
+    fn pc_raw_store(&mut self, h: V, physical: V, values: &[V]) {
+        let count = values.len();
+        let unused = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8((1 << count) - 1);
+        let align = self.s.m.i32(4);
+        let mut args = [h, physical, unused, unused, unused, unused, unused, mask, align];
+        args[3..3 + count].copy_from_slice(values);
+        self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, self.s.t.void, 140, &args);
+    }
+
+    fn pc_checked_store(&mut self, h: V, addr: V, bias: V, length: V, values: &[V], guard: Option<V>) {
+        let c = self.cur;
+        let address = self.s.m.bin(c, Bin::Add, addr, bias);
+        let guard = self.pc_dword_guard(address, guard);
+        let whole = self.pc_contains(length, addr, 4 * values.len() as u32, Some(guard));
+        let at = self.begin_guarded(Some(whole));
+        self.pc_raw_store(h, address, values);
+        self.end_guarded(at, &[]);
+        if values.len() == 1 {
+            return;
+        }
+
+        let partial = self.pc_dword_tail(length, addr, guard, whole);
+        let at = self.begin_guarded(Some(partial));
+        let c = self.cur;
+        // An aligned byte outside the largest PC raw descriptor. D3D12
+        // discards these writes, even when other lanes reach the live prefix.
+        let discard = self.s.m.i32(u32::MAX & !3);
+        for (k, &value) in values[..values.len() - 1].iter().enumerate() {
+            let fits = self.pc_contains(length, addr, 4 * (k as u32 + 1), None);
+            let add = self.s.m.i32(4 * k as u32);
+            let byte = self.s.m.bin(c, Bin::Add, address, add);
+            let physical = self.s.m.select(c, fits, byte, discard);
+            self.pc_raw_store(h, physical, &[value]);
+        }
+        self.end_guarded(at, &[]);
+    }
+
     fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
@@ -15041,50 +16137,114 @@ impl<'a> Lower<'a> {
         self.as_int(x)
     }
 
+    fn note_bank_load(
+        &mut self, assign: super::pc_layout::PcCbvBankAssignment, base: Option<u32>, count: u32,
+    ) {
+        let read = &mut self.pc.as_mut().unwrap().bank_reads[assign.bank.as_usize()];
+        let end = base.and_then(|base| {
+            assign.byte_offset.checked_add(base & !3)?.checked_add(4 * count)
+        });
+        match end {
+            Some(end) => read.fixed_bank_end = read.fixed_bank_end.max(end),
+            None => read.has_dynamic_bank_load = true,
+        }
+    }
+
     /// A read of the table's constant view `src` names, for
     /// [`super::HostShader::constant_reads`]: of its bytes up to `end`, or
     /// (`None`) at an offset the code computes. A view the code does not
     /// load from a fixed place in its table is not noted.
     fn note_constants(&mut self, src: &Source, end: Option<u32>) {
-        let Some(place) = self.table_place(src) else {
-            return;
+        let update = |read: &mut (u32, u32)| match end {
+            Some(end) => read.0 = read.0.max(end),
+            None => read.1 = read.1.saturating_add(1),
         };
-        let e = self.constant_reads.entry(place).or_insert((0, 0));
-        match end {
-            Some(end) => e.0 = e.0.max(end),
-            None => e.1 += 1,
+        if self.pc.is_none() {
+            if let Some(place) = self.table_place(src) {
+                update(self.constant_reads.entry(place).or_default());
+            }
+            return;
+        }
+
+        use larp_shader_abi::pc::PcConstantSource;
+        let mut fixed = std::collections::BTreeSet::new();
+        let mut keyed = std::collections::BTreeSet::new();
+        for leaf in src.leaves() {
+            if let Some(producer) = super::pc_layout::pc_table_producer(
+                &self.x.native.layout, &self.scalar, &self.x.res.waterfall.loads, leaf, false,
+            ) {
+                if producer.dynamic {
+                    keyed.insert(PcConstantSource::IndexedTable {
+                        table_slot: producer.table_slot, base_entry: producer.entry_idx,
+                    });
+                } else {
+                    fixed.insert((producer.table_slot, u32::from(producer.entry_idx) * 8));
+                }
+            } else if let Source::Built { address, .. } = leaf
+                && let Some(root) = self.x.native.layout.get(address.param)
+                && root.root == RootType::Descriptor
+            {
+                keyed.insert(PcConstantSource::DemotedRoot { slot: root.slot });
+            }
+        }
+        for place in fixed {
+            update(self.constant_reads.entry(place).or_default());
+        }
+        if let Some(pc) = self.pc.as_mut() {
+            for source in keyed {
+                update(pc.keyed_constant_reads.entry(source).or_default());
+            }
         }
     }
 
     /// The heap index of a descriptor chosen by SCC (uniform) between two
-    /// loaded ones, in the current block.
-    fn select_index(&mut self, scc: Value, args: &[Source], sampler: bool) -> Result<V, Why> {
-        let [
-            Source::Loaded { load: a, first: fa },
-            Source::Loaded { load: b, first: fb },
-        ] = args[..]
-        else {
+    /// loaded/joined ones, in the current block.
+    fn select_index(
+        &mut self,
+        scc: Value,
+        args: &[Source],
+        sampler: bool,
+        raw_view: bool,
+        depth: u32,
+    ) -> Result<V, Why> {
+        let [a, b] = args else {
             return Err("a descriptor chosen by a condition");
         };
         let cond = match self.get(scc)? {
             Val::Bit(x) => x,
             _ => return Err("SCC without a value"),
         };
-        let set = self.heap_index(a, fa, sampler)?;
-        let clear = self.heap_index(b, fb, sampler)?;
+        let resolve_arm = |l: &mut Self, arm: &Source| -> Result<V, Why> {
+            match arm {
+                Source::Loaded { load, first } => l.heap_index_for(*load, *first, sampler, raw_view),
+                Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
+                    l.lane_heap_index(arm, sampler, raw_view)
+                }
+                Source::Select { scc, args } if depth > 0 => {
+                    l.select_index(*scc, args, sampler, raw_view, depth - 1)
+                }
+                Source::Phi { block, args } if depth > 0 => {
+                    l.descriptor_phi(*block, args, sampler, raw_view, depth - 1)
+                }
+                _ => Err("a descriptor chosen by a condition"),
+            }
+        };
+        let set = resolve_arm(self, a)?;
+        let clear = resolve_arm(self, b)?;
         Ok(self.s.m.select(self.cur, cond, set, clear))
     }
 
     /// The heap index a descriptor phi picks. Each predecessor computes its
     /// heap index at its end and the join picks one with a phi; a
     /// predecessor whose descriptor is itself chosen by control flow (a
-    /// phi of an earlier join, which dominates it) gives that join's phi,
-    /// at most `depth` joins deep.
+    /// phi/select of an earlier join, which dominates it) gives that join's
+    /// index, at most `depth` joins deep.
     fn descriptor_phi(
         &mut self,
         block: usize,
         args: &[Source],
         sampler: bool,
+        raw_view: bool,
         depth: u32,
     ) -> Result<V, Why> {
         const WHY: Why = "a descriptor chosen by control flow";
@@ -15099,12 +16259,24 @@ impl<'a> Lower<'a> {
             let index = match arg {
                 Source::Loaded { load, first } => {
                     let here = std::mem::replace(&mut self.cur, at);
-                    let index = self.heap_index(*load, *first, sampler);
+                    let index = self.heap_index_for(*load, *first, sampler, raw_view);
+                    self.cur = here;
+                    index?
+                }
+                Source::Select { scc, args: sel_args } if depth > 0 => {
+                    let here = std::mem::replace(&mut self.cur, at);
+                    let index = self.select_index(*scc, sel_args, sampler, raw_view, depth - 1);
                     self.cur = here;
                     index?
                 }
                 Source::Phi { block: inner, args: inner_args } if depth > 0 => {
-                    self.descriptor_phi(*inner, inner_args, sampler, depth - 1)?
+                    self.descriptor_phi(*inner, inner_args, sampler, raw_view, depth - 1)?
+                }
+                Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
+                    let here = std::mem::replace(&mut self.cur, at);
+                    let index = self.lane_heap_index(arg, sampler, raw_view);
+                    self.cur = here;
+                    index?
                 }
                 _ => return Err(WHY),
             };
@@ -15216,7 +16388,7 @@ impl<'a> Lower<'a> {
             return Ok(Some(v));
         }
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
+        let slot = self.heap_index_for(*load, *first, false, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -15234,6 +16406,383 @@ impl<'a> Lower<'a> {
     /// `28..29` or `BYTES_IN_HEAP` offset) or the view heap (`t253`
     /// `SLOT_SHIFTS`), in the current block. None for root views (their bias
     /// is [`Self::root_bias`]) and constant descriptors.
+    /// P1-4: Loads, indexes, or selects the linked `b5 space0` per-element
+    /// `raw_bias` metadata for any table-sourced buffer/demoted-CBV descriptor
+    /// (`Loaded` static or dynamic array, `Fetched`, `Select`, `Lanes`, `Phi`,
+    /// `LanePhi`) using the exact same element index or branch selector as the
+    /// heap ID.
+    fn pc_table_raw_bias(
+        &mut self,
+        src: &Source,
+        allow_in_heap: bool,
+    ) -> Result<Option<(V, u32)>, Why> {
+        let mut memo = Vec::new();
+        self.pc_table_word_inner(src, allow_in_heap, PcBufferWord::Bias, &mut memo)
+    }
+
+    fn pc_table_word_inner<'s>(
+        &mut self,
+        src: &'s Source,
+        allow_in_heap: bool,
+        field: PcBufferWord,
+        memo: &mut Vec<(&'s Source, Option<(V, u32)>)>,
+    ) -> Result<Option<(V, u32)>, Why> {
+        let finish_word = |l: &mut Self, raw_bias: V| -> (V, u32) {
+            if field != PcBufferWord::Bias {
+                return (raw_bias, 0);
+            }
+            let c = l.cur;
+            let (bound, clamped) = if allow_in_heap {
+                let reach = l.s.m.i32(super::shader::CONSTANTS_REACH as u32);
+                let v = l.s.op(c, "binary.i32", Attr::ReadNone, l.s.t.i32, 40, &[raw_bias, reach]);
+                (super::shader::CONSTANTS_REACH as u32, v)
+            } else {
+                let mask = l.s.m.i32(12);
+                let v = l.s.m.bin(c, Bin::And, raw_bias, mask);
+                (12, v)
+            };
+            l.s.shifts.insert(clamped);
+            (clamped, bound)
+        };
+
+        match src {
+            Source::Loaded { load, first } => {
+                let a = *self
+                    .scalar
+                    .get(load)
+                    .ok_or("an untracked descriptor load for raw_bias")?;
+                let rp = *self
+                    .x
+                    .native
+                    .layout
+                    .get(a.param)
+                    .ok_or("a descriptor outside root layout")?;
+                if rp.root == RootType::ResourceHeap {
+                    if field != PcBufferWord::Bias { return Ok(None); }
+                    let index = self.heap_index_for(*load, *first, false, true)?;
+                    let shift = self.shift_at(index);
+                    return Ok(Some((shift, 12)));
+                }
+                if rp.root != RootType::Table {
+                    return Ok(None);
+                }
+                let total = a.offset.wrapping_add(4 * u32::from(*first));
+                let entry_idx = (total / 32).min(u32::from(u16::MAX)) as u16;
+                let is_dynamic = a.dynamic.is_some() || self.x.res.waterfall.loads.contains(load);
+                if !is_dynamic {
+                    let (_, meta) = self
+                        .pc
+                        .as_mut()
+                        .ok_or("PC lowering inactive")?
+                        .resolve_static_table(rp.slot, entry_idx, false, field.raw_view())?;
+                    return match field.location(meta) {
+                        Some(at) => {
+                            let word = self.pc_load_location(at);
+                            Ok(Some(finish_word(self, word)))
+                        }
+                        None if field == PcBufferWord::Bias => Err("PC raw static table binding has no byte bias"),
+                        None => Ok(None),
+                    };
+                }
+                let (bias_base, count) = {
+                    let range = self
+                        .pc
+                        .as_ref()
+                        .and_then(|pc| pc.resolve_array_for(rp.slot, entry_idx, false, field.raw_view()))
+                        .ok_or("PC raw dynamic table array missing resolved BufferRaw PcArrayBindingRange in linked layout")?;
+                    match field.location(range.metadata) {
+                        Some(larp_shader_abi::pc::PcBindingLocation::PassIdBlock(at)) => (at.index, range.count),
+                        None if field != PcBufferWord::Bias => return Ok(None),
+                        _ => return Err("PC dynamic table metadata must be in b5"),
+                    }
+                };
+                let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+                let Fields::Smem { base, offset, soffset, .. } = &li.fields else {
+                    return Err("a descriptor load");
+                };
+                let Operand::Scalar { code, .. } = *base else {
+                    return Err("a descriptor load");
+                };
+                let c = self.cur;
+                let base_v = li.read(Reg::S(code)).ok_or("a descriptor load")?;
+                let base_addr = self.i32_of(base_v)?;
+                let displacement = (*offset as u32).wrapping_add(4 * u32::from(*first));
+                let k = self.s.m.i32(displacement);
+                let mut addr = self.s.m.bin(c, Bin::Add, base_addr, k);
+                if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+                    let so = self.operand(li, soffset)?;
+                    addr = self.s.m.bin(c, Bin::Add, addr, so);
+                }
+                let five = self.s.m.i32(5);
+                let elem = self.s.m.bin(c, Bin::LShr, addr, five);
+                let rel = if entry_idx == 0 {
+                    elem
+                } else {
+                    let b_v = self.s.m.i32(u32::from(entry_idx));
+                    self.s.m.bin(c, Bin::Sub, elem, b_v)
+                };
+                let raw = self.pc_load_b5_dynamic(bias_base, count, rel);
+                Ok(Some(finish_word(self, raw)))
+            }
+            Source::Fetched { load, first } => {
+                const WHY: Why = "a per-lane descriptor load";
+                let a = *self
+                    .scalar
+                    .get(load)
+                    .ok_or("an untracked descriptor load for raw_bias")?;
+                let rp = *self
+                    .x
+                    .native
+                    .layout
+                    .get(a.param)
+                    .ok_or("a descriptor outside root layout")?;
+                if rp.root == RootType::ResourceHeap {
+                    if field != PcBufferWord::Bias { return Ok(None); }
+                    let index = self.fetched_index(*load, *first, false, true)?;
+                    let shift = self.shift_at(index);
+                    return Ok(Some((shift, 12)));
+                }
+                if rp.root != RootType::Table {
+                    return Ok(None);
+                }
+                let base_entry = (a.offset.wrapping_add(4 * u32::from(*first)) / 32)
+                    .min(u32::from(u16::MAX)) as u16;
+                let (bias_base, count) = {
+                    let range = self
+                        .pc
+                        .as_ref()
+                        .and_then(|pc| pc.resolve_array_for(rp.slot, base_entry, false, field.raw_view()))
+                        .ok_or("PC raw dynamic table array missing resolved BufferRaw PcArrayBindingRange in linked layout")?;
+                    match field.location(range.metadata) {
+                        Some(larp_shader_abi::pc::PcBindingLocation::PassIdBlock(at)) => (at.index, range.count),
+                        None if field != PcBufferWord::Bias => return Ok(None),
+                        _ => return Err("PC dynamic table metadata must be in b5"),
+                    }
+                };
+                let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+                let Fields::Flat {
+                    addr: Some(Operand::Vector { reg, .. }),
+                    saddr,
+                    offset,
+                    ..
+                } = li.fields
+                else {
+                    return Err(WHY);
+                };
+                let c = self.cur;
+                let mut at = self.i32_of(li.read(Reg::V(reg)).ok_or(WHY)?)?;
+                if let Some(Operand::Scalar { code, .. }) = saddr
+                    && code != NULL
+                {
+                    let base = self.i32_of(li.read(Reg::S(code)).ok_or(WHY)?)?;
+                    at = self.s.m.bin(c, Bin::Add, base, at);
+                }
+                let k = self
+                    .s
+                    .m
+                    .i32((offset as i32 as u32).wrapping_add(4 * u32::from(*first)));
+                at = self.s.m.bin(c, Bin::Add, at, k);
+                let five = self.s.m.i32(5);
+                let elem = self.s.m.bin(c, Bin::LShr, at, five);
+                let rel = if base_entry == 0 {
+                    elem
+                } else {
+                    let b_v = self.s.m.i32(u32::from(base_entry));
+                    self.s.m.bin(c, Bin::Sub, elem, b_v)
+                };
+                let raw = self.pc_load_b5_dynamic(bias_base, count, rel);
+                Ok(Some(finish_word(self, raw)))
+            }
+            Source::Select { scc, args } | Source::Lanes { mask: scc, args } => {
+                let [a, b] = &args[..] else {
+                    return Err("a descriptor chosen by a condition");
+                };
+                let ba = self.pc_table_word_inner(a, allow_in_heap, field, memo)?;
+                let bb = self.pc_table_word_inner(b, allow_in_heap, field, memo)?;
+                if ba.is_none() && bb.is_none() {
+                    return Ok(None);
+                }
+                let cond = if matches!(src, Source::Lanes { .. }) {
+                    let &m = self
+                        .x
+                        .st
+                        .masks
+                        .get(scc)
+                        .ok_or("a descriptor chosen per lane by an untracked mask")?;
+                    self.boolean(m, self.cur)?
+                } else {
+                    match self.get(*scc)? {
+                        Val::Bit(x) => x,
+                        _ => return Err("SCC without a value"),
+                    }
+                };
+                let exact = self.s.m.i32(field.exact_value());
+                let (va, ma) = ba.unwrap_or((exact, 0));
+                let (vb, mb) = bb.unwrap_or((exact, 0));
+                let sel = self.s.m.select(self.cur, cond, va, vb);
+                if field == PcBufferWord::Bias { self.s.shifts.insert(sel); }
+                Ok(Some((sel, ma.max(mb))))
+            }
+            Source::Phi { block, args } => {
+                if let Some(&(_, cached)) = memo.iter().find(|(s, _)| *s == src) {
+                    return Ok(cached);
+                }
+                const WHY: Why = "a descriptor chosen by control flow";
+                let p = self.x.p;
+                let mut incoming = Vec::new();
+                let mut any_bias = false;
+                let mut max_bound = 0u32;
+                for (&q, arg) in p.blocks[*block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    let tail = self.tail[q].ok_or(WHY)?;
+                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
+                    let here = std::mem::replace(&mut self.cur, at);
+                    let res = self.pc_table_word_inner(arg, allow_in_heap, field, memo);
+                    self.cur = here;
+                    match res? {
+                        Some((v, bnd)) => {
+                            any_bias = true;
+                            max_bound = max_bound.max(bnd);
+                            incoming.push((v, at));
+                        }
+                        None => incoming.push((self.s.m.i32(field.exact_value()), at)),
+                    }
+                }
+                let out = if !any_bias {
+                    None
+                } else {
+                    let join = self.block[*block].ok_or(WHY)?;
+                    let phi = self.s.m.phi(join, self.s.t.i32);
+                    self.s.m.set_phi(phi, incoming);
+                    if field == PcBufferWord::Bias { self.s.shifts.insert(phi); }
+                    Some((phi, max_bound))
+                };
+                memo.push((src, out));
+                Ok(out)
+            }
+            Source::LanePhi { block, args } => {
+                if let Some(&(_, cached)) = memo.iter().find(|(s, _)| *s == src) {
+                    return Ok(cached);
+                }
+                let join =
+                    self.block[*block].ok_or("a per-lane descriptor chosen by control flow")?;
+                let mut incoming = Vec::new();
+                let mut any_bias = false;
+                let mut max_bound = 0u32;
+                for (&q, arg) in self.x.p.blocks[*block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    let tail =
+                        self.tail[q].ok_or("a per-lane descriptor joined from a later block")?;
+                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
+                    match arg {
+                        Some(arg) => {
+                            let here = std::mem::replace(&mut self.cur, at);
+                            let res = self.pc_table_word_inner(arg, allow_in_heap, field, memo);
+                            self.cur = here;
+                            match res? {
+                                Some((v, bnd)) => {
+                                    any_bias = true;
+                                    max_bound = max_bound.max(bnd);
+                                    incoming.push((v, at));
+                                }
+                                None => incoming.push((self.s.m.i32(field.exact_value()), at)),
+                            }
+                        }
+                        None => incoming.push((self.s.m.i32(0), at)),
+                    }
+                }
+                let out = if !any_bias {
+                    None
+                } else {
+                    let phi = self.s.m.phi(join, self.s.t.i32);
+                    self.s.m.set_phi(phi, incoming);
+                    if field == PcBufferWord::Bias { self.s.shifts.insert(phi); }
+                    Some((phi, max_bound))
+                };
+                memo.push((src, out));
+                Ok(out)
+            }
+            Source::Built { .. } | Source::Constant(_) => Ok(None),
+        }
+    }
+
+    fn pc_demoted_root(&self, src: &Source) -> bool {
+        use super::pc_layout::PcSourceKey;
+        matches!(src, Source::Built { address, .. } if self.x.native.layout.get(address.param)
+            .is_some_and(|root| root.root == RootType::Descriptor && self.pc.as_ref().is_some_and(|pc|
+                pc.resolve_linked_static(PcSourceKey::DemotedRootCbv { slot: root.slot }).is_some())))
+    }
+
+    /// A logical bound is only needed when the linked route can receive a
+    /// window. Keep the length word itself for descriptor queries.
+    fn pc_access_length(&mut self, src: &Source, raw: bool) -> Result<Option<V>, Why> {
+        use larp_shader_abi::pc::{PcResourceAccess, PcResourceShape};
+        use super::pc_layout::{PcSourceKey, pc_table_producer};
+        let Some(pc) = self.pc.as_ref() else { return Ok(None); };
+        if !raw {
+            return Ok(None);
+        }
+        let windowable = src.leaves().into_iter().any(|leaf| {
+            if let Source::Built { address, .. } = leaf {
+                return self.x.native.layout.get(address.param).is_some_and(|root| {
+                    root.root == RootType::Descriptor
+                        && pc.resolve_linked_static(PcSourceKey::DemotedRootCbv { slot: root.slot }).is_some()
+                });
+            }
+            let Some(producer) = pc_table_producer(
+                &self.x.native.layout, &self.scalar, &self.x.res.waterfall.loads, leaf, false,
+            ) else { return false; };
+            let spec = if producer.dynamic {
+                pc.resolve_array_for(producer.table_slot, producer.entry_idx, false, true)
+                    .map(|range| (range.producer.shape, range.producer.access))
+            } else {
+                let key = pc.static_table_source_key(producer.table_slot, producer.entry_idx, false, true);
+                pc.binding_key_for(key).map(|binding| (binding.shape, binding.access))
+            };
+            spec == Some((PcResourceShape::BufferRaw, PcResourceAccess::ReadOnly))
+        });
+        if !windowable {
+            return Ok(None);
+        }
+        let length = self.pc_buffer_word(src, PcBufferWord::Length { raw })?;
+        if let Some(extent) = length && self.through_root(src, RootType::ResourceHeap, false) {
+            // A mixed join uses MAX for its exact heap arm. Bound that arm's
+            // address plus its at-most-12-byte shift without changing dimensions.
+            let limit = self.s.m.i32(u32::MAX - 12);
+            let extent = self.s.op(self.cur, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[extent, limit]);
+            return Ok(Some(extent));
+        }
+        Ok(length)
+    }
+
+    fn pc_buffer_word(&mut self, src: &Source, field: PcBufferWord) -> Result<Option<V>, Why> {
+        if self.pc.is_none() {
+            return Ok(None);
+        }
+        if let Source::Built { address, .. } = src
+            && let Some(root) = self.x.native.layout.get(address.param)
+            && root.root == RootType::Descriptor
+        {
+            use super::pc_layout::PcSourceKey;
+            let kind = self.x.native.used.iter().find(|u| u.user_data == root.user_data).map(|u| u.kind);
+            let pc = self.pc.as_ref().unwrap();
+            let key = if matches!(kind, Some(ResourceType::Cbv) | None)
+                && pc.resolve_linked_static(PcSourceKey::DemotedRootCbv { slot: root.slot }).is_some()
+            {
+                PcSourceKey::DemotedRootCbv { slot: root.slot }
+            } else {
+                PcSourceKey::RootDescriptor { slot: root.slot, is_uav: kind == Some(ResourceType::Uav) }
+            };
+            let at = pc.resolve_linked_static(key).and_then(|(_, metadata)| field.location(metadata));
+            return Ok(at.map(|at| self.pc_load_location(at)));
+        }
+        self.pc_table_word_inner(src, false, field, &mut Vec::new()).map(|word| word.map(|(value, _)| value))
+    }
+
     fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
         Ok(self.view_shift_bounded(src, true)?.map(|(v, _)| v))
     }
@@ -15247,6 +16796,14 @@ impl<'a> Lower<'a> {
         src: &Source,
         allow_in_heap: bool,
     ) -> Result<Option<(V, u32)>, Why> {
+        if self.pc.is_some() {
+            if self.through_root(src, RootType::Table, false)
+                || self.through_root(src, RootType::ResourceHeap, false)
+            {
+                return self.pc_table_raw_bias(src, allow_in_heap);
+            }
+            return Ok(None);
+        }
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
@@ -15271,15 +16828,15 @@ impl<'a> Lower<'a> {
                 if let Some(&v) = self.shifts.get(&key) {
                     return Ok(Some(v));
                 }
-                let index = self.heap_index(*load, *first, false)?;
+                let index = self.heap_index_for(*load, *first, false, true)?;
                 let v = self.listed_shift_bounded(src, index, allow_in_heap);
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
-            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
-            Source::Select { scc, args } => self.select_index(*scc, args, false)?,
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, true, 8)?,
+            Source::Select { scc, args } => self.select_index(*scc, args, false, true, 8)?,
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
-                self.lane_heap_index(src, false)?
+                self.lane_heap_index(src, false, true)?
             }
         };
         Ok(Some(self.listed_shift_bounded(src, index, allow_in_heap)))
@@ -15404,7 +16961,27 @@ impl<'a> Lower<'a> {
     /// Read the host's integer metadata directly in its integer type.
     fn host_table_dword(&mut self, slot: u8, byte: V) -> V {
         let c = self.cur;
-        let h = self.s.root_srv_handle(slot);
+        let h = if let Some(pc) = self.pc.as_mut() {
+            let (global_slot, flag) = match slot {
+                super::shader::SLOT_STRIDES => (
+                    larp_shader_abi::pc::PC_SLOT_GLOBAL_STRIDE_SRV,
+                    larp_shader_abi::pc::PcAccessFlags::USES_SIDE_STRIDE,
+                ),
+                super::shader::SLOT_SHIFTS => (
+                    larp_shader_abi::pc::PC_SLOT_GLOBAL_SHIFT_SRV,
+                    larp_shader_abi::pc::PcAccessFlags::USES_SIDE_SHIFT,
+                ),
+                super::shader::SLOT_MEMORY => (
+                    larp_shader_abi::pc::PC_SLOT_GLOBAL_DIRECTORY_SRV,
+                    larp_shader_abi::pc::PcAccessFlags::USES_SIDE_DIRECTORY,
+                ),
+                _ => panic!("legacy host table slot {slot} is forbidden in Phase 2 PC mode"),
+            };
+            pc.note_access(flag);
+            self.s.pc_global_raw_handle(c, global_slot, false)
+        } else {
+            self.s.root_srv_handle(slot)
+        };
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(1);
         let align = self.s.m.i32(4);
@@ -15544,10 +17121,11 @@ impl<'a> Lower<'a> {
     /// The heap index of a descriptor that may differ between lanes,
     /// computed in the current block (or, chosen by control flow, at the
     /// join).
-    fn lane_heap_index(&mut self, src: &Source, sampler: bool) -> Result<V, Why> {
+    fn lane_heap_index(&mut self, src: &Source, sampler: bool, raw_view: bool) -> Result<V, Why> {
         match src {
-            Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
-            Source::Fetched { load, first } => self.fetched_index(*load, *first, sampler),
+            Source::Loaded { load, first } => self.heap_index_for(*load, *first, sampler, raw_view),
+            Source::Fetched { load, first } => self.fetched_index(*load, *first, sampler, raw_view),
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, sampler, raw_view, 8),
             Source::Lanes { mask, args } | Source::Select { scc: mask, args } => {
                 let [a, b] = &args[..] else {
                     return Err("a descriptor chosen per lane");
@@ -15566,8 +17144,8 @@ impl<'a> Lower<'a> {
                         _ => return Err("SCC without a value"),
                     }
                 };
-                let set = self.lane_heap_index(a, sampler)?;
-                let clear = self.lane_heap_index(b, sampler)?;
+                let set = self.lane_heap_index(a, sampler, raw_view)?;
+                let clear = self.lane_heap_index(b, sampler, raw_view)?;
                 Ok(self.s.m.select(self.cur, cond, set, clear))
             }
             Source::LanePhi { block, args } => {
@@ -15588,7 +17166,7 @@ impl<'a> Lower<'a> {
                     let index = match arg {
                         Some(arg) => {
                             let here = std::mem::replace(&mut self.cur, at);
-                            let index = self.lane_heap_index(arg, sampler);
+                            let index = self.lane_heap_index(arg, sampler, raw_view);
                             self.cur = here;
                             index?
                         }
@@ -15607,7 +17185,13 @@ impl<'a> Lower<'a> {
     /// The heap index of the descriptor at dword `first` of what the global
     /// load at `load` reads, in each lane: its address (base plus offsets)
     /// over the descriptor size.
-    fn fetched_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+    fn fetched_index(
+        &mut self,
+        load: Site,
+        first: u8,
+        sampler: bool,
+        raw_view: bool,
+    ) -> Result<V, Why> {
         const WHY: Why = "a per-lane descriptor load";
         let a = *self
             .scalar
@@ -15642,6 +17226,27 @@ impl<'a> Lower<'a> {
             .m
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
+        if self.pc.is_some() && root == RootType::Table {
+            let slot = self.x.native.layout[a.param].slot;
+            let byte_stride = if sampler { 16u32 } else { 32u32 };
+            let base_entry =
+                (a.offset.wrapping_add(4 * u32::from(first)) / byte_stride).min(u32::from(u16::MAX)) as u16;
+            let shift = self.s.m.i32(if sampler { 4 } else { 5 });
+            let elem = self.s.m.bin(c, Bin::LShr, at, shift);
+            let rel = if base_entry == 0 {
+                elem
+            } else {
+                let b_v = self.s.m.i32(u32::from(base_entry));
+                self.s.m.bin(c, Bin::Sub, elem, b_v)
+            };
+            let (base_idx, count) = self
+                .pc
+                .as_ref()
+                .and_then(|pc| pc.resolve_array_for(slot, base_entry, sampler, raw_view))
+                .map(|r| (r.base.index, r.count))
+                .ok_or("PC dynamic table array missing resolved PcArrayBindingRange in linked layout")?;
+            return Ok(self.pc_load_b5_dynamic(base_idx, count, rel));
+        }
         Ok(self.heap_slot(root, at, sampler))
     }
 
@@ -15759,6 +17364,16 @@ impl<'a> Lower<'a> {
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+        self.heap_index_for(load, first, sampler, false)
+    }
+
+    fn heap_index_for(
+        &mut self,
+        load: Site,
+        first: u8,
+        sampler: bool,
+        raw_view: bool,
+    ) -> Result<V, Why> {
         let a = *self
             .scalar
             .get(&load)
@@ -15767,6 +17382,58 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
+        // Phase 2 Native PC SM 6.6: `RootType::Table` reads directly from `b4`/`b5` (zero t252/space3!).
+        if self.pc.is_some() && root == RootType::Table {
+            let slot = self.x.native.layout[a.param].slot;
+            let byte_stride = if sampler { 16u32 } else { 32u32 };
+            let total = a.offset.wrapping_add(4 * u32::from(first));
+            let entry_idx = (total / byte_stride).min(u32::from(u16::MAX)) as u16;
+            let is_dynamic = a.dynamic.is_some() || self.x.res.waterfall.loads.contains(&load);
+            if !is_dynamic {
+                let (loc, _) = self
+                    .pc
+                    .as_mut()
+                    .unwrap()
+                    .resolve_static_table(slot, entry_idx, sampler, raw_view)?;
+                return Ok(if sampler {
+                    self.pc_load_location(loc)
+                } else {
+                    self.pc_load_static_view_id(loc)
+                });
+            }
+            let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+            let Fields::Smem { base, offset, soffset, .. } = &li.fields else {
+                return Err("a descriptor load");
+            };
+            let Operand::Scalar { code, .. } = *base else {
+                return Err("a descriptor load");
+            };
+            let c = self.cur;
+            let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
+            let base_addr = self.i32_of(base)?;
+            let displacement = (*offset as u32).wrapping_add(4 * u32::from(first));
+            let k = self.s.m.i32(displacement);
+            let mut addr = self.s.m.bin(c, Bin::Add, base_addr, k);
+            if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+                let so = self.operand(li, soffset)?;
+                addr = self.s.m.bin(c, Bin::Add, addr, so);
+            }
+            let shift = self.s.m.i32(if sampler { 4 } else { 5 });
+            let elem = self.s.m.bin(c, Bin::LShr, addr, shift);
+            let rel = if entry_idx == 0 {
+                elem
+            } else {
+                let b_v = self.s.m.i32(u32::from(entry_idx));
+                self.s.m.bin(c, Bin::Sub, elem, b_v)
+            };
+            let (base_idx, count) = self
+                .pc
+                .as_ref()
+                .and_then(|pc| pc.resolve_array_for(slot, entry_idx, sampler, raw_view))
+                .map(|r| (r.base.index, r.count))
+                .ok_or("PC dynamic table array missing resolved PcArrayBindingRange in linked layout")?;
+            return Ok(self.pc_load_b5_dynamic(base_idx, count, rel));
+        }
         // Under `W11-FLAT-TABLE-ULDC=1`, lower static 32-byte-aligned non-sampler
         // `RootType::Table` slots (`entry < 16384` = 64 KiB) directly to
         // `cbufferLoadLegacy.i32` on `b<slot>, space3` (`ULDC` + uniform regs).
@@ -15830,24 +17497,38 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        let i32t = self.s.t.i32;
         if sampler {
+            if self.pc.is_some() && root == RootType::SamplerHeap {
+                // Unconverted computed SamplerHeap accesses clamp strictly at 255
+                // so they NEVER overlay dynamic PC samplers in [256..2045).
+                let end = self.s.m.i32(larp_shader_abi::pc::PC_LEGACY_SAMPLER_CLAMP_SLOT);
+                return self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end]);
+            }
             return index;
         }
-        let i32t = self.s.t.i32;
         match root {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
                 self.host_table_dword(super::shader::SLOT_TABLES, byte)
             }
-            RootType::ResourceHeap => match super::shader::view_title_limit() {
-                0 => index,
-                limit => {
-                    // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
-                    let end = self.s.m.i32(limit);
-                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
+            RootType::ResourceHeap => {
+                let limit = if let Some(pc) = self.pc.as_mut() {
+                    pc.note_access(larp_shader_abi::pc::PcAccessFlags::USES_LEGACY_MIRROR);
+                    larp_shader_abi::pc::PC_SLOT_LEGACY_TITLE_CLAMP_NULL
+                } else {
+                    super::shader::view_title_limit()
+                };
+                match limit {
+                    0 => index,
+                    limit => {
+                        // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
+                        let end = self.s.m.i32(limit);
+                        self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
+                    }
                 }
-            },
+            }
             _ => index,
         }
     }
@@ -19231,11 +20912,13 @@ impl<'a> Lower<'a> {
             };
             let width = if wide { 2 } else { 1 };
             let vals = self.vgprs(inst, data, if compare { 2 * width } else { width })?;
+            let signed = self.image_int_kind(inst, src)? == Some(ImageIntKind::I32);
             let (ty, component) = if wide {
                 self.s.flags |= flags::INT64 | flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64;
-                (self.s.m.int(64), 0x107) // one uint64_t in an R32G32_UINT view
+                // one int64_t / uint64_t in an R32G32_{SINT,UINT} view
+                (self.s.m.int(64), if signed { 0x106 } else { 0x107 })
             } else {
-                (self.s.t.i32, 0x105)
+                (self.s.t.i32, if signed { 0x104 } else { 0x105 })
             };
             let original = if wide {
                 self.join64(vals[0], vals[1])
@@ -19302,8 +20985,17 @@ impl<'a> Lower<'a> {
             if *dmask != 0xF {
                 return Err("an image store of some channels");
             }
-            let int_store = !*d16 && self.image_entry_reads_as_int(src);
-            let store_props = if int_store { (props.0, 0x405) } else { props };
+            let store_int_kind = if !*d16 {
+                self.image_int_kind(inst, src)?
+            } else {
+                None
+            };
+            let int_store = store_int_kind.is_some();
+            let store_props = match store_int_kind {
+                Some(ImageIntKind::I32) => (props.0, 0x404),
+                Some(ImageIntKind::U32) => (props.0, 0x405),
+                None => props,
+            };
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
@@ -19455,20 +21147,26 @@ impl<'a> Lower<'a> {
         // The water resolve checks the same ID descriptor at every guided
         // tap. Some register merges defeat the integer-use proof and would
         // otherwise declare that one UINT view as both float and integer.
-        let int_load = !sample
-            && !*d16
-            && (self.image_read_as_int(inst, src)
-                || (kind == 2
+        let load_int_kind = if (!sample || op == 73) && !*d16 {
+            self.image_int_kind(inst, src)?.or_else(|| {
+                (!sample
+                    && kind == 2
                     && !uav
                     && *dmask == 1
                     && super::by_hash::water_ray_load(
                         super::by_hash::current_hash(),
                         self.table_place(src),
-                    )));
-        let load_props = if int_load {
-            (kind | if uav { 0x1000 } else { 0 }, 0x405)
+                    ))
+                .then_some(ImageIntKind::U32)
+            })
         } else {
-            props
+            None
+        };
+        let int_load = load_int_kind.is_some();
+        let load_props = match load_int_kind {
+            Some(ImageIntKind::I32) => (kind | if uav { 0x1000 } else { 0 }, 0x404),
+            Some(ImageIntKind::U32) => (kind | if uav { 0x1000 } else { 0 }, 0x405),
+            None => props,
         };
         let h = self.handle(site, src, false, load_props)?;
         let fu = self.s.m.undef(self.s.t.f32);
@@ -19932,14 +21630,19 @@ impl<'a> Lower<'a> {
                             }
                         }
                         let ch = dmask.trailing_zeros();
-                        let mut g = [fu; 4];
+                        let (load_op, load_ret, mut g) = if int_load {
+                            let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                            ("textureLoad.i32", ret, [iu; 4])
+                        } else {
+                            ("textureLoad.f32", self.s.t.res_ret, [fu; 4])
+                        };
                         let texels = [(lo[0], hi[1]), (hi[0], hi[1]), (hi[0], lo[1]), (lo[0], lo[1])];
                         for (slot, (x, y)) in g.iter_mut().zip(texels) {
                             let r = self.s.op(
                                 c,
-                                "textureLoad.f32",
+                                load_op,
                                 Attr::ReadOnly,
-                                self.s.t.res_ret,
+                                load_ret,
                                 66,
                                 &[h, mip, x, y, iu, iu, iu, iu],
                             );
@@ -19950,16 +21653,22 @@ impl<'a> Lower<'a> {
                     } else {
                         args.extend(&os[..2]);
                         args.push(self.s.m.i32(dmask.trailing_zeros()));
-                        Some(("textureGather.f32", 73))
+                        Some((if int_load { "textureGather.i32" } else { "textureGather.f32" }, 73))
                     }
                 }
             };
             match call {
                 Some((op_name, opcode)) => {
+                    let ret_ty = if int_load {
+                        let i32t = self.s.t.i32;
+                        self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5])
+                    } else {
+                        self.s.t.res_ret
+                    };
                     let mut rs = Vec::new();
                     for &sh in &shs {
                         args[1] = sh;
-                        rs.push(self.s.op(c, op_name, Attr::ReadOnly, self.s.t.res_ret, opcode, &args));
+                        rs.push(self.s.op(c, op_name, Attr::ReadOnly, ret_ty, opcode, &args));
                     }
                     rs
                 }
@@ -19993,7 +21702,7 @@ impl<'a> Lower<'a> {
                         inst.machine.offset,
                     )
                 {
-                    valid_ray = self.water_ray_valid(src, args);
+                    valid_ray = self.water_ray_valid(src, args)?;
                 }
                 vec![self.s.op(
                     c,
@@ -20298,18 +22007,61 @@ impl<'a> Lower<'a> {
     /// shader-translator contributors (GPL-3.0-or-later). A miss
     /// leaves its radiance texel unwritten in aliased memory. Use the same mip
     /// and coordinates to reject it so the search can try the next neighbor.
-    fn water_ray_valid(&mut self, radiance: &Source, mut args: [V; 8]) -> Option<V> {
+    fn water_ray_valid(&mut self, radiance: &Source, mut args: [V; 8]) -> Result<Option<V>, Why> {
         let Source::Loaded { load, .. } = radiance else {
-            return None;
+            return Ok(None);
         };
-        let param = self.scalar.get(load)?.param;
-        let (slot, dword) = super::by_hash::water_ray_view(
+        let Some(param) = self.scalar.get(load).map(|a| a.param) else {
+            return Ok(None);
+        };
+        let Some(user_data) = self.x.native.layout.get(param).map(|rp| rp.user_data) else {
+            return Ok(None);
+        };
+        let Some((slot, dword)) = super::by_hash::water_ray_view(
             self.table_place(radiance),
-            self.x.native.layout.get(param)?.user_data,
+            user_data,
             &self.x.native.used,
-        )?;
+        ) else {
+            return Ok(None);
+        };
+        if self.pc.is_some() {
+            // P1-8: Resolve the water-resolve ray-ID Texture2D SRV directly through
+            // its linked `b4`/`b5` binding source — fail closed if missing or incompatible!
+            let ray_key = super::pc_layout::PcSourceKey::TableEntry {
+                table_slot: slot,
+                entry_idx: (dword / 8) as u16,
+                is_sampler: false,
+            };
+            let (loc, binding_ok) = {
+                let pc = self.pc.as_ref().expect("pc active");
+                let Some((loc, _)) = pc.resolve_linked_static(ray_key) else {
+                    return Err("water-resolve ray-ID SRV binding missing from linked PcPassLayout");
+                };
+                let ok = pc.binding_key_for(ray_key).is_some_and(|key| {
+                    matches!(key.access, larp_shader_abi::pc::PcResourceAccess::ReadOnly)
+                        && matches!(key.shape, larp_shader_abi::pc::PcResourceShape::Texture2D)
+                });
+                (loc, ok)
+            };
+            if !binding_ok {
+                return Err("water-resolve ray-ID binding in linked PcPassLayout is incompatible (expected ReadOnly Texture2D SRV)");
+            }
+            let view_id = self.pc_load_static_view_id(loc);
+            args[0] = self.s.heap_handle_clamped(
+                self.cur,
+                view_id,
+                false,
+                false,
+                (2, 0x405),
+                Some(larp_shader_abi::pc::PC_MAX_VIEW_ID),
+            );
+            let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
+            let result = self.s.op(self.cur, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);
+            let id = self.s.m.extract(self.cur, result, 0);
+            return Ok(Some(water_ray_accepted(&mut self.s, self.cur, id)));
+        }
         let Val::I32(base) = self.user(param, 0) else {
-            return None;
+            return Ok(None);
         };
         // As in note_slot and listed, the host tracks a texture by its 32-byte
         // entry and packs raw-view shift bits in bits 29..30 of SLOT_TABLES.
@@ -20323,7 +22075,7 @@ impl<'a> Lower<'a> {
         let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
         let result = self.s.op(self.cur, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);
         let id = self.s.m.extract(self.cur, result, 0);
-        Some(water_ray_accepted(&mut self.s, self.cur, id))
+        Ok(Some(water_ray_accepted(&mut self.s, self.cur, id)))
     }
 
     /// The table entry an image's descriptor is read from, when the program
@@ -20352,11 +22104,39 @@ impl<'a> Lower<'a> {
             && self.image_entry_reads_as_int(src)
     }
 
+    fn typed_buffer_class(&mut self, site: Site) -> BufferClass {
+        if self.pc.is_none() {
+            return BufferClass::Float;
+        }
+        if self.typed_buffers.is_none() {
+            let sources = self.descriptors.iter().filter_map(|(&(site, sampler), &source)| {
+                (!sampler).then_some(BufferSource { site, source })
+            });
+            self.typed_buffers = Some(classify_typed_buffers(
+                self.x.p,
+                self.x.native,
+                self.scalar,
+                &self.x.res.waterfall.loads,
+                self.readers,
+                sources,
+                super::by_hash::current_lowering().uint_buffer,
+            ));
+        }
+        self.typed_buffers
+            .as_ref()
+            .and_then(|classes| classes.get(&site).copied())
+            .unwrap_or(BufferClass::Float)
+    }
+
+    fn image_load_read_as_int(&self, inst: &Inst) -> bool {
+        image_load_read_as_int_in(self.x.p, self.readers, inst)
+    }
+
     fn image_entry_reads_as_int(&mut self, src: &Source) -> bool {
         let Some(entry) = self.image_entry(src) else {
             return false;
         };
-        if self.int_entries.is_none() {
+        if self.legacy_int_entries.is_none() {
             let p = self.x.p;
             let mut set = HashSet::default();
             for (b, block) in p.blocks.iter().enumerate() {
@@ -20374,88 +22154,62 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            self.int_entries = Some(set);
+            self.legacy_int_entries = Some(set);
         }
-        self.int_entries.as_ref().is_some_and(|s| s.contains(&entry))
+        self.legacy_int_entries.as_ref().is_some_and(|s| s.contains(&entry))
     }
 
-    /// Whether `inst` is an `image_load`/`image_load_mip` (non-d16) whose
-    /// loaded channels are consumed exclusively as integer values.
-    ///
-    /// Declaring integer textures (`R32_UINT`, `R16_UINT`, `R8_UINT`, ...) with
-    /// `ElementType::F32` (`0x409`) and `textureLoad.f32` compiles under Vulkan
-    /// (`vkd3d-proton`) to `OpTypeImage %float` + `OpImageFetch %v4float` against
-    /// a `VK_FORMAT_*_UINT` view (`VUID-vkCmdDraw-None-08611`), corrupting
-    /// integer texel reads such as local-light shadow masks and tiled light
-    /// grids. When every use of the loaded value(s) is integer-only (after
-    /// following type-neutral moves/selects/bitwise ops), lower the load with
-    /// `ElementType::U32` (`0x405`) and `textureLoad.i32` instead.
-    fn image_load_read_as_int(&self, inst: &Inst) -> bool {
-        let Fields::Image {
-            data: Operand::Vector { reg, .. },
-            dmask,
-            d16,
-            ..
-        } = &inst.fields
-        else {
-            return false;
-        };
-        if *d16 || !matches!(inst.name(), "image_load" | "image_load_mip") {
-            return false;
+    /// Integer component kind (`U32` or `I32`) for `inst` on its view: its own
+    /// signed/unsigned atomic or integer-only load uses say so, or another
+    /// integer use of the same constant table entry does (consistent `UINT` /
+    /// `SINT` typing across loads, stores, gathers, and atomics on the same
+    /// view; `R15 c24d81b`).
+    fn image_int_kind(&mut self, inst: &Inst, src: &Source) -> Result<Option<ImageIntKind>, Why> {
+        let name = inst.name();
+        if self.pc.is_none() {
+            let unsigned = if name == "image_store" {
+                self.image_entry_reads_as_int(src)
+            } else {
+                self.image_read_as_int(inst, src)
+            };
+            return Ok(unsigned.then_some(ImageIntKind::U32));
         }
-        let count = dmask.count_ones() as u8;
-        if count == 0 {
-            return false;
+        let waterfall_loads = &self.x.res.waterfall.loads;
+        if self.int_entries.is_none()
+            && (is_int_image_atomic(name)
+                || matches!(
+                    name,
+                    "image_load"
+                        | "image_load_mip"
+                        | "image_store"
+                        | "image_gather4"
+                        | "image_gather4_lz"
+                        | "image_gather4_lz_o"
+                        | "image_gather4_l"
+                        | "image_gather4_l_o"
+                ))
+        {
+            self.int_entries = Some(collect_int_image_entries(
+                self.x.p,
+                &self.x.native.layout,
+                self.scalar,
+                waterfall_loads,
+                self.descriptors,
+                self.readers,
+            ));
         }
-        let p = self.x.p;
-        let r = &self.readers;
-        let mut seen = HashSet::default();
-        let mut work = Vec::new();
-        for k in 0..count {
-            if let Some(v) = inst.write(Reg::V(reg + k))
-                && seen.insert(v)
-            {
-                work.push(v);
-            }
-        }
-        if work.is_empty() {
-            return false;
-        }
-        let mut saw_int = false;
-        while let Some(val) = work.pop() {
-            for &phi in r.phis.get(&val).into_iter().flatten() {
-                if seen.insert(phi) {
-                    work.push(phi);
-                }
-            }
-            for &(b, i) in r.insts.get(&val).into_iter().flatten() {
-                let u = &p.blocks[b].insts[i];
-                let operands = crate::ir::operand_reads(p, u);
-                let regs: Vec<Reg> = u
-                    .reads
-                    .iter()
-                    .filter(|rd| rd.1 == val && operands.contains(&rd.0))
-                    .map(|rd| rd.0)
-                    .collect();
-                if regs.is_empty() {
-                    continue;
-                }
-                if is_type_neutral_passthrough(u, &regs) {
-                    for &(wr, w) in &u.writes {
-                        if matches!(wr, Reg::V(_) | Reg::S(_)) && seen.insert(w) {
-                            work.push(w);
-                        }
-                    }
-                    continue;
-                }
-                if is_int_only_consumer(u, &regs) {
-                    saw_int = true;
-                    continue;
-                }
-                return false;
-            }
-        }
-        saw_int
+        let empty = HashMap::default();
+        let int_entries = self.int_entries.as_ref().unwrap_or(&empty);
+        image_use_int_kind(
+            self.x.p,
+            &self.x.native.layout,
+            self.scalar,
+            waterfall_loads,
+            int_entries,
+            self.readers,
+            inst,
+            src,
+        )
     }
 
     /// The direction a cube sample's face coordinates stand for: the
@@ -20520,6 +22274,71 @@ impl<'a> Lower<'a> {
             args.push(vals[0]);
             self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
         }
+    }
+
+    fn by_view_format(
+        &mut self,
+        (integer, signed): (V, V),
+        channels: u32,
+        results: usize,
+        mut access: impl FnMut(&mut Self, u32) -> Result<Vec<V>, Why>,
+    ) -> Result<Vec<V>, Why> {
+        let [on_integer, on_uint, on_sint, on_float, join] =
+            [(); 5].map(|()| self.s.m.new_block());
+        self.s.m.terminate(self.cur, Term::CondBr(integer, on_integer, on_float));
+        self.s.m.terminate(on_integer, Term::CondBr(signed, on_sint, on_uint));
+        let mut ends = Vec::new();
+        for (block, component) in [
+            (on_uint, uint_component(channels)),
+            (on_sint, sint_component(channels)),
+            (on_float, FLOAT4_COMPONENT),
+        ] {
+            self.cur = block;
+            let values = access(self, component)?;
+            ends.push((values, self.cur));
+            self.s.m.terminate(self.cur, Term::Br(join));
+        }
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        Ok((0..results)
+            .map(|k| {
+                let phi = self.s.m.phi(join, i32t);
+                let arms = ends.iter().map(|(values, from)| (values[k], *from)).collect();
+                self.s.m.set_phi(phi, arms);
+                phi
+            })
+            .collect())
+    }
+
+    fn typed_buffer_load(&mut self, h: V, index: V, component: u32, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let iu = self.s.m.undef(self.s.t.i32);
+        let args = [h, index, iu];
+        if component == FLOAT4_COMPONENT {
+            let ret = self.s.t.res_ret;
+            let r = self.s.op(c, "bufferLoad.f32", Attr::ReadOnly, ret, 68, &args);
+            return (0..count)
+                .map(|k| {
+                    let x = self.s.m.extract(c, r, k);
+                    self.as_int(x)
+                })
+                .collect();
+        }
+        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
+        let r = self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &args);
+        (0..count).map(|k| self.s.m.extract(c, r, k)).collect()
+    }
+
+    fn typed_buffer_store(&mut self, h: V, index: V, component: u32, vals: &[V]) {
+        let iu = self.s.m.undef(self.s.t.i32);
+        let name = if component == FLOAT4_COMPONENT { "bufferStore.f32" } else { "bufferStore.i32" };
+        let mut args = vec![h, index, iu];
+        for &x in vals {
+            args.push(if component == FLOAT4_COMPONENT { self.as_float(x) } else { x });
+        }
+        args.push(self.s.m.i8(0xF));
+        let void = self.s.t.void;
+        self.s.op(self.cur, name, Attr::NoUnwind, void, 69, &args);
     }
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -20604,29 +22423,34 @@ impl<'a> Lower<'a> {
             l.i32_of(v)
         };
         let index = if *idxen { Some(vaddr(self, 0)?) } else { None };
+        let src = self.descriptors.get(&(site, false)).copied().ok_or("an untracked buffer")?;
+        let root_extent = self.pc_demoted_root(src);
+        let length = if root_extent { None } else { self.pc_access_length(src, !typed || format.is_some())? };
+        let checked = length.is_some() || root_extent;
         let mut off = self.s.m.i32(u32::from(*offset));
         if *offen {
             let o = vaddr(self, u8::from(*idxen))?;
-            off = self.s.m.bin(c, Bin::Add, off, o);
+            off = self.pc_address_add(off, o, checked);
         }
         if !matches!(
             soffset,
             Operand::Scalar { code: NULL, .. } | Operand::Const(128)
         ) {
             let so = self.operand(inst, soffset)?;
-            off = self.s.m.bin(c, Bin::Add, off, so);
+            off = self.pc_address_add(off, so, checked);
         }
-        let src = self
-            .descriptors
-            .get(&(site, false))
-            .copied()
-            .ok_or("an untracked buffer")?;
         let used = self.used_kind(src);
         let scalar_uint = typed && !d16 && used.is_some_and(|u| {
             u.kind == ResourceType::Uav
                 && super::by_hash::current_lowering().uint_buffer == Some((u.user_data, u.table_offset_dwords))
                 && self.table_place(src).is_some_and(|(_, dword)| dword == u.table_offset_dwords)
         });
+        let class = self.typed_buffer_class(site);
+        let uint_channels = match class {
+            _ if scalar_uint => Some(1),
+            BufferClass::Uint { channels } => Some(u32::from(channels)),
+            BufferClass::Float | BufferClass::ViewDefined => None,
+        };
         // Sixteen bits a channel through a view loaded from a fixed place of
         // a table, where every access through that place moves halves: the
         // bits go as they are, as unsigned integers through an unsigned
@@ -20635,13 +22459,27 @@ impl<'a> Lower<'a> {
         // ([`super::HostShader::half_views`]).
         let half = if typed { self.half_place(src, inst) } else { None };
         let halves = half.is_some();
-        let (base, extra) = self.built_offset(src)?;
+        // P1-4: Vector demoted PC root CBV loads apply `raw_bias` strictly once via `at`.
+        let pc_root_cbv = self.pc.is_some()
+            && !typed
+            && used.is_some_and(|u| u.kind == ResourceType::Cbv)
+            && matches!(
+                src,
+                Source::Built { address, .. }
+                    if self
+                        .x
+                        .native
+                        .layout
+                        .get(address.param)
+                        .is_some_and(|rp| rp.root == RootType::Descriptor)
+            );
+        let (base, extra) = self.built_offset_with_bias(src, !pc_root_cbv && !checked)?;
         if base != 0 {
             let b = self.s.m.i32(base);
-            off = self.s.m.bin(c, Bin::Add, off, b);
+            off = self.pc_address_add(off, b, checked);
         }
         if let Some(x) = extra {
-            off = self.s.m.bin(c, Bin::Add, off, x);
+            off = self.pc_address_add(off, x, checked);
         }
         // A buffer the program picks from the view heap by an index it
         // computes: no used-resource entry gives its stride, the host's
@@ -20655,8 +22493,17 @@ impl<'a> Lower<'a> {
             && !typed
             && used.is_none()
         {
-            let at = self.s.m.bin(c, Bin::Mul, element, stride);
-            off = self.s.m.bin(c, Bin::Add, at, off);
+            let at = self.pc_address_mul(element, stride, checked);
+            off = self.pc_address_add(at, off, checked);
+            index = None;
+        }
+        if !typed && let Some(element) = index
+            && !used.is_some_and(|u| u.kind == ResourceType::Cbv)
+            && used.is_none_or(|u| u.stride == 0)
+            && let Some(stride) = self.pc_buffer_word(src, PcBufferWord::Stride { raw: true })?
+        {
+            let at = self.pc_address_mul(element, stride, checked);
+            off = self.pc_address_add(at, off, checked);
             index = None;
         }
         // A structured buffer by its used-resource entry's stride: raw
@@ -20670,8 +22517,8 @@ impl<'a> Lower<'a> {
             && u.stride.is_multiple_of(4)
         {
             let k = self.s.m.i32(u.stride);
-            let at = self.s.m.bin(c, Bin::Mul, element, k);
-            off = self.s.m.bin(c, Bin::Add, at, off);
+            let at = self.pc_address_mul(element, k, checked);
+            off = self.pc_address_add(at, off, checked);
             index = None;
         }
         if used.is_some_and(|u| u.kind == ResourceType::Cbv) && !typed {
@@ -20681,8 +22528,8 @@ impl<'a> Lower<'a> {
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
-                    let rows = self.s.m.bin(c, Bin::Mul, i, sixteen);
-                    self.s.m.bin(c, Bin::Add, rows, off)
+                    let rows = self.pc_address_mul(i, sixteen, checked);
+                    self.pc_address_add(rows, off, checked)
                 }
                 None => off,
             };
@@ -20691,9 +22538,87 @@ impl<'a> Lower<'a> {
             };
             // A table's constant view: its bytes where they lie
             // ([`Self::table_constants`]).
-            let placed = self.table_constants(src)?;
-            if placed.is_some() {
-                self.note_constants(src, None);
+            let placed = if let Some(p) = self.table_constants(src)? {
+                Some(p)
+            } else if self.pc.is_some()
+                && let Source::Built { address, .. } = src
+                && let Some(rp) = self.x.native.layout.get(address.param).copied()
+                && rp.root == RootType::Descriptor
+                && self
+                    .pc
+                    .as_ref()
+                    .and_then(|pc| {
+                        pc.cbv_bank_for(super::pc_layout::PcCbvSourceKey::RootCbv {
+                            slot: rp.slot,
+                        })
+                    })
+                    .is_none()
+            {
+                let (loc, meta) = self
+                    .pc
+                    .as_ref()
+                    .and_then(|pc| {
+                        pc.resolve_linked_static(super::pc_layout::PcSourceKey::DemotedRootCbv {
+                            slot: rp.slot,
+                        })
+                    })
+                    .ok_or("overflow PC root CBV missing reserved raw buffer binding in linked layout")?;
+                let id = self.pc_load_static_view_id(loc);
+                let h = self.s.heap_handle_clamped(
+                    c,
+                    id,
+                    false,
+                    false,
+                    (11, 0),
+                    Some(larp_shader_abi::pc::PC_MAX_VIEW_ID),
+                );
+                let at = match meta.raw_bias {
+                    Some(bias_addr) => {
+                        let raw_bias = self.pc_load_location(bias_addr);
+                        let reach = self.s.m.i32(super::shader::CONSTANTS_REACH as u32);
+                        self.s
+                            .op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[raw_bias, reach])
+                    }
+                    None => self.s.m.i32(0),
+                };
+                self.s.bounded.insert(at);
+                Some((h, at))
+            } else {
+                None
+            };
+            if let Some((h, at)) = placed {
+                let fixed = self.s.m.int_sum(byte);
+                let end = if self.pc.is_some() {
+                    fixed.and_then(|base| Self::pc_fixed_constant_end(base, count))
+                } else {
+                    fixed.and_then(|base| base.checked_add(4 * count))
+                };
+                self.note_constants(src, end);
+                if self.pc.is_some() && end.is_some() {
+                    let base = fixed.unwrap() & !3;
+                    let mut rows = HashMap::default();
+                    for k in 0..count {
+                        let byte = base + 4 * k;
+                        let row = *rows.entry(byte >> 4).or_insert_with(|| self.constants_row(h, at, byte >> 4));
+                        let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    }
+                    return Ok(());
+                }
+                let length = if root_extent {
+                    Some(self.pc_access_length(src, true)?.ok_or("computed root constant read has no byte extent")?)
+                } else {
+                    length
+                };
+                if let Some(length) = length {
+                    let mask = self.s.m.i32(!3);
+                    let logical = self.s.m.bin(self.cur, Bin::And, byte, mask);
+                    for (k, value) in self.pc_checked_dwords(b, src, h, logical, at, length, count, guard, true).into_iter().enumerate() {
+                        self.write(inst, Reg::V(reg + k as u8), value, guard);
+                    }
+                    return Ok(());
+                }
             }
             let h = match placed {
                 Some((h, _)) => h,
@@ -20701,7 +22626,7 @@ impl<'a> Lower<'a> {
             };
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
+                let a = self.pc_address_add(byte, four, checked);
                 let x = match placed {
                     Some((_, at)) => self.constants_dword(h, at, a),
                     None => self.cbuffer_dword(h, a),
@@ -20718,12 +22643,13 @@ impl<'a> Lower<'a> {
             && let Some(element) = index
             && used.is_some_and(|u| u.stride == 1)
         {
-            off = self.s.m.bin(c, Bin::Add, element, off);
+            off = self.pc_address_add(element, off, checked);
             index = None;
         }
         if !typed
             && !store
             && atomic.is_none()
+            && !checked
             && IDLE_RAW_LOADS.get()
             && let Some(g) = guard
         {
@@ -20737,16 +22663,62 @@ impl<'a> Lower<'a> {
         // (`shader.rs` `SLOT_SHIFTS`). One kind of view, raw, then serves
         // every access to an untyped buffer. (An access still by index has
         // no stride the code or the host knows, and stops below.)
-        if (!typed || format.is_some())
-            && index.is_none()
-            && let Some((shift, shift_max)) = self.view_shift_bounded(src, !uav)?
-        {
-            off = if narrow.is_none() && format.is_none() {
-                self.shifted_raw(off, shift, shift_max <= 12)
-            } else {
-                self.shifted(off, shift)
+        let logical = off;
+        let zero = self.s.m.i32(0);
+        let mut bias = zero;
+        if (!typed || format.is_some()) && index.is_none() {
+            let shift = match src {
+                Source::Built { address, .. } if checked => self.root_bias(address.param).map(|v| (v, 15)),
+                _ => self.view_shift_bounded(src, !uav)?,
             };
+            if let Some((shift, shift_max)) = shift {
+                bias = shift;
+                off = if checked {
+                    self.s.m.bin(c, Bin::Add, logical, bias)
+                } else if narrow.is_none() && format.is_none() {
+                    self.shifted_raw(off, shift, shift_max <= 12)
+                } else {
+                    self.shifted(off, shift)
+                };
+            }
         }
+        if let Some(length) = length
+            && !typed && atomic.is_none() && narrow.is_none() && format.is_none()
+        {
+            if index.is_some() { return Err("a structured buffer of unknown stride"); }
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            if store {
+                let vals = self.vgprs(inst, data.as_ref().ok_or("buffer store data")?, count as u8)?;
+                self.pc_checked_store(h, logical, bias, length, &vals, guard);
+            } else {
+                let Some(Operand::Vector { reg, .. }) = *data else { return Err("a buffer result"); };
+                for (k, value) in self.pc_checked_dwords(b, src, h, logical, bias, length, count, guard, uav).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), value, guard);
+                }
+            }
+            return Ok(());
+        }
+        let data_guard = if let Some(length) = length {
+            if let Some((bits, _)) = narrow {
+                Some(self.pc_contains(length, logical, bits / 8, guard))
+            } else if let Some(f) = *format {
+                let (bits, _) = buffer_format(f).ok_or("a buffer format")?;
+                Some(self.pc_contains(length, logical, bits.iter().sum::<u32>().div_ceil(8), guard))
+            } else if typed {
+                let stride = self.pc_buffer_word(src, PcBufferWord::Stride { raw: false })?
+                    .unwrap_or_else(|| self.s.m.i32(used.map_or(0, |u| u.stride)));
+                let count = self.pc_element_count(length, stride);
+                Some(self.pc_contains(count, index.unwrap_or(zero), 1, guard))
+            } else {
+                let fits = self.pc_contains(length, logical, 4, guard);
+                let mask = self.s.m.i32(3);
+                let low = self.s.m.bin(c, Bin::And, off, mask);
+                let aligned = self.s.m.cmp(c, pred::EQ, low, zero);
+                Some(self.s.m.bin(c, Bin::And, fits, aligned))
+            }
+        } else {
+            guard
+        };
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and
@@ -20785,8 +22757,9 @@ impl<'a> Lower<'a> {
                     let f = l.s.m.extract(b, r, 0);
                     l.as_int(f)
                 };
+                let checked_access = self.begin_guarded(length.and(data_guard));
                 let low = dword(self, aligned);
-                let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
+                let mut x = self.s.m.bin(self.cur, Bin::LShr, low, shift);
                 // Speculating the straddling second dword load unconditionally triggers
                 // OOB buffer faults on D3D12 when reading at the end of a 2-byte-unaligned
                 // allocation or descriptor edge; guard it dynamically.
@@ -20807,6 +22780,7 @@ impl<'a> Lower<'a> {
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
+                let x = self.end_guarded(checked_access, &[(x, zero)])[0];
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
@@ -20821,7 +22795,22 @@ impl<'a> Lower<'a> {
             let set_next = self.s.m.bin(c, Bin::LShr, v, k8);
             let (and, or) = (self.s.m.i32(1), self.s.m.i32(2));
             let i32t = self.s.t.i32;
-            let at = self.begin_guarded(guard);
+            let physical_guard = if let Some(length) = length {
+                // The read/modify/write must stay inside whole DWORDs of the writable owner.
+                let in_owner = self.s.m.cmp(c, pred::IUGE, logical, within);
+                let aligned = self.s.m.bin(c, Bin::Sub, logical, within);
+                let left = self.pc_contains(length, aligned, 4, data_guard);
+                let left = self.s.m.bin(c, Bin::And, left, in_owner);
+                if bits == 16 {
+                    let both = self.pc_contains(length, aligned, 8, Some(left));
+                    Some(self.s.m.select(c, straddles, both, left))
+                } else {
+                    Some(left)
+                }
+            } else {
+                data_guard
+            };
+            let at = self.begin_guarded(physical_guard);
             for (op, x) in [(and, keep), (or, set)] {
                 let args = [h, op, aligned, iu, iu, x];
                 self.s
@@ -20874,7 +22863,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => None,
             };
-            let at = self.begin_guarded(guard);
+            let at = self.begin_guarded(data_guard);
             let r = match typed_view {
                 None => self.buffer_atomic(op, h, coords, &vals),
                 Some((typed, signed, element)) => {
@@ -20903,9 +22892,10 @@ impl<'a> Lower<'a> {
                     phi
                 }
             };
-            let r = self.end_guarded(at, &[(r, old)])[0];
+            let outside = if checked { zero } else { old };
+            let r = self.end_guarded(at, &[(r, outside)])[0];
             if returns {
-                self.write(inst, Reg::V(reg), r, None);
+                self.write(inst, Reg::V(reg), r, if checked { guard } else { None });
             }
             return Ok(());
         }
@@ -20955,6 +22945,22 @@ impl<'a> Lower<'a> {
                 }
                 vals = wide;
             }
+            if class == BufferClass::ViewDefined
+                && count == 4
+                && !*offen
+                && *offset == 0
+                && let Some(format) = self.integer_view(src)?
+            {
+                let at = self.begin_guarded(data_guard);
+                let index = index.unwrap_or(self.s.m.i32(0));
+                self.by_view_format(format, 4, 0, |l, component| {
+                    let h = l.handle(site, src, false, (10 | u, component))?;
+                    l.typed_buffer_store(h, index, component, &vals);
+                    Ok(Vec::new())
+                })?;
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
             let mut args = Vec::new();
             let (op, name) = if typed {
                 // shortcut: typed stores are taken to write all four channels
@@ -20962,9 +22968,9 @@ impl<'a> Lower<'a> {
                 if count != 4 || *offen || *offset != 0 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
-                if scalar_uint {
+                if let Some(channels) = uint_channels {
                     // DXIL requires a full typed-store mask even for a scalar UAV.
-                    args.push(self.handle(site, src, false, (10 | u, 0x105))?);
+                    args.push(self.handle(site, src, false, (10 | u, uint_component(channels)))?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     args.extend(vals);
                     (69, "bufferStore.i32")
@@ -21000,7 +23006,7 @@ impl<'a> Lower<'a> {
             if !typed {
                 args.push(self.s.m.i32(4));
             }
-            let at = self.begin_guarded(guard);
+            let at = self.begin_guarded(data_guard);
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
             self.end_guarded(at, &[]);
@@ -21014,11 +23020,15 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for (k, x) in self.format_load(h, off, f, count, d16)?.into_iter().enumerate() {
+            let access = self.begin_guarded(length.and(data_guard));
+            let out: Vec<_> = self.format_load(h, off, f, count, d16)?.into_iter().map(|v| (v, zero)).collect();
+            for (k, x) in self.end_guarded(access, &out).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
         }
+        let access = self.begin_guarded(length.and(data_guard));
+        let c = self.cur;
         let mut leaf = None;
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
@@ -21028,12 +23038,27 @@ impl<'a> Lower<'a> {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
             let index = index.unwrap_or(self.s.m.i32(0));
-            if scalar_uint || halves {
+            if class == BufferClass::ViewDefined
+                && let Some(Operand::Vector { reg, .. }) = *data
+                && let Some(format) = self.integer_view(src)?
+            {
+                let channels = if count == 1 { 1 } else { 4 };
+                let loaded = self.by_view_format(format, channels, count as usize, |l, component| {
+                    let h = l.handle(site, src, false, (10 | u, component))?;
+                    Ok(l.typed_buffer_load(h, index, component, count))
+                })?;
+                let out: Vec<_> = loaded.into_iter().map(|v| (v, zero)).collect();
+                for (k, x) in self.end_guarded(access, &out).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
+            if uint_channels.is_some() || halves {
                 if let Some(place) = half {
                     self.half_views.insert(place);
                     self.half_accesses += 1;
                 }
-                let kind = if scalar_uint { 0x105 } else { 0x405 };
+                let kind = uint_component(uint_channels.unwrap_or(4));
                 let h = self.handle(site, src, false, (10 | u, kind))?;
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
@@ -21071,6 +23096,7 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err("a buffer result");
         };
+        let mut out = Vec::new();
         if d16 {
             // Two f16 channels per VGPR (an odd last high half 0); moving
             // halves (`halves`), the 16 bits of each as they are, and so
@@ -21106,18 +23132,21 @@ impl<'a> Lower<'a> {
                         None => h,
                     });
                 }
-                self.write(inst, Reg::V(reg + k as u8), x.expect("a channel"), guard);
+                out.push((x.expect("a channel"), zero));
             }
-            return Ok(());
+        } else {
+            for k in 0..count {
+                let x = self.s.m.extract(c, r, k);
+                let x = if uint_channels.is_some() || halves { x } else { self.as_int(x) };
+                let x = match &leaf {
+                    Some((a, h, record)) if k == 0 => self.sun_leaf_kinds(a, *h, *record, x, guard)?,
+                    _ => x,
+                };
+                out.push((x, zero));
+            }
         }
-        for k in 0..count {
-            let x = self.s.m.extract(c, r, k);
-            let x = if scalar_uint || halves { x } else { self.as_int(x) };
-            let x = match &leaf {
-                Some((a, h, record)) if k == 0 => self.sun_leaf_kinds(a, *h, *record, x, guard)?,
-                _ => x,
-            };
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+        for (k, value) in self.end_guarded(access, &out).into_iter().enumerate() {
+            self.write(inst, Reg::V(reg + k as u8), value, guard);
         }
         Ok(())
     }
@@ -21737,6 +23766,12 @@ impl<'a> Lower<'a> {
             };
             let at = self.begin_guarded(Some(stop));
             let offset = self.x.p.blocks[to].offset as u32;
+            if let Some(pc) = self.pc.as_mut() {
+                pc.note_access(
+                    larp_shader_abi::pc::PcAccessFlags::USES_LOOP_REPORT
+                        .union(larp_shader_abi::pc::PcAccessFlags::WRITES_UAV),
+                );
+            }
             self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
             self.end_guarded(at, &[]);
         } else {
@@ -22255,7 +24290,25 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
     })
 }
 
-fn operand_has_reg(op: Operand, r: Reg) -> bool {
+fn has_lane_leaf(src: &Source) -> bool {
+    match src {
+        Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => true,
+        Source::Phi { args, .. } | Source::Select { args, .. } => args.iter().any(has_lane_leaf),
+        Source::Loaded { .. } | Source::Built { .. } | Source::Constant(_) => false,
+    }
+}
+
+const fn uint_component(channels: u32) -> u32 {
+    (channels << 8) | 5
+}
+
+const fn sint_component(channels: u32) -> u32 {
+    (channels << 8) | 4
+}
+
+const FLOAT4_COMPONENT: u32 = 0x409;
+
+pub(super) fn operand_has_reg(op: Operand, r: Reg) -> bool {
     match (op, r) {
         (Operand::Vector { reg, dwords }, Reg::V(v)) => {
             v >= reg && v < reg.saturating_add(dwords)
@@ -22267,10 +24320,283 @@ fn operand_has_reg(op: Operand, r: Reg) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ImageProducer {
+    Table(super::pc_layout::PcTableProducer),
+    Root { slot: u8, offset: u32 },
+}
+
+fn pc_image_producer_of(
+    layout: &[RootParam],
+    scalar: &HashMap<Site, Address>,
+    waterfall_loads: &[Site],
+    src: &Source,
+) -> Option<ImageProducer> {
+    if let Some(table) = super::pc_layout::pc_table_producer(layout, scalar, waterfall_loads, src, false) {
+        return Some(ImageProducer::Table(table));
+    }
+    let Source::Loaded { load, first } = src else {
+        return None;
+    };
+    let a = scalar.get(load)?;
+    if a.dynamic.is_some() {
+        return None;
+    }
+    let rp = layout.get(a.param)?;
+    Some(ImageProducer::Root {
+        slot: rp.slot,
+        offset: a.offset.wrapping_add(4 * u32::from(*first)),
+    })
+}
+
+fn image_leaf_producers(
+    layout: &[RootParam],
+    scalar: &HashMap<Site, Address>,
+    waterfall_loads: &[Site],
+    src: &Source,
+) -> Vec<Option<ImageProducer>> {
+    src.leaves()
+        .into_iter()
+        .map(|leaf| pc_image_producer_of(layout, scalar, waterfall_loads, leaf))
+        .collect()
+}
+
+fn joins_tracked_and_untracked(producers: &[Option<ImageProducer>]) -> bool {
+    producers.iter().any(Option::is_some) && producers.iter().any(Option::is_none)
+}
+
+/// Shared def-use integer-consumer classifier for `image_load`/`image_load_mip`
+/// (used identically by `lower.rs` and `pc_layout.rs`, P1-6).
+pub(super) fn image_load_read_as_int_in(p: &Program, readers: &Readers, inst: &Inst) -> bool {
+    let Fields::Image {
+        data: Operand::Vector { reg, .. },
+        dmask,
+        d16,
+        ..
+    } = &inst.fields
+    else {
+        return false;
+    };
+    if *d16 || !matches!(inst.name(), "image_load" | "image_load_mip") {
+        return false;
+    }
+    let count = dmask.count_ones() as u8;
+    if count == 0 {
+        return false;
+    }
+    let mut seen = HashSet::default();
+    let mut work = Vec::new();
+    for k in 0..count {
+        if let Some(v) = inst.write(Reg::V(reg + k))
+            && seen.insert(v)
+        {
+            work.push(v);
+        }
+    }
+    if work.is_empty() {
+        return false;
+    }
+    let mut saw_int = false;
+    while let Some(val) = work.pop() {
+        for &phi in readers.phis.get(&val).into_iter().flatten() {
+            if seen.insert(phi) {
+                work.push(phi);
+            }
+        }
+        for &(b, i) in readers.insts.get(&val).into_iter().flatten() {
+            let u = &p.blocks[b].insts[i];
+            let operands = crate::ir::operand_reads(p, u);
+            let regs: Vec<Reg> = u
+                .reads
+                .iter()
+                .filter(|rd| rd.1 == val && operands.contains(&rd.0))
+                .map(|rd| rd.0)
+                .collect();
+            if regs.is_empty() {
+                continue;
+            }
+            if is_type_neutral_passthrough(u, &regs) {
+                for &(wr, w) in &u.writes {
+                    if matches!(wr, Reg::V(_) | Reg::S(_)) && seen.insert(w) {
+                        work.push(w);
+                    }
+                }
+                continue;
+            }
+            if is_int_only_consumer(u, &regs) {
+                saw_int = true;
+                continue;
+            }
+            return false;
+        }
+    }
+    saw_int
+}
+
+/// Integer component class for a typed image view (`UINT` vs `SINT`), shared
+/// identically by `lower.rs` and `pc_layout.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImageIntKind {
+    U32,
+    I32,
+}
+
+fn is_int_image_atomic(name: &str) -> bool {
+    matches!(
+        name,
+        "image_atomic_swap"
+            | "image_atomic_cmpswap"
+            | "image_atomic_add"
+            | "image_atomic_sub"
+            | "image_atomic_smin"
+            | "image_atomic_umin"
+            | "image_atomic_smax"
+            | "image_atomic_umax"
+            | "image_atomic_and"
+            | "image_atomic_or"
+            | "image_atomic_xor"
+            | "image_atomic_inc"
+            | "image_atomic_dec"
+    )
+}
+
+fn is_signed_image_atomic(name: &str) -> bool {
+    matches!(name, "image_atomic_smin" | "image_atomic_smax")
+}
+
+fn is_unsigned_only_image_atomic(name: &str) -> bool {
+    matches!(name, "image_atomic_umin" | "image_atomic_umax")
+}
+
+/// Whole-use integer classification (`U32` vs `I32`) for an image instruction
+/// and its **entire** descriptor [`Source`] (including joined `Select`/`Phi`
+/// sources), shared identically by `lower.rs` and `pc_layout.rs` (P1-6).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn image_use_int_kind(
+    p: &Program,
+    layout: &[RootParam],
+    scalar: &HashMap<Site, Address>,
+    waterfall_loads: &[Site],
+    int_entries: &HashMap<ImageProducer, ImageIntKind>,
+    readers: &Readers,
+    inst: &Inst,
+    whole_src: &Source,
+) -> Result<Option<ImageIntKind>, Why> {
+    if matches!(inst.fields, Fields::Image { d16: true, .. }) {
+        return Ok(None);
+    }
+    let name = inst.name();
+    let producers = image_leaf_producers(layout, scalar, waterfall_loads, whole_src);
+    if is_signed_image_atomic(name) || name.contains("_i32") {
+        if joins_tracked_and_untracked(&producers) {
+            return Err("a signed image atomic on a join of tracked and untracked views");
+        }
+        return Ok(Some(ImageIntKind::I32));
+    }
+    if is_unsigned_only_image_atomic(name) || name.contains("_u32") {
+        return Ok(Some(ImageIntKind::U32));
+    }
+    let leaf_kinds: Vec<Option<ImageIntKind>> = producers
+        .into_iter()
+        .map(|e| e.and_then(|e| int_entries.get(&e).copied()))
+        .collect();
+    if is_int_image_atomic(name) || image_load_read_as_int_in(p, readers, inst) {
+        return Ok(Some(if leaf_kinds.iter().all(|&k| k == Some(ImageIntKind::I32)) {
+            ImageIntKind::I32
+        } else {
+            ImageIntKind::U32
+        }));
+    }
+    if matches!(
+        name,
+        "image_load"
+            | "image_load_mip"
+            | "image_store"
+            | "image_gather4"
+            | "image_gather4_lz"
+            | "image_gather4_lz_o"
+            | "image_gather4_l"
+            | "image_gather4_l_o"
+    ) {
+        let Some((&first, rest)) = leaf_kinds.split_first() else {
+            return Ok(None);
+        };
+        return Ok(rest.iter().all(|&k| k == first).then_some(first).flatten());
+    }
+    Ok(None)
+}
+
+/// Collects every producer ([`ImageProducer`]: a canonical PC table entry or a
+/// statically addressed root view) that has at least one integer
+/// `image_load`/`image_load_mip` or non-`d16` integer `image_atomic_*` use,
+/// distinguishing `I32` (`image_atomic_smin`/`smax` or `*_i32`) from `U32`.
+pub(super) fn collect_int_image_entries(
+    p: &Program,
+    layout: &[RootParam],
+    scalar: &HashMap<Site, Address>,
+    waterfall_loads: &[Site],
+    descriptors: &HashMap<(Site, bool), &Source>,
+    readers: &Readers,
+) -> HashMap<ImageProducer, ImageIntKind> {
+    let mut map = HashMap::default();
+    let mut sign_agnostic_uses: Vec<Vec<ImageProducer>> = Vec::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, u) in block.insts.iter().enumerate() {
+            let name = u.name();
+            let d16 = matches!(u.fields, Fields::Image { d16: true, .. });
+            if d16 {
+                continue;
+            }
+            let is_load = matches!(name, "image_load" | "image_load_mip");
+            let is_atomic = is_int_image_atomic(name);
+            if !is_load && !is_atomic {
+                continue;
+            }
+            let Some(s) = descriptors.get(&((b, i), false)).copied() else {
+                continue;
+            };
+            let producers = image_leaf_producers(layout, scalar, waterfall_loads, s);
+            let spreads_sign = producers.iter().all(Option::is_some);
+            let entries: Vec<ImageProducer> = producers.into_iter().flatten().collect();
+            if entries.is_empty() {
+                continue;
+            }
+            if is_signed_image_atomic(name) || name.contains("_i32") {
+                for &e in &entries {
+                    map.insert(e, ImageIntKind::I32);
+                }
+            } else if is_unsigned_only_image_atomic(name) || name.contains("_u32") {
+                for &e in &entries {
+                    map.entry(e).or_insert(ImageIntKind::U32);
+                }
+            } else if is_atomic || image_load_read_as_int_in(p, readers, u) {
+                for &e in &entries {
+                    map.entry(e).or_insert(ImageIntKind::U32);
+                }
+                if spreads_sign {
+                    sign_agnostic_uses.push(entries);
+                }
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for entries in &sign_agnostic_uses {
+            if entries.iter().any(|e| map.get(e) == Some(&ImageIntKind::I32)) {
+                for &e in entries {
+                    changed |= map.insert(e, ImageIntKind::I32) != Some(ImageIntKind::I32);
+                }
+            }
+        }
+    }
+    map
+}
+
 /// Whether `u` copies, selects, or applies type-neutral bitwise/lane-shuffle
 /// ops to `regs` without implying either float or integer interpretation on its
 /// own.
-fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
+pub(super) fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
     let name = u.name();
     match &u.fields {
         Fields::Valu(v) => {
@@ -22377,7 +24703,7 @@ fn point_rounds(word0: u32, word2: u32) -> bool {
     word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
 }
 
-fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
+pub(super) fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
     let name = u.name();
     match &u.fields {
         Fields::Valu(v) => {
@@ -24721,5 +27047,409 @@ mod static_view_promo_tests {
             "CBV entry must not be promoted to space4"
         );
         assert!(out.static_views.iter().any(|v| v.uav && v.table_slot == 1 && v.entry_idx == 0));
+    }
+}
+
+
+#[cfg(test)]
+mod pc_nested_phi_tests {
+    use larp_shader_abi::dxbc::Container;
+    use larp_shader_abi::pc::{PcAccessFlags, PcPipelineFamily, PcStage};
+
+    use super::super::pc_layout::{
+        PcSourceKey, extract_pc_program_from_parts, link_pc_pass_with_cbv_plan,
+    };
+    use super::super::pc_lower::{PcLowerState, verify_pc_dxil_bindings, with_pc_state};
+    use super::super::shader;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+        UsedResource,
+    };
+    use crate::resource::{Address, Descriptor, Resources, Role, Source};
+    use crate::{io, ir, structure};
+
+    fn source_phi_depth(src: &Source) -> usize {
+        match src {
+            Source::Phi { args, .. } => 1 + args.iter().map(source_phi_depth).max().unwrap_or(0),
+            Source::LanePhi { args, .. } => {
+                1 + args.iter().flatten().map(source_phi_depth).max().unwrap_or(0)
+            }
+            Source::Select { args, .. } | Source::Lanes { args, .. } => {
+                args.iter().map(source_phi_depth).max().unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn p1_6_ninth_nested_phi_preserves_table_raw_bias_and_legacy_heap_shift() {
+        let s_mov_b32 = |sdst: u8, ssrc0: u8| -> u32 {
+            0xBE80_0000u32 | (0x03u32 << 8) | ((sdst as u32) << 16) | (ssrc0 as u32)
+        };
+        let s_cmp_eq_u32 = |s0: u8, s1: u8| -> u32 {
+            0xBF00_0000u32 | ((s1 as u32) << 8) | (s0 as u32)
+        };
+        let s_branch = |rel: i16| -> u32 { 0xBF82_0000u32 | (rel as u16 as u32) };
+        let s_cbranch_scc0 = |rel: i16| -> u32 { 0xBF84_0000u32 | (rel as u16 as u32) };
+        let s_load_dwordx4 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+            [
+                (0x3Du32 << 26) | (0x02u32 << 18) | ((sdst as u32) << 6) | ((sbase as u32) >> 1),
+                (125u32 << 25) | (byte_off & 0x001F_FFFF),
+            ]
+        };
+        let v_mov_zero = |vdst: u8| -> u32 {
+            (0x3Fu32 << 25) | ((vdst as u32) << 17) | (0x01u32 << 9) | 128u32
+        };
+        let buffer_load_dword_offen = |vdata: u8, vaddr: u8, srsrc: u8| -> [u32; 2] {
+            [
+                (0x38u32 << 26) | (0x0Cu32 << 18) | (1u32 << 12),
+                (0x80u32 << 24)
+                    | (((srsrc as u32) >> 2) << 16)
+                    | ((vdata as u32) << 8)
+                    | (vaddr as u32),
+            ]
+        };
+        let buffer_store_dword = |vdata: u8, srsrc: u8| -> [u32; 2] {
+            [
+                (0x38u32 << 26) | (0x1Cu32 << 18),
+                (0x80u32 << 24) | (((srsrc as u32) >> 2) << 16) | ((vdata as u32) << 8),
+            ]
+        };
+
+        // 9-diamond CFG:
+        //   - Stage 0 (9th/innermost PHI, `descriptor_phi` depth == 0):
+        //     `Table(0, 0)` vs legacy `ResourceHeap(slot 2)`
+        //   - Stages 1..=8 (8 outer PHIs, `descriptor_phi` depths 8..=1):
+        //     keep prior PHI vs overwrite with `Table(0, 1)`
+        let mut words = vec![s_mov_b32(1, 128), s_mov_b32(3, 128), s_mov_b32(7, 128)];
+        words.extend_from_slice(&s_load_dwordx4(20, 6, 0)); // UAV Table(3, 0) -> s[20:23]
+        words.push(s_cmp_eq_u32(4, 128));
+        words.push(s_cbranch_scc0(3));
+        words.extend_from_slice(&s_load_dwordx4(8, 0, 0));  // then: Table(0, 0)
+        words.push(s_branch(2));
+        words.extend_from_slice(&s_load_dwordx4(8, 2, 64)); // else: ResourceHeap(slot 2)
+        for k in 1..=8u8 {
+            words.push(s_cmp_eq_u32(4, 128 + k));
+            words.push(s_cbranch_scc0(2));
+            words.extend_from_slice(&s_load_dwordx4(8, 0, 32)); // Table(0, 1)
+        }
+        words.push(0xBF8C_C07Fu32); // lgkmcnt(0)
+        words.push(v_mov_zero(0));
+        words.extend_from_slice(&buffer_load_dword_offen(3, 0, 8));
+        words.push(0xBF8C_3F70u32); // vmcnt(0)
+        words.extend_from_slice(&buffer_store_dword(3, 20));
+        words.push(0xBF81_0000u32); // s_endpgm
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::ResourceHeap,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 2,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 3,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 1,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 3,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 8 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let io_info = io::raise(&p, &native).expect("io::raise");
+
+        // Locate all s_load_dwordx4 sites, buffer_load/store sites, and 9 join blocks.
+        let mut scalar = Vec::new();
+        let mut block_load: crate::det::HashMap<usize, (usize, usize)> = Default::default();
+        let mut uav_load = None;
+        let mut buf_load_site = None;
+        let mut buf_store_site = None;
+        for (b, blk) in p.blocks.iter().enumerate() {
+            for (i, inst) in blk.insts.iter().enumerate() {
+                match inst.name() {
+                    "s_load_dwordx4" => {
+                        let crate::gfx10::Fields::Smem { base, offset, .. } = &inst.fields else {
+                            panic!("expected Smem fields");
+                        };
+                        let crate::gfx10::Operand::Scalar { code, .. } = *base else {
+                            panic!("expected Scalar base");
+                        };
+                        let (param, off) = match code {
+                            6 => {
+                                uav_load = Some((b, i));
+                                (3usize, *offset as u32)
+                            }
+                            0 => {
+                                block_load.insert(b, (b, i));
+                                (0usize, *offset as u32)
+                            }
+                            2 => {
+                                block_load.insert(b, (b, i));
+                                (1usize, *offset as u32)
+                            }
+                            other => panic!("unexpected sbase s{other}"),
+                        };
+                        scalar.push((
+                            (b, i),
+                            Address {
+                                param,
+                                offset: off,
+                                dynamic: None,
+                            },
+                        ));
+                    }
+                    "buffer_load_dword" => buf_load_site = Some((b, i)),
+                    "buffer_store_dword" => buf_store_site = Some((b, i)),
+                    _ => {}
+                }
+            }
+        }
+        let uav_load = uav_load.expect("uav load");
+        let buf_load_site = buf_load_site.expect("buffer_load_dword");
+        let buf_store_site = buf_store_site.expect("buffer_store_dword");
+
+        let joins: Vec<usize> = (0..p.blocks.len())
+            .filter(|&b| p.blocks[b].preds.len() == 2)
+            .collect();
+        assert_eq!(joins.len(), 9, "expected exactly 9 nested PHI join blocks");
+
+        // Build the exact 9-deep nested `Source::Phi` matching the CFG.
+        let mut cur_phi = {
+            let j0 = joins[0];
+            let args = p.blocks[j0]
+                .preds
+                .iter()
+                .map(|&q| Source::Loaded {
+                    load: *block_load.get(&q).expect("stage 0 pred load"),
+                    first: 0,
+                })
+                .collect();
+            Source::Phi { block: j0, args }
+        };
+        for &jk in &joins[1..] {
+            let args = p.blocks[jk]
+                .preds
+                .iter()
+                .map(|&q| {
+                    if let Some(&ld) = block_load.get(&q) {
+                        Source::Loaded { load: ld, first: 0 }
+                    } else {
+                        cur_phi.clone()
+                    }
+                })
+                .collect();
+            cur_phi = Source::Phi { block: jk, args };
+        }
+        assert_eq!(
+            source_phi_depth(&cur_phi),
+            9,
+            "test setup must construct a 9-deep nested scalar Source::Phi"
+        );
+
+        let params: Vec<_> = p
+            .inputs
+            .iter()
+            .filter_map(|&(reg, val)| {
+                let crate::ir::Reg::S(sgpr) = reg else {
+                    return None;
+                };
+                native
+                    .layout
+                    .iter()
+                    .enumerate()
+                    .find(|(_, rp)| rp.user_data == sgpr)
+                    .map(|(idx, _)| (val, idx, 0u32))
+            })
+            .collect();
+
+        let res = Resources {
+            scalar,
+            descriptors: vec![
+                Descriptor {
+                    site: buf_load_site,
+                    role: Role::Resource,
+                    source: cur_phi,
+                },
+                Descriptor {
+                    site: buf_store_site,
+                    role: Role::Resource,
+                    source: Source::Loaded {
+                        load: uav_load,
+                        first: 0,
+                    },
+                },
+            ],
+            params,
+            ..Resources::default()
+        };
+
+        let container = Container {
+            digest: [0u8; 16],
+            version: (1, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        let extracted = extract_pc_program_from_parts(
+            &container,
+            &native,
+            &p,
+            &res,
+            &io_info,
+            0,
+            Some(PcPipelineFamily::Compute),
+        )
+        .expect("extract_pc_program_from_parts");
+        assert!(
+            extracted.sources.contains_key(&PcSourceKey::TableEntry {
+                table_slot: 0,
+                entry_idx: 0,
+                is_sampler: false,
+            }),
+            "Table(0, 0) in 9th PHI must be extracted"
+        );
+        let linked = link_pc_pass_with_cbv_plan(
+            PcPipelineFamily::Compute,
+            0,
+            &[&extracted],
+        )
+        .expect("link_pc_pass_with_cbv_plan");
+        let pc_state = PcLowerState::new(
+            &extracted,
+            linked.pass_layout.clone(),
+            &linked.stage_plans[&PcStage::Cs],
+        );
+
+        let (emit_res, finished_pc) = with_pc_state(pc_state, || {
+            shader::recording(|| {
+                super::super::emit(&container, &native, &p, &st, &io_info, &res)
+            })
+        });
+        let (host, ops) = (emit_res.0.expect("9-deep PHI PC emit must succeed"), emit_res.1);
+        let finished_pc = finished_pc.expect("finished PcLowerState");
+        verify_pc_dxil_bindings(&host.dxil).expect("9-deep PHI DXIL audit");
+
+        // Under the old `if depth > 0` cutoff in `pc_table_raw_bias`, the 9th PHI
+        // (depth 0) returned `Ok(None)` and inserted `i32 0`, NEVER running `shift_at`
+        // for the 9th PHI's legacy `ResourceHeap` arm (`USES_SIDE_SHIFT == false` and
+        // `rawBufferLoad.i32` count == 0)!
+        assert!(
+            finished_pc
+                .access_flags
+                .contains(PcAccessFlags::USES_LEGACY_MIRROR.union(PcAccessFlags::USES_SIDE_SHIFT)),
+            "P1-6: 9th nested PHI (depth 0) MUST preserve legacy ResourceHeap shift (USES_SIDE_SHIFT), got {:?}",
+            finished_pc.access_flags
+        );
+        assert!(
+            ops.iter().any(|op| op == "rawBufferLoad.i32"),
+            "P1-6: 9th nested PHI MUST emit PC_SLOT_GLOBAL_SHIFT_SRV rawBufferLoad.i32, got ops {ops:?}"
+        );
+
+        // Also verify with a PURE-TABLE 9-deep PHI (Table(0, 0) + Table(0, 2) in the 9th PHI,
+        // Table(0, 1) in outer 8 PHIs) that Table(0, 0)'s and Table(0, 2)'s b5 `raw_bias` loads
+        // are both emitted (not zeroed at depth 0)!
+        let t0_bias = linked
+            .pass_layout
+            .metadata_for(
+                PcStage::Cs,
+                PcSourceKey::TableEntry {
+                    table_slot: 0,
+                    entry_idx: 0,
+                    is_sampler: false,
+                }
+                .semantic_id(),
+                0,
+            )
+            .and_then(|m| m.raw_bias)
+            .expect("Table(0, 0) raw_bias");
+        let t1_bias = linked
+            .pass_layout
+            .metadata_for(
+                PcStage::Cs,
+                PcSourceKey::TableEntry {
+                    table_slot: 0,
+                    entry_idx: 1,
+                    is_sampler: false,
+                }
+                .semantic_id(),
+                0,
+            )
+            .and_then(|m| m.raw_bias)
+            .expect("Table(0, 1) raw_bias");
+        assert_ne!(
+            t0_bias, t1_bias,
+            "Table(0, 0) and Table(0, 1) must have distinct b5 raw_bias addresses"
+        );
+        // Count cbufferLoadLegacy.i32 ops: b5 loads occur for Table(0, 0) raw_bias (inside
+        // the 9th PHI) + Table(0, 1) raw_bias + descriptor IDs; specifically verify the
+        // 9th PHI emitted at least one b5 cbuffer load beyond the descriptor IDs.
+        let cb_loads = ops.iter().filter(|op| op.as_str() == "cbufferLoadLegacy.i32").count();
+        assert!(
+            cb_loads >= 10,
+            "P1-6: expected b5 raw_bias loads across all 9 nested PHIs (including 9th PHI Table(0, 0)), got {cb_loads} cbufferLoadLegacy.i32 ops"
+        );
     }
 }

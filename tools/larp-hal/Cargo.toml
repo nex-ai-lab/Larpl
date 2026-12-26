@@ -1,0 +1,27 @@
+[package]
+name = "larp-hal"
+version = "0.1.0"
+edition = "2024"
+description = "Standalone Windows HAL DLL exporting all 49 rehosted Xbox symbols + Step 1/2 SGA detours + CLWB hook with lock-free pluggable backend dispatch."
+
+[lib]
+name = "larp_hal"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["detours"]
+detours = []
+full-sga157 = []
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[build-dependencies]
+serde_json = "1"
+
+[workspace]
+resolver = "3"

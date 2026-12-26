@@ -193,6 +193,22 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl LoadedImage {
+    /// Describe a Windows-owned image whose file has already been parsed.
+    /// The Windows loader owns its TLS callbacks and lifetime.
+    ///
+    /// # Safety
+    /// The module must match `info` and remain mapped until process exit.
+    /// Do not call `spawn_main` or `unload` on the returned view.
+    pub unsafe fn from_process_module(module: HMODULE, path: PathBuf, info: ImageInfo) -> Result<Self> {
+        anyhow::ensure!(!module.is_null(), "null Windows module");
+        let image = Self { module, path, info };
+        if !image.info.is_dll() {
+            anyhow::ensure!(unsafe { crate::tls::remember_native_index(image.base(), &image.info) }?,
+                "direct startup requires an OS-assigned TLS index");
+        }
+        Ok(image)
+    }
+
     pub fn base(&self) -> usize {
         self.module as usize
     }
@@ -229,6 +245,20 @@ impl LoadedImage {
         resolver: &dyn ImportResolver,
         policy: UnimplementedPolicy,
     ) -> Result<BindReport> {
+        self.bind_or_overlay(resolver, Some(policy))
+    }
+
+    /// Overlay compatibility bindings while retaining imports resolved by Windows.
+    /// The caller must invoke this before the title can execute.
+    pub fn overlay_imports(&self, resolver: &dyn ImportResolver) -> Result<BindReport> {
+        self.bind_or_overlay(resolver, None)
+    }
+
+    fn bind_or_overlay(
+        &self,
+        resolver: &dyn ImportResolver,
+        policy: Option<UnimplementedPolicy>,
+    ) -> Result<BindReport> {
         let mut report = BindReport::default();
         let mut slots: Vec<(u32, usize)> = Vec::with_capacity(self.info.import_count());
         let mut unresolved: Vec<(u32, &str, &ImportSymbol)> = Vec::new();
@@ -249,14 +279,15 @@ impl LoadedImage {
                         }
                         slots.push((entry.iat_slot_rva, address));
                     }
-                    Resolution::Missing => {
+                    Resolution::Missing if policy.is_some() => {
                         unresolved.push((entry.iat_slot_rva, &module.dll, &entry.symbol));
                     }
+                    Resolution::Missing => {}
                 }
             }
         }
 
-        if !unresolved.is_empty() {
+        if let Some(policy) = policy.filter(|_| !unresolved.is_empty()) {
             let mut block = ThunkBlock::new(unresolved.len())?;
             for (slot, dll, symbol) in unresolved {
                 let site: &'static ImportSite = Box::leak(Box::new(ImportSite {

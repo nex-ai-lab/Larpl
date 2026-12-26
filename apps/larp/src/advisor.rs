@@ -17,7 +17,6 @@ const NVIDIA_VENDOR_ID: u32 = 0x10de;
 static DETECTED_GPU: OnceLock<(String, Option<String>)> = OnceLock::new();
 
 /// Returns the detected `(gpu_name, driver_version_string)` cached during startup preflight.
-#[allow(dead_code)]
 pub fn detected_gpu() -> Option<(String, Option<String>)> {
     DETECTED_GPU.get().cloned()
 }
@@ -116,11 +115,12 @@ pub fn check() {
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "larp.exe".to_owned());
-    if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
-        if heap_mb.is_none_or(|mb| mb < crate::nvprofile::REQUIRED_HEAP_MB) {
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", nv_heap_fix(&own));
-        }
+    if !crate::nvprofile::skip_drs_under_wine()
+        && let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own)
+        && heap_mb.is_none_or(|mb| mb < crate::nvprofile::REQUIRED_HEAP_MB)
+    {
+        eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
+        eprintln!("{}", nv_heap_fix(&own));
     }
 
     // 3. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)

@@ -13,7 +13,7 @@
 pub mod settings_facts;
 
 use std::cell::RefCell;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -123,8 +123,7 @@ fn sleep_precise(dur: Duration) {
     }
 }
 
-/// Sleeps without a busy spin tail when the window is unfocused under an
-/// explicit `LARP_UNFOCUSED_FPS` cap, yielding CPU time instead of spinning.
+/// Waits out a background, loading, or input-hold cap without a busy spin tail.
 fn sleep_unfocused(dur: Duration) {
     if dur.is_zero() {
         return;
@@ -163,6 +162,8 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 /// title `SetFrameIntervalX` calls until cleared via `apply_live_fps(None)` or `apply_startup_fps(None)`.
 static STARTUP_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
 static STARTUP_OVERRIDE_INIT: std::sync::Once = std::sync::Once::new();
+static AUTO_VRR: AtomicBool = AtomicBool::new(false);
+const UNLIMITED_US: u64 = 1_000;
 /// Foreground focus state of the presentation window (`true` by default so
 /// headless / automated runs never throttle unless `LARP_UNFOCUSED_FPS > 0`).
 static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(true);
@@ -172,6 +173,10 @@ static UNFOCUSED_CAP_US: AtomicU64 = AtomicU64::new(0);
 static UNFOCUSED_CAP_INIT: std::sync::Once = std::sync::Once::new();
 static PACING_OVERRIDE_NS: AtomicU64 = AtomicU64::new(0);
 static VBLANK_HOLD_NS: AtomicU64 = AtomicU64::new(0);
+static INPUT_HELD: AtomicBool = AtomicBool::new(false);
+const INPUT_HOLD_CAP: Duration = Duration::from_micros(33_333);
+const LOADING_SCREEN_CAP: Duration = Duration::from_micros(16_667);
+static LOADING_CAP_US: AtomicU64 = AtomicU64::new(0);
 
 /// Frame pacing mode (`LARP_FRAME_PACING`, #72):
 /// - `Cap` (default): preserve existing fixed-tick frame cap behavior.
@@ -256,6 +261,37 @@ pub fn set_pacing(mode: PacingMode, fps: Option<f64>) {
     PACING_TARGET_US.store(target_us, Ordering::Release);
     PACER.lock().unwrap_or_else(|e| e.into_inner()).reset();
     tracing::info!(?mode, target_us, "frame pacing: updated live");
+}
+
+fn auto_vrr_request() -> crate::pacing::CapRequest {
+    ensure_startup_override_initialized();
+    if AUTO_VRR.load(Ordering::Acquire) && STARTUP_OVERRIDE_US.load(Ordering::Acquire) <= UNLIMITED_US {
+        crate::pacing::CapRequest::Auto
+    } else {
+        crate::pacing::CapRequest::Off
+    }
+}
+
+fn follow_auto_vrr() {
+    if AUTO_VRR.load(Ordering::Acquire) {
+        crate::pacing::set_request(auto_vrr_request());
+    }
+}
+
+/// Starts the run on automatic VRR pacing unless `LARP_FRAME_CAP` already sets a shown cap.
+pub fn start_auto_vrr() {
+    if std::env::var_os(crate::pacing::ENV).is_none() {
+        AUTO_VRR.store(true, Ordering::Release);
+        follow_auto_vrr();
+    }
+}
+
+/// Applies a frame pacing choice live. Automatic pacing yields to an explicit frame rate cap.
+pub fn set_pacing_token(token: &str) {
+    let token = token.trim().to_ascii_lowercase();
+    AUTO_VRR.store(matches!(token.as_str(), "auto" | "auto_vrr"), Ordering::Release);
+    crate::pacing::set_request(auto_vrr_request());
+    set_pacing(parse_pacing_mode(Some(&token)), None);
 }
 
 #[derive(Default)]
@@ -464,6 +500,73 @@ fn interval_for_focus(base: Duration, focused: bool, unfocused_cap_us: u64) -> D
 }
 
 #[inline]
+fn interval_for_input_hold(interval: Duration, held: bool) -> Duration {
+    if held { interval.max(INPUT_HOLD_CAP) } else { interval }
+}
+
+#[inline]
+fn sleeps_without_spin(unfocused_throttled: bool, input_held: bool, loading_cap: Duration) -> bool {
+    unfocused_throttled || input_held || !loading_cap.is_zero()
+}
+
+fn parse_loading_cap(raw: Option<&str>) -> Duration {
+    match raw.and_then(|s| s.trim().parse::<u32>().ok()) {
+        Some(0) => Duration::ZERO,
+        Some(fps @ 1..=1000) => Duration::from_micros(fps_to_interval_us(fps)),
+        _ => LOADING_SCREEN_CAP,
+    }
+}
+
+fn loading_cap() -> Duration {
+    Duration::from_micros(LOADING_CAP_US.load(Ordering::Relaxed))
+}
+
+fn set_loading_cap(loading: bool, configured_cap: impl FnOnce() -> Duration) {
+    let us = if loading { configured_cap().as_micros() as u64 } else { 0 };
+    if LOADING_CAP_US.load(Ordering::Relaxed) != us {
+        commit(|| LOADING_CAP_US.swap(us, Ordering::Relaxed) != us);
+    }
+}
+
+fn follow_loading_screen() {
+    // Frame tests drive the cap independently of the overlay's global state.
+    if !cfg!(test) {
+        use crate::overlay::ingame;
+        static CAP: OnceLock<Duration> = OnceLock::new();
+        set_loading_cap(ingame::on_loading_screen(), || {
+            *CAP.get_or_init(|| {
+                if ingame::bench_mode(std::env::vars()) {
+                    Duration::ZERO
+                } else {
+                    parse_loading_cap(std::env::var("LARP_LOADING_FPS").ok().as_deref())
+                }
+            })
+        });
+    }
+}
+
+#[cfg(not(test))]
+fn pipeline_holds_input() -> bool {
+    crate::pipeline::holding_input()
+}
+
+#[cfg(test)]
+fn pipeline_holds_input() -> bool {
+    false
+}
+
+fn follow_input_hold() {
+    let held = pipeline_holds_input();
+    if INPUT_HELD.load(Ordering::Acquire) != held && commit(|| INPUT_HELD.swap(held, Ordering::AcqRel) != held) {
+        tracing::info!(
+            held,
+            cap_us = INPUT_HOLD_CAP.as_micros() as u64,
+            "frame interval: pipeline input hold caps the menu at 30 FPS without a spin"
+        );
+    }
+}
+
+#[inline]
 fn with_override(interval: Duration) -> Duration {
     match PACING_OVERRIDE_NS.load(Ordering::Acquire) {
         0 => interval,
@@ -493,12 +596,13 @@ fn held_to_vblanks(interval: Duration) -> Duration {
 
 #[inline]
 fn paced(title: Duration) -> Duration {
-    with_override(title_with_focus(title))
+    with_override(interval_for_input_hold(title_with_focus(title), INPUT_HELD.load(Ordering::Acquire)))
+        .max(loading_cap())
 }
 
 #[inline]
 fn schedule_for(title: Duration) -> Duration {
-    held_to_vblanks(paced(title))
+    held_to_vblanks(paced(title)).max(loading_cap())
 }
 
 fn fallback_title() -> Duration {
@@ -584,6 +688,7 @@ pub(crate) fn hold_to_vblanks(period: Option<Duration>) {
 
 pub(crate) fn paced_interval() -> Duration {
     ensure_inputs_initialized();
+    follow_loading_screen();
     let guard = clock();
     paced(guard.as_ref().map_or_else(fallback_title, |c| c.interval))
 }
@@ -607,6 +712,7 @@ pub(crate) fn unfocused_throttled() -> bool {
 
 /// Applies an unfocused FPS cap at runtime (`None` or `Some(0)` disables it).
 pub fn apply_unfocused_fps(fps: Option<u32>) {
+    ensure_unfocused_cap_initialized();
     let us = fps.filter(|&f| f > 0).map_or(0, fps_to_interval_us);
     commit(|| UNFOCUSED_CAP_US.swap(us, Ordering::AcqRel) != us);
 }
@@ -649,6 +755,8 @@ pub fn apply_startup_fps(fps: Option<u32>) {
     let mut clock = clock();
     let Some(fps) = fps.filter(|&f| f > 0) else {
         STARTUP_OVERRIDE_US.store(0, Ordering::Release);
+        drop(clock);
+        follow_auto_vrr();
         return;
     };
     let us = fps_to_interval_us(fps);
@@ -656,6 +764,7 @@ pub fn apply_startup_fps(fps: Option<u32>) {
     let interval = Duration::from_micros(us);
     set_clock_interval(&mut clock, interval);
     drop(clock);
+    follow_auto_vrr();
     tracing::info!(
         fps,
         ?interval,
@@ -670,6 +779,8 @@ pub fn apply_live_fps(fps: Option<u32>) {
     let mut clock = clock();
     let Some(fps) = fps.filter(|&f| f > 0) else {
         STARTUP_OVERRIDE_US.store(0, Ordering::Release);
+        drop(clock);
+        follow_auto_vrr();
         return;
     };
     let us = fps_to_interval_us(fps);
@@ -677,6 +788,7 @@ pub fn apply_live_fps(fps: Option<u32>) {
     let interval = Duration::from_micros(us);
     set_clock_interval(&mut clock, interval);
     drop(clock);
+    follow_auto_vrr();
     tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
 }
 
@@ -768,6 +880,8 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// let the next one end on the same tick), the wait, and the interval used for both.
 fn next_tick(kind: u32) -> Tick {
     ensure_inputs_initialized();
+    follow_input_hold();
+    follow_loading_screen();
     let mut guard = clock();
     let now = Instant::now();
     let c = guard.get_or_insert_with(|| Clock::new(now, fallback_title(), 0, 1));
@@ -860,12 +974,12 @@ fn wait_for(kind: u32, timeout_ms: u32, flags: u32, begin: impl FnOnce(u64)) -> 
     }
     crate::framewaits::slept(next.wait.min(limit).as_micros() as u64);
     crate::host::heal_window_focus();
-    let unfocused = unfocused_throttled();
+    let calm = sleeps_without_spin(unfocused_throttled(), INPUT_HELD.load(Ordering::Acquire), loading_cap());
     let hr = if next.wait > limit {
-        sleep_for(limit, unfocused);
+        sleep_for(limit, calm);
         TIMEOUT
     } else {
-        sleep_for(next.wait, unfocused);
+        sleep_for(next.wait, calm);
         publish(kind, &next);
         S_OK
     };
@@ -970,6 +1084,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn auto_vrr_paces_live_until_an_explicit_frame_rate_and_manual_turns_it_off() {
+        use crate::pacing::CapRequest;
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pacing = crate::pacing::testing::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::pacing::testing::force(None);
+        apply_live_fps(None);
+
+        set_pacing_token("auto_vrr");
+        assert_eq!(crate::pacing::request(), CapRequest::Auto);
+        apply_live_fps(Some(90));
+        assert_eq!(crate::pacing::request(), CapRequest::Off);
+        apply_live_fps(None);
+        assert_eq!(crate::pacing::request(), CapRequest::Auto);
+        set_pacing_token("manual");
+        assert_eq!(crate::pacing::request(), CapRequest::Off);
+        apply_live_fps(None);
+        assert_eq!(crate::pacing::request(), CapRequest::Off);
+
+        apply_live_fps(Some(90));
+        set_pacing_token("auto_vrr");
+        assert_eq!(crate::pacing::request(), CapRequest::Off);
+        apply_live_fps(None);
+        assert_eq!(crate::pacing::request(), CapRequest::Auto);
+        set_pacing_token("manual");
+    }
+
+    #[test]
     fn startup_fps_override_persists_across_title_set_interval_until_cleared() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_frame = FRAME.load(Ordering::Relaxed);
@@ -1012,6 +1153,86 @@ pub(crate) mod tests {
         assert_eq!(stored, Duration::from_millis(25));
         let focused = WINDOW_FOCUSED.load(Ordering::Relaxed);
         assert_eq!(interval, interval_for_focus(stored, focused, unfocused_cap_us()));
+    }
+
+    #[test]
+    fn the_pipeline_input_hold_caps_pacing_at_30_fps_and_sleeps_without_a_spin() {
+        let cap = Duration::from_micros(33_333);
+        assert_eq!(interval_for_input_hold(Duration::from_micros(16_667), true), cap);
+        assert_eq!(interval_for_input_hold(Duration::from_micros(6_944), true), cap);
+        assert_eq!(interval_for_input_hold(Duration::from_micros(50_000), true), Duration::from_micros(50_000));
+        assert_eq!(interval_for_input_hold(Duration::from_micros(16_667), false), Duration::from_micros(16_667));
+        assert!(sleeps_without_spin(false, true, Duration::ZERO));
+        assert!(sleeps_without_spin(true, false, Duration::ZERO));
+        assert!(!sleeps_without_spin(false, false, Duration::ZERO));
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_clock = clock().replace(Clock::new(Instant::now(), Duration::from_micros(16_667), 0, 1));
+        let old_override = PACING_OVERRIDE_NS.swap(0, Ordering::AcqRel);
+        let focused = WINDOW_FOCUSED.swap(true, Ordering::AcqRel);
+        let held = INPUT_HELD.swap(true, Ordering::AcqRel);
+        let during = paced_interval();
+        INPUT_HELD.store(false, Ordering::Release);
+        let after = paced_interval();
+        *clock() = old_clock;
+        PACING_OVERRIDE_NS.store(old_override, Ordering::Release);
+        WINDOW_FOCUSED.store(focused, Ordering::Release);
+        INPUT_HELD.store(held, Ordering::Release);
+        assert_eq!(during, cap);
+        assert_eq!(after, Duration::from_micros(16_667));
+    }
+
+    #[test]
+    fn loading_screen_fps_defaults_to_sixty_and_accepts_zero_or_valid_overrides() {
+        for raw in [None, Some("bogus"), Some("1001")] {
+            assert_eq!(parse_loading_cap(raw), Duration::from_micros(16_667));
+        }
+        assert_eq!(parse_loading_cap(Some("0")), Duration::ZERO);
+        assert_eq!(parse_loading_cap(Some(" 120 ")), Duration::from_micros(8_333));
+        assert_eq!(parse_loading_cap(Some("1")), Duration::from_secs(1));
+        assert_eq!(parse_loading_cap(Some("1000")), Duration::from_millis(1));
+    }
+
+    #[test]
+    fn loading_screen_cap_uses_calm_sleep_and_gameplay_resumes_at_the_title_rate() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gameplay = Duration::from_micros(4_167);
+        let old_clock = clock().replace(Clock::new(Instant::now() - Duration::from_secs(10), gameplay, 0, 1));
+        let old_override = PACING_OVERRIDE_NS.swap(0, Ordering::Relaxed);
+        let old_hold = VBLANK_HOLD_NS.swap(16_600_000, Ordering::Relaxed);
+        let focused = WINDOW_FOCUSED.swap(true, Ordering::Relaxed);
+        let old_input = INPUT_HELD.swap(false, Ordering::Relaxed);
+
+        set_loading_cap(true, || parse_loading_cap(None));
+        let loading = next_tick(ORIGIN);
+        let loading_calm = sleeps_without_spin(false, false, loading_cap());
+
+        INPUT_HELD.store(true, Ordering::Relaxed);
+        let held = paced_interval();
+        INPUT_HELD.store(false, Ordering::Relaxed);
+
+        set_loading_cap(true, || parse_loading_cap(Some("0")));
+        let disabled = next_tick(ORIGIN);
+        set_loading_cap(true, || parse_loading_cap(None));
+        set_loading_cap(false, || parse_loading_cap(None));
+        let resumed = next_tick(ORIGIN);
+        let gameplay_calm = sleeps_without_spin(false, false, loading_cap());
+
+        *clock() = old_clock;
+        PACING_OVERRIDE_NS.store(old_override, Ordering::Relaxed);
+        VBLANK_HOLD_NS.store(old_hold, Ordering::Relaxed);
+        WINDOW_FOCUSED.store(focused, Ordering::Relaxed);
+        INPUT_HELD.store(old_input, Ordering::Relaxed);
+
+        assert_eq!(loading.interval, Duration::from_micros(16_667));
+        assert_eq!(loading.generation, 2);
+        assert!(loading.wait <= loading.interval);
+        assert!(loading_calm);
+        assert_eq!(held, INPUT_HOLD_CAP);
+        assert_eq!(disabled.interval, gameplay);
+        assert_eq!(resumed.interval, gameplay);
+        assert_eq!(resumed.generation, 5);
+        assert!(!gameplay_calm);
     }
 
     #[test]

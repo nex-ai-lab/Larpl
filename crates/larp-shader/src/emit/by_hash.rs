@@ -36,6 +36,9 @@ pub(super) mod raw_sites;
 pub use raw_sites::{RR_RAW, RrRaw, rr_raw};
 pub(super) use raw_sites::with_rr_raw;
 pub(crate) mod tune_table;
+// BEGIN probe light scope
+pub(crate) mod gi_probes;
+// END probe light scope
 
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
@@ -80,6 +83,9 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
     super::sites::sun_shadows::patch_code(code);
+    rr_distant_variant! {
+        super::distant_shadow::patch(code);
+    }
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
@@ -362,85 +368,14 @@ pub(super) enum Rule {
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 
-/// Opaque RT reflection denoiser shaders (`LARP_RR_RT_BLEND`, rickestrickster/larp v1.3.0-rr-release).
-const RT_OPAQUE: [u64; 3] = include!("by_hash/rt_opaque.rs");
-pub const RT_OPAQUE_TEMPORAL_RESOLVE: u64 = RT_OPAQUE[0];
-pub const RT_OPAQUE_SPATIAL_FILTER_STD: u64 = RT_OPAQUE[1];
-pub const RT_OPAQUE_SPATIAL_FILTER: u64 = RT_OPAQUE[2];
-
-/// What `LARP_RR_RT_BLEND` asks of the [`RT_OPAQUE`] programs while DLSS-RR denoises: stock
-/// only, the resolve's history weight capped (spatial filters stripped at full resolution), or all three stripped.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum RrRtBlend {
-    Off,
-    Strip(f32),
-    Raw,
-}
-
-/// The stripped sibling of one [`RT_OPAQUE`] program ([`super::translate_rr_stripped`]): the
-/// resolve with its history weight capped, or a spatial filter on its no-samples path.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum RrStrip {
-    Temporal(f32),
-    Spatial,
-}
-
-impl RrStrip {
-    /// Whether a dispatch binds the stripped sibling: only while DLSS-RR denoises, the spatial
-    /// filters only at full-resolution reflections or under [`RrRtBlend::Raw`].
-    pub fn engaged(self, blend: RrRtBlend, rr_denoising: bool, full_res: bool) -> bool {
-        rr_denoising
-            && match self {
-                Self::Temporal(_) => blend != RrRtBlend::Off,
-                Self::Spatial => blend == RrRtBlend::Raw || (blend != RrRtBlend::Off && full_res),
-            }
-    }
-}
-
-pub fn parse_rr_rt_blend(value: Option<&str>) -> RrRtBlend {
-    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
-        return RrRtBlend::Off;
-    };
-    if raw.eq_ignore_ascii_case("default")
-        || raw.eq_ignore_ascii_case("auto")
-        || raw.eq_ignore_ascii_case("off")
-        || raw.eq_ignore_ascii_case("stock")
-    {
-        return RrRtBlend::Off;
-    }
-    if raw.eq_ignore_ascii_case("on") || raw.eq_ignore_ascii_case("strip") {
-        return RrRtBlend::Strip(0.0);
-    }
-    if raw.eq_ignore_ascii_case("raw") || raw.eq_ignore_ascii_case("bypass") {
-        return RrRtBlend::Raw;
-    }
-    match raw.parse::<f32>() {
-        Ok(c) if c.is_finite() && c >= 0.999 => RrRtBlend::Off,
-        Ok(c) if c.is_finite() && c <= 0.0 => RrRtBlend::Raw,
-        Ok(c) if c.is_finite() => RrRtBlend::Strip(c.min(0.99)),
-        _ => RrRtBlend::Off,
-    }
-}
-
-/// `LARP_RR_RT_BLEND` as the process started with it.
-pub fn rr_rt_blend() -> RrRtBlend {
-    static BLEND: std::sync::OnceLock<RrRtBlend> = std::sync::OnceLock::new();
-    *BLEND.get_or_init(|| parse_rr_rt_blend(std::env::var("LARP_RR_RT_BLEND").ok().as_deref()))
-}
-
-/// The stripped sibling program `h` has under `blend`, if any.
-pub fn rr_strip(h: u64, blend: RrRtBlend) -> Option<RrStrip> {
-    let cap = match blend {
-        RrRtBlend::Off => return None,
-        RrRtBlend::Strip(cap) => cap,
-        RrRtBlend::Raw => 0.0,
-    };
-    match h {
-        RT_OPAQUE_TEMPORAL_RESOLVE => Some(RrStrip::Temporal(cap)),
-        RT_OPAQUE_SPATIAL_FILTER_STD | RT_OPAQUE_SPATIAL_FILTER => Some(RrStrip::Spatial),
-        _ => None,
-    }
-}
+pub use larp_shader_abi::emit::rr::{RrRtBlend, RrStrip, parse_rr_rt_blend, rr_rt_blend, rr_strip};
+#[cfg(test)]
+use larp_shader_abi::emit::rr::{
+    RT_OPAQUE, RT_OPAQUE_SPATIAL_FILTER, RT_OPAQUE_SPATIAL_FILTER_STD, RT_OPAQUE_TEMPORAL_RESOLVE,
+};
+#[cfg(test)]
+use larp_shader_abi::emit::set_host_nvidia_windows;
+use larp_shader_abi::emit::settings::host_nvidia_windows;
 
 thread_local! {
     static RR_STRIP_SCOPE: std::cell::Cell<Option<RrRtBlend>> = const { std::cell::Cell::new(None) };
@@ -633,6 +568,44 @@ const DECAL_FINITE_MATH: &[(u64, u8)] = &[
 
 const DECAL_GUARDED_RECIPROCALS: &[(u64, &[usize])] = &[(0xc418_3d3c_bee2_8e8e, &[0x33c, 0x2e64, 0x2ed0])];
 
+/// The culling programs that write a draw's instance lists, a list being one slice of `N` places per shadow cascade:
+/// the load of the draw's record that gives `N`, by its offset, and the dword of the load that is `N`.
+///
+/// They place slice `k` at `k * N`. The record says how far apart the slices lie, in the bytes at [`SLICE_PITCH_BACK`]
+/// before `N`, and each multiple of `N` that places a slice takes that distance instead. `N` stays the bound of the
+/// draw's instances.
+const SPACED_SLICES: &[(u64, usize, u8)] = &[
+    (0x038b_dace_6570_bb21, 0x94, 2),
+    (0x0713_9fa0_7686_7d69, 0x68, 1),
+    (0x0b3e_34ae_77f6_16b4, 0x68, 1),
+    (0x17af_15c4_015c_b4b6, 0x68, 1),
+    (0x1c4b_3c05_47e3_e6fa, 0x84, 2),
+    (0x21f7_ad78_6362_0328, 0x68, 1),
+    (0x42f7_17f1_b4d1_8e94, 0x68, 1),
+    (0x508b_d37c_5156_bbe2, 0x94, 2),
+    (0x5567_9a05_4764_9d0b, 0x68, 1),
+    (0x642c_992a_ea44_f66d, 0x68, 1),
+    (0x6798_8243_e32a_d516, 0x88, 2),
+    (0x6b63_8f32_efd6_f858, 0x68, 1),
+    (0x762e_01e4_d6e6_52e1, 0x68, 1),
+    (0x7c9a_6a83_826c_dfac, 0x68, 1),
+    (0x88a1_2330_273d_9aa5, 0x68, 1),
+    (0x89d0_8e56_1897_d4e5, 0x68, 1),
+    (0x904e_1f56_f174_6c7a, 0x68, 1),
+    (0x9209_777e_8fac_e9dd, 0x68, 1),
+    (0xa15a_d6b6_288a_52ae, 0x68, 1),
+    (0xa808_75c4_2562_d595, 0x88, 2),
+    (0xb596_b079_cd2b_9654, 0x68, 1),
+    (0xda96_a811_7d87_567a, 0x68, 1),
+    (0xe7ba_950e_6f1e_07a1, 0x68, 1),
+    (0xec34_a3f2_e09a_ed11, 0x68, 1),
+    (0xed69_c79e_3b51_1b2d, 0x68, 1),
+    (0xfdd5_6d97_a806_bcca, 0x68, 1),
+];
+
+/// How far before a draw record's `N` its slice pitch lies.
+pub(super) const SLICE_PITCH_BACK: u32 = 32;
+
 /// The seven shadow-atlas hashes rewritten in IR (`value << 2 | class`).
 pub fn shadow_atlas_layout_hashes() -> &'static [u64] {
     SHADOW_ATLAS_LAYOUT
@@ -679,6 +652,8 @@ pub(super) struct Lowering {
     /// [`DECAL_FINITE_MATH`]: 0 off, 1 guard `rsq`/`sqrt`.
     pub decal_finite_math: u8,
     pub decal_guarded_reciprocals: &'static [usize],
+    /// [`SPACED_SLICES`]: the load that gives the draw's `N`, and which of its dwords that is.
+    pub spaced_slices: Option<(usize, u8)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -710,6 +685,7 @@ fn lowering_of(h: u64) -> Lowering {
         submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS,
         decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
         decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
+        spaced_slices: SPACED_SLICES.iter().find(|e| e.0 == h).map(|e| (e.1, e.2)),
     }
 }
 
@@ -734,6 +710,7 @@ thread_local! {
             submerged_volume_columns: false,
             decal_finite_math: 0,
             decal_guarded_reciprocals: &[],
+            spaced_slices: None,
         }) };
 }
 
@@ -838,15 +815,6 @@ fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
 }
 
-/// The host is an NVIDIA card on Windows' own D3D12 (set when the host device is made, before any
-/// program is translated): [`tiled_shadows_mode`]'s default.
-static HOST_NVIDIA_WINDOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Called by the GPU layer when its device is made.
-pub fn set_host_nvidia_windows(on: bool) {
-    HOST_NVIDIA_WINDOWS.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// `LARP_TILED_SHADOWS` (read once): unset or `default` selects lane-pair mode on an NVIDIA card on
 /// native Windows (clears 16x16 shadow stair-stepping on RTX 40/50 without affecting Wine/AMD),
 /// `stripped` forces the stripped forms anywhere, and lane-pair mode enables them anywhere.
@@ -858,7 +826,7 @@ fn tiled_shadows_mode() -> &'static str {
             .unwrap_or_default();
         tiled_shadows_mode_for(
             asked,
-            HOST_NVIDIA_WINDOWS.load(std::sync::atomic::Ordering::Relaxed),
+            host_nvidia_windows(),
         )
     })
 }
@@ -882,8 +850,7 @@ const TILED_SHADOW_PAIRS: &[u64] = include!("by_hash/tiled_shadow_pairs.rs");
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
 pub(super) fn hash(c: &Container) -> u64 {
-    let h = blake3::hash(c.raw);
-    u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
+    c.program_hash()
 }
 
 /// The rule for the program in `c`, if it has one.
@@ -927,7 +894,7 @@ fn rule_for_host(h: u64, nvidia_pairs: bool) -> Option<Rule> {
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
-const SHADOW_RENDER_TILED_CASCADES: u64 = 0x191e_caed_66ee_a3b1;
+pub(super) const SHADOW_RENDER_TILED_CASCADES: u64 = 0x191e_caed_66ee_a3b1;
 
 fn stripped_tiled_shadow(h: u64) -> bool {
     h == SHADOW_RENDER_TILED_CASCADES || TILED_SHADOW_PAIRS.contains(&h)
@@ -1021,7 +988,7 @@ const SCOPED_DOMAIN: &[u8] = b"larp-scoped-v1";
 const OVERRIDE_DOMAIN: &[u8] = b"override-v1";
 /// Sub-tags used inside the tag-4 [`Lowering`] record in [`rules_for_in`].
 #[cfg(test)]
-const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21, 22, 40];
+const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21, 22, 23, 40];
 
 #[cfg(test)]
 const TOP_LEVEL_TAGS: &[u64] = &[
@@ -1198,6 +1165,7 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             submerged_volume_columns,
             decal_finite_math,
             decal_guarded_reciprocals,
+            spaced_slices,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1249,6 +1217,12 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             for &at in decal_guarded_reciprocals {
                 f.u64(at as u64);
             }
+        }
+        if let Some((load, dword)) = spaced_slices {
+            f.u64(23);
+            f.usize(load);
+            f.u8(dword);
+            f.u32(SLICE_PITCH_BACK);
         }
         any = true;
     }
@@ -1333,13 +1307,31 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
         any = true;
     }
     let features = program.as_ref().map_or(crate::gfx10::Features::ALL, |p| {
-        let (code, patched) = (crate::gfx10::scan_features(&p.code), crate::gfx10::scan_features(&p.patched_code()));
+        let (code, patched) = (crate::gfx10::scan_features(&p.code), crate::gfx10::scan_features(&crate::spill::patched_code(p)));
         crate::gfx10::Features {
             bvh: code.bvh || patched.bvh,
             perm_or_movrel: code.perm_or_movrel || patched.perm_or_movrel,
         }
     });
     any |= feed_scoped(&scoped_gates(program.as_ref(), features, h, sited), &mut f);
+    // BEGIN window shader scope
+    // This extension only ever runs on exact container hashes, including at sited programs.
+    if super::lower::window_rooms::affected(h) {
+        any |= feed_scoped(&[("emit/window_rooms.rs", true)], &mut f);
+    }
+    // END window shader scope
+    // BEGIN probe light scope
+    if gi_probes::applies(&c, h) {
+        any |= feed_scoped(&[("emit/by_hash/gi_probes.rs", true)], &mut f);
+        // END probe light scope
+        // BEGIN probe activation scope
+        if gi_probes::uses_activation(h) {
+            any |= feed_scoped(&[("emit/by_hash/gi_probe_activation.rs", true)], &mut f);
+        }
+        // END probe activation scope
+        // BEGIN probe light scope
+    }
+    // END probe light scope
     any |= feed_override(tune_table::override_for(h), &mut f);
     if let Some(tag) = super::hdr_join::cache_tag(h) {
         f.u64(tag);
@@ -1411,7 +1403,7 @@ fn code_uses_f16_ops(code: &[u8]) -> bool {
 fn w6_mesh_f16_applies(c: &Container, p: &crate::NativeProgram) -> bool {
     p.stage == crate::HwStage::Ms
         || container_has_fp16_sig(c, p.stage)
-        || code_uses_f16_ops(&p.patched_code())
+        || code_uses_f16_ops(&crate::spill::patched_code(p))
 }
 
 fn w4_mesh_fp16_io_applies(c: &Container, p: &crate::NativeProgram) -> bool {
@@ -2191,14 +2183,20 @@ mod scoped_cache_tests {
     #[test]
     fn scoped_gates_cover_every_scoped_source_and_open_all_when_unsure() {
         let names: Vec<&str> = scoped_gates(None, Features::default(), 0, false).iter().map(|g| g.0).collect();
-        assert_eq!(names, crate::scoped_sources());
+        let stock: Vec<&str> =
+            crate::scoped_sources().iter().copied().filter(|&name| name != "emit/distant_shadow.rs").collect();
+        assert_eq!(names, &stock[..names.len()]);
+        assert_eq!(
+            &stock[names.len()..],
+            &["emit/window_rooms.rs", "emit/by_hash/gi_probes.rs", "emit/by_hash/gi_probe_activation.rs"],
+        );
         let conservative = |gates: &[(&str, bool)]| {
             for &(name, open) in gates {
                 assert_eq!(open, !name.ends_with("/rr_raw.rs"), "{name}");
             }
         };
         conservative(&scoped_gates(None, Features::default(), 0, false));
-        for name in crate::scoped_sources() {
+        for name in stock {
             assert_ne!(scoped_digest(name), [0xff; 32], "{name}");
         }
         let c = container(4);
@@ -2247,6 +2245,11 @@ mod scoped_cache_tests {
         assert!(SOUND_LEGACY_MULS.contains(&0xc418_3d3c_bee2_8e8e));
         assert!(SNAPSHOT_LANE_READS.contains(&0xb1eb_5db3_61c1_0621));
         assert!(SNAPSHOT_LANE_READS.contains(&0xc078_2359_1d4c_66c0));
+        assert_eq!(SPACED_SLICES.len(), 26);
+        for &(h, load, dword) in SPACED_SLICES {
+            assert_eq!(lowering_of(h).spaced_slices, Some((load, dword)), "{h:#018x}");
+        }
+        assert_eq!(lowering_of(0x651c_3e09_4924_61e5).spaced_slices, None);
     }
 
     #[test]
@@ -2509,3 +2512,7 @@ mod shadow_classifier_tests {
 #[cfg(test)]
 #[path = "by_hash/wide_tiles_tests.rs"]
 mod wide_tiles_tests;
+
+#[cfg(test)]
+#[path = "by_hash/hsm_cull_tests.rs"]
+mod hsm_cull_tests;

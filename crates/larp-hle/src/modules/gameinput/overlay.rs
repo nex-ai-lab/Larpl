@@ -39,6 +39,7 @@ pub(super) trait Router {
     fn chord_enabled(&self) -> bool;
     fn sheet_open(&self) -> bool;
     fn now(&self) -> f64;
+    fn handing_off(&self) -> bool;
 }
 
 pub(super) struct Live;
@@ -66,6 +67,10 @@ impl Router for Live {
 
     fn now(&self) -> f64 {
         ingame::now()
+    }
+
+    fn handing_off(&self) -> bool {
+        crate::settings::full_asked()
     }
 }
 
@@ -180,6 +185,9 @@ impl Bridge {
         }
         self.focused = focused;
         self.keys(router, keys);
+        if router.handing_off() {
+            return;
+        }
         let ticked = router.tick();
         self.replayed(&ticked);
         for slot in 0..PADS {
@@ -196,12 +204,17 @@ impl Bridge {
             now[usize::from(k.virtual_key)] = true;
         }
         let shift = shift_held(keys);
+        let mut handed = false;
         for vk in 0..=u8::MAX {
             let i = usize::from(vk);
             if now[i] == self.keys[i] {
                 continue;
             }
             let down = now[i];
+            if handed {
+                self.masked_keys[i] = down;
+                continue;
+            }
             if down && vk == TAB {
                 self.back_tab = shift;
             }
@@ -212,6 +225,7 @@ impl Bridge {
             let ev = InputEvent { t: router.now(), kind: InputKind::Key { key, down } };
             let verdict = router.route(ev).map(|r| r.verdict);
             self.masked_keys[i] = down && verdict.is_some_and(|v| v != Verdict::Pass);
+            handed = router.handing_off();
         }
         self.keys = now;
         self.any_key_down = !keys.is_empty();
@@ -267,6 +281,9 @@ impl Bridge {
         let family = PadFamily::Xbox;
         let was = self.pads[slot];
         for (bit, button) in BUTTONS {
+            if router.handing_off() {
+                return;
+            }
             let down = buttons & bit != 0;
             if bit & routed == 0 || down == (was & bit != 0) {
                 continue;
@@ -296,29 +313,36 @@ static BRIDGE: Mutex<Option<Bridge>> = Mutex::new(None);
 pub(super) fn frame(
     pads: &mut [Option<PadState>; PADS],
     keys: &mut Vec<KeyState>,
-) -> bool {
+) -> (bool, Option<([Option<PadState>; PADS], Vec<KeyState>)>) {
     crate::mousehook::sync_menu_fg_pause();
     static INSTALL: Once = Once::new();
     if !INSTALL.is_completed() && !crate::settings::overlay_ready() {
-        return false;
+        return (false, None);
     }
     INSTALL.call_once(|| {
         let bench = ingame::bench_mode(std::env::vars());
         let saved = crate::settings::overlay_boot();
         ingame::install(Box::new(crate::settings::OverlaySettings), saved, bench);
+        if ingame::legacy_forced() {
+            println!("settings       overlay: LARP_OVERLAY_LEGACY keeps the classic F10 menu");
+        }
     });
     let pause = crate::mousehook::pause_state();
     ingame::note_screen(pause);
     let mut held = super::lock(&BRIDGE);
-    if !ingame::usable() {
+    if !live(ingame::usable(), crate::settings::legacy_open()) {
         if held.take().is_some() {
             if pause == GamePauseState::Loading {
                 ingame::set_pause(pause);
             }
             ingame::release_input();
         }
-        return false;
+        if ingame::classic() {
+            tick_classic(&mut Live, pause, ingame::shell_follows(pause));
+        }
+        return (false, None);
     }
+    let host_pads = *pads;
     let bridge = held.get_or_insert_with(|| Bridge::seeded(pads, keys));
     let focused = if bridge.needs_focus(ingame::is_open(), ingame::chord_enabled(), keys, pads) {
         focused()
@@ -326,9 +350,26 @@ pub(super) fn frame(
         bridge.focused
     };
     bridge.poll(&mut Live, pads, keys, pause, focused);
-    pointer(bridge, focused);
+    if !Live.handing_off() {
+        pointer(bridge, focused);
+    }
+    // Keep the original key list until routing is done. The classic menu
+    // needs the unfiltered reads only on the poll that actually hands off.
+    let handed_reads = (crate::settings::full_asked() && crate::settings::open_asked_full())
+        .then(|| (host_pads, keys.clone()));
     bridge.filter_keys(keys);
-    true
+    (true, handed_reads)
+}
+
+fn tick_classic(router: &mut impl Router, pause: GamePauseState, followed: bool) {
+    if !followed {
+        router.set_pause(pause);
+    }
+    let _ = router.tick();
+}
+
+fn live(usable: bool, legacy_open: bool) -> bool {
+    usable && !legacy_open
 }
 
 #[cfg(windows)]

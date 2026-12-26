@@ -28,7 +28,6 @@ vignette = false
 heatwave = false
 tree_tessellation_enabled = true
 hair_tile_shadows = false
-rr_rt_blend = "on"
 aniso_16 = false
 weather_fix = false
 ui_half = "off"

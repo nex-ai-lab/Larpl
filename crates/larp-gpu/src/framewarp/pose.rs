@@ -889,7 +889,6 @@ mod tests {
             far,
             fov: 60.0_f32.to_radians(),
             aspect: 16.0 / 9.0,
-            synced: false,
         };
         with_basis(base, [right, up, forward], [0.0; 3])
     }

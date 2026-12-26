@@ -146,6 +146,9 @@ struct Store {
     entries: Option<PathBuf>,
     /// Optional 2-file append-only packfile (`blobs.data` + `blobs.index`) when `LARP_PACKFILE_CACHE` is on.
     pack: Option<Arc<blobs_pack::BlobsPack>>,
+    /// Shared lease on `blobs.lock` held by legacy per-file openers so stale
+    /// scope pruning cannot race an active legacy reader/writer.
+    _legacy_lock: Option<std::fs::File>,
     /// Entries awaiting the disk writer.
     pending: Arc<Pending>,
     /// Process-only cache when the native device identity is unavailable.
@@ -162,7 +165,26 @@ impl Store {
     }
 
     fn open(root: &Path, scope: Scope<'_>) -> Self {
-        Self::new_with_packfile(root, scope, blobs_pack::enabled())
+        Self::open_with_packfile(root, scope, blobs_pack::enabled())
+    }
+
+    fn open_with_packfile(root: &Path, scope: Scope<'_>, use_packfile: bool) -> Self {
+        let mut store = Self::new_with_packfile(root, scope, use_packfile);
+        if store.pack.is_none()
+            && let Some(dir) = store.entries.as_deref()
+        {
+            match acquire_legacy_scope_lock(dir) {
+                Some(lock) => store._legacy_lock = Some(lock),
+                None => {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        "pipeline blobs: legacy scope lease unavailable, disabling legacy disk writes and keeping blobs in memory"
+                    );
+                    store.entries = None;
+                }
+            }
+        }
+        store
     }
 
     #[cfg(test)]
@@ -190,6 +212,7 @@ impl Store {
         Self {
             entries,
             pack,
+            _legacy_lock: None,
             pending: Arc::default(),
             retained: Mutex::default(),
             memory_cap: retention_cap(),
@@ -238,6 +261,7 @@ fn store() -> Option<&'static Store> {
     }
     let native = if crate::host::on_wine() { None } else { Some(WINDOWS_IDENTITY.get()?) };
     Some(STORE.get_or_init(|| {
+        let native_identity = native.and_then(|identity| *identity);
         let scope = match native {
             Some(identity) => Scope::NativeWindows(*identity),
             None => {
@@ -249,6 +273,9 @@ fn store() -> Option<&'static Store> {
         let store = Store::open(dir, scope);
         if let Some(entries) = &store.entries {
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
+            if let Some(identity) = native_identity && prune_old_driver_caches_enabled() {
+                spawn_stale_native_scope_prune(dir.clone(), entries.clone(), identity);
+            }
         } else {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
@@ -579,6 +606,57 @@ pub(crate) fn name_with_hdr(kind: &str, root: &[u8], code: &[&[u8]], state: &str
     name_with_hdr_mode(kind, root, code, state, hdr_layer, None)
 }
 
+/// Deterministic, strictly isolated pipeline blob name for Phase 2 Native PC SM 6.6 Bindless
+/// pipelines. Folds `PC_ABI_VERSION`, `PC_ABI_DIGEST`, `UNIVERSAL_PC_ROOT_BLOB_SHA256`,
+/// `PcPassLayout::link_hash`, normalized sampler policy hash, and device feature policy so PC
+/// PSO blobs can never alias legacy `v0.8.2` blobs or mismatched feature/aniso profiles.
+#[allow(dead_code)]
+pub(crate) fn name_pc(
+    kind: &str,
+    meta: &super::pc_root::PcPassPipelineMeta,
+    code: &[&[u8]],
+    state: &str,
+    device_feature_policy: u64,
+    mode: Option<u64>,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"larp-pc-pso-blob-v4\0");
+    h.update(&meta.abi_version.to_le_bytes());
+    h.update(&meta.abi_digest);
+    h.update(&meta.root_blob_sha256);
+    h.update(&meta.link_hash);
+    h.update(&meta.sampler_policy_hash);
+    h.update(&device_feature_policy.to_le_bytes());
+    h.update(&[
+        meta.family as u8,
+        larp_shader_abi::pc::pc_hybrid_b4b5() as u8,
+        u8::from(larp_shader_abi::pc::pc_elide_proven_clamps()),
+        larp_shader_abi::pc::pc_raw_check() as u8,
+        u8::from(larp_shader_abi::pc::pc_static_views_enabled()),
+        u8::from(larp_shader_abi::pc::pc_exact_raw_dword_bounds()),
+        u8::from(meta.uses_hdr_layer_cbv),
+        u8::from(meta.uses_rect_draw_cbv),
+        u8::from(meta.uses_nvapi_op98),
+    ]);
+    h.update(&meta.variant.to_le_bytes());
+    h.update(&(kind.len() as u64).to_le_bytes());
+    h.update(kind.as_bytes());
+    h.update(&(code.len() as u64).to_le_bytes());
+    for part in code {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    h.update(&(state.len() as u64).to_le_bytes());
+    h.update(state.as_bytes());
+    if let Some(m) = mode {
+        h.update(&[1]);
+        h.update(&m.to_le_bytes());
+    } else {
+        h.update(&[0]);
+    }
+    h.finalize().to_hex().to_string()
+}
+
 pub(crate) fn name_with_hdr_mode(
     kind: &str, root: &[u8], code: &[&[u8]], state: &str, hdr_layer: bool, mode: Option<u64>,
 ) -> String {
@@ -728,8 +806,24 @@ impl DiskIndex {
 
 #[derive(Clone, Copy)]
 struct CacheOnly {
-    remaining: usize,
+    budget: IdleBudget,
     idle: fn() -> bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct IdleBudget {
+    pub(super) bytes: usize,
+    pub(super) stalled: bool,
+}
+
+impl IdleBudget {
+    pub(super) fn new(bytes: usize) -> Self {
+        Self { bytes, stalled: false }
+    }
+
+    pub(super) fn spent(&self) -> bool {
+        self.stalled || self.bytes == 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -780,10 +874,10 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
 }
 
 /// Try a disk entry without falling back to uncached driver compilation.
-pub(super) fn cached_only<T>(limit: &mut usize, idle: fn() -> bool, make: impl FnOnce() -> T) -> T {
-    CACHE_ONLY.set(Some(CacheOnly { remaining: *limit, idle }));
+pub(super) fn cached_only<T>(budget: &mut IdleBudget, idle: fn() -> bool, make: impl FnOnce() -> T) -> T {
+    CACHE_ONLY.set(Some(CacheOnly { budget: *budget, idle }));
     let (made, _) = unless_on_disk(false, make);
-    *limit = CACHE_ONLY.replace(None).unwrap().remaining;
+    *budget = CACHE_ONLY.replace(None).unwrap().budget;
     made
 }
 
@@ -996,7 +1090,22 @@ const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
 const SLOW_FROM_BLOB: Duration = Duration::from_millis(100);
 
 fn slow_from_blob(driver: Duration) -> bool {
-    driver > SLOW_FROM_BLOB
+    driver >= SLOW_FROM_BLOB
+}
+
+fn warn_slow_from_blob(call: &str, driver: Duration, probe: DriverProbe, blob_bytes: usize, kind: usize, name: &str) {
+    let (page_faults_delta, user_cpu_ms) = DriverProbe::now().since(probe);
+    tracing::warn!(
+        call,
+        driver_ms = driver.as_secs_f64() * 1e3,
+        page_faults_delta,
+        user_cpu_ms,
+        blob_bytes,
+        kind = KINDS[kind],
+        key = name,
+        shaders = %label_now(),
+        "pipeline blobs: one creation from its blob took over 100 ms in the driver"
+    );
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1262,7 +1371,7 @@ thread_local! {
     static TEST_KEYS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-shader-compiler"))]
 pub(super) fn test_pipeline_keys(create: impl FnOnce()) -> Vec<String> {
     TEST_KEYS.with(|slot| slot.replace(Some(Vec::new())));
     create();
@@ -1298,8 +1407,8 @@ fn pipeline_with_blob<T, B: AsRef<[u8]>>(
     // allocating, and leave index maintenance and cold fallbacks to demand.
     if let Some(mut pass) = CACHE_ONLY.get() {
         // Cap a single allocation as well as total bytes offered to the driver.
-        let left = pass.remaining.min(16 << 20);
-        if left == 0 || !(pass.idle)() {
+        let left = pass.budget.bytes.min(16 << 20);
+        if pass.budget.spent() || !(pass.idle)() {
             return defer_cached();
         }
         let Some(blob) = store.and_then(|store| read_for_hydration(store, name, left)) else {
@@ -1309,15 +1418,22 @@ fn pipeline_with_blob<T, B: AsRef<[u8]>>(
         if !(pass.idle)() {
             return defer_cached();
         }
-        pass.remaining -= payload.len();
+        pass.budget.bytes -= payload.len();
         CACHE_ONLY.set(Some(pass));
+        let probe = DriverProbe::now();
         let started = Instant::now();
         let made = {
             let _call = call("hydrate", name);
             create(Some(payload))
         };
+        let driver = started.elapsed();
+        if slow_from_blob(driver) {
+            pass.budget.stalled = true;
+            CACHE_ONLY.set(Some(pass));
+            warn_slow_from_blob("hydrate", driver, probe, payload.len(), kind, name);
+        }
         if made.is_ok() {
-            COUNTS.with_blob[kind].add(started.elapsed());
+            COUNTS.with_blob[kind].add(driver);
             COUNTS.blob_bytes[kind].fetch_add(payload.len() as u64, Relaxed);
             LOADED.fetch_add(1, Relaxed);
             return made;
@@ -1336,17 +1452,7 @@ fn pipeline_with_blob<T, B: AsRef<[u8]>>(
                 Ok(pso) => {
                     let driver = created.elapsed();
                     if slow_from_blob(driver) {
-                        let (page_faults_delta, user_cpu_ms) = DriverProbe::now().since(probe);
-                        tracing::warn!(
-                            driver_ms = driver.as_secs_f64() * 1e3,
-                            page_faults_delta,
-                            user_cpu_ms,
-                            blob_bytes = blob.bytes().len(),
-                            kind = KINDS[kind],
-                            key = name,
-                            shaders = %label_now(),
-                            "pipeline blobs: one creation from its blob took over 100 ms in the driver"
-                        );
+                        warn_slow_from_blob("load", driver, probe, blob.bytes().len(), kind, name);
                     }
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
@@ -1486,6 +1592,7 @@ enum Job {
         pending: Arc<Pending>,
         index: Arc<OnceLock<DiskIndex>>,
         name: String,
+        header: [u8; HEADER],
         blob: Arc<[u8]>,
         replace: bool,
     },
@@ -1630,6 +1737,9 @@ fn keep(store: &Store, name: &str, bytes: &[u8], replace: bool) -> bool {
         COUNTS.queue_dropped.fetch_add(1, Relaxed);
         return false;
     }
+    // Compute the BLAKE3 payload header on the compile worker thread before
+    // enqueueing so the legacy disk writer threads stay purely I/O-bound.
+    let entry_header = header(bytes);
     // Reserve both budgets before duplicating bytes from the driver's blob.
     let blob = Arc::<[u8]>::from(bytes);
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -1643,6 +1753,7 @@ fn keep(store: &Store, name: &str, bytes: &[u8], replace: bool) -> bool {
         pending: store.pending.clone(),
         index: store.index.clone(),
         name: name.to_owned(),
+        header: entry_header,
         blob: Arc::clone(&blob),
         replace,
     });
@@ -1689,9 +1800,9 @@ fn send(job: Job) -> bool {
                 for job in jobs {
                     super::make::follow_blob_writer_priority(&mut raised);
                     match job {
-                        Job::Entry { dir, pending, index, name, blob, replace } => {
+                        Job::Entry { dir, pending, index, name, header: entry_header, blob, replace } => {
                             let idx = index.get_or_init(|| DiskIndex::scan(&dir));
-                            write_indexed(&dir, Some(idx), &name, &blob, replace);
+                            write_indexed_with_header(&dir, Some(idx), &name, Some(entry_header), &blob, replace);
                             forget(&pending, &name, &blob);
                         }
                         Job::Created => {
@@ -1725,7 +1836,19 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
 }
 
 /// Writes to a unique temporary path beside the entry, then renames it when whole.
+#[cfg(test)]
 fn write_indexed(dir: &Path, index: Option<&DiskIndex>, name: &str, blob: &[u8], replace: bool) {
+    write_indexed_with_header(dir, index, name, None, blob, replace);
+}
+
+fn write_indexed_with_header(
+    dir: &Path,
+    index: Option<&DiskIndex>,
+    name: &str,
+    precomputed_header: Option<[u8; HEADER]>,
+    blob: &[u8],
+    replace: bool,
+) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
     let key = parse_hex(name);
@@ -1759,7 +1882,7 @@ fn write_indexed(dir: &Path, index: Option<&DiskIndex>, name: &str, blob: &[u8],
         WRITE_BUF.with(|buf| {
             let mut buf = buf.borrow_mut();
             buf.reserve(HEADER + blob.len());
-            buf.extend_from_slice(&header(blob));
+            buf.extend_from_slice(&precomputed_header.unwrap_or_else(|| header(blob)));
             buf.extend_from_slice(blob);
             let result = file.write_all(&buf);
             buf.clear();
@@ -2159,5 +2282,874 @@ mod exit_flush_budget_tests {
 
         // Once the background writer releases the gate, `save_created_timeout` succeeds promptly.
         assert!(save_created_timeout(Duration::from_secs(2)));
+    }
+}
+
+
+const NATIVE_SCOPE_PREFIX: &str = "blobs-windows-v1-";
+const KEEP_PRIOR_DRIVER_SCOPES: usize = 1;
+
+fn prune_old_driver_caches_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_prune_old_driver_caches(std::env::var("LARP_PRUNE_OLD_DRIVER_CACHES").ok().as_deref())
+    })
+}
+
+fn parse_prune_old_driver_caches(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedNativeScope<'a> {
+    adapter: &'a str,
+    driver: u64,
+    pix: bool,
+}
+
+fn parse_native_scope_name(name: &str) -> Option<ParsedNativeScope<'_>> {
+    let rest = name.strip_prefix(NATIVE_SCOPE_PREFIX)?;
+    let (rest, pix) = if let Some(prefix) = rest.strip_suffix("-plain") {
+        (prefix, false)
+    } else if let Some(prefix) = rest.strip_suffix("-pix") {
+        (prefix, true)
+    } else {
+        return None;
+    };
+    let (adapter, driver_hex) = rest.split_once('-')?;
+    if adapter.len() != 64 || !adapter.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    if driver_hex.len() != 16 || !driver_hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let driver = u64::from_str_radix(driver_hex, 16).ok()?;
+    Some(ParsedNativeScope { adapter, driver, pix })
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PruneStats {
+    pruned_scopes: usize,
+    kept_prior: usize,
+    skipped_locked: usize,
+    freed_bytes: u64,
+}
+
+fn scope_last_modified(dir: &Path) -> std::time::SystemTime {
+    let mut latest: Option<std::time::SystemTime> = None;
+    let mut consider = |path: &Path| {
+        if let Ok(meta) = std::fs::metadata(path)
+            && let Ok(modified) = meta.modified()
+            && latest.is_none_or(|prev| modified > prev)
+        {
+            latest = Some(modified);
+        }
+    };
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() && entry.file_name().to_str().is_some_and(is_packfile_generation_dir) {
+                if let Ok(sub) = std::fs::read_dir(&path) {
+                    for child in sub.flatten() {
+                        consider(&child.path());
+                    }
+                }
+            } else {
+                consider(&path);
+            }
+        }
+    }
+    latest.unwrap_or_else(|| {
+        std::fs::metadata(dir)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    })
+}
+
+const PACK_DATA_MAGIC: &[u8; 16] = b"larp packdata\0\0\0";
+const PACK_INDEX_MAGIC: &[u8; 16] = b"larp packidx\0\0\0\0";
+const PACK_SHARD_MAGIC: &[u8; 16] = b"larp packshd\0\0\0\0";
+
+fn acquire_legacy_scope_lock(dir: &Path) -> Option<std::fs::File> {
+    if std::fs::create_dir_all(dir).is_err() {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("blobs.lock"))
+        .ok()?;
+    file.try_lock_shared().ok()?;
+    Some(file)
+}
+
+fn file_has_magic(path: &Path, magic: &[u8]) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 16];
+    let slice = &mut buf[..magic.len()];
+    file.read_exact(slice).is_ok() && slice == magic
+}
+
+fn is_two_hex_dir(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_legacy_blob_entry_name(name: &str) -> bool {
+    name.len() == 30 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_shard_tag(tag: &str) -> bool {
+    !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Exact legacy temp name emitted by `write_indexed_with_header`:
+/// `<30-hex>.<pid>.<seq>.tmp`.
+fn is_legacy_tmp_entry_name(name: &str) -> bool {
+    let mut parts = name.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(hex), Some(pid), Some(seq), Some("tmp"), None) => {
+            is_legacy_blob_entry_name(hex) && is_ascii_digits(pid) && is_ascii_digits(seq)
+        }
+        _ => false,
+    }
+}
+
+/// Exact index rebuild temp name emitted by `PackfileStore`:
+/// `blobs.index.rebuild.<pid>.<nonce>`.
+fn is_packfile_rebuild_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("blobs.index.rebuild.") else {
+        return false;
+    };
+    let Some((pid, nonce)) = rest.split_once('.') else {
+        return false;
+    };
+    is_ascii_digits(pid) && is_ascii_digits(nonce)
+}
+
+/// Exact shard file name emitted by `PackfileShardWriter`: `blobs.shard-<tag>.bin`.
+fn is_packfile_shard_name(name: &str) -> bool {
+    name.strip_prefix("blobs.shard-")
+        .and_then(|rest| rest.strip_suffix(".bin"))
+        .is_some_and(is_shard_tag)
+}
+
+/// Exact staging shard temp name emitted by `PackfileShardWriter`:
+/// `.creating-blobs.shard-<tag>.tmp`.
+fn is_packfile_creating_shard_name(name: &str) -> bool {
+    name.strip_prefix(".creating-blobs.shard-")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(is_shard_tag)
+}
+
+/// Exact generational compaction subdir emitted by `PackfileStore`:
+/// `blobs-generation-<16 lowercase hex>`.
+fn is_packfile_generation_dir(name: &str) -> bool {
+    name.strip_prefix("blobs-generation-")
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Inspects a `blobs-generation-<hex>` directory emitted by `PackfileStore`:
+/// rejects symlinks, nested subdirs, or any unexpected file.
+fn inspect_packfile_generation_dir(dir: &Path) -> Option<bool> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut has_verified_pack = false;
+    for entry in entries {
+        let entry = entry.ok()?;
+        let ft = entry.file_type().ok()?;
+        if ft.is_symlink() || !ft.is_file() {
+            return None;
+        }
+        let file_name = entry.file_name();
+        let name = file_name.to_str()?;
+        let path = entry.path();
+        match name {
+            "blobs.data" => {
+                if !file_has_magic(&path, PACK_DATA_MAGIC) {
+                    return None;
+                }
+                has_verified_pack = true;
+            }
+            "blobs.index" => {
+                if !file_has_magic(&path, PACK_INDEX_MAGIC) {
+                    return None;
+                }
+                has_verified_pack = true;
+            }
+            ".compact.incomplete" => {}
+            _ if is_packfile_rebuild_name(name) => {}
+            _ => return None,
+        }
+    }
+    Some(has_verified_pack)
+}
+
+/// Inspects a legacy two-hex bucket directory: rejects symlinks, nested
+/// subdirectories, unexpected filenames, or any non-temp file lacking the
+/// `VICBLOB1` magic header. Returns `Some(has_verified_blob)`.
+fn inspect_legacy_hex_dir(dir: &Path) -> Option<bool> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut has_verified_blob = false;
+    for entry in entries {
+        let entry = entry.ok()?;
+        let ft = entry.file_type().ok()?;
+        if ft.is_symlink() || !ft.is_file() {
+            return None;
+        }
+        let file_name = entry.file_name();
+        let name = file_name.to_str()?;
+        if is_legacy_blob_entry_name(name) {
+            if !file_has_magic(&entry.path(), TAG) {
+                return None;
+            }
+            has_verified_blob = true;
+        } else if is_legacy_tmp_entry_name(name) {
+            // In-flight or crashed legacy temp file beside valid entries.
+        } else {
+            return None;
+        }
+    }
+    Some(has_verified_blob)
+}
+
+/// Verifies that `dir` is a native-Windows blob cache scope owned by us:
+/// - Contains at least one verified cache artifact: `blobs.data` (valid
+///   packfile data magic), `blobs.index` (valid packfile index magic), OR at
+///   least one verified `VICBLOB1` entry inside a two-hex legacy subdir.
+///   An empty `blobs.lock` alone is NOT accepted as proof of ownership.
+/// - Contains no symlinks or unexpected files/subdirs anywhere inside it
+///   (only exact file/directory patterns emitted by `blobs.rs` and
+///   `PackfileStore`).
+fn is_owned_native_blob_scope(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut has_verified_cache = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        if ft.is_symlink() {
+            return false;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            return false;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            if is_two_hex_dir(name) {
+                let Some(has_blob) = inspect_legacy_hex_dir(&path) else {
+                    return false;
+                };
+                if has_blob {
+                    has_verified_cache = true;
+                }
+            } else if is_packfile_generation_dir(name) {
+                let Some(has_pack) = inspect_packfile_generation_dir(&path) else {
+                    return false;
+                };
+                if has_pack {
+                    has_verified_cache = true;
+                }
+            } else {
+                return false;
+            }
+        } else if ft.is_file() {
+            match name {
+                "blobs.data" => {
+                    if !file_has_magic(&path, PACK_DATA_MAGIC) {
+                        return false;
+                    }
+                    has_verified_cache = true;
+                }
+                "blobs.index" => {
+                    if !file_has_magic(&path, PACK_INDEX_MAGIC) {
+                        return false;
+                    }
+                    has_verified_cache = true;
+                }
+                "blobs.lock" => {}
+                _ if is_packfile_shard_name(name) => {
+                    if !file_has_magic(&path, PACK_SHARD_MAGIC) {
+                        return false;
+                    }
+                }
+                _ if is_packfile_creating_shard_name(name) || is_packfile_rebuild_name(name) => {}
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+    }
+    has_verified_cache
+}
+
+fn try_lock_file(path: &Path) -> Result<Option<std::fs::File>, ()> {
+    let file = match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    if file.try_lock().is_err() {
+        return Err(());
+    }
+    Ok(Some(file))
+}
+
+/// Acquires exclusive locks on `blobs.lock` and all `blobs.shard-*.bin` files
+/// in `dir` and returns the held handles. Fails if any file is locked or
+/// unreadable by another process.
+fn acquire_scope_locks(dir: &Path) -> Result<Vec<std::fs::File>, ()> {
+    let mut held = Vec::new();
+    if let Some(lock) = try_lock_file(&dir.join("blobs.lock"))? {
+        held.push(lock);
+    }
+    let entries = std::fs::read_dir(dir).map_err(|_| ())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| ())?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with("blobs.shard-") && name.ends_with(".bin") {
+            if let Some(lock) = try_lock_file(&entry.path())? {
+                held.push(lock);
+            }
+        }
+    }
+    Ok(held)
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn quarantine_path(root: &Path, name: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Relaxed);
+    root.join(format!(".pruning-{}-{seq}-{name}", std::process::id()))
+}
+
+fn prune_stale_native_scopes(
+    root: &Path,
+    active_scope: &Path,
+    active_identity: WindowsIdentity,
+    keep_prior: usize,
+) -> PruneStats {
+    let mut stats = PruneStats::default();
+    let active_adapter = blake3::Hash::from_bytes(active_identity.adapter).to_hex();
+    let active_name = active_scope.file_name();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return stats;
+    };
+    let mut siblings: Vec<(std::time::SystemTime, u64, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        if active_name.is_some_and(|active| active == file_name.as_os_str()) {
+            continue;
+        }
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(parsed) = parse_native_scope_name(name) else {
+            continue;
+        };
+        if parsed.adapter != active_adapter.as_str() || parsed.pix != active_identity.pix {
+            continue;
+        }
+        let path = entry.path();
+        if path == active_scope {
+            continue;
+        }
+        if !is_owned_native_blob_scope(&path) {
+            continue;
+        }
+        siblings.push((scope_last_modified(&path), parsed.driver, name.to_owned(), path));
+    }
+    siblings.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
+    stats.kept_prior = siblings.len().min(keep_prior);
+    for (_, _, name, stale_dir) in siblings.into_iter().skip(keep_prior) {
+        // Verify no other process holds `blobs.lock` or any worker shard lock.
+        let Ok(probe_locks) = acquire_scope_locks(&stale_dir) else {
+            stats.skipped_locked += 1;
+            continue;
+        };
+        // Release our own handles so Windows permits atomic directory rename;
+        // on Windows `rename` fails atomically if any other process opens any
+        // handle inside `stale_dir`, and on POSIX/Wine we re-verify locks in
+        // the unreachable quarantine path before deleting.
+        drop(probe_locks);
+        let quarantine = quarantine_path(root, &name);
+        if std::fs::rename(&stale_dir, &quarantine).is_err() {
+            stats.skipped_locked += 1;
+            continue;
+        }
+        let Ok(quarantine_locks) = acquire_scope_locks(&quarantine) else {
+            let _ = std::fs::rename(&quarantine, &stale_dir);
+            stats.skipped_locked += 1;
+            continue;
+        };
+        if !is_owned_native_blob_scope(&quarantine) {
+            drop(quarantine_locks);
+            let _ = std::fs::rename(&quarantine, &stale_dir);
+            continue;
+        }
+        let before = dir_size_bytes(&quarantine);
+        drop(quarantine_locks);
+        match std::fs::remove_dir_all(&quarantine) {
+            Ok(()) => {
+                stats.pruned_scopes += 1;
+                stats.freed_bytes = stats.freed_bytes.saturating_add(before);
+            }
+            Err(_) => {
+                let remaining = if quarantine.exists() { dir_size_bytes(&quarantine) } else { 0 };
+                stats.freed_bytes = stats.freed_bytes.saturating_add(before.saturating_sub(remaining));
+                let _ = std::fs::rename(&quarantine, &stale_dir);
+                stats.skipped_locked += 1;
+            }
+        }
+    }
+    stats
+}
+
+fn spawn_stale_native_scope_prune(root: PathBuf, active_scope: PathBuf, identity: WindowsIdentity) {
+    let _ = std::thread::Builder::new()
+        .name("larp-blobs-prune".to_owned())
+        .spawn(move || {
+            #[cfg(windows)]
+            unsafe {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            let stats = prune_stale_native_scopes(&root, &active_scope, identity, KEEP_PRIOR_DRIVER_SCOPES);
+            if stats.pruned_scopes > 0 {
+                tracing::info!(
+                    pruned_scopes = stats.pruned_scopes,
+                    kept_prior = stats.kept_prior,
+                    skipped_locked = stats.skipped_locked,
+                    freed_bytes = stats.freed_bytes,
+                    freed_mb = stats.freed_bytes >> 20,
+                    "pipeline blobs: pruned stale native-Windows driver cache scopes"
+                );
+            } else {
+                tracing::debug!(
+                    kept_prior = stats.kept_prior,
+                    skipped_locked = stats.skipped_locked,
+                    "pipeline blobs: no stale native-Windows driver cache scopes to prune"
+                );
+            }
+        });
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-blobs-prune-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_scope_file(dir: &Path, name: &str, bytes: &[u8], age_secs: u64) {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        let file = fs::File::create(&path).unwrap();
+        use std::io::Write;
+        (&file).write_all(bytes).unwrap();
+        let ts = SystemTime::now() - Duration::from_secs(age_secs);
+        let _ = file.set_modified(ts);
+    }
+
+    fn write_pack_data(dir: &Path, total_len: usize, age_secs: u64) {
+        assert!(total_len >= PACK_DATA_MAGIC.len());
+        let mut bytes = vec![0xA5u8; total_len];
+        bytes[..PACK_DATA_MAGIC.len()].copy_from_slice(PACK_DATA_MAGIC);
+        write_scope_file(dir, "blobs.data", &bytes, age_secs);
+    }
+
+    #[test]
+    fn parse_native_scope_name_accepts_only_verified_native_scopes() {
+        let adapter = blake3::Hash::from_bytes([0xab; 32]).to_hex();
+        let plain = format!("blobs-windows-v1-{adapter}-0000000000000042-plain");
+        let pix = format!("blobs-windows-v1-{adapter}-fedcba9876543210-pix");
+        assert_eq!(
+            parse_native_scope_name(&plain),
+            Some(ParsedNativeScope { adapter: adapter.as_str(), driver: 0x42, pix: false })
+        );
+        assert_eq!(
+            parse_native_scope_name(&pix),
+            Some(ParsedNativeScope { adapter: adapter.as_str(), driver: 0xfedc_ba98_7654_3210, pix: true })
+        );
+        for bad in [
+            "blobs",
+            "blobs-pix",
+            "blobs-0123456789abcdef",
+            "blobs-windows-v1-short-0000000000000001-plain",
+            &format!("blobs-windows-v1-{}-0000000000000001-plain", adapter.to_uppercase()),
+            &format!("blobs-windows-v1-{adapter}-0000000000000001-other"),
+            &format!("blobs-windows-v1-{adapter}-0001-plain"),
+            "user-backup-folder",
+        ] {
+            assert_eq!(parse_native_scope_name(bad), None, "unexpected match for {bad}");
+        }
+    }
+
+    #[test]
+    fn prune_env_switch_defaults_on_and_honors_opt_out() {
+        assert!(parse_prune_old_driver_caches(None));
+        assert!(parse_prune_old_driver_caches(Some("")));
+        assert!(parse_prune_old_driver_caches(Some("1")));
+        assert!(parse_prune_old_driver_caches(Some("on")));
+        assert!(!parse_prune_old_driver_caches(Some("0")));
+        assert!(!parse_prune_old_driver_caches(Some("off")));
+        assert!(!parse_prune_old_driver_caches(Some("FALSE")));
+        assert!(!parse_prune_old_driver_caches(Some(" no ")));
+    }
+
+    #[test]
+    fn prunes_stale_same_adapter_scopes_keeps_active_plus_one_prior_and_leaves_others_untouched() {
+        let root = temp_root("keep-one");
+        let id_active = WindowsIdentity { adapter: [0x11; 32], driver: 400, pix: false };
+        let id_prior_newest = WindowsIdentity { adapter: [0x11; 32], driver: 300, pix: false };
+        let id_old_1 = WindowsIdentity { adapter: [0x11; 32], driver: 200, pix: false };
+        let id_old_2 = WindowsIdentity { adapter: [0x11; 32], driver: 100, pix: false };
+        let id_other_adapter = WindowsIdentity { adapter: [0x22; 32], driver: 100, pix: false };
+        let id_same_adapter_pix = WindowsIdentity { adapter: [0x11; 32], driver: 100, pix: true };
+
+        let active = scope_dir(&root, id_active);
+        let prior_newest = scope_dir(&root, id_prior_newest);
+        let old_1 = scope_dir(&root, id_old_1);
+        let old_2 = scope_dir(&root, id_old_2);
+        let other_adapter = scope_dir(&root, id_other_adapter);
+        let same_pix = scope_dir(&root, id_same_adapter_pix);
+        let wine_dir = root.join("blobs-0123456789abcdef");
+        let random_dir = root.join("custom-notes");
+
+        write_pack_data(&active, 100, 10);
+        write_pack_data(&prior_newest, 200, 60);
+        write_pack_data(&old_1, 300, 600);
+        write_pack_data(&old_2, 450, 1200);
+        write_pack_data(&other_adapter, 500, 3600);
+        write_pack_data(&same_pix, 500, 3600);
+        write_pack_data(&wine_dir, 500, 3600);
+        write_scope_file(&random_dir, "readme.txt", b"keep", 3600);
+
+        let stats = prune_stale_native_scopes(&root, &active, id_active, KEEP_PRIOR_DRIVER_SCOPES);
+        assert_eq!(stats.pruned_scopes, 2);
+        assert_eq!(stats.kept_prior, 1);
+        assert_eq!(stats.skipped_locked, 0);
+        assert_eq!(stats.freed_bytes, 750);
+
+        assert!(active.is_dir());
+        assert!(prior_newest.is_dir());
+        assert!(!old_1.exists());
+        assert!(!old_2.exists());
+        assert!(other_adapter.is_dir());
+        assert!(same_pix.is_dir());
+        assert!(wine_dir.is_dir());
+        assert!(random_dir.is_dir());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skips_locked_stale_scope_cleanly_while_pruning_unlocked_ones() {
+        let root = temp_root("locked");
+        let id_active = WindowsIdentity { adapter: [0x33; 32], driver: 400, pix: false };
+        let id_prior = WindowsIdentity { adapter: [0x33; 32], driver: 300, pix: false };
+        let id_locked_old = WindowsIdentity { adapter: [0x33; 32], driver: 200, pix: false };
+        let id_unlocked_old = WindowsIdentity { adapter: [0x33; 32], driver: 100, pix: false };
+
+        let active = scope_dir(&root, id_active);
+        let prior = scope_dir(&root, id_prior);
+        let locked_old = scope_dir(&root, id_locked_old);
+        let unlocked_old = scope_dir(&root, id_unlocked_old);
+
+        write_pack_data(&active, 100, 10);
+        write_pack_data(&prior, 100, 60);
+        write_pack_data(&locked_old, 250, 600);
+        write_pack_data(&unlocked_old, 350, 1200);
+
+        // Hold an active PackfileStore lock on `locked_old`.
+        let held_store = open_scope(&locked_old).unwrap();
+        // Make `prior` strictly newer than `locked_old` (which `open_scope` just touched).
+        let prior_file = fs::OpenOptions::new().write(true).open(prior.join("blobs.data")).unwrap();
+        let _ = prior_file.set_modified(SystemTime::now() + Duration::from_secs(60));
+        drop(prior_file);
+
+        let stats = prune_stale_native_scopes(&root, &active, id_active, KEEP_PRIOR_DRIVER_SCOPES);
+        assert_eq!(stats.kept_prior, 1);
+        assert_eq!(stats.skipped_locked, 1);
+        assert_eq!(stats.pruned_scopes, 1);
+        assert_eq!(stats.freed_bytes, 350);
+        assert!(active.is_dir());
+        assert!(prior.is_dir());
+        assert!(locked_old.is_dir());
+        assert!(!unlocked_old.exists());
+
+        drop(held_store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skips_non_cache_or_user_populated_directories_matching_scope_name() {
+        let root = temp_root("ownership");
+        let id_active = WindowsIdentity { adapter: [0x55; 32], driver: 400, pix: false };
+        let id_prior = WindowsIdentity { adapter: [0x55; 32], driver: 300, pix: false };
+        let id_empty = WindowsIdentity { adapter: [0x55; 32], driver: 200, pix: false };
+        let id_user_file = WindowsIdentity { adapter: [0x55; 32], driver: 150, pix: false };
+        let id_valid_old = WindowsIdentity { adapter: [0x55; 32], driver: 100, pix: false };
+
+        let active = scope_dir(&root, id_active);
+        let prior = scope_dir(&root, id_prior);
+        let empty = scope_dir(&root, id_empty);
+        let with_user_file = scope_dir(&root, id_user_file);
+        let valid_old = scope_dir(&root, id_valid_old);
+
+        write_pack_data(&active, 100, 10);
+        write_pack_data(&prior, 100, 60);
+        fs::create_dir_all(&empty).unwrap();
+        write_pack_data(&with_user_file, 200, 600);
+        write_scope_file(&with_user_file, "my-notes.txt", b"do not delete", 600);
+        write_pack_data(&valid_old, 300, 1200);
+
+        let stats = prune_stale_native_scopes(&root, &active, id_active, KEEP_PRIOR_DRIVER_SCOPES);
+        assert_eq!(stats.pruned_scopes, 1);
+        assert_eq!(stats.freed_bytes, 300);
+        assert!(active.is_dir());
+        assert!(prior.is_dir());
+        assert!(empty.is_dir(), "empty dir without cache marker must not be pruned");
+        assert!(with_user_file.is_dir(), "dir with unexpected user file must not be pruned");
+        assert!(with_user_file.join("my-notes.txt").is_file());
+        assert!(!valid_old.exists());
+        // No leftover .pruning-* directories.
+        for entry in fs::read_dir(&root).unwrap().flatten() {
+            assert!(
+                !entry.file_name().to_string_lossy().starts_with(".pruning-"),
+                "leftover quarantine dir: {:?}",
+                entry.path()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skips_stale_scope_with_locked_worker_shard() {
+        let root = temp_root("locked-shard");
+        let id_active = WindowsIdentity { adapter: [0x66; 32], driver: 400, pix: false };
+        let id_prior = WindowsIdentity { adapter: [0x66; 32], driver: 300, pix: false };
+        let id_sharded_old = WindowsIdentity { adapter: [0x66; 32], driver: 200, pix: false };
+
+        let active = scope_dir(&root, id_active);
+        let prior = scope_dir(&root, id_prior);
+        let sharded_old = scope_dir(&root, id_sharded_old);
+
+        write_pack_data(&active, 100, 10);
+        write_pack_data(&prior, 100, 60);
+        let digest = open_scope(&sharded_old).unwrap().scope_digest();
+        let busy_shard = larp_pipeline::PackfileShardWriter::create_tagged(&sharded_old, "blobs", digest, "w0").unwrap();
+        // Ensure `prior` stays strictly newer than `sharded_old`.
+        let prior_file = fs::OpenOptions::new().write(true).open(prior.join("blobs.data")).unwrap();
+        let _ = prior_file.set_modified(SystemTime::now() + Duration::from_secs(60));
+        drop(prior_file);
+
+        let stats = prune_stale_native_scopes(&root, &active, id_active, KEEP_PRIOR_DRIVER_SCOPES);
+        assert_eq!(stats.pruned_scopes, 0);
+        assert_eq!(stats.skipped_locked, 1);
+        assert!(sharded_old.is_dir());
+
+        busy_shard.finish().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_empty_lock_only_bogus_magic_and_unexpected_files_inside_two_hex_subdirs() {
+        let root = temp_root("strict-magic");
+        let id_active = WindowsIdentity { adapter: [0x77; 32], driver: 500, pix: false };
+        let id_prior = WindowsIdentity { adapter: [0x77; 32], driver: 400, pix: false };
+        let id_lock_only = WindowsIdentity { adapter: [0x77; 32], driver: 300, pix: false };
+        let id_bogus_magic = WindowsIdentity { adapter: [0x77; 32], driver: 250, pix: false };
+        let id_bad_hex = WindowsIdentity { adapter: [0x77; 32], driver: 200, pix: false };
+        let id_good_legacy = WindowsIdentity { adapter: [0x77; 32], driver: 150, pix: false };
+        let id_legacy_locked = WindowsIdentity { adapter: [0x77; 32], driver: 100, pix: false };
+
+        let active = scope_dir(&root, id_active);
+        let prior = scope_dir(&root, id_prior);
+        let lock_only = scope_dir(&root, id_lock_only);
+        let bogus_magic = scope_dir(&root, id_bogus_magic);
+        let bad_hex = scope_dir(&root, id_bad_hex);
+        let good_legacy = scope_dir(&root, id_good_legacy);
+        let legacy_locked = scope_dir(&root, id_legacy_locked);
+
+        write_pack_data(&active, 100, 10);
+        write_pack_data(&prior, 100, 60);
+        // Empty blobs.lock alone must NOT prove cache ownership.
+        write_scope_file(&lock_only, "blobs.lock", b"", 600);
+        // blobs.data with wrong magic must NOT be pruned.
+        write_scope_file(&bogus_magic, "blobs.data", b"not-a-packfile-at-all!", 700);
+        // Two-hex subdir with valid VICBLOB1 plus an unexpected file must NOT be pruned.
+        let mut valid_vic = Vec::from(&header(b"ok-blob")[..]);
+        valid_vic.extend_from_slice(b"ok-blob");
+        write_scope_file(&bad_hex.join("ab"), "0123456789abcdef0123456789abcd", &valid_vic, 800);
+        write_scope_file(&bad_hex.join("ab"), "user-secret.txt", b"keep", 800);
+        // Pure legacy VICBLOB1 scope IS owned and prunable.
+        write_scope_file(&good_legacy.join("ab"), "0123456789abcdef0123456789abcd", &valid_vic, 900);
+        // Legacy scope held open via shared lease lock on blobs.lock must be skipped.
+        write_scope_file(&legacy_locked.join("cd"), "0123456789abcdef0123456789abcd", &valid_vic, 1000);
+        let legacy_lease = acquire_legacy_scope_lock(&legacy_locked).expect("legacy shared lock");
+        // Keep `prior` strictly newer than `legacy_locked` after creating `blobs.lock`.
+        let prior_file = fs::OpenOptions::new().write(true).open(prior.join("blobs.data")).unwrap();
+        let _ = prior_file.set_modified(SystemTime::now() + Duration::from_secs(60));
+        drop(prior_file);
+
+        let stats = prune_stale_native_scopes(&root, &active, id_active, KEEP_PRIOR_DRIVER_SCOPES);
+        assert_eq!(stats.pruned_scopes, 1);
+        assert_eq!(stats.skipped_locked, 1);
+        assert_eq!(stats.freed_bytes, valid_vic.len() as u64);
+        assert!(lock_only.is_dir());
+        assert!(bogus_magic.is_dir());
+        assert!(bad_hex.is_dir());
+        assert!(bad_hex.join("ab").join("user-secret.txt").is_file());
+        assert!(!good_legacy.exists());
+        assert!(legacy_locked.is_dir());
+
+        drop(legacy_lease);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skips_scope_with_arbitrary_tmp_file_and_legacy_open_disables_disk_writes_when_lease_denied() {
+        let root = temp_root("tmp-and-lease");
+        let id_active = WindowsIdentity { adapter: [0x88; 32], driver: 400, pix: false };
+        let id_prior = WindowsIdentity { adapter: [0x88; 32], driver: 300, pix: false };
+        let id_notes_tmp = WindowsIdentity { adapter: [0x88; 32], driver: 200, pix: false };
+        let id_legacy_denied = WindowsIdentity { adapter: [0x88; 32], driver: 150, pix: false };
+
+        let active = scope_dir(&root, id_active);
+        let prior = scope_dir(&root, id_prior);
+        let notes_tmp = scope_dir(&root, id_notes_tmp);
+        let legacy_denied = scope_dir(&root, id_legacy_denied);
+
+        write_pack_data(&active, 100, 10);
+        write_pack_data(&prior, 100, 60);
+        write_pack_data(&notes_tmp, 200, 600);
+        // Arbitrary `blobs.notes.tmp` is NOT an emitted PackfileStore temp name; must skip.
+        write_scope_file(&notes_tmp, "blobs.notes.tmp", b"user notes", 600);
+
+        // Underscore shard staging name (not allowed by PackfileShardWriter) must skip.
+        let id_underscore_shard = WindowsIdentity { adapter: [0x88; 32], driver: 190, pix: false };
+        let underscore_shard = scope_dir(&root, id_underscore_shard);
+        write_pack_data(&underscore_shard, 200, 650);
+        write_scope_file(&underscore_shard, ".creating-blobs.shard-manual_backup.tmp", b"keep", 650);
+
+        // `.compact.incomplete` at the scope root (valid only inside `blobs-generation-<hex>`) must skip.
+        let id_root_compact = WindowsIdentity { adapter: [0x88; 32], driver: 180, pix: false };
+        let root_compact = scope_dir(&root, id_root_compact);
+        write_pack_data(&root_compact, 200, 700);
+        write_scope_file(&root_compact, ".compact.incomplete", b"", 700);
+
+        // `.compact.incomplete` inside a verified `blobs-generation-<16-hex>` dir IS owned and prunable.
+        let id_gen_compact = WindowsIdentity { adapter: [0x88; 32], driver: 170, pix: false };
+        let gen_compact = scope_dir(&root, id_gen_compact);
+        let gen_dir = gen_compact.join("blobs-generation-0000000000000001");
+        write_pack_data(&gen_dir, 200, 750);
+        write_scope_file(&gen_dir, ".compact.incomplete", b"", 750);
+
+        let stats = prune_stale_native_scopes(&root, &active, id_active, KEEP_PRIOR_DRIVER_SCOPES);
+        assert_eq!(stats.pruned_scopes, 1);
+        assert!(prior.is_dir());
+        assert!(notes_tmp.is_dir());
+        assert!(notes_tmp.join("blobs.notes.tmp").is_file());
+        assert!(underscore_shard.is_dir());
+        assert!(root_compact.is_dir());
+        assert!(!gen_compact.exists());
+
+        // When `blobs.lock` is held exclusively (e.g. by another process/pruner),
+        // legacy Store::open_with_packfile(..., false) must disable legacy disk
+        // writes (entries == None) and fall back to in-memory retention.
+        fs::create_dir_all(&legacy_denied).unwrap();
+        let excl_lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(legacy_denied.join("blobs.lock"))
+            .unwrap();
+        excl_lock.try_lock().unwrap();
+
+        let store = Store::open_with_packfile(&root, Scope::NativeWindows(Some(id_legacy_denied)), false);
+        assert!(store.entries.is_none(), "denied legacy lease must disable disk persistence");
+        assert!(store._legacy_lock.is_none());
+        assert!(keep(&store, "0123456789abcdef0123456789abcdef", b"in-mem-blob", false));
+        assert!(
+            matches!(read(&store, "0123456789abcdef0123456789abcdef"), Found::Blob(b) if b.bytes() == b"in-mem-blob")
+        );
+        assert!(!legacy_denied.join("01").exists(), "denied legacy store must not write to disk");
+
+        drop(excl_lock);
+        let _ = fs::remove_dir_all(&root);
     }
 }

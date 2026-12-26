@@ -15,10 +15,16 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+#[cfg(not(feature = "runtime-shader-compiler"))]
+extern crate larp_shader_abi as larp_shader;
+
 mod submitzones;
 pub mod slot_census;
-pub mod reverse_va;
-pub mod gut_uma;
+pub mod title_address;
+pub mod m6_host;
+pub mod pc_dstorage;
+pub mod pc_bindless;
+pub mod ttpf_packs;
 pub mod uma_harvest;
 pub mod framewaits;
 pub mod framewarp;
@@ -32,6 +38,7 @@ mod keptagain;
 mod ui_half;
 mod barriers;
 mod byteviews;
+mod capabilities;
 mod pix;
 mod made;
 mod heaps;
@@ -41,12 +48,12 @@ mod ramtrim;
 mod bufahead;
 mod sparse;
 pub mod cardmem;
+pub mod char_graph;
 mod hostmem;
 mod placedrt;
 mod poolheap;
 pub mod heapfeed;
 pub(crate) mod heapahead;
-pub mod inplace;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
@@ -56,7 +63,9 @@ pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
 /// Runtime `NVTEX1` final-form texture store reader and request-log recorder (default-OFF).
+#[cfg(feature = "runtime-shader-compiler")]
 pub mod nvtex_store;
+#[cfg(feature = "runtime-shader-compiler")]
 mod untile_sw4kb;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
@@ -67,13 +76,18 @@ mod shows;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
-pub mod dlss;
+pub use crate::upscaler::control as dlss;
+pub mod upscaler;
 pub mod dlssfg;
 mod present_queue;
 mod gbuffer;
+mod probes;
+mod local_shadow;
 pub mod rrdecode;
+pub mod pt;
+pub mod diag_counters;
 pub mod rrhit;
-pub mod rrraw;
+mod rt_telemetry_dump;
 mod rr_sun;
 pub mod hot_swap;
 pub mod qa_remote;
@@ -105,10 +119,28 @@ pub use copystat::Counting;
 mod cullfirst;
 pub mod descriptor;
 pub mod device;
-mod draw;
+pub mod draw;
+pub mod mesh_multidraw;
+pub use draw::mesh_batch::{draw_bindless_batch, log_title_batches};
+
+// Shader ABI: low 17 bits identify the night, bits 17..23 carry the
+// fixed occupancy percentage and the high byte is the dusk blend.
+const WINDOW_OCCUPANCY: u32 = 15 << 17;
+static WINDOW_NIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(WINDOW_OCCUPANCY);
+
+pub fn set_window_night(night: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let sample = (night & 0xff01_ffff) | WINDOW_OCCUPANCY;
+    if WINDOW_NIGHT.load(Relaxed) != sample {
+        let old = WINDOW_NIGHT.swap(sample, Relaxed);
+        if (old ^ sample) & 0x1ffff != 0 {
+            tracing::info!(night = sample & 0x1ffff, "night windows: updated occupancy");
+        }
+    }
+}
 pub use draw::set_defer_heap_pass;
 mod perf_flags;
-pub use perf_flags::opt_fence_wait;
+pub use perf_flags::{m6_de_uma, configure_m6, opt_fence_wait};
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -133,6 +165,7 @@ mod host;
 pub use host::probe_primary_gpu;
 pub mod nvapi;
 mod indirect;
+mod inlinecheck;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
@@ -147,19 +180,24 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+pub use queues::real_compute_queue;
 pub mod sga_bridge;
 mod t4;
+pub(crate) mod ui_coverage;
+#[cfg(test)]
+mod test_images;
 mod uber_dump;
 mod uber_guard;
 mod uber_spec;
 pub mod reflex;
 pub mod regions;
 mod residency;
+#[allow(dead_code)]
 pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
-pub use host::{adapter_info, host_started, log_native_fence_wait_summary};
+pub use host::{adapter_info, host_started, log_native_fence_wait_summary, log_startup_commit};
 pub mod sysprobe;
 pub mod sampler;
 pub mod shader_cache;
@@ -197,9 +235,10 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, explicit_sync_interval, gameplay_ready, gameplay_t0_instant, gameplay_t0_qpc, menu_accept_window, world_entered, on_alt_enter, on_every_report, on_failure, on_frame_present, on_frame_thread, on_pgo_reset, on_report, record_bench_input_activity, set_borderless, set_sync_interval, set_vsync};
+pub use host::{alt_enter, bench_score_window_source, explicit_sync_interval, gameplay_ready, gameplay_t0_instant, gameplay_t0_qpc, menu_accept_window, world_entered, on_alt_enter, on_every_report, on_failure, on_frame_present, on_frame_thread, on_pgo_reset, on_report, record_bench_input_activity, set_borderless, set_no_tearing, set_sync_interval, set_vsync};
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
+pub use rt::begin_rt_reset_memory_census;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
@@ -274,6 +313,10 @@ pub mod hud_layout;
 pub fn finish_meter_reports() {
     host::finish_meter_reports_then(|| {
         descriptor::log_read_record_stats(true);
+        perf_flags::log_fast_path_stats();
+        pieces::log_answer_shared_exit_summary();
+        host::log_list_counts();
+        draw::pc_pass::log_pc_counts();
         rt::log_shutdown_stats();
     });
 }

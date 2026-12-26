@@ -18,11 +18,19 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, Weak};
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
+
+#[cfg(feature = "runtime-shader-compiler")]
+pub(crate) use larp_shader::emit::sites;
+#[cfg(not(feature = "runtime-shader-compiler"))]
+pub(crate) mod packed_sites;
+#[cfg(not(feature = "runtime-shader-compiler"))]
+pub(crate) use packed_sites as sites;
 
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
@@ -74,8 +82,24 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Box<Translated>>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Box<Translated>>>,
-    rr_strip: OnceLock<Option<Box<Translated>>>,
-    rr_raw: OnceLock<Option<Box<Translated>>>,
+}
+
+#[cfg(test)]
+impl Shader {
+    pub(crate) fn named_for_test(stage: &'static str, hash: &str) -> Arc<Self> {
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            cull: false,
+            shadow: false,
+            flicker_foliage: false,
+            flicker_transform: false,
+            container: Default::default(),
+            translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+        })
+    }
 }
 
 impl std::fmt::Debug for Shader {
@@ -106,7 +130,7 @@ pub(crate) fn kept() -> [u64; 4] {
 }
 
 /// The shared container for `bytes`.
-fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+pub(crate) fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader_hashed(&SHADERS, stage, bytes, blake3::hash(bytes), || catalog::ContainerBytes::Owned(bytes.into()))
 }
 
@@ -134,10 +158,11 @@ fn shader_hashed(
             } else {
                 (false, false)
             };
+            let hash = full.to_hex()[..16].to_owned();
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
-                cull: crate::cullfirst::of_container(stage, bytes),
+                cull: crate::cullfirst::of_container(stage, bytes) || crate::cullfirst::window_draw(&hash),
+                hash,
                 shadow: crate::cullfirst::shadow_container(bytes),
                 flicker_foliage,
                 flicker_transform,
@@ -145,8 +170,6 @@ fn shader_hashed(
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
-                rr_strip: OnceLock::new(),
-                rr_raw: OnceLock::new(),
             })
         })
         .clone()
@@ -183,32 +206,137 @@ pub(crate) struct Translated {
 enum TranslationKind {
     Base,
     Quad,
-    RrStrip(larp_shader::emit::RrRtBlend),
-    RrRaw(larp_shader::emit::RrRaw),
 }
+
+type Cached = (
+    larp_shader::emit::HostShader,
+    Option<crate::shader_cache::CacheEntry>,
+    Option<larp_shader_abi::pack_alias::NativeFacts>,
+);
 
 impl TranslationKind {
     fn of(quad_masked: bool) -> Self {
         if quad_masked { Self::Quad } else { Self::Base }
     }
 
+    const fn variant_name(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Quad => "quad",
+        }
+    }
+
+    fn alias_variant(self) -> larp_shader_abi::pack_alias::Variant {
+        match self {
+            Self::Base => larp_shader_abi::pack_alias::Variant::Base,
+            Self::Quad => larp_shader_abi::pack_alias::Variant::QuadMasked,
+        }
+    }
+
+    #[cfg(feature = "runtime-shader-compiler")]
     fn compile(self, container: &[u8]) -> Result<larp_shader::emit::HostShader, larp_shader::ShaderError> {
         match self {
             Self::Base => larp_shader::emit::translate(container),
             Self::Quad => larp_shader::emit::translate_quad_masked(container),
-            Self::RrStrip(blend) => larp_shader::emit::translate_rr_stripped(container, blend),
-            Self::RrRaw(raw) => larp_shader::emit::translate_rr_raw(container, raw),
         }
     }
 
-    fn cached(self, container: &[u8]) -> Result<(larp_shader::emit::HostShader, Option<crate::shader_cache::CacheEntry>), String> {
-        match self {
+    #[cfg(feature = "runtime-shader-compiler")]
+    fn cached(self, _hash: &str, container: &[u8]) -> Result<Cached, String> {
+        let (host, entry) = match self {
             Self::Base => crate::shader_cache::host_shader(container),
             Self::Quad => crate::shader_cache::host_shader_quad_masked(container),
-            Self::RrStrip(blend) => crate::shader_cache::host_shader_rr_stripped(container, blend),
-            Self::RrRaw(raw) => crate::shader_cache::host_shader_rr_raw(container, raw),
-        }
+        }?;
+        Ok((host, entry, None))
     }
+
+    #[cfg(not(feature = "runtime-shader-compiler"))]
+    fn cached(self, hash: &str, container: &[u8]) -> Result<Cached, String> {
+        crate::shader_cache::packed(hash, container, self.alias_variant())
+    }
+}
+
+static SHADER_CACHE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PACK_ONLY_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PACK_ONLY_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const PACK_ONLY_MISS_LOG_LIMIT: u64 = 64;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PACK_ONLY_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_CACHE_READY_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn parse_shader_pack_only(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+pub(crate) fn shader_pack_only_enabled() -> bool {
+    if cfg!(not(feature = "runtime-shader-compiler")) {
+        return true;
+    }
+    #[cfg(test)]
+    if let Some(ov) = TEST_PACK_ONLY_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = parse_shader_pack_only(std::env::var("LARP_SHADER_PACK_ONLY").ok().as_deref());
+        if on {
+            tracing::info!(
+                "LARP_SHADER_PACK_ONLY=1: runtime larp-shader translation disabled (cache-only mode)"
+            );
+        }
+        on
+    })
+}
+
+fn shader_cache_ready() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_CACHE_READY_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    SHADER_CACHE_READY.load(Relaxed)
+}
+
+pub fn use_shader_cache_with_ready(dir: std::path::PathBuf) {
+    let opens_before = larp_pipeline::cache_open_count();
+    crate::shader_cache::use_shader_cache(dir);
+    if larp_pipeline::cache_open_count() > opens_before {
+        SHADER_CACHE_READY.store(true, Relaxed);
+    }
+}
+
+pub(crate) fn pack_only_counts() -> (u64, u64) {
+    (PACK_ONLY_HITS.load(Relaxed), PACK_ONLY_MISSES.load(Relaxed))
+}
+
+pub(crate) fn record_pack_only_miss(hash: &str, variant: &'static str, detail: &str) {
+    let miss = PACK_ONLY_MISSES.fetch_add(1, Relaxed) + 1;
+    if miss <= PACK_ONLY_MISS_LOG_LIMIT {
+        tracing::warn!(
+            hash,
+            variant,
+            miss,
+            detail,
+            "shader_pack_only: cache miss refused (0 runtime larp-shader calls)"
+        );
+    } else {
+        tracing::trace!(hash, variant, miss, detail, "shader_pack_only: cache miss refused");
+    }
+}
+
+pub fn log_shader_pack_only_summary() {
+    if !shader_pack_only_enabled() {
+        return;
+    }
+    let (hits, misses) = pack_only_counts();
+    tracing::info!(
+        hits,
+        misses,
+        "shader_pack_only: hits={hits} misses={misses} (0 runtime larp-shader calls)"
+    );
 }
 
 static DXIL_RELOAD_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -419,16 +547,26 @@ impl Translated {
 
     pub(crate) fn dxil_bytes(&self, shader: &Shader) -> Option<Arc<[u8]>> {
         self.dxil.lease_with(|| {
-            let mut fresh = self.dxil.recipe?.compile(&shader.container).ok()?;
-            let bytes = std::mem::take(&mut fresh.dxil);
-            // A clean rebuild can legitimately produce a different DXIL
-            // digest. Keep the published binding recipe only when it still
-            // describes the regenerated code. Blob keys hash the new bytes.
-            if fresh != self.host || bytes.is_empty() {
-                tracing::error!(stage = shader.stage, hash = %shader.hash, "shader: DXIL recovery changed pipeline bindings");
+            if shader_pack_only_enabled() {
+                let variant = self.dxil.recipe.map_or("unknown", TranslationKind::variant_name);
+                record_pack_only_miss(&shader.hash, variant, "dxil_reload_failed");
                 return None;
             }
-            Some(bytes)
+            #[cfg(feature = "runtime-shader-compiler")]
+            {
+                let mut fresh = self.dxil.recipe?.compile(&shader.container).ok()?;
+                let bytes = std::mem::take(&mut fresh.dxil);
+                if fresh != self.host || bytes.is_empty() {
+                    tracing::error!(stage = shader.stage, hash = %shader.hash, "shader: DXIL recovery changed pipeline bindings");
+                    return None;
+                }
+                Some(bytes)
+            }
+            #[cfg(not(feature = "runtime-shader-compiler"))]
+            {
+                let _ = shader;
+                None
+            }
         })
     }
 }
@@ -437,6 +575,7 @@ impl Translated {
 type RootBudgetShaders = Mutex<HashMap<[u8; 32], Option<Arc<Translated>>>>;
 static WITHOUT_ULDC: OnceLock<RootBudgetShaders> = OnceLock::new();
 /// Pure-native zero-GS `TOPO(19)` (`rect_list_ms` / `rect_expand_vs`) shader cache.
+#[cfg(feature = "runtime-shader-compiler")]
 static RECT_VARIANTS: OnceLock<RootBudgetShaders> = OnceLock::new();
 
 #[cfg(test)]
@@ -519,7 +658,7 @@ fn shed_dxil() {
         if let Some(Some(translated)) = shader.translated.get() {
             inspect(translated, true);
         }
-        for cell in [&shader.unreplaced, &shader.quad, &shader.rr_strip, &shader.rr_raw] {
+        for cell in [&shader.unreplaced, &shader.quad] {
             if let Some(Some(translated)) = cell.get() {
                 inspect(translated, false);
             }
@@ -548,11 +687,11 @@ impl Shader {
                 } else if active {
                     larp_shader::emit::with_cs_bank0(larp_shader::emit::CsBank0::default(), || {
                         larp_shader::emit::with_uldc_cs_s3_only(false, || larp_shader::emit::with_uldc_cs_s2_only(false, || {
-                            larp_shader::emit::with_flat_table_uldc(false, || larp_shader::emit::with_promo_cbv_uldc(false, || larp_shader::emit::with_cs_single_root(false, || translate_with_overrides(&self.container, false))))
+                            larp_shader::emit::with_flat_table_uldc(false, || larp_shader::emit::with_promo_cbv_uldc(false, || larp_shader::emit::with_cs_single_root(false, || translate_with_overrides(&self.hash, &self.container, false))))
                         }))
                     })
                 } else {
-                    translate(&self.container, false)
+                    translate(&self.hash, &self.container, false)
                 };
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
@@ -643,6 +782,7 @@ impl Shader {
                         "shader: does not translate, its pipelines' draws are dropped"
                     ),
                 }
+                #[cfg(feature = "runtime-shader-compiler")]
                 if let Some(e) = larp_shader::emit::live_quads_fell_back() {
                     tracing::debug!(
                         hash = %self.hash,
@@ -708,7 +848,7 @@ impl Shader {
                 return None;
             }
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false);
+            let done = translate(&self.hash, &self.container, false);
             drop(zone);
             match done {
                 Ok(mut t) => {
@@ -764,6 +904,10 @@ impl Shader {
         drop_promo: bool,
         preserve_stage_defaults: bool,
     ) -> Option<Arc<Translated>> {
+        if shader_pack_only_enabled() {
+            record_pack_only_miss(&self.hash, "no_uldc", "uldc_fallback_disabled");
+            return None;
+        }
         let key = Self::translated_without_uldc_cache_key(
             &self.hash,
             quad,
@@ -780,9 +924,9 @@ impl Shader {
             // graphics S3 when the W11 compute-bank setting is disabled.
             let run = || {
                 if drop_promo {
-                    larp_shader::emit::with_promo_cbv_uldc(false, || translate_with_overrides(&self.container, quad))
+                    larp_shader::emit::with_promo_cbv_uldc(false, || translate_with_overrides(&self.hash, &self.container, quad))
                 } else {
-                    translate_with_overrides(&self.container, quad)
+                    translate_with_overrides(&self.hash, &self.container, quad)
                 }
             };
             if drop_flat {
@@ -795,7 +939,7 @@ impl Shader {
             let flat = !drop_flat && larp_shader::emit::flat_table_uldc_enabled();
             let promo = !drop_promo && larp_shader::emit::promo_cbv_uldc_enabled();
             larp_shader::emit::with_flat_table_uldc(flat, || {
-                larp_shader::emit::with_promo_cbv_uldc(promo, || translate_with_overrides(&self.container, quad))
+                larp_shader::emit::with_promo_cbv_uldc(promo, || translate_with_overrides(&self.hash, &self.container, quad))
             })
         }
         .ok()
@@ -807,7 +951,7 @@ impl Shader {
         made
     }
 
-    /// Cache key for a pure-native zero-GS `TOPO(19)` vertex shader translation.
+    #[cfg(feature = "runtime-shader-compiler")]
     pub(crate) fn translated_rect_cache_key(
         hash: &str,
         mode: larp_shader::emit::RectTransform,
@@ -824,8 +968,7 @@ impl Shader {
         *h.finalize().as_bytes()
     }
 
-    /// Pure-native zero-GS `TOPO(19)` translation of this vertex shader (`ms_6_6`
-    /// or `vs_6_6`), cached per `(vs_hash, mode, ps_flat_and_primid_hash)`.
+    #[cfg(feature = "runtime-shader-compiler")]
     pub(crate) fn translated_rect(
         &self,
         ps_dxil: Option<&[u8]>,
@@ -846,7 +989,7 @@ impl Shader {
             let dxil_part = c.part(FourCC::DXIL)?;
             let programs = larp_shader::native_programs(dxil_part.data).ok()?;
             let host = larp_shader::emit::translate_rect_list(&self.container, ps_dxil, mode).ok()?;
-            let mut t = native_half(host, programs);
+            let mut t = native_half(host, programs, None);
             t.seal_dxil(true);
             Some(Arc::new(t))
         })();
@@ -862,7 +1005,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.hash, &self.container, true);
                 drop(zone);
                 match done {
                     Ok(mut t) => {
@@ -892,84 +1035,99 @@ impl Shader {
         ).map(Box::as_ref)
     }
 
-    pub(crate) fn rr_strip(&self) -> Option<larp_shader::emit::RrStrip> {
-        let hash = u64::from_str_radix(&self.hash, 16).ok()?;
-        larp_shader::emit::rr_strip(hash, rr_rt_blend())
-    }
-
-    pub(crate) fn rr_strip_translated(&self) -> Option<&Translated> {
-        timed(&self.rr_strip, || {
-            if self.container.is_empty() {
-                return None;
-            }
-            self.rr_strip()?;
-            let zone = larp_tracy::zone!("shader translation (rr strip variant)", "{}", self.hash);
-            let done = translate_for(&self.container, TranslationKind::RrStrip(rr_rt_blend()), false);
-            drop(zone);
-            match done {
-                Ok(mut t) => {
-                    t.seal_dxil(false);
-                    Some(Box::new(t))
-                }
-                Err(e) => {
-                    tracing::warn!(hash = %self.hash, error = %e, "rr strip variant: does not translate, the stock program stays bound");
-                    None
-                }
-            }
-        }).map(Box::as_ref)
-    }
-
-    pub(crate) fn rr_raw_program(&self) -> Option<u64> {
-        let hash = u64::from_str_radix(&self.hash, 16).ok()?;
-        larp_shader::emit::rr_raw(hash).then_some(hash)
-    }
-
-    pub(crate) fn rr_raw_wanted(&self) -> Option<u64> {
-        raw_program_when(crate::rrraw::state::preparing(), || self.rr_raw_program())
-    }
-
-    pub(crate) fn rr_raw_translated(&self) -> Option<&Translated> {
-        timed(&self.rr_raw, || self.rr_raw_translated_for(crate::rrraw::state::boot_keep())).map(Box::as_ref)
-    }
-
-    pub(crate) fn rr_raw_translated_for(&self, keep: u16) -> Option<Box<Translated>> {
-        if self.container.is_empty() {
+    pub(crate) fn rect_expanded_translated(
+        &self,
+    ) -> Option<(Arc<Translated>, larp_shader::emit::RectVsPlan)> {
+        if self.stage != "vertex" || self.container.is_empty() {
             return None;
         }
-        self.rr_raw_program()?;
-        let zone = larp_tracy::zone!("shader translation (rr raw variant)", "{}", self.hash);
-        let done = translate_for(&self.container, TranslationKind::RrRaw(larp_shader::emit::RrRaw { keep }), false);
-        drop(zone);
-        match done {
-            Ok(mut t) => {
-                t.seal_dxil(false);
-                Some(Box::new(t))
-            }
-            Err(e) => {
-                tracing::warn!(hash = %self.hash, keep, error = %e, "rr raw variant: does not translate, the stock program stays bound");
-                None
-            }
+        static CACHE: OnceLock<
+            Mutex<HashMap<String, Option<(Arc<Translated>, larp_shader::emit::RectVsPlan)>>>,
+        > = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&self.hash).cloned() {
+            return hit;
         }
+        if shader_pack_only_enabled() {
+            if !shader_cache_ready() {
+                record_pack_only_miss(&self.hash, "rect_expanded", "cache_uninitialized");
+                return None;
+            }
+            let packed = match crate::shader_cache::packed_rect_expanded(&self.container) {
+                Some(entry) => {
+                    PACK_ONLY_HITS.fetch_add(1, Relaxed);
+                    entry
+                }
+                None => {
+                    record_pack_only_miss(&self.hash, "rect_expanded", "helper_shader_not_in_the_pack");
+                    return None;
+                }
+            };
+            let val = packed.and_then(|(host, plan, facts)| {
+                self.finish_rect_expanded(host, plan, Some(facts))
+            });
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            return guard.entry(self.hash.clone()).or_insert_with(|| val.clone()).clone();
+        }
+        let val = if let Some(packed) = crate::shader_cache::packed_rect_expanded(&self.container) {
+            packed.and_then(|(host, plan, facts)| self.finish_rect_expanded(host, plan, Some(facts)))
+        } else {
+            self.rect_expanded_made()
+        };
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(self.hash.clone())
+            .or_insert_with(|| val.clone())
+            .clone()
     }
-}
 
-fn raw_program_when(preparing: bool, program: impl FnOnce() -> Option<u64>) -> Option<u64> {
-    if preparing { program() } else { None }
-}
-
-/// Parses runtime `LARP_RR_RT_BLEND` policy (delegates to `larp-shader`, default `RrRtBlend::Off`).
-#[cfg(test)]
-pub(crate) fn parse_runtime_rr_rt_blend(value: Option<&str>) -> larp_shader::emit::RrRtBlend {
-    larp_shader::emit::parse_rr_rt_blend(value)
-}
-
-/// The legacy denoiser override must yield before Beer RR prepares its pipelines.
-pub(crate) fn rr_rt_blend() -> larp_shader::emit::RrRtBlend {
-    if crate::rrraw::requested() || crate::rrraw::armed() {
-        larp_shader::emit::RrRtBlend::Off
-    } else {
-        larp_shader::emit::rr_rt_blend()
+    fn finish_rect_expanded(
+        &self,
+        host: larp_shader::emit::HostShader,
+        plan: larp_shader::emit::RectVsPlan,
+        facts: Option<larp_shader_abi::pack_alias::NativeFacts>,
+    ) -> Option<(Arc<Translated>, larp_shader::emit::RectVsPlan)> {
+        if plan == larp_shader::emit::RectVsPlan::FallbackGs {
+            return None;
+        }
+        let c = larp_shader::Container::parse(&self.container).ok()?;
+        let programs = match c.part(larp_shader::FourCC::DXIL) {
+            Some(part) => larp_shader::native_programs(part.data).ok()?,
+            None => Vec::new(),
+        };
+        #[cfg(not(feature = "runtime-shader-compiler"))]
+        if let Some(facts) = facts {
+            sites::note(&self.hash, facts);
+        }
+        let mut t = native_half(host, programs, facts);
+        t.seal_dxil(false);
+        Some((Arc::new(t), plan))
     }
+
+    #[cfg(feature = "runtime-shader-compiler")]
+    fn rect_expanded_made(&self) -> Option<(Arc<Translated>, larp_shader::emit::RectVsPlan)> {
+        crate::descriptor::host::probe_view_limit();
+        let c = larp_shader::Container::parse(&self.container).ok()?;
+        let programs = match c.part(larp_shader::FourCC::DXIL) {
+            Some(part) => larp_shader::native_programs(part.data).ok()?,
+            None => Vec::new(),
+        };
+        let (host, plan) = larp_shader::emit::translate_rect_expanded(&self.container).ok()?;
+        let facts = native_facts(&self.hash, &programs);
+        crate::shader_cache::note_rect_expanded(
+            &self.container,
+            plan,
+            (plan != larp_shader::emit::RectVsPlan::FallbackGs).then_some(&host),
+            facts,
+        );
+        self.finish_rect_expanded(host, plan, Some(facts))
+    }
+
+    #[cfg(not(feature = "runtime-shader-compiler"))]
+    fn rect_expanded_made(&self) -> Option<(Arc<Translated>, larp_shader::emit::RectVsPlan)> {
+        None
+    }
+
 }
 
 /// The time taken to have a shader's translation (or its quad mask
@@ -1011,30 +1169,66 @@ fn timed_init<T>(cell: &OnceLock<Option<T>>, init: impl FnOnce() -> Option<T>) -
 /// to the host unless its outputs' kinds forbid it (`larp_shader`
 /// `lower::early_depth`), and its quad mask variant does not.
 fn depth_first(container: &[u8]) -> bool {
+    pixel_controls(container)
+        .iter()
+        .any(|control| control & 1 << 12 != 0 && control & (0b111 | 1 << 8) == 0)
+}
+
+fn pixel_controls(container: &[u8]) -> Vec<u32> {
     use larp_shader::{Container, FourCC, HwStage, native::StageIo};
-    let Some(programs) = Container::parse(container)
+    let programs = Container::parse(container)
         .ok()
         .and_then(|c| larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok())
-    else {
-        return false;
+        .unwrap_or_default();
+    let control = |p: &larp_shader::NativeProgram| match (p.stage, &p.io) {
+        (HwStage::Ps, StageIo::Ps { db_shader_control, .. }) => Some(*db_shader_control),
+        _ => None,
     };
-    programs.iter().any(|p| {
-        matches!((p.stage, &p.io), (HwStage::Ps, StageIo::Ps { db_shader_control, .. })
-            if db_shader_control & 1 << 12 != 0 && db_shader_control & (0b111 | 1 << 8) == 0)
-    })
+    programs.iter().filter_map(control).collect()
+}
+
+/// Whether the pixel program of `container` writes memory, by the depth control bits that make
+/// the console run it where nothing would be drawn; `None` if it has no readable program.
+pub fn pixel_writes_memory(container: &[u8]) -> Option<bool> {
+    writes_memory(&pixel_controls(container))
+}
+
+fn writes_memory(controls: &[u32]) -> Option<bool> {
+    const EXEC_ON_HIER_FAIL: u32 = 1 << 9;
+    const EXEC_ON_NOOP: u32 = 1 << 10;
+    let runs_unseen = |control: &u32| control & (EXEC_ON_HIER_FAIL | EXEC_ON_NOOP) != 0;
+    (!controls.is_empty()).then(|| controls.iter().any(runs_unseen))
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.dxil_bytes(first)?) {
-        Ok(host) => host,
-        Err(e) => {
-            tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
-            return None;
+#[cfg(feature = "runtime-shader-compiler")]
+fn quad_mask_made(first: &str, first_dxil: &[u8]) -> Option<larp_shader::emit::HostShader> {
+    match larp_shader::emit::quad_mask_ps(first_dxil) {
+        Ok(host) => {
+            crate::shader_cache::note_helper_shader(crate::shader_cache::Helper::QuadMaskPs, &[Some(first_dxil)], &host);
+            Some(host)
         }
-    };
+        Err(e) => {
+            tracing::warn!(first = %first, error = %e, "quad mask variant: no pixel stage made");
+            None
+        }
+    }
+}
+
+#[cfg(not(feature = "runtime-shader-compiler"))]
+fn quad_mask_made(first: &str, first_dxil: &[u8]) -> Option<larp_shader::emit::HostShader> {
+    let helper = crate::shader_cache::Helper::QuadMaskPs;
+    let packed = crate::shader_cache::packed_helper_shader(helper, &[Some(first_dxil)]);
+    if packed.is_none() {
+        record_pack_only_miss(first, helper.name(), "helper_shader_not_in_the_pack");
+    }
+    packed
+}
+
+pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
+    let host = quad_mask_made(&first.hash, &first.translated()?.dxil_bytes(first)?)?;
     let translated = OnceLock::new();
     let mut shader = Translated {
         host,
@@ -1061,8 +1255,6 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
-        rr_strip: OnceLock::new(),
-        rr_raw: OnceLock::new(),
     }))
 }
 
@@ -1076,47 +1268,112 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     use larp_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
+    Some(native_half(host, programs, None))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    translate_for(container, TranslationKind::of(quad_masked), false)
+fn translate(hash: &str, container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+    translate_for(hash, container, TranslationKind::of(quad_masked), false)
 }
 
-fn translate_with_overrides(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    translate_for(container, TranslationKind::of(quad_masked), true)
+fn translate_with_overrides(hash: &str, container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+    translate_for(hash, container, TranslationKind::of(quad_masked), true)
 }
 
-fn translate_for(container: &[u8], kind: TranslationKind, overrides: bool) -> Result<Translated, String> {
+fn translate_for(hash: &str, container: &[u8], kind: TranslationKind, overrides: bool) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
-    // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL) {
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    // Scoped callers bypass the shared record in shedding mode. The
-    // default cache key does not encode their thread-local root ABI.
-    let (host, entry) = if overrides && shed_dxil_enabled() {
-        (kind.compile(container).map_err(|e| e.to_string())?, None)
+    let (host, entry, facts) = if shader_pack_only_enabled() {
+        if !shader_cache_ready() {
+            record_pack_only_miss(hash, kind.variant_name(), "cache_uninitialized");
+            return Err("shader_pack_only: shader cache not initialized".to_owned());
+        }
+        let (res, _refused) = larp_pipeline::with_no_convert(|| kind.cached(hash, container));
+        match res {
+            Ok(pair) => {
+                PACK_ONLY_HITS.fetch_add(1, Relaxed);
+                pair
+            }
+            Err(e) => {
+                record_pack_only_miss(hash, kind.variant_name(), &e);
+                return Err(e);
+            }
+        }
     } else {
-        kind.cached(container)?
+        translated_here(hash, container, kind, overrides)?
     };
-    let mut translated = native_half(host, programs);
+    #[cfg(feature = "runtime-shader-compiler")]
+    if !overrides && let Some(entry) = &entry {
+        crate::shader_cache::note_alias(container, kind.alias_variant(), entry, || native_facts(hash, &programs));
+    }
+    #[cfg(not(feature = "runtime-shader-compiler"))]
+    if let Some(facts) = facts {
+        sites::note(hash, facts);
+    }
+    let mut translated = native_half(host, programs, facts);
     translated.dxil.entry = if overrides { None } else { entry };
     translated.dxil.recipe = Some(kind);
     Ok(translated)
 }
 
-/// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
+#[cfg(feature = "runtime-shader-compiler")]
+fn translated_here(hash: &str, container: &[u8], kind: TranslationKind, overrides: bool) -> Result<Cached, String> {
+    if overrides && shed_dxil_enabled() {
+        Ok((kind.compile(container).map_err(|e| e.to_string())?, None, None))
+    } else {
+        kind.cached(hash, container)
+    }
+}
+
+#[cfg(not(feature = "runtime-shader-compiler"))]
+fn translated_here(hash: &str, _container: &[u8], kind: TranslationKind, _overrides: bool) -> Result<Cached, String> {
+    record_pack_only_miss(hash, kind.variant_name(), "no_runtime_shader_compiler");
+    Err("shader pack-only: this build has no runtime shader compiler".to_owned())
+}
+
+#[cfg(feature = "runtime-shader-compiler")]
+fn store_facts(programs: &[larp_shader::NativeProgram]) -> [bool; 3] {
+    [
+        programs.is_empty() || programs.iter().any(stores),
+        programs.is_empty() || programs.iter().any(stores_by_address),
+        programs.is_empty() || programs.iter().any(stores_images),
+    ]
+}
+
+#[cfg(not(feature = "runtime-shader-compiler"))]
+fn store_facts(_programs: &[larp_shader::NativeProgram]) -> [bool; 3] {
+    [true; 3]
+}
+
+#[cfg(feature = "runtime-shader-compiler")]
+fn native_facts(hash: &str, programs: &[larp_shader::NativeProgram]) -> larp_shader_abi::pack_alias::NativeFacts {
+    let [stores, stores_by_address, stores_images] = store_facts(programs);
+    let hash = u64::from_str_radix(hash, 16).ok();
+    larp_shader_abi::pack_alias::NativeFacts {
+        stores,
+        stores_by_address,
+        stores_images,
+        rt_listed: hash.is_some_and(sites::listed),
+        rt_heap_views: hash.is_some_and(sites::heap_views),
+    }
+}
+
+fn native_half(
+    host: larp_shader::emit::HostShader,
+    programs: Vec<larp_shader::NativeProgram>,
+    facts: Option<larp_shader_abi::pack_alias::NativeFacts>,
+) -> Translated {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let [stores, stores_by_address, stores_images] = match facts {
+        Some(facts) => [facts.stores, facts.stores_by_address, facts.stores_images],
+        None => store_facts(&programs),
+    };
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -1166,6 +1423,7 @@ pub(crate) fn is_builder(this: This) -> bool {
 /// (image instructions) and to the program's own scratch memory do not
 /// count: neither reaches a buffer's host copy. After upstream #413,
 /// which leaves scalar-memory stores out and counts image stores.
+#[cfg(feature = "runtime-shader-compiler")]
 fn stores(program: &larp_shader::NativeProgram) -> bool {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -1190,6 +1448,7 @@ fn stores(program: &larp_shader::NativeProgram) -> bool {
 /// Whether a console program can store to a texture through unordered
 /// access: an image store or atomic, or code that does not decode. With
 /// [`stores`] these are all of a program's unordered-access writes.
+#[cfg(feature = "runtime-shader-compiler")]
 fn stores_images(program: &larp_shader::NativeProgram) -> bool {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -1205,6 +1464,7 @@ fn stores_images(program: &larp_shader::NativeProgram) -> bool {
 /// or atomic, or code that is not all known. A program that reads by
 /// address and stores only through its views writes no copy of title
 /// memory by address.
+#[cfg(feature = "runtime-shader-compiler")]
 fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -1233,6 +1493,8 @@ struct Pipeline {
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
     host: Arc<make::Pending>,
+    /// The settled pipeline inside `host` once a caller has run first-use bookkeeping.
+    settled: AtomicPtr<host::HostPipeline>,
     /// Its quad mask variant's ([`quad_pipeline`]): the one queued at the
     /// start if the list had it (`make::listed`), else queued when a draw
     /// first asks for it.
@@ -1244,14 +1506,33 @@ struct Pipeline {
     /// One of its shaders is in `LARP_SKIP_PIPELINES` ([`skipped_shader`]),
     /// decided once at creation rather than scanning on every draw/dispatch.
     skipped: bool,
+    /// Preclassified at creation: one of its shaders is a menu-toggleable heatwave pass.
+    heatwave: bool,
     /// Runtime Depth of Field toggle action (`crate::dof`, #108). Purely runtime;
     /// never affects shader cache keys, PSO blob keys, or `LARP_SKIP_PIPELINES`.
     dof_action: crate::dof::Action,
+    distant: Option<u8>,
 }
 
 /// Ready `CS_SkipComposite` (`0e0a8a266fe79a4a`) pending pipeline registered at
 /// creation so `CS_Composite` can substitute it live when DoF is disabled (#108).
 static DOF_SKIP_COMPOSITE: OnceLock<Arc<make::Pending>> = OnceLock::new();
+pub(crate) const DISTANT_CURRENT_PROGRAMS: [u64; 2] = [0xa1b2_0bc4_7e3c_9597, 0xe8c9_6235_8d86_2e3f];
+static DISTANT_CURRENT: [OnceLock<Arc<make::Pending>>; 2] = [const { OnceLock::new() }; 2];
+static DISTANT_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_distant_full(enabled: bool) {
+    DISTANT_FULL.store(enabled, Ordering::Release);
+}
+
+pub fn distant_full_enabled() -> bool {
+    DISTANT_FULL.load(Ordering::Acquire)
+}
+
+fn wants_distant_current() -> bool {
+    distant_full_enabled() && crate::upscaler::control::rr_denoising()
+}
+
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
 /// Stage names, in description order.
@@ -1303,7 +1584,27 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
             return Some(sub);
         }
     }
-    make::ready(&p.host)
+    if let Some(index) = p.distant
+        && wants_distant_current()
+        && let Some(pending) = DISTANT_CURRENT[index as usize].get()
+        && let Some(current) = pending.finished()
+        && DISTANT_CURRENT.iter().all(|sibling| sibling.get().and_then(|p| p.finished()).is_some())
+    {
+        return Some(current);
+    }
+    let settled = p.settled.load(Ordering::Acquire);
+    if !settled.is_null() {
+        make::note_pointer_hit();
+        // SAFETY: the pointer borrows from p.host's OnceLock, which is never cleared.
+        return Some(unsafe { &*settled });
+    }
+    let made = make::ready(&p.host);
+    if crate::perf_flags::pipeline_ready_fast()
+        && let Some(host) = made
+    {
+        p.settled.store(std::ptr::from_ref(host).cast_mut(), Ordering::Release);
+    }
+    made
 }
 
 /// Stable pipeline key and first shader hash for an indirect-drop report.
@@ -1316,6 +1617,44 @@ pub(crate) fn indirect_drop_identity(this: This) -> (Option<u128>, Option<u64>) 
         u128::from_str_radix(p.host.key(), 16).ok(),
         p.shaders.first().and_then(|s| u64::from_str_radix(&s.hash, 16).ok()),
     )
+}
+
+/// The hash of the first program of a pipeline the title holds.
+///
+/// # Safety
+/// `title_pipeline` is null or a live pipeline of this device.
+pub unsafe fn title_program(title_pipeline: usize) -> Option<u64> {
+    indirect_drop_identity(title_pipeline as This).1
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineState {
+    Ready,
+    Making,
+    Failed,
+}
+
+/// # Safety
+/// `title_pipeline` is null or a live pipeline of this device.
+pub unsafe fn request_title_pipeline(title_pipeline: usize) -> PipelineState {
+    let this = title_pipeline as This;
+    if this.is_null() { PipelineState::Failed } else { make::request(&pipeline(this).host) }
+}
+
+pub unsafe fn request_distant_pipeline(title_pipeline: usize) -> PipelineState {
+    let this = title_pipeline as This;
+    if this.is_null() {
+        return PipelineState::Failed;
+    }
+    let p = pipeline(this);
+    if !wants_distant_current() {
+        return make::request(&p.host);
+    }
+    let Some(index) = p.distant else { return PipelineState::Failed };
+    let pending = DISTANT_CURRENT[index as usize].get_or_init(|| {
+        make::shared(make::Pending::distant_current(&p.host))
+    });
+    make::request(pending)
 }
 
 pub(crate) fn flicker_shader_class(this: This) -> Option<&'static str> {
@@ -1364,7 +1703,9 @@ pub(crate) fn rect_gs_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline>
     if let Some(existing) = p.rect_gs.get() {
         return Some(existing);
     }
+    let _making = host::MakingForDraw::enter();
     let made = host::HostPipeline::make_with_zero_gs(
+        p.host.name(),
         &p.shaders,
         p.host.graphics.as_deref(),
         false,
@@ -1412,12 +1753,59 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+static LIVE_SKIP_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LIVE_SKIP_HASHES: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+fn parse_live_skip(spec: &str) -> Result<Vec<String>, String> {
+    let spec = spec.trim();
+    if ["", "none", "off", "clear", "0"].iter().any(|v| spec.eq_ignore_ascii_case(v)) {
+        return Ok(Vec::new());
+    }
+    let mut hashes = Vec::new();
+    for hash in spec.split(',').map(str::trim) {
+        if !matches!(hash.len(), 8 | 16) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid diag.skip_pipelines token {hash:?} (expected 8 or 16 hex digits)"));
+        }
+        hashes.push(hash.to_ascii_lowercase());
+    }
+    Ok(hashes)
+}
+
+pub fn set_live_skip_pipelines(spec: &str) -> Result<usize, String> {
+    let hashes = parse_live_skip(spec)?;
+    let count = hashes.len();
+    {
+        let mut current = LIVE_SKIP_HASHES.write().unwrap_or_else(|e| e.into_inner());
+        *current = hashes;
+        LIVE_SKIP_ACTIVE.store(count != 0, Relaxed);
+    }
+    if count == 0 {
+        tracing::info!("live skip pipelines: cleared");
+    } else {
+        tracing::info!("live skip pipelines: active count={} hashes={}", count, spec);
+    }
+    Ok(count)
+}
+
+#[inline]
+fn live_skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    if !LIVE_SKIP_ACTIVE.load(Relaxed) || (crate::cullfirst::on() && shaders.iter().any(|s| s.cull)) {
+        return None;
+    }
+    let hashes = LIVE_SKIP_HASHES.read().unwrap_or_else(|e| e.into_inner());
+    shaders.iter().map(|s| s.hash.as_str()).find(|h| hashes.iter().any(|prefix| h.starts_with(prefix)))
+}
+
+fn skipped_shader_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
+    HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
-    });
+    })
+}
+
+fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    let hashes = skipped_shader_hashes();
     if hashes.is_empty() {
         return None;
     }
@@ -1429,17 +1817,6 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
-}
-
-pub(crate) fn captures_rr_surfaces(this: This) -> bool {
-    !this.is_null() && pipeline(this).shaders.first()
-        .and_then(|shader| u64::from_str_radix(&shader.hash, 16).ok())
-        .is_some_and(crate::rrraw::guides::surfaces::captures)
-}
-
-/// Whether `this`'s first stage is the program `hash` (16 lower-case hex digits).
-pub(crate) fn first_program_is(this: This, hash: &str) -> bool {
-    !this.is_null() && pipeline(this).shaders.first().is_some_and(|s| s.hash == hash)
 }
 
 fn dof_skip_composite_ready() -> bool {
@@ -1457,12 +1834,39 @@ fn dof_should_skip(action: crate::dof::Action, dof_enabled: bool, skip_composite
     }
 }
 
+const HEATWAVE_HASHES: [&str; 3] = [
+    "0ae87df57872cddb",
+    "a9f81cb27f8acf70",
+    "731a39171b568298",
+];
+
+static HEATWAVE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_heatwave_enabled(enabled: bool) {
+    HEATWAVE_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+pub fn heatwave_pinned_off() -> bool {
+    skipped_shader_hashes().iter().any(|hash| HEATWAVE_HASHES.contains(&hash.as_str()))
+}
+
+pub fn heatwave_enabled() -> bool {
+    HEATWAVE_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn is_heatwave_pipeline(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| HEATWAVE_HASHES.contains(&s.hash.as_str()))
+}
+
 pub(crate) fn is_skipped(this: This) -> bool {
     if this.is_null() {
         return false;
     }
     let p = pipeline(this);
-    p.skipped || dof_should_skip(p.dof_action, crate::dof::enabled(), dof_skip_composite_ready())
+    p.skipped
+        || (p.heatwave && !heatwave_enabled())
+        || dof_should_skip(p.dof_action, crate::dof::enabled(), dof_skip_composite_ready())
+        || live_skipped_shader(&p.shaders).is_some()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1479,6 +1883,7 @@ pub(crate) fn note_drop(this: This) {
                 dof_should_skip(p.dof_action, crate::dof::enabled(), dof_skip_composite_ready())
                     .then(|| "depth of field disabled (LARP_DOF=0)".to_owned())
             })
+            .or_else(|| live_skipped_shader(&p.shaders).map(|hash| format!("skipped shader {hash}")))
             .or_else(|| {
                 let why = make::missing(&p.host);
                 if why.as_deref() == Some("being made") {
@@ -1568,17 +1973,27 @@ fn hand_out(
     if shaders.len() == 1 && shaders[0].hash == crate::dof::SKIP_COMPOSITE_HASH {
         let _ = DOF_SKIP_COMPOSITE.set(host.clone());
     }
+    let distant = match shaders.as_slice() {
+        [shader] if shader.stage == "compute" => u64::from_str_radix(&shader.hash, 16).ok().and_then(|program| {
+            DISTANT_CURRENT_PROGRAMS.iter().position(|&hash| hash == program).map(|index| index as u8)
+        }),
+        _ => None,
+    };
     let quad = OnceLock::new();
+    let heatwave = is_heatwave_pipeline(&shaders);
     let skipped = skipped_shader(&shaders).is_some();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
+        settled: AtomicPtr::new(std::ptr::null_mut()),
         host,
         quad,
         rect_gs: OnceLock::new(),
         builder,
         skipped,
+        heatwave,
         dof_action,
+        distant,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1775,17 +2190,23 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-shader-compiler"))]
 pub(crate) use blobs::name_with_hdr as test_blob_name_with_hdr;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod catalog;
 mod created;
+mod dxil_ops;
+pub(crate) mod first_bind;
 pub(crate) mod host;
 pub(crate) mod replaced;
 pub(crate) mod dual;
 pub(crate) mod gfx_canon;
 pub(crate) mod make;
+pub use make::{compile_speed_limit, set_compile_speed, set_prewarm_tier};
 pub mod precompile;
+pub(crate) mod pc_build;
+pub(crate) mod native_plan;
+pub(crate) mod pc_root;
 mod roots;
 pub(crate) mod cs_canon;
 pub(crate) mod samplers;
@@ -1846,6 +2267,7 @@ pub(crate) fn prepare_host() {
 /// (`created::save`), and the shader translation packfile is flushed
 /// (`shader_cache::flush`).
 pub fn save_pipeline_cache() {
+    log_shader_pack_only_summary();
     save_pipeline_cache_with_timeout(crate::shader_cache::EXIT_FLUSH_TIMEOUT);
 }
 
@@ -1989,15 +2411,25 @@ pub(crate) fn test_indirect_split_compute_pipeline(
         translated: translated_lock,
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
-        rr_strip: OnceLock::new(),
-        rr_raw: OnceLock::new(),
     });
     let host = host::HostPipeline::test_indirect_split_compute(shader.clone(), plan, (0, 0));
-    let shaders = vec![shader];
-    let pending = make::Pending::ready_for_test(shaders.clone(), host);
+    test_pipeline(vec![shader], host)
+}
+
+#[cfg(test)]
+pub(crate) fn test_pipeline(shaders: Vec<Arc<Shader>>, host: host::HostPipeline) -> TestPipeline {
+    test_pipeline_with(shaders, None, host)
+}
+
+#[cfg(test)]
+pub(crate) fn test_pipeline_with(
+    shaders: Vec<Arc<Shader>>, graphics: Option<Arc<host::GraphicsState>>, host: host::HostPipeline,
+) -> TestPipeline {
+    let pending = make::Pending::ready_for_test(shaders.clone(), graphics, host);
     TestPipeline(Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
+        settled: AtomicPtr::new(std::ptr::null_mut()),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(true),
         host: pending,
@@ -2005,65 +2437,41 @@ pub(crate) fn test_indirect_split_compute_pipeline(
         rect_gs: OnceLock::new(),
         builder: false,
         skipped: false,
+        heatwave: false,
         dof_action: crate::dof::Action::Keep,
+        distant: None,
     }))
 }
 
 #[cfg(test)]
-mod rr_raw_gate_tests {
+mod live_skip_tests {
     use super::*;
 
-    fn named(hash: &str) -> Shader {
-        Shader {
-            stage: "compute",
-            hash: hash.to_owned(),
-            cull: false,
-            shadow: false,
-            flicker_foliage: false,
-            flicker_transform: false,
-            container: catalog::ContainerBytes::default(),
-            translated: OnceLock::new(),
-            unreplaced: OnceLock::new(),
-            quad: OnceLock::new(),
-            rr_strip: OnceLock::new(),
-            rr_raw: OnceLock::new(),
+    #[test]
+    fn live_skip_parses_clear_aliases_and_rejects_malformed_tokens() {
+        for raw in ["", " none ", "OFF", "clear", "0"] {
+            assert!(parse_live_skip(raw).unwrap().is_empty());
+        }
+        for raw in ["123", "123456789", "+1234567", "abcdef01,", "34992f2b,zzzzzzzz"] {
+            assert!(parse_live_skip(raw).is_err(), "{raw}");
         }
     }
 
     #[test]
-    fn rr_raw_unset_flag_prepares_no_sibling_for_the_five_programs() {
-        assert!(!crate::rrraw::state::preparing(), "the test process runs with LARP_RR_RAW unset");
-        for program in crate::rrraw::state::PROGRAMS {
-            let shader = named(&format!("{program:016x}"));
-            assert_eq!(shader.rr_raw_program(), Some(program), "the flag would change this program");
-            assert_eq!(shader.rr_raw_wanted(), None, "{program:016x}");
-            assert!(shader.rr_raw.get().is_none(), "{program:016x}: nothing is translated for it");
-        }
-        assert_eq!(named("4031c6c05fa7ec48").rr_raw_program(), None, "the plain resolve has no raw program");
-        assert_eq!(crate::rrraw::frame_token(), crate::rrraw::state::Token::STOCK);
-    }
-
-    #[test]
-    fn rr_raw_unset_flag_is_read_before_any_stage_hash_is_parsed() {
-        assert_eq!(raw_program_when(false, || panic!("a boot that prepares nothing parses no stage hash")), None);
-        let parsed = std::cell::Cell::new(0);
-        let program = || {
-            parsed.set(parsed.get() + 1);
-            Some(crate::rrraw::state::OPAQUE)
-        };
-        assert_eq!(raw_program_when(true, program), Some(crate::rrraw::state::OPAQUE), "the control: a preparing boot parses it");
-        assert_eq!(parsed.get(), 1);
-    }
-
-    #[test]
-    fn rr_raw_programs_have_no_strip_variant_a_stock_frame_could_lose() {
-        use larp_shader::emit::{RrRtBlend, rr_strip};
-        for blend in [RrRtBlend::Off, RrRtBlend::Strip(0.5), RrRtBlend::Raw] {
-            for program in crate::rrraw::state::PROGRAMS {
-                assert_eq!(rr_strip(program, blend), None, "{program:016x} under {blend:?}");
-            }
-        }
-        assert!(rr_strip(0x71883e40620a567a, RrRtBlend::Strip(0.5)).is_some(), "the control: a strip program has one");
+    fn live_skip_matches_existing_stages_and_rejects_partial_updates() {
+        let stages = [
+            Shader::named_for_test("compute", "117143a200001234"),
+            Shader::named_for_test("compute", "34992f2b65a789a5"),
+        ];
+        assert_eq!(set_live_skip_pipelines("34992F2B65A789A5"), Ok(1));
+        assert_eq!(live_skipped_shader(&stages), Some("34992f2b65a789a5"));
+        assert_eq!(set_live_skip_pipelines("34992f2b65a789a6"), Ok(1));
+        assert_eq!(live_skipped_shader(&stages), None);
+        assert_eq!(set_live_skip_pipelines("06bb6e72, 117143A2"), Ok(2));
+        assert!(set_live_skip_pipelines("34992f2b,bad").is_err());
+        assert_eq!(live_skipped_shader(&stages), Some("117143a200001234"));
+        assert_eq!(set_live_skip_pipelines("none"), Ok(0));
+        assert_eq!(live_skipped_shader(&stages), None);
     }
 }
 
@@ -2071,6 +2479,7 @@ mod rr_raw_gate_tests {
 pub(crate) mod shed_tests {
     use super::*;
 
+    #[cfg(feature = "runtime-shader-compiler")]
     pub(crate) fn check_recreated_pipelines(
         compute_container: &[u8],
         dispatch: impl Fn(larp_shader::emit::HostShader),
@@ -2249,6 +2658,7 @@ pub(crate) mod shed_tests {
         std::fs::remove_dir(path).unwrap();
     }
 
+    #[cfg(feature = "runtime-shader-compiler")]
     #[test]
     fn missing_quad_dxil_retranslates_from_its_guest_container() {
         let path = fixture("recover-quad");
@@ -2258,7 +2668,7 @@ pub(crate) mod shed_tests {
         let mut host = kind.compile(&pixel.container).unwrap();
         let code = std::mem::take(&mut host.dxil);
         let entry = crate::shader_cache::CacheEntry::for_test(record.clone(), &code);
-        let mut t = native_half(host, Vec::new());
+        let mut t = native_half(host, Vec::new(), None);
         t.dxil = Dxil::test_with_entry(entry, code.clone());
         t.dxil.recipe = Some(kind);
         assert!(matches!(t.dxil.evict(), Eviction::Evicted { owned_bytes, .. } if owned_bytes == code.len()));
@@ -2286,59 +2696,178 @@ pub(crate) mod shed_tests {
         let pending = make::Pending::new(Vec::new(), None);
         assert!(!make::is_ready(&pending));
     }
-    #[test]
-    fn beer_rr_takes_precedence_over_an_explicit_legacy_blend() {
-        use larp_shader::emit::RrRtBlend;
 
-        const CASE: &str = "LARP_TEST_RAW_BLEND_POLICY";
-        let Ok(case) = std::env::var(CASE) else {
-            for raw in ["off", "1"] {
-                let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", std::thread::current().name().unwrap()])
-                    .env(CASE, raw)
-                    .env("LARP_RR_RAW", raw)
-                    .env("LARP_RR_RAW_TITLE", "beer")
-                    .env("LARP_RR_RT_BLEND", "on")
-                    .output()
-                    .unwrap();
-                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
-            }
-            return;
-        };
-        let expected = if case == "1" { RrRtBlend::Off } else { RrRtBlend::Strip(0.0) };
-        assert_eq!(super::rr_rt_blend(), expected);
-    }
+}
+
+#[cfg(test)]
+mod pixel_control_tests {
+    use super::*;
 
     #[test]
-    fn runtime_rr_rt_blend_defaults_to_off_and_preserves_explicit_opt_ins() {
-        use larp_shader::emit::{RrRtBlend, rr_strip};
-        const RT_OPAQUE_HASHES: [u64; 3] = [0x7188_3e40_620a_567a, 0x6338_1c32_50b2_87fa, 0xff6f_df23_ce0b_9048];
-        for off in [None, Some(""), Some("  "), Some("default"), Some("AUTO"), Some("off"), Some("stock"), Some("1"), Some("0.999"), Some("bogus"), Some("NaN"), Some("inf")] {
-            let parsed = super::parse_runtime_rr_rt_blend(off);
-            assert_eq!(parsed, RrRtBlend::Off, "{off:?}");
-            for h in RT_OPAQUE_HASHES {
-                // With stock Off, zero stripped sibling PSOs are compiled or bound.
-                assert_eq!(rr_strip(h, parsed), None, "{off:?} {h:016x}");
-            }
-        }
-        for (raw, expected) in [
-            ("on", RrRtBlend::Strip(0.0)),
-            ("STRIP", RrRtBlend::Strip(0.0)),
-            (" 0.5 ", RrRtBlend::Strip(0.5)),
-            ("0.995", RrRtBlend::Strip(0.99)),
-            ("raw", RrRtBlend::Raw),
-            ("BYPASS", RrRtBlend::Raw),
-            ("0", RrRtBlend::Raw),
-            ("-0.5", RrRtBlend::Raw),
+    fn a_pixel_program_writes_memory_when_the_console_must_run_it_unseen() {
+        for (controls, writes) in [
+            (&[][..], None),
+            (&[0x10], Some(false)),
+            (&[0x1010], Some(false)),
+            (&[0x31], Some(false)),
+            (&[0x1410], Some(true)),
+            (&[0x600], Some(true)),
+            (&[0x200], Some(true)),
+            (&[0x10, 0x600], Some(true)),
         ] {
-            let parsed = super::parse_runtime_rr_rt_blend(Some(raw));
-            assert_eq!(parsed, expected, "{raw}");
-            for h in RT_OPAQUE_HASHES {
-                let strip = rr_strip(h, parsed).expect("explicit opt-in must resolve RR strip");
-                assert!(strip.engaged(parsed, true, true), "{raw} {h:016x}");
-                assert!(!strip.engaged(RrRtBlend::Off, true, true), "{raw} {h:016x}");
+            assert_eq!(writes_memory(controls), writes, "{controls:x?}");
+        }
+        assert_eq!(pixel_writes_memory(b"not a container"), None);
+    }
+}
+
+#[cfg(test)]
+mod pack_only_tests {
+    use super::*;
+
+    #[cfg(feature = "runtime-shader-compiler")]
+    fn with_pack_only<R>(enabled: bool, cache_ready: Option<bool>, f: impl FnOnce() -> R) -> R {
+        struct Guard {
+            prev_enabled: Option<bool>,
+            prev_ready: Option<bool>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                TEST_PACK_ONLY_OVERRIDE.with(|c| c.set(self.prev_enabled));
+                TEST_CACHE_READY_OVERRIDE.with(|c| c.set(self.prev_ready));
             }
+        }
+        let prev_enabled = TEST_PACK_ONLY_OVERRIDE.with(|c| c.replace(Some(enabled)));
+        let prev_ready = TEST_CACHE_READY_OVERRIDE.with(|c| c.replace(cache_ready));
+        let _guard = Guard { prev_enabled, prev_ready };
+        f()
+    }
+
+    fn shader(stage: &'static str, bytes: &[u8]) -> Shader {
+        Shader {
+            stage,
+            hash: format!("{:016x}", u64::from_be_bytes(blake3::hash(bytes).as_bytes()[..8].try_into().unwrap())),
+            cull: false,
+            shadow: false,
+            flicker_foliage: false,
+            flicker_transform: false,
+            container: catalog::ContainerBytes::Owned(bytes.to_vec().into()),
+            translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
         }
     }
 
+    #[cfg(not(feature = "runtime-shader-compiler"))]
+    #[test]
+    fn a_build_without_the_translator_serves_its_pack_and_counts_every_refusal() {
+        use larp_shader_abi::pack_alias::{NativeFacts, Variant};
+
+        larp_shader::emit::sites::set_host_rt(false, false, false);
+        let dir = std::env::temp_dir().join(format!("larp-packed-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        use_shader_cache_with_ready(dir.clone());
+        assert!(SHADER_CACHE_READY.load(Relaxed), "shader cache must initialize cleanly");
+
+        let hit_bytes = include_bytes!("../../larp-shader/tests/mesh-fp16-io/ps-fp16-pack2.bin");
+        let miss_bytes = include_bytes!("../../larp-shader/tests/mesh-fp16-io/ms-fp16-pack2.bin");
+        let hit_shader = shader("pixel", hit_bytes);
+        let miss_shader = shader("mesh", miss_bytes);
+        let facts =
+            NativeFacts { stores: false, stores_by_address: false, stores_images: true, rt_listed: true, rt_heap_views: false };
+        let packed = crate::shader_cache::test_pack(hit_bytes, Variant::Base, b"the packed translation", facts);
+        let rect_vs = shader("vertex", hit_bytes);
+        let fallback_vs = shader("vertex", miss_bytes);
+        let rect_dxil = crate::shader_cache::test_pack_rect_expanded(
+            hit_bytes,
+            larp_shader::emit::RectVsPlan::TiledVertsPerTile3To6,
+            Some(b"the packed rect expanded vs"),
+            facts,
+        );
+        let _ = crate::shader_cache::test_pack_rect_expanded(
+            miss_bytes,
+            larp_shader::emit::RectVsPlan::FallbackGs,
+            None,
+            facts,
+        );
+
+        let (hits_before, misses_before) = pack_only_counts();
+        let served = translate_for(&hit_shader.hash, hit_bytes, TranslationKind::Base, false)
+            .expect("the alias entry serves without larp-shader");
+        assert_eq!(served.host.dxil, packed);
+        assert!((served.stores, served.stores_by_address, served.stores_images) == (false, false, true));
+        assert!(sites::listed(u64::from_str_radix(&hit_shader.hash, 16).unwrap()));
+        assert!(!sites::heap_views(u64::from_str_radix(&hit_shader.hash, 16).unwrap()));
+
+        assert!(translate_for(&miss_shader.hash, miss_bytes, TranslationKind::Base, false).is_err());
+        assert!(translate_for(&hit_shader.hash, hit_bytes, TranslationKind::Quad, false).is_err());
+        let scoped = larp_shader::emit::with_cs_single_root(true, || {
+            translate_for(&hit_shader.hash, hit_bytes, TranslationKind::Base, true)
+        });
+        assert!(scoped.is_err_and(|refusal| refusal.contains("scoped root settings")));
+
+        assert!(quad_mask_made(&hit_shader.hash, &packed).is_none());
+        let quad = crate::shader_cache::test_pack_quad_mask(&packed, b"the packed quad mask");
+        let stage = quad_mask_made(&hit_shader.hash, &packed).expect("packed quad_mask_ps helper");
+        assert_eq!(stage.dxil, quad);
+
+        let (rect_served, rect_plan) = rect_vs
+            .rect_expanded_translated()
+            .expect("packed rect_expanded VS must serve without runtime compiler");
+        assert_eq!(rect_plan, larp_shader::emit::RectVsPlan::TiledVertsPerTile3To6);
+        assert_eq!(rect_served.dxil_bytes(&rect_vs).as_deref(), Some(rect_dxil.as_slice()));
+        let misses_pre_fb = pack_only_counts().1;
+        assert!(fallback_vs.rect_expanded_translated().is_none(), "FallbackGs sentinel returns None");
+        assert_eq!(pack_only_counts().1, misses_pre_fb, "FallbackGs sentinel must record 0 pack-only misses");
+        assert_eq!(pack_only_counts().0, hits_before + 3);
+        assert_eq!(pack_only_counts().1, misses_before + 4);
+        assert_eq!(crate::shader_cache::counts().1, 0);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "runtime-shader-compiler")]
+    #[test]
+    fn pack_only_serves_cache_hits_and_blocks_cache_misses_without_translating() {
+        larp_shader::emit::sites::set_host_rt(false, false, false);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "larp-pack-only-test-{}-{unique}",
+            std::process::id()
+        ));
+        use_shader_cache_with_ready(dir.clone());
+        assert!(SHADER_CACHE_READY.load(Relaxed), "shader cache must initialize cleanly");
+
+        let hit_bytes = include_bytes!("../../larp-shader/tests/mesh-fp16-io/ps-fp16-pack2.bin");
+        let miss_bytes = include_bytes!("../../larp-shader/tests/mesh-fp16-io/ms-fp16-pack2.bin");
+        let hit_shader = shader("pixel", hit_bytes);
+        let miss_shader = shader("mesh", miss_bytes);
+
+        with_pack_only(false, None, || {
+            let warmed = translate_for(&hit_shader.hash, hit_bytes, TranslationKind::Base, false)
+                .expect("normal mode warms cache");
+            assert!(!warmed.host.dxil.is_empty());
+        });
+
+        let (hits_before, misses_before) = pack_only_counts();
+        let (_, cache_misses_before) = crate::shader_cache::counts();
+
+        with_pack_only(true, None, || {
+            let served = translate_for(&hit_shader.hash, hit_bytes, TranslationKind::Base, false)
+                .expect("cached shader must hit under LARP_SHADER_PACK_ONLY=1");
+            assert!(!served.host.dxil.is_empty());
+            assert!(translate_for(&miss_shader.hash, miss_bytes, TranslationKind::Base, false).is_err());
+            assert!(translate_for(&hit_shader.hash, hit_bytes, TranslationKind::Quad, false).is_err());
+        });
+
+        let (hits_after, misses_after) = pack_only_counts();
+        let (_, cache_misses_after) = crate::shader_cache::counts();
+        assert!(hits_after >= hits_before + 1);
+        assert!(misses_after >= misses_before + 2);
+        assert_eq!(cache_misses_after, cache_misses_before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

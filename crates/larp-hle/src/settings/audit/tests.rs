@@ -46,7 +46,6 @@ fn custom_90fps() -> Audit {
             sync_interval: None,
             hdr_peak_nits: Some(1000.0),
             hdr_paper_white: 203.0,
-            rr_raw: false,
             raw_block: RawBlockCounts { total: 3, refused: 0 },
             frame_rate: FrameRateFacts { effective_us: 11111, title_asked_us: 11111 },
             swapchain: PresentFacts {
@@ -107,7 +106,6 @@ fn an_empty_audit_still_names_every_section_with_nulls() {
         "\"sync_interval\":null",
         "\"hdr_peak_nits\":null",
         "\"hdr_paper_white\":0",
-        "\"rr_raw\":false",
         "\"raw_block\":{\"total\":0,\"refused\":0}",
         "\"guarded_title_block\":null",
         "\"width\":null",

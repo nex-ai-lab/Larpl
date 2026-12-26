@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::SeqCst;
 
+use super::sga_device_tap::{DeviceCall, DeviceTap, device_slot};
 use super::sga_record::{
     Baked, ContextClass, Drift, Fields, Memory, Named, PROLOGUE_LEN, ParityError, SlotCall, compare_all, scalars,
 };
@@ -694,20 +695,26 @@ pub mod native {
         }
     }
 
+    // CreateDescriptorHeap reads the placement address and size directly after the heap words.
+    #[repr(C)]
+    struct HeapCreateDesc {
+        words: [u32; 4],
+        placement: [u64; 2],
+    }
+
     pub unsafe fn heap_wrapper_create(rt: &Step4Runtime, wrapper: *mut u8, kind: u32, expected: u64, count: u64, flags: u32) {
         unsafe {
-            let desc = [kind, count as u32, flags, 1];
             let increment = (rt.bridge.descriptor_increment)(read_at(rt.at.device), kind) as u64;
             let scope = (rt.title.scope_owner)();
             let bytes = count.wrapping_mul(increment);
-            let span = [expected, bytes];
+            let desc = HeapCreateDesc { words: [kind, count as u32, flags, 1], placement: [expected, bytes] };
             if expected != 0 {
-                (rt.title.scope_enter)(scope, rt.at.heap_scope, span.as_ptr());
+                (rt.title.scope_enter)(scope, rt.at.heap_scope, desc.placement.as_ptr());
             }
             let mut heap = std::ptr::null_mut();
             let hr = (rt.bridge.create_descriptor_heap)(
                 read_at(rt.at.device),
-                desc.as_ptr().cast(),
+                (&raw const desc).cast(),
                 rt.at.iid_heap as *const c_void,
                 &mut heap,
             );
@@ -827,11 +834,11 @@ pub mod native {
             if ready as u8 == 0 {
                 return ready;
             }
-            let desc: [u32; 4] = read_at(rt.at.buffer_heap_desc);
+            let desc = HeapCreateDesc { words: read_at(rt.at.buffer_heap_desc), placement: [0; 2] };
             let heap_at = buffer.add(buffer_field::VIEW_HEAP).cast::<*mut c_void>();
             let hr = (rt.bridge.create_descriptor_heap)(
                 read_at(rt.at.device),
-                desc.as_ptr().cast(),
+                (&raw const desc).cast(),
                 rt.at.iid_heap as *const c_void,
                 heap_at,
             );
@@ -1007,6 +1014,19 @@ impl Step4Kind {
             Self::SetHeaps(_) => &[list_slot::SET_DESCRIPTOR_HEAPS],
             Self::PackedState => &[list_slot::PACKED_STATE],
             Self::PipelineSync => &[list_slot::PIPELINE_SYNC],
+            _ => &[],
+        }
+    }
+
+    /// The device vtable slots the entry calls itself; those its callees call belong to their own entries.
+    pub const fn device_slots(self) -> &'static [usize] {
+        match self {
+            Self::QueryCreate => &[device_slot::CREATE_QUERY_HEAP, device_slot::CREATE_COMMITTED_RESOURCE],
+            Self::HeapWrapperCreate => &[device_slot::DESCRIPTOR_INCREMENT, device_slot::CREATE_DESCRIPTOR_HEAP],
+            Self::MainHeapCreate => &[device_slot::DESCRIPTOR_INCREMENT],
+            Self::BufferInit(_) => &[device_slot::CREATE_DESCRIPTOR_HEAP, device_slot::DESCRIPTOR_INCREMENT],
+            Self::AllocatorCreate => &[device_slot::CREATE_COMMAND_ALLOCATOR],
+            Self::FenceCreate => &[device_slot::CREATE_FENCE],
             _ => &[],
         }
     }
@@ -1416,6 +1436,141 @@ fn state(mem: &dyn Memory, at: &Addresses, target: &Step4Target, args: [u64; 5],
     }
 }
 
+/// Taps the function table of the device a B1 creator calls, and tells whether its calls are heard.
+///
+/// # Safety
+/// The device pointer for `kind` must be null or point at a live title device.
+pub(crate) unsafe fn tap_device(mem: &dyn Memory, at: &Addresses, kind: Step4Kind, args: [u64; 5]) -> bool {
+    let device = match kind {
+        Step4Kind::AllocatorCreate => args[1] as usize,
+        _ if !kind.device_slots().is_empty() && at.device != 0 => mem.u64(at.device) as usize,
+        _ => 0,
+    };
+    let table = if device == 0 { 0 } else { mem.u64(device) as usize };
+    table != 0 && unsafe { DeviceTap::install(table) }
+}
+
+fn committed_resource_fields(props: [u64; 5], heap_flags: u32, desc: [u64; 7], state: u32, clear: u64, iid: u64) -> Named {
+    let mut fields = scalars([("heap_flags", heap_flags as u64), ("state", state as u64), ("clear", clear), ("iid", iid)]);
+    fields.extend(props.into_iter().enumerate().map(|(i, v)| ("props", i as u32, v)));
+    fields.extend(desc.into_iter().enumerate().map(|(i, v)| ("desc", i as u32, v)));
+    ("CreateCommittedResource", fields)
+}
+
+/// Decodes one tapped Step 4 B1 device call into comparable named fields (masking u32 args and struct padding).
+pub(crate) fn decode_device_call(call: &DeviceCall, mem: &dyn Memory) -> Named {
+    let [a, b, c, d, e, f, _] = call.args;
+    let dwords = |ptr: u64, count: usize| -> Vec<u64> {
+        if ptr == 0 { vec![0; count] } else { (0..count).map(|i| mem.u32(ptr as usize + 4 * i) as u64).collect() }
+    };
+    match call.slot {
+        device_slot::CREATE_COMMAND_ALLOCATOR => {
+            ("CreateCommandAllocator", scalars([("kind", a as u32 as u64), ("iid", b)]))
+        }
+        device_slot::CREATE_DESCRIPTOR_HEAP => {
+            let desc = dwords(a, 4);
+            (
+                "CreateDescriptorHeap",
+                scalars([("kind", desc[0]), ("count", desc[1]), ("flags", desc[2]), ("node_mask", desc[3]), ("iid", b)]),
+            )
+        }
+        device_slot::DESCRIPTOR_INCREMENT => ("DescriptorIncrement", scalars([("kind", a as u32 as u64)])),
+        device_slot::CREATE_COMMITTED_RESOURCE => {
+            let props: [u64; 5] = if a == 0 { [0; 5] } else { std::array::from_fn(|i| mem.u32(a as usize + 4 * i) as u64) };
+            let mut desc: [u64; 7] = if c == 0 { [0; 7] } else { std::array::from_fn(|i| mem.u64(c as usize + 8 * i)) };
+            desc[0] &= u32::MAX as u64;
+            desc[6] &= u32::MAX as u64;
+            committed_resource_fields(props, b as u32, desc, d as u32, e, f)
+        }
+        device_slot::CREATE_FENCE => ("CreateFence", scalars([("initial", a), ("flags", b as u32 as u64), ("iid", c)])),
+        device_slot::CREATE_QUERY_HEAP => {
+            let desc = dwords(a, 3);
+            ("CreateQueryHeap", scalars([("kind", desc[0]), ("count", desc[1]), ("node_mask", desc[2]), ("iid", b)]))
+        }
+        _ => ("UnknownDevice", scalars([("slot", call.slot as u64)])),
+    }
+}
+
+/// The device calls a Step 4 B1 creator makes itself, or `None` when a failed GPU creation stops
+/// early and cannot be compared without knowing which step failed.
+pub(crate) fn device_forecast(
+    mem: &dyn Memory,
+    at: &Addresses,
+    target: &Step4Target,
+    args: [u64; 5],
+    result: u64,
+) -> Option<Vec<Named>> {
+    let [a, b, c, d, e] = args;
+    let first = a as usize;
+    let inc = |kind: u32| ("DescriptorIncrement", scalars([("kind", kind as u64)]));
+    let desc_heap = |desc: [u32; 4]| {
+        (
+            "CreateDescriptorHeap",
+            scalars([
+                ("kind", desc[0] as u64),
+                ("count", desc[1] as u64),
+                ("flags", desc[2] as u64),
+                ("node_mask", desc[3] as u64),
+                ("iid", at.iid_heap as u64),
+            ]),
+        )
+    };
+    Some(match target.kind {
+        Step4Kind::QueryCreate => {
+            let count = mem.u32(first + query_object::COUNT);
+            let heap_kind = match mem.u8(first + query_object::KIND) {
+                query_object::KIND_OCCLUSION => query_object::HEAP_OCCLUSION,
+                query_object::KIND_STATISTICS => query_object::HEAP_STATISTICS,
+                _ => return Some(Vec::new()),
+            };
+            if result as u8 == 0 {
+                return None;
+            }
+            let props = [
+                mem.u32(at.readback_heap_properties) as u64,
+                mem.u32(at.readback_heap_properties + 4) as u64,
+                mem.u32(at.readback_heap_properties + 8) as u64,
+                mem.u32(at.readback_heap_properties + 12) as u64,
+                1,
+            ];
+            let stride = (mem.u16(first + query_object::STRIDE) & query_object::STRIDE_MASK) as u32;
+            let sample = mem.u64(at.readback_sample);
+            let desc = [1u64, 0, stride.wrapping_mul(count) as u64, READBACK_BUFFER_SHAPE, sample, sample, 0];
+            vec![
+                (
+                    "CreateQueryHeap",
+                    scalars([
+                        ("kind", heap_kind as u64),
+                        ("count", count as u64),
+                        ("node_mask", 1),
+                        ("iid", at.iid_query_heap as u64),
+                    ]),
+                ),
+                committed_resource_fields(props, 0, desc, READBACK_STATE_COPY_DEST, 0, at.iid_resource as u64),
+            ]
+        }
+        Step4Kind::HeapWrapperCreate => vec![inc(b as u32), desc_heap([b as u32, d as u32, e as u32, 1])],
+        Step4Kind::MainHeapCreate => vec![inc(0)],
+        Step4Kind::BufferInit(_) if result as u8 == 0 => Vec::new(),
+        Step4Kind::BufferInit(_) => {
+            let desc = [
+                mem.u32(at.buffer_heap_desc),
+                mem.u32(at.buffer_heap_desc + 4),
+                mem.u32(at.buffer_heap_desc + 8),
+                mem.u32(at.buffer_heap_desc + 12),
+            ];
+            vec![desc_heap(desc), inc(0)]
+        }
+        Step4Kind::AllocatorCreate => {
+            vec![("CreateCommandAllocator", scalars([("kind", c as u32 as u64), ("iid", at.iid_allocator as u64)]))]
+        }
+        Step4Kind::FenceCreate => {
+            vec![("CreateFence", scalars([("initial", 0), ("flags", FENCE_SHARED as u64), ("iid", at.iid_fence as u64)]))]
+        }
+        _ => Vec::new(),
+    })
+}
+
 /// The fields the title body left that the native body would have left differently.
 pub(crate) fn state_drift(
     mem: &dyn Memory,
@@ -1449,6 +1604,12 @@ pub struct Report {
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize, bridge: Option<Step4Bridge>) -> Report {
     unsafe { apply(SgaStep4Mode::from_env(), base, size, bridge) }
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn init_baked_state(base: usize, bridge: Step4Bridge) -> Result<(), &'static str> {
+    RUNTIME.set(Step4Runtime { title: unsafe { Step4Title::from_image(base) }, at: Addresses::from_image(base), bridge })
+        .map_err(|_| "step4 runtime already initialized")
 }
 
 /// `Off` touches nothing. `Check` verifies every prologue and wraps each of the seventeen entries in
@@ -1518,8 +1679,7 @@ pub unsafe fn apply(mode: SgaStep4Mode, base: usize, size: usize, bridge: Option
         tracing::warn!("sga step 4: native refused, no stub memory near the image");
         return report;
     };
-    let runtime = Step4Runtime { title: unsafe { Step4Title::from_image(base) }, at: Addresses::from_image(base), bridge };
-    if RUNTIME.set(runtime).is_err() {
+    if unsafe { init_baked_state(base, bridge) }.is_err() {
         tracing::warn!("sga step 4: native refused, already applied");
         return report;
     }
@@ -1634,7 +1794,7 @@ mod tests {
         Sync { list: usize, action: u32, scope: u32, object: u64, mask: u64 },
         Register { allocator: usize, callback: usize, ctx: usize },
         CreateAllocator { device: usize, kind: u32, iid: usize },
-        CreateHeap { device: usize, desc: [u32; 4], iid: usize, out: Option<usize> },
+        CreateHeap { device: usize, desc: [u32; 4], placement: [u64; 2], iid: usize, out: Option<usize> },
         Increment { device: usize, kind: u32 },
         CreateFence { device: usize, initial: u64, flags: u32, iid: usize },
         CreateQueryHeap { device: usize, desc: [u32; 3], iid: usize, out: Option<usize> },
@@ -1840,8 +2000,10 @@ mod tests {
         iid: *const c_void,
         out: *mut *mut c_void,
     ) -> i32 {
-        let desc = unsafe { desc.cast::<[u32; 4]>().read_unaligned() };
-        push(Event::CreateHeap { device: device as usize, desc, iid: iid as usize, out: watched(out) });
+        let desc = desc.cast::<[u32; 4]>();
+        let placement = unsafe { desc.add(1).cast::<[u64; 2]>().read_unaligned() };
+        let desc = unsafe { desc.read_unaligned() };
+        push(Event::CreateHeap { device: device as usize, desc, placement, iid: iid as usize, out: watched(out) });
         unsafe { hand_back(out, knobs().hr, knobs().made) }
     }
 
@@ -2148,6 +2310,74 @@ mod tests {
 
     fn scope(call: &'static str, label: usize, span: Option<[u64; 2]>) -> Event {
         Event::Scope { call, scope: SCOPE, label, span }
+    }
+
+    #[test]
+    fn b1_device_forecast_matches_decoded_device_calls_for_buffer_init_and_queries() {
+        let mem = unsafe { ProcessMemory::new() };
+        let desc = [0u32, 0x100, 1, 1];
+        let props_base = [3u32, 0, 0, 1];
+        let props_full = [3u32, 0, 0, 1, 1];
+        let sample = 0x1u64;
+        let at = Addresses {
+            buffer_heap_desc: desc.as_ptr() as usize,
+            readback_heap_properties: props_base.as_ptr() as usize,
+            readback_sample: &raw const sample as usize,
+            iid_heap: 0x11d0,
+            iid_query_heap: 0x11d1,
+            iid_resource: 0x11d2,
+            ..Default::default()
+        };
+        let buf_target = native_target(title_rva::COMPUTE_BUFFER_INIT).unwrap();
+        let expected_init = device_forecast(&mem, &at, buf_target, [0; 5], 1).unwrap();
+        assert_eq!(
+            expected_init,
+            vec![
+                decode_device_call(
+                    &DeviceCall { slot: device_slot::CREATE_DESCRIPTOR_HEAP, args: [desc.as_ptr() as u64, 0x11d0, 0, 0, 0, 0, 0] },
+                    &mem,
+                ),
+                decode_device_call(
+                    &DeviceCall { slot: device_slot::DESCRIPTOR_INCREMENT, args: [0, 0, 0, 0, 0, 0, 0] },
+                    &mem,
+                ),
+            ]
+        );
+        assert_eq!(device_forecast(&mem, &at, buf_target, [0; 5], 0), Some(Vec::new()));
+
+        let query_target = native_target(title_rva::QUERY_CREATE).unwrap();
+        let mut obj = [0u8; 0x80];
+        obj[query_object::COUNT..query_object::COUNT + 4].copy_from_slice(&8u32.to_le_bytes());
+        obj[query_object::STRIDE..query_object::STRIDE + 2].copy_from_slice(&16u16.to_le_bytes());
+        obj[query_object::KIND] = query_object::KIND_CPU;
+        assert_eq!(device_forecast(&mem, &at, query_target, [obj.as_ptr() as u64, 0, 0, 0, 0], 1), Some(Vec::new()));
+        obj[query_object::KIND] = query_object::KIND_STATISTICS;
+        let qdesc = [query_object::HEAP_STATISTICS, 8, 1];
+        let rdesc = [0xaaaa_0000_0000_0001u64, 0, 128, READBACK_BUFFER_SHAPE, sample, sample, 0xbbbb_0000_0000_0000u64];
+        assert_eq!(
+            device_forecast(&mem, &at, query_target, [obj.as_ptr() as u64, 0, 0, 0, 0], 1).unwrap(),
+            vec![
+                decode_device_call(
+                    &DeviceCall { slot: device_slot::CREATE_QUERY_HEAP, args: [qdesc.as_ptr() as u64, 0x11d1, 0, 0, 0, 0, 0] },
+                    &mem,
+                ),
+                decode_device_call(
+                    &DeviceCall {
+                        slot: device_slot::CREATE_COMMITTED_RESOURCE,
+                        args: [
+                            props_full.as_ptr() as u64,
+                            0,
+                            rdesc.as_ptr() as u64,
+                            READBACK_STATE_COPY_DEST as u64,
+                            0,
+                            0x11d2,
+                            0x9999,
+                        ],
+                    },
+                    &mem,
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -2569,7 +2799,7 @@ mod tests {
             events(),
             [
                 Event::Increment { device: DEVICE, kind: 1 },
-                Event::CreateHeap { device: DEVICE, desc: [1, 5, 0, 1], iid: IID_HEAP, out: None },
+                Event::CreateHeap { device: DEVICE, desc: [1, 5, 0, 1], placement: [0, 5 * u64::from(INCREMENT)], iid: IID_HEAP, out: None },
                 Event::Check(0),
                 Event::CpuStart { heap: MADE },
                 Event::Ready { wrapper: wrapper as usize, source: wrapper as usize },
@@ -2592,7 +2822,7 @@ mod tests {
         let before_start = [
             Event::Increment { device: DEVICE, kind: 0 },
             scope("enter", HEAP_SCOPE, Some([CPU_START, bytes])),
-            Event::CreateHeap { device: DEVICE, desc: [0, 5, 1, 1], iid: IID_HEAP, out: None },
+            Event::CreateHeap { device: DEVICE, desc: [0, 5, 1, 1], placement: [CPU_START, bytes], iid: IID_HEAP, out: None },
             scope("leave", HEAP_SCOPE, None),
             Event::Check(0),
             Event::CpuStart { heap: MADE },
@@ -2623,7 +2853,7 @@ mod tests {
             events(),
             [
                 Event::Increment { device: DEVICE, kind: 1 },
-                Event::CreateHeap { device: DEVICE, desc: [1, 5, 0, 1], iid: IID_HEAP, out: None },
+                Event::CreateHeap { device: DEVICE, desc: [1, 5, 0, 1], placement: [0, 5 * u64::from(INCREMENT)], iid: IID_HEAP, out: None },
                 Event::Check(-9),
             ]
         );
@@ -2642,7 +2872,7 @@ mod tests {
                 Event::Increment { device: DEVICE, kind: 0 },
                 Event::Increment { device: DEVICE, kind: 0 },
                 scope("enter", HEAP_SCOPE, Some([CPU_START, 0x200])),
-                Event::CreateHeap { device: DEVICE, desc: [0, 0x10, 1, 1], iid: IID_HEAP, out: None },
+                Event::CreateHeap { device: DEVICE, desc: [0, 0x10, 1, 1], placement: [CPU_START, 0x200], iid: IID_HEAP, out: None },
                 scope("leave", HEAP_SCOPE, None),
                 Event::Check(0),
                 Event::CpuStart { heap: MADE },
@@ -2816,7 +3046,7 @@ mod tests {
                 events(),
                 [
                     Event::RingInit { ring: fixture.ring() as usize, kind: ring_kind },
-                    Event::CreateHeap { device: DEVICE, desc: [0, 0xc38, 0, 1], iid: IID_HEAP, out: Some(view_heap) },
+                    Event::CreateHeap { device: DEVICE, desc: [0, 0xc38, 0, 1], placement: [0; 2], iid: IID_HEAP, out: Some(view_heap) },
                     Event::Check(0),
                     Event::CpuStart { heap: MADE },
                     Event::Increment { device: DEVICE, kind: 0 },
@@ -2848,7 +3078,7 @@ mod tests {
             events(),
             [
                 ring,
-                Event::CreateHeap { device: DEVICE, desc: [0, 0xc38, 0, 1], iid: IID_HEAP, out: Some(view_heap) },
+                Event::CreateHeap { device: DEVICE, desc: [0, 0xc38, 0, 1], placement: [0; 2], iid: IID_HEAP, out: Some(view_heap) },
                 Event::Check(-2),
                 Event::Trap,
                 Event::CpuStart { heap: 0 },

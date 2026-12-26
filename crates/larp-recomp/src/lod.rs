@@ -39,6 +39,11 @@ pub(crate) const GET_LOD_MULTIPLIERS_PROLOGUE: &[u8] = &[
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
+#[inline]
+pub(crate) fn set_image_base(base: usize) {
+    IMAGE_BASE.store(base, std::sync::atomic::Ordering::Release);
+}
+
 type LazyTlsInitFn = unsafe extern "win64" fn();
 
 /// Exact x86 `VMAXSS dst, src, 1.0` (`if src > 1.0 { src } else { 1.0 }`).

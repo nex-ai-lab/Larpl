@@ -21,6 +21,41 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Device10;
 /// from that texture by a copy on the host") names it.
 const CASTS: [(u32, u32); 1] = [(42, 67)];
 
+const DEPTH: u32 = 0x2;
+const UNORDERED: u32 = 0x4;
+const DENY_SHADER_RESOURCE: u32 = 0x8;
+
+const DEPTH_CASTS: [&[u32]; 2] = [&[40, 41, 42], &[55, 56, 57]];
+const SRGB_STORE_CASTS: [&[u32]; 2] = [&[29, 28, 30], &[91, 87]];
+
+pub(crate) fn own_family_casts(format: u32, flags: u32) -> Option<&'static [u32]> {
+    let table = if flags & DEPTH != 0 {
+        if flags & DENY_SHADER_RESOURCE != 0 {
+            return None;
+        }
+        &DEPTH_CASTS
+    } else if flags & UNORDERED != 0 {
+        &SRGB_STORE_CASTS
+    } else {
+        return None;
+    };
+    table.iter().copied().find(|casts| casts[0] == format)
+}
+
+pub(crate) fn keeps_concrete(format: u32, flags: u32) -> bool {
+    let Some(casts) = own_family_casts(format, flags) else {
+        return false;
+    };
+    if casting().is_none() {
+        return false;
+    }
+    if flags & DEPTH != 0 {
+        crate::host::host().is_some_and(|host| !host.is_amd())
+    } else {
+        crate::descriptor::host::typed_store(casts[1])
+    }
+}
+
 /// The host device to make castable textures with: if the host has
 /// `ID3D12Device10` and reports relaxed format casting. Asked once
 /// (`Host::format_casting`), and said.
@@ -45,24 +80,20 @@ pub(crate) fn pair(written: u32, read: u32) -> bool {
     CASTS.contains(&(written, read))
 }
 
-/// The formats outside its family a host texture of `format` (the host's),
-/// with resource `flags` and `samples`, is made castable to: those the pair
-/// table pairs with its format, for a texture shaders write (unordered
-/// access) that is no depth texture and has one sample; and the title's own
-/// castable list `title` (`crate::resource::create_committed3`), in the
-/// host's formats.
 pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) -> Vec<u32> {
-    const DEPTH: u32 = 0x2;
-    const UNORDERED: u32 = 0x4;
-    let mut casts: Vec<u32> = if flags & UNORDERED != 0 && flags & DEPTH == 0 && samples <= 1 {
-        CASTS.iter().filter(|c| c.0 == format).map(|c| c.1).collect()
-    } else {
-        Vec::new()
-    };
-    for f in title.iter().map(|&f| crate::resource::pc_format(f)) {
-        if f != 0 && f != format && !casts.contains(&f) {
-            casts.push(f);
+    let paired = CASTS
+        .iter()
+        .filter(|pair| pair.0 == format && flags & UNORDERED != 0 && flags & DEPTH == 0 && samples <= 1)
+        .map(|pair| pair.1);
+    let own_family = own_family_casts(format, flags).unwrap_or(&[]).iter().copied();
+    let mut casts = vec![format];
+    for cast in own_family.chain(paired).chain(title.iter().map(|&f| crate::resource::pc_format(f))) {
+        if cast != 0 && !casts.contains(&cast) {
+            casts.push(cast);
         }
+    }
+    if casts.len() == 1 {
+        casts.clear();
     }
     casts
 }
@@ -191,4 +222,45 @@ pub(crate) fn report(frames: f64) {
         at(N::SameFamilyOther),
         at(N::TitleLists),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TARGET: u32 = 0x1;
+
+    #[test]
+    fn single_plane_depth_lists_its_own_format_first() {
+        for samples in [1, 4] {
+            assert_eq!(casts_for(40, DEPTH, samples, &[]), [40, 41, 42]);
+            assert_eq!(casts_for(55, DEPTH, samples, &[]), [55, 56, 57]);
+        }
+        assert!(casts_for(40, DEPTH | DENY_SHADER_RESOURCE, 1, &[]).is_empty());
+        assert!(casts_for(40, 0, 1, &[]).is_empty());
+    }
+
+    #[test]
+    fn planar_and_typeless_depth_have_no_casts() {
+        for format in [19, 20, 39, 44, 45, 53] {
+            assert!(casts_for(format, DEPTH, 1, &[]).is_empty(), "{format}");
+        }
+    }
+
+    #[test]
+    fn srgb_storage_lists_linear_and_uint_twins() {
+        assert_eq!(casts_for(29, TARGET | UNORDERED, 1, &[]), [29, 28, 30]);
+        assert_eq!(casts_for(91, UNORDERED, 1, &[]), [91, 87]);
+        assert!(casts_for(29, TARGET, 1, &[]).is_empty());
+        assert!(casts_for(93, UNORDERED, 1, &[]).is_empty());
+    }
+
+    #[test]
+    fn paired_and_title_formats_follow_the_own_format() {
+        assert_eq!(casts_for(42, UNORDERED, 1, &[]), [42, 67]);
+        assert!(casts_for(42, UNORDERED, 4, &[]).is_empty());
+        assert!(casts_for(28, 0, 1, &[28]).is_empty());
+        assert_eq!(casts_for(28, 0, 1, &[0, 29, 28]), [28, 29]);
+        assert_eq!(casts_for(40, DEPTH, 1, &[41]), [40, 41, 42]);
+    }
 }

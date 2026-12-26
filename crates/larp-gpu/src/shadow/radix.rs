@@ -25,7 +25,7 @@ use std::sync::{Arc, OnceLock, RwLock, Weak};
 /// Log2 of the 64 KiB radix granule size.
 pub(super) const GRANULE_LOG2: u32 = 16;
 /// 64 KiB radix granule size in bytes.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) const GRANULE_SIZE: u64 = 1 << GRANULE_LOG2;
 /// Log2 of entries per 4 GiB leaf (65,536 granules).
 pub(super) const LEAF_LOG2: u32 = 16;
@@ -131,12 +131,6 @@ enum SmallRuns {
     Spilled(Box<[SplitRun]>),
 }
 
-enum RemoveRunOutcome {
-    Empty,
-    Single(SplitRun),
-    Split(SmallRuns),
-}
-
 impl SmallRuns {
     #[inline]
     fn as_slice(&self) -> &[SplitRun] {
@@ -146,86 +140,43 @@ impl SmallRuns {
         }
     }
 
-    fn from_pair_sorted(a: SplitRun, b: SplitRun) -> Self {
-        let mut buf = [SplitRun::EMPTY; SPLIT_INLINE];
-        if a.sort_key() >= b.sort_key() {
-            buf[0] = a;
-            buf[1] = b;
-        } else {
-            buf[0] = b;
-            buf[1] = a;
-        }
-        Self::Inline { len: 2, buf }
-    }
-
-    fn with_inserted(&self, run: SplitRun) -> Self {
-        let cur = self.as_slice();
-        let pos = cur.partition_point(|r| r.sort_key() > run.sort_key());
-        if cur.len() < SPLIT_INLINE {
+    fn build(len: usize, fill: impl FnOnce(&mut [SplitRun])) -> Self {
+        if len <= SPLIT_INLINE {
             let mut buf = [SplitRun::EMPTY; SPLIT_INLINE];
-            buf[..pos].copy_from_slice(&cur[..pos]);
-            buf[pos] = run;
-            buf[pos + 1..=cur.len()].copy_from_slice(&cur[pos..]);
-            Self::Inline { len: (cur.len() + 1) as u8, buf }
+            fill(&mut buf[..len]);
+            Self::Inline { len: len as u8, buf }
         } else {
-            let mut out = Vec::with_capacity(cur.len() + 1);
-            out.extend_from_slice(&cur[..pos]);
-            out.push(run);
-            out.extend_from_slice(&cur[pos..]);
-            Self::Spilled(out.into_boxed_slice())
+            let mut buf = vec![SplitRun::EMPTY; len].into_boxed_slice();
+            fill(&mut buf);
+            Self::Spilled(buf)
         }
     }
 
-    fn with_removed(&self, slot_id: u32) -> RemoveRunOutcome {
+    fn insert(cur: &[SplitRun], run: SplitRun) -> Self {
+        let pos = cur.partition_point(|r| r.sort_key() > run.sort_key());
+        Self::build(cur.len() + 1, |dst| {
+            dst[..pos].copy_from_slice(&cur[..pos]);
+            dst[pos] = run;
+            dst[pos + 1..].copy_from_slice(&cur[pos..]);
+        })
+    }
+
+    fn edit(&self, id: u32, edit: Edit) -> Self {
         let cur = self.as_slice();
-        let Some(pos) = cur.iter().position(|r| r.slot_id() == slot_id) else {
-            return match cur.len() {
-                0 => RemoveRunOutcome::Empty,
-                1 => RemoveRunOutcome::Single(cur[0]),
-                _ => RemoveRunOutcome::Split(self.clone()),
-            };
-        };
-        let new_len = cur.len() - 1;
-        match new_len {
-            0 => RemoveRunOutcome::Empty,
-            1 => RemoveRunOutcome::Single(cur[1 - pos]),
-            n if n <= SPLIT_INLINE => {
-                let mut buf = [SplitRun::EMPTY; SPLIT_INLINE];
-                buf[..pos].copy_from_slice(&cur[..pos]);
-                buf[pos..n].copy_from_slice(&cur[pos + 1..]);
-                RemoveRunOutcome::Split(Self::Inline { len: n as u8, buf })
-            }
-            n => {
-                let mut out = Vec::with_capacity(n);
-                out.extend_from_slice(&cur[..pos]);
-                out.extend_from_slice(&cur[pos + 1..]);
-                RemoveRunOutcome::Split(Self::Spilled(out.into_boxed_slice()))
-            }
+        if let Edit::Insert(run) = edit {
+            return Self::insert(cur, run);
         }
-    }
-
-    fn with_updated_word(&self, slot_id: u32, new_word: u64) -> Self {
-        match self {
-            Self::Inline { len, buf } => {
-                let mut next = *buf;
-                for run in &mut next[..usize::from(*len)] {
-                    if run.slot_id() == slot_id {
-                        run.slot_word = new_word;
-                        break;
-                    }
-                }
-                Self::Inline { len: *len, buf: next }
-            }
-            Self::Spilled(slice) => {
-                let mut out: Vec<SplitRun> = slice.to_vec();
-                for run in &mut out {
-                    if run.slot_id() == slot_id {
-                        run.slot_word = new_word;
-                        break;
-                    }
-                }
-                Self::Spilled(out.into_boxed_slice())
-            }
+        let pos = cur.iter().position(|r| r.slot_id() == id).expect("indexed slot");
+        if let Edit::Replace(word) = edit {
+            Self::build(cur.len(), |dst| {
+                dst.copy_from_slice(cur);
+                dst[pos].slot_word = word;
+            })
+        } else {
+            Self::build(cur.len() - 1, |dst| {
+                dst[..pos].copy_from_slice(&cur[..pos]);
+                dst[pos..].copy_from_slice(&cur[pos + 1..]);
+            })
         }
     }
 }
@@ -259,25 +210,13 @@ impl<T> SlotRecord<T> {
 }
 
 #[repr(align(64))]
-struct SlotShard<T> {
-    entries: RwLock<Vec<SlotRecord<T>>>,
-}
+struct Shard<T>(RwLock<Vec<T>>);
 
-impl<T> SlotShard<T> {
-    const fn new() -> Self {
-        Self { entries: RwLock::new(Vec::new()) }
-    }
-}
+type Shards<T> = [Shard<T>; NUM_SHARDS];
 
-#[repr(align(64))]
-struct SplitShard {
-    entries: RwLock<Vec<Option<Arc<SplitGranule>>>>,
-}
-
-impl SplitShard {
-    const fn new() -> Self {
-        Self { entries: RwLock::new(Vec::new()) }
-    }
+#[inline]
+fn shard<T>(shards: &Shards<T>, id: u32) -> (&RwLock<Vec<T>>, usize) {
+    (&shards[id as usize & (NUM_SHARDS - 1)].0, id as usize >> SHARD_BITS)
 }
 
 #[repr(align(64))]
@@ -318,64 +257,117 @@ impl RadixHandle {
     }
 }
 
-/// Writer-side slot/split allocators owned exclusively under `BUFFERS.write()`.
+/// Slot and split IDs use independent generation sequences and free lists.
+struct Ids<const MASK: u64> {
+    free: Vec<u32>,
+    next: u32,
+    generation: u64,
+}
+
+impl<const MASK: u64> Ids<MASK> {
+    const fn new() -> Self {
+        Self { free: Vec::new(), next: 0, generation: 0 }
+    }
+
+    fn take(&mut self) -> Option<u32> {
+        self.free.pop().or_else(|| {
+            (self.next < MAX_SLOTS).then(|| {
+                self.next += 1;
+                self.next - 1
+            })
+        })
+    }
+
+    fn generation(&mut self) -> u64 {
+        self.generation = self.generation % MASK + 1;
+        self.generation
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Edit {
+    Insert(SplitRun),
+    Replace(u64),
+    Remove,
+}
+
+/// Only the BUFFERS writer mutates the radix. Install records before
+/// publishing their words, and unlink words before recycling record IDs.
 pub(super) struct RadixWriter {
-    slot_free: Vec<u32>,
-    next_slot: u32,
-    split_free: Vec<u32>,
-    next_split: u32,
-    next_slot_gen: u64,
-    next_split_gen: u64,
+    slots: Ids<DIRECT_GEN_MASK>,
+    splits: Ids<SPLIT_GEN_MASK>,
 }
 
 impl RadixWriter {
     pub(super) const fn new() -> Self {
-        Self {
-            slot_free: Vec::new(),
-            next_slot: 0,
-            split_free: Vec::new(),
-            next_split: 0,
-            next_slot_gen: 0,
-            next_split_gen: 0,
-        }
+        Self { slots: Ids::new(), splits: Ids::new() }
     }
 
-    #[inline]
-    fn alloc_slot_id(&mut self) -> Option<u32> {
-        if let Some(id) = self.slot_free.pop() {
-            return Some(id);
+    fn edit<T>(&mut self, radix: &BufferRadix<T>, mut g: u64, hi: u64, id: u32, edit: Edit) {
+        while g <= hi {
+            let top = (g >> LEAF_LOG2) as usize;
+            let last = hi.min(((top as u64 + 1) << LEAF_LOG2) - 1);
+            let leaf = match edit {
+                Edit::Insert(_) => radix.top[top].get_or_init(alloc_leaf),
+                _ => radix.top[top].get().expect("indexed leaf exists"),
+            };
+            let mask = LEAF_LEN - 1;
+            for cell in &leaf[g as usize & mask..=last as usize & mask] {
+                let cur = cell.load(Ordering::Relaxed);
+                let (split, runs) = match (cur >> TAG_SHIFT, edit) {
+                    (0, Edit::Insert(run)) => {
+                        debug_assert_eq!(cur, EMPTY_CELL);
+                        cell.store(run.slot_word, Ordering::Release);
+                        continue;
+                    }
+                    (TAG_DIRECT, Edit::Insert(run)) => {
+                        let (lock, i) = shard(&radix.slot_shards, (cur & SLOT_ID_MASK) as u32);
+                        let prev = {
+                            let slots = lock.read().unwrap_or_else(|e| e.into_inner());
+                            let r = &slots[i];
+                            debug_assert_eq!(r.word, cur);
+                            SplitRun { start: r.start, end: r.end, resource: r.resource, slot_word: cur }
+                        };
+                        let split = self.splits.take().expect("MAX_GRANULES == MAX_SLOTS");
+                        (split, SmallRuns::insert(&[prev], run))
+                    }
+                    (TAG_DIRECT, _) => {
+                        debug_assert_eq!((cur & SLOT_ID_MASK) as u32, id);
+                        let word = if let Edit::Replace(word) = edit { word } else { EMPTY_CELL };
+                        cell.store(word, Ordering::Release);
+                        continue;
+                    }
+                    (TAG_SPLIT, _) => {
+                        let split = (cur & SLOT_ID_MASK) as u32;
+                        let (lock, i) = shard(&radix.split_shards, split);
+                        let entries = lock.read().unwrap_or_else(|e| e.into_inner());
+                        let old = entries[i].as_ref().expect("active split granule");
+                        (split, old.runs.edit(id, edit))
+                    }
+                    _ => unreachable!("invalid radix cell"),
+                };
+                let (lock, i) = shard(&radix.split_shards, split);
+                match runs.as_slice() {
+                    [] | [_] => {
+                        let word = runs.as_slice().first().map_or(EMPTY_CELL, |r| r.slot_word);
+                        cell.store(word, Ordering::Release);
+                        lock.write().unwrap_or_else(|e| e.into_inner())[i] = None;
+                        self.splits.free.push(split);
+                    }
+                    _ => {
+                        let word = pack_split(split, self.splits.generation());
+                        let mut entries = lock.write().unwrap_or_else(|e| e.into_inner());
+                        if i >= entries.len() {
+                            entries.resize_with(i + 1, || None);
+                        }
+                        entries[i] = Some(Arc::new(SplitGranule { word, runs }));
+                        drop(entries);
+                        cell.store(word, Ordering::Release);
+                    }
+                }
+            }
+            g = last + 1;
         }
-        if self.next_slot >= MAX_SLOTS {
-            return None;
-        }
-        let id = self.next_slot;
-        self.next_slot += 1;
-        Some(id)
-    }
-
-    #[inline]
-    fn alloc_split_id(&mut self) -> Option<u32> {
-        if let Some(id) = self.split_free.pop() {
-            return Some(id);
-        }
-        if self.next_split >= MAX_SLOTS {
-            return None;
-        }
-        let id = self.next_split;
-        self.next_split += 1;
-        Some(id)
-    }
-
-    #[inline]
-    fn alloc_slot_gen(&mut self) -> u64 {
-        self.next_slot_gen = (self.next_slot_gen % DIRECT_GEN_MASK) + 1;
-        self.next_slot_gen
-    }
-
-    #[inline]
-    fn alloc_split_gen(&mut self) -> u64 {
-        self.next_split_gen = (self.next_split_gen % SPLIT_GEN_MASK) + 1;
-        self.next_split_gen
     }
 
     /// Inserts a newly registered entry into `radix` while `BUFFERS.write()` is held.
@@ -400,88 +392,24 @@ impl RadixWriter {
             radix.header.overflow_entries.fetch_add(1, Ordering::Release);
             return RadixHandle::Overflow;
         }
-        let Some(slot_id) = self.alloc_slot_id() else {
+        let Some(slot_id) = self.slots.take() else {
             radix.header.overflow_entries.fetch_add(1, Ordering::Release);
             return RadixHandle::Overflow;
         };
-        let slot_gen = self.alloc_slot_gen();
+        let slot_gen = self.slots.generation();
         let word = pack_direct(slot_id, slot_gen, shadow.is_some(), fed_kept);
 
         // Publish SlotRecord BEFORE storing `word` into any leaf cell.
-        let shard_ix = (slot_id as usize) & (NUM_SHARDS - 1);
-        let local_ix = (slot_id as usize) >> SHARD_BITS;
+        let (lock, i) = shard(&radix.slot_shards, slot_id);
         {
-            let mut guard = radix.slot_shards[shard_ix].entries.write().unwrap_or_else(|e| e.into_inner());
-            if guard.len() <= local_ix {
-                guard.resize_with(local_ix + 1, SlotRecord::empty);
+            let mut slots = lock.write().unwrap_or_else(|e| e.into_inner());
+            if slots.len() <= i {
+                slots.resize_with(i + 1, SlotRecord::empty);
             }
-            guard[local_ix] = SlotRecord { word, start, end, resource, has_object, shadow };
+            slots[i] = SlotRecord { word, start, end, resource, has_object, shadow };
         }
-
-        let new_run = SplitRun { start, end, resource, slot_word: word };
-        let mut g = g_lo;
-        while g <= g_hi {
-            let top_ix = (g >> LEAF_LOG2) as usize;
-            let leaf_end_g = (((top_ix as u64) + 1) << LEAF_LOG2) - 1;
-            let chunk_hi = g_hi.min(leaf_end_g);
-            let leaf = radix.top[top_ix].get_or_init(alloc_leaf);
-
-            for cur_g in g..=chunk_hi {
-                let cell = &leaf[(cur_g as usize) & (LEAF_LEN - 1)];
-                let cur = cell.load(Ordering::Relaxed);
-                if cur == EMPTY_CELL {
-                    cell.store(word, Ordering::Release);
-                    continue;
-                }
-                match cur >> TAG_SHIFT {
-                    TAG_DIRECT => {
-                        let other_slot = (cur & SLOT_ID_MASK) as u32;
-                        let other_run = {
-                            let s_ix = (other_slot as usize) & (NUM_SHARDS - 1);
-                            let l_ix = (other_slot as usize) >> SHARD_BITS;
-                            let guard = radix.slot_shards[s_ix].entries.read().unwrap_or_else(|e| e.into_inner());
-                            let rec = &guard[l_ix];
-                            debug_assert_eq!(rec.word, cur);
-                            SplitRun { start: rec.start, end: rec.end, resource: rec.resource, slot_word: cur }
-                        };
-                        let split_id = self.alloc_split_id().expect("MAX_GRANULES == MAX_SLOTS");
-                        let split_gen = self.alloc_split_gen();
-                        let split_word = pack_split(split_id, split_gen);
-                        let runs = SmallRuns::from_pair_sorted(new_run, other_run);
-                        let granule = Arc::new(SplitGranule { word: split_word, runs });
-                        {
-                            let s_ix = (split_id as usize) & (NUM_SHARDS - 1);
-                            let l_ix = (split_id as usize) >> SHARD_BITS;
-                            let mut guard =
-                                radix.split_shards[s_ix].entries.write().unwrap_or_else(|e| e.into_inner());
-                            if guard.len() <= l_ix {
-                                guard.resize_with(l_ix + 1, || None);
-                            }
-                            guard[l_ix] = Some(granule);
-                        }
-                        cell.store(split_word, Ordering::Release);
-                    }
-                    TAG_SPLIT => {
-                        let split_id = (cur & SLOT_ID_MASK) as u32;
-                        let split_gen = self.alloc_split_gen();
-                        let new_split_word = pack_split(split_id, split_gen);
-                        {
-                            let s_ix = (split_id as usize) & (NUM_SHARDS - 1);
-                            let l_ix = (split_id as usize) >> SHARD_BITS;
-                            let mut guard =
-                                radix.split_shards[s_ix].entries.write().unwrap_or_else(|e| e.into_inner());
-                            let old = guard[l_ix].as_ref().expect("active split granule");
-                            let runs = old.runs.with_inserted(new_run);
-                            guard[l_ix] = Some(Arc::new(SplitGranule { word: new_split_word, runs }));
-                        }
-                        cell.store(new_split_word, Ordering::Release);
-                    }
-                    _ => unreachable!("invalid radix cell tag"),
-                }
-            }
-            g = chunk_hi + 1;
-        }
-
+        let run = SplitRun { start, end, resource, slot_word: word };
+        self.edit(radix, g_lo, g_hi, slot_id, Edit::Insert(run));
         RadixHandle::Indexed { slot_id, word, g_lo, g_hi }
     }
 
@@ -495,214 +423,39 @@ impl RadixWriter {
                 None
             }
             RadixHandle::Indexed { slot_id, g_lo, g_hi, .. } => {
-                let mut g = g_lo;
-                while g <= g_hi {
-                    let top_ix = (g >> LEAF_LOG2) as usize;
-                    let leaf_end_g = (((top_ix as u64) + 1) << LEAF_LOG2) - 1;
-                    let chunk_hi = g_hi.min(leaf_end_g);
-                    let leaf = radix.top[top_ix].get().expect("indexed leaf exists");
-
-                    for cur_g in g..=chunk_hi {
-                        let cell = &leaf[(cur_g as usize) & (LEAF_LEN - 1)];
-                        let cur = cell.load(Ordering::Relaxed);
-                        match cur >> TAG_SHIFT {
-                            TAG_DIRECT => {
-                                debug_assert_eq!((cur & SLOT_ID_MASK) as u32, slot_id);
-                                cell.store(EMPTY_CELL, Ordering::Release);
-                            }
-                            TAG_SPLIT => {
-                                let split_id = (cur & SLOT_ID_MASK) as u32;
-                                let s_ix = (split_id as usize) & (NUM_SHARDS - 1);
-                                let l_ix = (split_id as usize) >> SHARD_BITS;
-                                let outcome = {
-                                    let guard =
-                                        radix.split_shards[s_ix].entries.read().unwrap_or_else(|e| e.into_inner());
-                                    let old = guard[l_ix].as_ref().expect("active split granule");
-                                    old.runs.with_removed(slot_id)
-                                };
-                                match outcome {
-                                    RemoveRunOutcome::Empty => {
-                                        // Update leaf FIRST before clearing split slot.
-                                        cell.store(EMPTY_CELL, Ordering::Release);
-                                        let mut guard = radix.split_shards[s_ix]
-                                            .entries
-                                            .write()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        guard[l_ix] = None;
-                                        self.split_free.push(split_id);
-                                    }
-                                    RemoveRunOutcome::Single(only) => {
-                                        // Update leaf to DIRECT FIRST before clearing split slot.
-                                        cell.store(only.slot_word, Ordering::Release);
-                                        let mut guard = radix.split_shards[s_ix]
-                                            .entries
-                                            .write()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        guard[l_ix] = None;
-                                        self.split_free.push(split_id);
-                                    }
-                                    RemoveRunOutcome::Split(runs) => {
-                                        let new_split_gen = self.alloc_split_gen();
-                                        let new_split_word = pack_split(split_id, new_split_gen);
-                                        {
-                                            let mut guard = radix.split_shards[s_ix]
-                                                .entries
-                                                .write()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            guard[l_ix] = Some(Arc::new(SplitGranule { word: new_split_word, runs }));
-                                        }
-                                        cell.store(new_split_word, Ordering::Release);
-                                    }
-                                }
-                            }
-                            _ => unreachable!("indexed granule cannot be empty"),
-                        }
-                    }
-                    g = chunk_hi + 1;
-                }
-
-                // Clear SlotRecord AFTER all leaves stop referencing `slot_id`.
-                let shard_ix = (slot_id as usize) & (NUM_SHARDS - 1);
-                let local_ix = (slot_id as usize) >> SHARD_BITS;
-                let old_shadow = {
-                    let mut guard = radix.slot_shards[shard_ix].entries.write().unwrap_or_else(|e| e.into_inner());
-                    std::mem::replace(&mut guard[local_ix], SlotRecord::empty()).shadow
-                };
-                self.slot_free.push(slot_id);
-                old_shadow
+                self.edit(radix, g_lo, g_hi, slot_id, Edit::Remove);
+                let (lock, i) = shard(&radix.slot_shards, slot_id);
+                let mut slots = lock.write().unwrap_or_else(|e| e.into_inner());
+                self.slots.free.push(slot_id);
+                std::mem::replace(&mut slots[i], SlotRecord::empty()).shadow
             }
         }
     }
 
-    /// Publishes a newly materialized or replaced `Arc<T>` into `radix` while
-    /// `BUFFERS.write()` is held. Returns any previous `Arc<T>` to drop outside locks.
-    pub(super) fn set_shadow<T>(
+    /// Materialize, replace or clear while registered. Return the previous
+    /// Arc for release outside all locks, including BUFFERS.
+    pub(super) fn replace<T>(
         &mut self,
         radix: &BufferRadix<T>,
         handle: &mut RadixHandle,
-        copy: Arc<T>,
+        copy: Option<Arc<T>>,
         fed_kept: bool,
     ) -> Option<Arc<T>> {
         let RadixHandle::Indexed { slot_id, word, g_lo, g_hi } = *handle else {
             return None;
         };
-        let slot_gen = self.alloc_slot_gen();
-        let new_word = pack_direct(slot_id, slot_gen, true, fed_kept);
-
-        // Publish updated SlotRecord FIRST.
-        let shard_ix = (slot_id as usize) & (NUM_SHARDS - 1);
-        let local_ix = (slot_id as usize) >> SHARD_BITS;
-        let old_shadow = {
-            let mut guard = radix.slot_shards[shard_ix].entries.write().unwrap_or_else(|e| e.into_inner());
-            let rec = &mut guard[local_ix];
+        let new_word = pack_direct(slot_id, self.slots.generation(), copy.is_some(), fed_kept);
+        let (lock, i) = shard(&radix.slot_shards, slot_id);
+        let old = {
+            let mut slots = lock.write().unwrap_or_else(|e| e.into_inner());
+            let rec = &mut slots[i];
             debug_assert_eq!(rec.word, word);
             rec.word = new_word;
-            rec.shadow.replace(copy)
+            std::mem::replace(&mut rec.shadow, copy)
         };
-
-        let mut g = g_lo;
-        while g <= g_hi {
-            let top_ix = (g >> LEAF_LOG2) as usize;
-            let leaf_end_g = (((top_ix as u64) + 1) << LEAF_LOG2) - 1;
-            let chunk_hi = g_hi.min(leaf_end_g);
-            let leaf = radix.top[top_ix].get().expect("indexed leaf exists");
-
-            for cur_g in g..=chunk_hi {
-                let cell = &leaf[(cur_g as usize) & (LEAF_LEN - 1)];
-                let cur = cell.load(Ordering::Relaxed);
-                match cur >> TAG_SHIFT {
-                    TAG_DIRECT => {
-                        debug_assert_eq!((cur & SLOT_ID_MASK) as u32, slot_id);
-                        cell.store(new_word, Ordering::Release);
-                    }
-                    TAG_SPLIT => {
-                        let split_id = (cur & SLOT_ID_MASK) as u32;
-                        let s_ix = (split_id as usize) & (NUM_SHARDS - 1);
-                        let l_ix = (split_id as usize) >> SHARD_BITS;
-                        let new_split_gen = self.alloc_split_gen();
-                        let new_split_word = pack_split(split_id, new_split_gen);
-                        {
-                            let mut guard =
-                                radix.split_shards[s_ix].entries.write().unwrap_or_else(|e| e.into_inner());
-                            let old = guard[l_ix].as_ref().expect("active split granule");
-                            let runs = old.runs.with_updated_word(slot_id, new_word);
-                            guard[l_ix] = Some(Arc::new(SplitGranule { word: new_split_word, runs }));
-                        }
-                        cell.store(new_split_word, Ordering::Release);
-                    }
-                    _ => unreachable!("indexed granule cannot be empty"),
-                }
-            }
-            g = chunk_hi + 1;
-        }
-
+        self.edit(radix, g_lo, g_hi, slot_id, Edit::Replace(new_word));
         *handle = RadixHandle::Indexed { slot_id, word: new_word, g_lo, g_hi };
-        old_shadow
-    }
-
-    /// Clears the materialized `Arc<T>` from `radix` (leaving the buffer entry
-    /// registered so the next lookup remakes it) while `BUFFERS.write()` is held.
-    /// Returns the previous `Arc<T>` to drop strictly outside locks.
-    pub(super) fn clear_shadow<T>(
-        &mut self,
-        radix: &BufferRadix<T>,
-        handle: &mut RadixHandle,
-    ) -> Option<Arc<T>> {
-        let RadixHandle::Indexed { slot_id, word, g_lo, g_hi } = *handle else {
-            return None;
-        };
-        let slot_gen = self.alloc_slot_gen();
-        let new_word = pack_direct(slot_id, slot_gen, false, false);
-
-        // Publish cleared SlotRecord FIRST so readers see `materialized = false`.
-        let shard_ix = (slot_id as usize) & (NUM_SHARDS - 1);
-        let local_ix = (slot_id as usize) >> SHARD_BITS;
-        let old_shadow = {
-            let mut guard = radix.slot_shards[shard_ix].entries.write().unwrap_or_else(|e| e.into_inner());
-            let rec = &mut guard[local_ix];
-            debug_assert_eq!(rec.word, word);
-            rec.word = new_word;
-            rec.shadow.take()
-        };
-
-        let mut g = g_lo;
-        while g <= g_hi {
-            let top_ix = (g >> LEAF_LOG2) as usize;
-            let leaf_end_g = (((top_ix as u64) + 1) << LEAF_LOG2) - 1;
-            let chunk_hi = g_hi.min(leaf_end_g);
-            let leaf = radix.top[top_ix].get().expect("indexed leaf exists");
-
-            for cur_g in g..=chunk_hi {
-                let cell = &leaf[(cur_g as usize) & (LEAF_LEN - 1)];
-                let cur = cell.load(Ordering::Relaxed);
-                match cur >> TAG_SHIFT {
-                    TAG_DIRECT => {
-                        debug_assert_eq!((cur & SLOT_ID_MASK) as u32, slot_id);
-                        cell.store(new_word, Ordering::Release);
-                    }
-                    TAG_SPLIT => {
-                        let split_id = (cur & SLOT_ID_MASK) as u32;
-                        let s_ix = (split_id as usize) & (NUM_SHARDS - 1);
-                        let l_ix = (split_id as usize) >> SHARD_BITS;
-                        let new_split_gen = self.alloc_split_gen();
-                        let new_split_word = pack_split(split_id, new_split_gen);
-                        {
-                            let mut guard =
-                                radix.split_shards[s_ix].entries.write().unwrap_or_else(|e| e.into_inner());
-                            let old = guard[l_ix].as_ref().expect("active split granule");
-                            let runs = old.runs.with_updated_word(slot_id, new_word);
-                            guard[l_ix] = Some(Arc::new(SplitGranule { word: new_split_word, runs }));
-                        }
-                        cell.store(new_split_word, Ordering::Release);
-                    }
-                    _ => unreachable!("indexed granule cannot be empty"),
-                }
-            }
-            g = chunk_hi + 1;
-        }
-
-        *handle = RadixHandle::Indexed { slot_id, word: new_word, g_lo, g_hi };
-        old_shadow
+        old
     }
 }
 
@@ -720,127 +473,76 @@ impl<T> TlsSlotEntry<T> {
     }
 }
 
-struct TlsSplitEntry {
-    word: u64,
-    granule: Option<Arc<SplitGranule>>,
-}
-
-impl TlsSplitEntry {
-    fn empty() -> Self {
-        Self { word: EMPTY_CELL, granule: None }
-    }
-}
-
-/// Per-thread direct-mapped `Weak<T>` slot & split cache for lock-free radix reads.
-/// Stores `Weak<T>` (never strong `Arc<T>`) so an idle thread can never pin a
-/// retired buffer's VRAM or inflate `Arc::strong_count`.
+/// Per-thread cache. Only weak slot references survive a query, so
+/// idle readers cannot pin retired backings or affect trim eligibility.
 pub(super) struct TlsCache<T> {
     epoch: u64,
-    slot_mask: [u64; 2],
-    slots: Option<Box<[TlsSlotEntry<T>; TLS_SLOT_CAP]>>,
+    slots: CachedSlots<T>,
     split_mask: u16,
-    splits: Option<Box<[TlsSplitEntry; TLS_SPLIT_CAP]>>,
+    splits: Option<Box<[Option<Arc<SplitGranule>>; TLS_SPLIT_CAP]>>,
+}
+
+struct CachedSlots<T> {
+    mask: [u64; 2],
+    entries: Option<Box<[TlsSlotEntry<T>; TLS_SLOT_CAP]>>,
+}
+
+impl<T> CachedSlots<T> {
+    #[inline]
+    fn get(&self, word: u64) -> Option<&TlsSlotEntry<T>> {
+        let entry = &self.entries.as_ref()?[word as usize & (TLS_SLOT_CAP - 1)];
+        (entry.word == word).then_some(entry)
+    }
+
+    fn insert(&mut self, entry: TlsSlotEntry<T>) {
+        let idx = entry.word as usize & (TLS_SLOT_CAP - 1);
+        self.entries.get_or_insert_with(|| alloc_boxed_array(TlsSlotEntry::empty))[idx] = entry;
+        self.mask[idx >> 6] |= 1u64 << (idx & 63);
+    }
 }
 
 impl<T> TlsCache<T> {
     pub(super) const fn new() -> Self {
-        Self { epoch: 0, slot_mask: [0; 2], slots: None, split_mask: 0, splits: None }
+        Self {
+            epoch: 0,
+            slots: CachedSlots { mask: [0; 2], entries: None },
+            split_mask: 0,
+            splits: None,
+        }
     }
 
     #[cold]
     #[inline(never)]
     fn sweep_dead(&mut self, epoch: u64) {
-        if let Some(slots) = self.slots.as_mut() {
-            for word_ix in 0..2 {
-                let mut mask = self.slot_mask[word_ix];
+        if let Some(slots) = self.slots.entries.as_mut() {
+            for (i, used) in self.slots.mask.iter_mut().enumerate() {
+                let mut mask = *used;
                 while mask != 0 {
                     let bit = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    let idx = word_ix * 64 + bit;
-                    if slots[idx].weak.strong_count() == 0 {
-                        slots[idx] = TlsSlotEntry::empty();
-                        self.slot_mask[word_ix] &= !(1u64 << bit);
+                    let slot = &mut slots[i * 64 + bit];
+                    if slot.weak.strong_count() == 0 {
+                        *slot = TlsSlotEntry::empty();
+                        *used &= !(1u64 << bit);
                     }
                 }
             }
         }
         if let Some(splits) = self.splits.as_mut() {
-            let mut mask = self.split_mask;
-            while mask != 0 {
-                let bit = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                splits[bit] = TlsSplitEntry::empty();
+            while self.split_mask != 0 {
+                let bit = self.split_mask.trailing_zeros() as usize;
+                self.split_mask &= self.split_mask - 1;
+                splits[bit] = None;
             }
-            self.split_mask = 0;
         }
-        if epoch & 1 == 0 {
-            self.epoch = epoch;
-        }
+        self.epoch = epoch;
     }
+}
 
-    #[inline]
-    fn probe_slot(&self, slot_id: u32, word: u64, address: u64, end: u64) -> Option<FastLookup<T>> {
-        let slots = self.slots.as_ref()?;
-        let idx = (slot_id as usize) & (TLS_SLOT_CAP - 1);
-        let entry = &slots[idx];
-        if entry.word != word {
-            return None;
-        }
-        if address < entry.start || end > entry.end {
-            return Some(FastLookup::Miss { empty_granule: false });
-        }
-        let copy = entry.weak.upgrade()?;
-        Some(FastLookup::Hit { copy, has_object: entry.has_object })
-    }
-
-    #[inline]
-    fn probe_slot_bounds(&self, slot_id: u32, word: u64, base: u64, end: u64) -> Option<bool> {
-        let slots = self.slots.as_ref()?;
-        let idx = (slot_id as usize) & (TLS_SLOT_CAP - 1);
-        let entry = &slots[idx];
-        if entry.word != word {
-            return None;
-        }
-        Some(entry.start <= base && end <= entry.end)
-    }
-
-    #[inline]
-    fn insert_slot(&mut self, slot_id: u32, word: u64, start: u64, end: u64, has_object: bool, weak: Weak<T>) {
-        let slots = self.slots.get_or_insert_with(|| alloc_boxed_array(TlsSlotEntry::empty));
-        let idx = (slot_id as usize) & (TLS_SLOT_CAP - 1);
-        slots[idx] = TlsSlotEntry { word, start, end, has_object, weak };
-        self.slot_mask[idx >> 6] |= 1u64 << (idx & 63);
-    }
-
-    #[inline]
-    fn probe_split_holder(&self, split_id: u32, word: u64, address: u64, end: u64) -> Option<Option<SplitRun>> {
-        let splits = self.splits.as_ref()?;
-        let idx = (split_id as usize) & (TLS_SPLIT_CAP - 1);
-        let entry = &splits[idx];
-        if entry.word != word {
-            return None;
-        }
-        Some(entry.granule.as_ref()?.find_holder(address, end))
-    }
-
-    #[inline]
-    fn probe_split_ref(&self, split_id: u32, word: u64) -> Option<&SplitGranule> {
-        let splits = self.splits.as_ref()?;
-        let idx = (split_id as usize) & (TLS_SPLIT_CAP - 1);
-        let entry = &splits[idx];
-        if entry.word != word {
-            return None;
-        }
-        entry.granule.as_deref()
-    }
-
-    #[inline]
-    fn insert_split(&mut self, split_id: u32, word: u64, granule: Arc<SplitGranule>) {
-        let splits = self.splits.get_or_insert_with(|| alloc_boxed_array(TlsSplitEntry::empty));
-        let idx = (split_id as usize) & (TLS_SPLIT_CAP - 1);
-        splits[idx] = TlsSplitEntry { word, granule: Some(granule) };
-        self.split_mask |= 1u16 << idx;
-    }
+enum Cell<'a> {
+    Empty,
+    Direct(u64),
+    Split(&'a SplitGranule),
 }
 
 /// Outcome of a lock-free radix lookup for `[address, end)`.
@@ -881,8 +583,8 @@ pub(super) struct LockedHolder {
 pub(super) struct BufferRadix<T> {
     header: RadixHeader,
     top: [OnceLock<Leaf>; TOP_LEN],
-    slot_shards: [SlotShard<T>; NUM_SHARDS],
-    split_shards: [SplitShard; NUM_SHARDS],
+    slot_shards: Shards<SlotRecord<T>>,
+    split_shards: Shards<Option<Arc<SplitGranule>>>,
 }
 
 impl<T> BufferRadix<T> {
@@ -890,8 +592,8 @@ impl<T> BufferRadix<T> {
         Self {
             header: RadixHeader::new(),
             top: [const { OnceLock::new() }; TOP_LEN],
-            slot_shards: [const { SlotShard::new() }; NUM_SHARDS],
-            split_shards: [const { SplitShard::new() }; NUM_SHARDS],
+            slot_shards: [const { Shard(RwLock::new(Vec::new())) }; NUM_SHARDS],
+            split_shards: [const { Shard(RwLock::new(Vec::new())) }; NUM_SHARDS],
         }
     }
 
@@ -953,9 +655,8 @@ impl<T> BufferRadix<T> {
         match word >> TAG_SHIFT {
             TAG_DIRECT => {
                 let slot_id = (word & SLOT_ID_MASK) as u32;
-                let shard_ix = (slot_id as usize) & (NUM_SHARDS - 1);
-                let local_ix = (slot_id as usize) >> SHARD_BITS;
-                let guard = self.slot_shards[shard_ix].entries.read().unwrap_or_else(|e| e.into_inner());
+                let (lock, local_ix) = shard(&self.slot_shards, slot_id);
+                let guard = lock.read().unwrap_or_else(|e| e.into_inner());
                 let rec = &guard[local_ix];
                 debug_assert_eq!(rec.word, word);
                 if rec.start <= address && end <= rec.end {
@@ -966,9 +667,8 @@ impl<T> BufferRadix<T> {
             }
             TAG_SPLIT => {
                 let split_id = (word & SLOT_ID_MASK) as u32;
-                let shard_ix = (split_id as usize) & (NUM_SHARDS - 1);
-                let local_ix = (split_id as usize) >> SHARD_BITS;
-                let guard = self.split_shards[shard_ix].entries.read().unwrap_or_else(|e| e.into_inner());
+                let (lock, local_ix) = shard(&self.split_shards, split_id);
+                let guard = lock.read().unwrap_or_else(|e| e.into_inner());
                 let granule = guard[local_ix].as_ref().expect("active split granule");
                 debug_assert_eq!(granule.word, word);
                 let mut passed = g_start;
@@ -990,223 +690,131 @@ impl<T> BufferRadix<T> {
         }
     }
 
-    /// Lock-free lookup of `[address, end)` (`address < end`) using caller-supplied
-    /// `epoch` (`self.epoch()`) and per-thread `tls` cache.
+    /// All lock-free readers validate the same epoch after reading the
+    /// complete answer. Retry transient generation mismatches up to four
+    /// times, then let the caller use the authoritative locked table.
     #[inline]
-    pub(super) fn lookup_with_tls(
+    fn probe<R>(
         &self,
         tls: &mut TlsCache<T>,
         epoch: u64,
         address: u64,
-        end: u64,
-    ) -> FastLookup<T> {
-        if (epoch & 1) != 0
-            || address >= APERTURE_END
-            || self.header.overflow_entries.load(Ordering::Acquire) != 0
-        {
-            return FastLookup::SlowPath;
+        mut query: impl FnMut(&mut CachedSlots<T>, Cell<'_>) -> Option<R>,
+    ) -> Option<R> {
+        if epoch & 1 != 0 || address >= APERTURE_END || self.header.overflow_entries.load(Ordering::Acquire) != 0 {
+            return None;
         }
         if tls.epoch != epoch {
             tls.sweep_dead(epoch);
         }
         let g = address >> GRANULE_LOG2;
-        let top_ix = (g >> LEAF_LOG2) as usize;
-        let Some(leaf) = self.top[top_ix].get() else {
-            return if self.header.epoch.load(Ordering::Acquire) == epoch {
-                FastLookup::Miss { empty_granule: true }
+        let leaf = self.top[(g >> LEAF_LOG2) as usize].get();
+        let cell = leaf.map(|l| &l[g as usize & (LEAF_LEN - 1)]);
+        for _ in 0..4 {
+            let word = cell.map_or(EMPTY_CELL, |c| c.load(Ordering::Acquire));
+            let answer = match word >> TAG_SHIFT {
+                0 if word == EMPTY_CELL => query(&mut tls.slots, Cell::Empty),
+                TAG_DIRECT => query(&mut tls.slots, Cell::Direct(word)),
+                TAG_SPLIT => {
+                    let id = (word & SLOT_ID_MASK) as u32;
+                    let index = id as usize & (TLS_SPLIT_CAP - 1);
+                    let splits = tls.splits.get_or_insert_with(|| alloc_boxed_array(|| None));
+                    if splits[index].as_ref().is_none_or(|g| g.word != word) {
+                        let (lock, i) = shard(&self.split_shards, id);
+                        let loaded = lock.read().unwrap_or_else(|e| e.into_inner())
+                            .get(i).and_then(Option::as_ref).filter(|g| g.word == word).cloned();
+                        if let Some(g) = loaded {
+                            splits[index] = Some(g);
+                            tls.split_mask |= 1 << index;
+                        }
+                    }
+                    splits[index].as_deref().filter(|g| g.word == word)
+                        .and_then(|g| query(&mut tls.slots, Cell::Split(g)))
+                }
+                _ => return None,
+            };
+            if self.epoch() != epoch {
+                return None;
+            }
+            if answer.is_some() {
+                return answer;
+            }
+        }
+        None
+    }
+
+    /// No slot lock survives a call to a resource predicate or a TLS update.
+    #[inline]
+    fn read_slot<R>(&self, word: u64, read: impl FnOnce(&SlotRecord<T>) -> R) -> Option<R> {
+        let (lock, i) = shard(&self.slot_shards, (word & SLOT_ID_MASK) as u32);
+        let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(i).filter(|r| r.word == word).map(read)
+    }
+
+    #[inline]
+    fn resolve(&self, slots: &mut CachedSlots<T>, word: u64, address: u64, end: u64) -> Option<FastLookup<T>> {
+        let miss = || FastLookup::Miss { empty_granule: false };
+        if word & DIRECT_MATERIALIZED_BIT != 0 && let Some(entry) = slots.get(word) {
+            if address < entry.start || end > entry.end {
+                return Some(miss());
+            }
+            if let Some(copy) = entry.weak.upgrade() {
+                return Some(FastLookup::Hit { copy, has_object: entry.has_object });
+            }
+        }
+        let (answer, start, end) = self.read_slot(word, |rec| {
+            let hit = if address < rec.start || end > rec.end {
+                miss()
+            } else if let Some(copy) = &rec.shadow {
+                FastLookup::Hit { copy: copy.clone(), has_object: rec.has_object }
             } else {
                 FastLookup::SlowPath
             };
-        };
-        let cell = &leaf[(g as usize) & (LEAF_LEN - 1)];
-
-        for _ in 0..4 {
-            let word = cell.load(Ordering::Acquire);
-            let res = if word == EMPTY_CELL {
-                Some(FastLookup::Miss { empty_granule: true })
-            } else {
-                match word >> TAG_SHIFT {
-                    TAG_DIRECT => self.resolve_direct(tls, word, address, end),
-                    TAG_SPLIT => self.resolve_split(tls, word, address, end),
-                    _ => Some(FastLookup::SlowPath),
-                }
-            };
-            if let Some(outcome) = res {
-                // Verify no writer mutated the table while we read `cell` and shards
-                // so multi-step mutations (e.g. remove+insert) never expose transient misses.
-                if self.header.epoch.load(Ordering::Acquire) == epoch {
-                    return outcome;
-                }
-                return FastLookup::SlowPath;
-            }
-            if self.header.epoch.load(Ordering::Acquire) != epoch {
-                return FastLookup::SlowPath;
-            }
+            (hit, rec.start, rec.end)
+        })?;
+        if word & DIRECT_FED_KEPT_BIT == 0 && let FastLookup::Hit { copy, has_object } = &answer {
+            slots.insert(TlsSlotEntry { word, start, end, has_object: *has_object, weak: Arc::downgrade(copy) });
         }
-        FastLookup::SlowPath
+        Some(answer)
     }
 
     #[inline]
-    fn resolve_direct(&self, tls: &mut TlsCache<T>, word: u64, address: u64, end: u64) -> Option<FastLookup<T>> {
-        if (word & DIRECT_FED_KEPT_BIT) != 0 {
-            return Some(FastLookup::SlowPath);
-        }
-        let materialized = (word & DIRECT_MATERIALIZED_BIT) != 0;
-        let slot_id = (word & SLOT_ID_MASK) as u32;
-        if materialized && let Some(hit) = tls.probe_slot(slot_id, word, address, end) {
-            return Some(hit);
-        }
-        let shard_ix = (slot_id as usize) & (NUM_SHARDS - 1);
-        let local_ix = (slot_id as usize) >> SHARD_BITS;
-        let guard = self.slot_shards[shard_ix].entries.read().unwrap_or_else(|e| e.into_inner());
-        let rec = guard.get(local_ix)?;
-        if rec.word != word {
-            return None;
-        }
-        if address < rec.start || end > rec.end {
-            return Some(FastLookup::Miss { empty_granule: false });
-        }
-        let Some(copy) = rec.shadow.as_ref().cloned() else {
-            return Some(FastLookup::SlowPath);
-        };
-        let (start, rec_end, has_object) = (rec.start, rec.end, rec.has_object);
-        drop(guard);
-        if materialized {
-            tls.insert_slot(slot_id, word, start, rec_end, has_object, Arc::downgrade(&copy));
-        }
-        Some(FastLookup::Hit { copy, has_object })
-    }
-
-    fn resolve_split(&self, tls: &mut TlsCache<T>, word: u64, address: u64, end: u64) -> Option<FastLookup<T>> {
-        let split_id = (word & SLOT_ID_MASK) as u32;
-        let holder = if let Some(found) = tls.probe_split_holder(split_id, word, address, end) {
-            found
-        } else {
-            let shard_ix = (split_id as usize) & (NUM_SHARDS - 1);
-            let local_ix = (split_id as usize) >> SHARD_BITS;
-            let guard = self.split_shards[shard_ix].entries.read().unwrap_or_else(|e| e.into_inner());
-            let g = guard.get(local_ix)?.as_ref()?;
-            if g.word != word {
-                return None;
+    pub(super) fn lookup_with_tls(&self, tls: &mut TlsCache<T>, epoch: u64, address: u64, end: u64) -> FastLookup<T> {
+        self.probe(tls, epoch, address, |slots, cell| {
+            let word = match cell {
+                Cell::Empty => return Some(FastLookup::Miss { empty_granule: true }),
+                Cell::Direct(word) => word,
+                Cell::Split(g) => match g.find_holder(address, end) {
+                    None => return Some(FastLookup::Miss { empty_granule: false }),
+                    Some(run) if run.slot_word & DIRECT_MATERIALIZED_BIT == 0 => return Some(FastLookup::SlowPath),
+                    Some(run) => run.slot_word,
+                },
+            };
+            if word & DIRECT_FED_KEPT_BIT != 0 {
+                return Some(FastLookup::SlowPath);
             }
-            let found = g.find_holder(address, end);
-            let cloned = Arc::clone(g);
-            drop(guard);
-            tls.insert_split(split_id, word, cloned);
-            found
-        };
-        let Some(run) = holder else {
-            return Some(FastLookup::Miss { empty_granule: false });
-        };
-        let slot_word = run.slot_word;
-        if (slot_word & DIRECT_FED_KEPT_BIT) != 0 || (slot_word & DIRECT_MATERIALIZED_BIT) == 0 {
-            return Some(FastLookup::SlowPath);
-        }
-        self.resolve_direct(tls, slot_word, address, end)
+            self.resolve(slots, word, address, end)
+        }).unwrap_or(FastLookup::SlowPath)
     }
 
-    /// Lock-free check for [`super::view_extent`]: whether any registered entry
-    /// holds `[base, end)`, or granule `base >> 16` is completely empty.
+    /// Membership includes registered entries without a backing.
     #[inline]
-    pub(super) fn check_held_with_tls(
-        &self,
-        tls: &mut TlsCache<T>,
-        epoch: u64,
-        base: u64,
-        end: u64,
-    ) -> FastViewExtent {
-        if (epoch & 1) != 0
-            || base >= APERTURE_END
-            || self.header.overflow_entries.load(Ordering::Acquire) != 0
-        {
-            return FastViewExtent::SlowPath;
-        }
-        if tls.epoch != epoch {
-            tls.sweep_dead(epoch);
-        }
-        let g = base >> GRANULE_LOG2;
-        let top_ix = (g >> LEAF_LOG2) as usize;
-        let Some(leaf) = self.top[top_ix].get() else {
-            return if self.header.epoch.load(Ordering::Acquire) == epoch {
-                FastViewExtent::EmptyGranule
-            } else {
-                FastViewExtent::SlowPath
+    pub(super) fn check_held_with_tls(&self, tls: &mut TlsCache<T>, epoch: u64, base: u64, end: u64) -> FastViewExtent {
+        self.probe(tls, epoch, base, |slots, cell| {
+            let held = match cell {
+                Cell::Empty => return Some(FastViewExtent::EmptyGranule),
+                Cell::Split(g) => g.find_holder(base, end).is_some(),
+                Cell::Direct(word) => match slots.get(word) {
+                    Some(s) => s.start <= base && end <= s.end,
+                    None => self.read_slot(word, |s| s.start <= base && end <= s.end)?,
+                },
             };
-        };
-        let cell = &leaf[(g as usize) & (LEAF_LEN - 1)];
-
-        for _ in 0..4 {
-            let word = cell.load(Ordering::Acquire);
-            let res = if word == EMPTY_CELL {
-                Some(FastViewExtent::EmptyGranule)
-            } else {
-                match word >> TAG_SHIFT {
-                    TAG_DIRECT => {
-                        let slot_id = (word & SLOT_ID_MASK) as u32;
-                        if let Some(held) = tls.probe_slot_bounds(slot_id, word, base, end) {
-                            Some(if held { FastViewExtent::Held } else { FastViewExtent::SlowPath })
-                        } else {
-                            let shard_ix = (slot_id as usize) & (NUM_SHARDS - 1);
-                            let local_ix = (slot_id as usize) >> SHARD_BITS;
-                            let guard =
-                                self.slot_shards[shard_ix].entries.read().unwrap_or_else(|e| e.into_inner());
-                            guard.get(local_ix).filter(|rec| rec.word == word).map(|rec| {
-                                if rec.start <= base && end <= rec.end {
-                                    FastViewExtent::Held
-                                } else {
-                                    FastViewExtent::SlowPath
-                                }
-                            })
-                        }
-                    }
-                    TAG_SPLIT => {
-                        let split_id = (word & SLOT_ID_MASK) as u32;
-                        let holder = if let Some(found) = tls.probe_split_holder(split_id, word, base, end) {
-                            Some(found)
-                        } else {
-                            let shard_ix = (split_id as usize) & (NUM_SHARDS - 1);
-                            let local_ix = (split_id as usize) >> SHARD_BITS;
-                            let loaded = {
-                                let guard =
-                                    self.split_shards[shard_ix].entries.read().unwrap_or_else(|e| e.into_inner());
-                                guard
-                                    .get(local_ix)
-                                    .and_then(|opt| opt.as_ref())
-                                    .filter(|g| g.word == word)
-                                    .map(|g| (g.find_holder(base, end), Arc::clone(g)))
-                            };
-                            loaded.map(|(found, cloned)| {
-                                tls.insert_split(split_id, word, cloned);
-                                found
-                            })
-                        };
-                        holder.map(|opt| {
-                            if opt.is_some() {
-                                FastViewExtent::Held
-                            } else {
-                                FastViewExtent::SlowPath
-                            }
-                        })
-                    }
-                    _ => Some(FastViewExtent::SlowPath),
-                }
-            };
-            if let Some(outcome) = res {
-                if self.header.epoch.load(Ordering::Acquire) == epoch {
-                    return outcome;
-                }
-                return FastViewExtent::SlowPath;
-            }
-            if self.header.epoch.load(Ordering::Acquire) != epoch {
-                return FastViewExtent::SlowPath;
-            }
-        }
-        FastViewExtent::SlowPath
+            Some(if held { FastViewExtent::Held } else { FastViewExtent::SlowPath })
+        }).unwrap_or(FastViewExtent::SlowPath)
     }
 
-    /// Lock-free check for [`super::copies`]: whether any registered entry
-    /// containing `address` has a materialized copy satisfying `matches`.
-    /// Returns `None` if the caller should fall back to `BUFFERS.read()`.
+    /// Unlike lookup, search every overlapping materialized backing including
+    /// fed ones. Borrow immutable split runs alongside the separate slot cache.
     pub(super) fn any_copy_at_with_tls(
         &self,
         tls: &mut TlsCache<T>,
@@ -1214,151 +822,29 @@ impl<T> BufferRadix<T> {
         address: u64,
         mut matches: impl FnMut(&T) -> bool,
     ) -> Option<bool> {
-        if (epoch & 1) != 0
-            || address >= APERTURE_END
-            || self.header.overflow_entries.load(Ordering::Acquire) != 0
-        {
-            return None;
-        }
-        if tls.epoch != epoch {
-            tls.sweep_dead(epoch);
-        }
-        let g = address >> GRANULE_LOG2;
-        let top_ix = (g >> LEAF_LOG2) as usize;
-        let Some(leaf) = self.top[top_ix].get() else {
-            return (self.header.epoch.load(Ordering::Acquire) == epoch).then_some(false);
-        };
-        let cell = &leaf[(g as usize) & (LEAF_LEN - 1)];
-
-        for _ in 0..4 {
-            let word = cell.load(Ordering::Acquire);
-            let res = if word == EMPTY_CELL {
-                Some(false)
-            } else {
-                match word >> TAG_SHIFT {
-                    TAG_DIRECT => self.match_slot_at(tls, word, address, &mut matches),
-                    TAG_SPLIT => {
-                        let split_id = (word & SLOT_ID_MASK) as u32;
-                        let mut matched_words = [0u64; SPLIT_INLINE];
-                        let mut matched_inline = 0usize;
-                        let mut matched_spilled: Vec<u64> = Vec::new();
-                        let collect_runs = |g: &SplitGranule,
-                                            inline: &mut [u64; SPLIT_INLINE],
-                                            n: &mut usize,
-                                            spilled: &mut Vec<u64>| {
-                            for &run in g.runs.as_slice() {
-                                if run.start <= address
-                                    && run.end > address
-                                    && (run.slot_word & DIRECT_MATERIALIZED_BIT) != 0
-                                {
-                                    if *n < SPLIT_INLINE {
-                                        inline[*n] = run.slot_word;
-                                        *n += 1;
-                                    } else {
-                                        spilled.push(run.slot_word);
-                                    }
-                                }
-                            }
-                        };
-                        let found_split = if let Some(g) = tls.probe_split_ref(split_id, word) {
-                            collect_runs(g, &mut matched_words, &mut matched_inline, &mut matched_spilled);
-                            true
-                        } else {
-                            let shard_ix = (split_id as usize) & (NUM_SHARDS - 1);
-                            let local_ix = (split_id as usize) >> SHARD_BITS;
-                            let loaded = {
-                                let guard =
-                                    self.split_shards[shard_ix].entries.read().unwrap_or_else(|e| e.into_inner());
-                                guard
-                                    .get(local_ix)
-                                    .and_then(|o| o.as_ref())
-                                    .filter(|g| g.word == word)
-                                    .map(Arc::clone)
-                            };
-                            if let Some(g) = loaded {
-                                collect_runs(&g, &mut matched_words, &mut matched_inline, &mut matched_spilled);
-                                tls.insert_split(split_id, word, g);
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if !found_split {
-                            None
-                        } else {
-                            let mut hit = Some(false);
-                            for &sw in matched_words[..matched_inline].iter().chain(matched_spilled.iter()) {
-                                match self.match_slot_at(tls, sw, address, &mut matches) {
-                                    Some(true) => {
-                                        hit = Some(true);
-                                        break;
-                                    }
-                                    Some(false) => {}
-                                    None => {
-                                        hit = None;
-                                        break;
-                                    }
-                                }
-                            }
-                            hit
-                        }
-                    }
-                    _ => return None,
-                }
-            };
-            if let Some(ans) = res {
-                return (self.header.epoch.load(Ordering::Acquire) == epoch).then_some(ans);
-            }
-            if self.header.epoch.load(Ordering::Acquire) != epoch {
-                return None;
-            }
-        }
-        None
-    }
-
-    #[inline]
-    fn match_slot_at(
-        &self,
-        tls: &mut TlsCache<T>,
-        word: u64,
-        address: u64,
-        matches: &mut impl FnMut(&T) -> bool,
-    ) -> Option<bool> {
-        if (word & DIRECT_MATERIALIZED_BIT) == 0 {
-            return Some(false);
-        }
-        let slot_id = (word & SLOT_ID_MASK) as u32;
-        if let Some(slots) = tls.slots.as_ref() {
-            let idx = (slot_id as usize) & (TLS_SLOT_CAP - 1);
-            let entry = &slots[idx];
-            if entry.word == word {
-                if address < entry.start || address >= entry.end {
+        self.probe(tls, epoch, address, |slots, cell| {
+            let mut hit = |word| {
+                if word & DIRECT_MATERIALIZED_BIT == 0 {
                     return Some(false);
                 }
-                if let Some(copy) = entry.weak.upgrade() {
-                    return Some(matches(&copy));
+                Some(match self.resolve(slots, word, address, address + 1)? {
+                    FastLookup::Hit { copy, .. } => matches(&copy),
+                    _ => false,
+                })
+            };
+            match cell {
+                Cell::Empty => Some(false),
+                Cell::Direct(word) => hit(word),
+                Cell::Split(g) => {
+                    for run in g.runs.as_slice() {
+                        if run.start <= address && address < run.end && hit(run.slot_word)? {
+                            return Some(true);
+                        }
+                    }
+                    Some(false)
                 }
             }
-        }
-        let shard_ix = (slot_id as usize) & (NUM_SHARDS - 1);
-        let local_ix = (slot_id as usize) >> SHARD_BITS;
-        let guard = self.slot_shards[shard_ix].entries.read().unwrap_or_else(|e| e.into_inner());
-        let rec = guard.get(local_ix)?;
-        if rec.word != word {
-            return None;
-        }
-        if address < rec.start || address >= rec.end {
-            return Some(false);
-        }
-        let Some(copy) = rec.shadow.as_ref().cloned() else {
-            return Some(false);
-        };
-        let (start, rec_end, has_object) = (rec.start, rec.end, rec.has_object);
-        drop(guard);
-        if (word & DIRECT_FED_KEPT_BIT) == 0 {
-            tls.insert_slot(slot_id, word, start, rec_end, has_object, Arc::downgrade(&copy));
-        }
-        Some(matches(&copy))
+        })
     }
 }
 
@@ -1413,7 +899,7 @@ mod tests {
                 let (map, writer) = &mut *guard;
                 let mut old = Vec::new();
                 if let Some((_, handle, slot, fk)) = map.get_mut(&(start, resource)) {
-                    old.extend(writer.set_shadow(&self.radix, handle, payload.clone(), fed_kept));
+                    old.extend(writer.replace(&self.radix, handle, Some(payload.clone()), fed_kept));
                     old.extend(slot.replace(payload));
                     *fk = fed_kept;
                 }
@@ -2009,7 +1495,7 @@ mod tests {
             let (map, writer) = &mut *guard;
             let entry = map.get_mut(&(base, 1)).unwrap();
             assert!(entry.1.has_shadow());
-            let old_r = writer.clear_shadow(&h.radix, &mut entry.1);
+            let old_r = writer.replace(&h.radix, &mut entry.1, None, false);
             let old_e = entry.2.take();
             h.radix.end_write();
             (old_e, old_r)

@@ -541,8 +541,12 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 
+pub fn made_count() -> u64 {
+    MADE.iter().map(|m| m.load(Relaxed)).sum()
+}
+
 pub(crate) fn made_counts() -> [u64; 2] {
-    [MADE.iter().map(|m| m.load(Relaxed)).sum(), NOT_MADE.load(Relaxed)]
+    [made_count(), NOT_MADE.load(Relaxed)]
 }
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
@@ -655,9 +659,11 @@ impl Hosted {
 
     const DIRECT_LOCKED: u64 = 1 << 63;
     const DIRECT_PENDING_ONE: u64 = 1 << 32;
+    #[cfg(any(test, feature = "runtime-shader-compiler"))]
     const DIRECT_PENDING_MASK: u64 = 0x7FFF_FFFF_0000_0000;
     const BG_ACTIVE_MASK: u64 = 0x0000_0000_FFFF_FFFF;
 
+    #[cfg(any(test, feature = "runtime-shader-compiler"))]
     pub(crate) fn set_untile_ticket(&self, ticket: u64) {
         self.untile_ticket.fetch_max(ticket, AcqRel);
     }
@@ -682,6 +688,7 @@ impl Hosted {
     /// Single-atomic RMW coherence on `bg_gate` plus post-CAS `direct_write_until` check guarantees
     /// `COMPUTE` and `DIRECT` never write `self` concurrently while allowing later reads of an open
     /// change (e.g. mip 0 after an earlier `< 256 KiB` tail-mip CPU `Op::Upload` retires) to use `COMPUTE`.
+    #[cfg(any(test, feature = "runtime-shader-compiler"))]
     pub(crate) fn try_begin_bg_submit(&self) -> bool {
         let until = self.direct_write_until.load(Acquire);
         if until != 0 && crate::host::finished() < until {
@@ -704,6 +711,7 @@ impl Hosted {
         true
     }
 
+    #[cfg(any(test, feature = "runtime-shader-compiler"))]
     pub(crate) fn end_bg_submit(&self) {
         self.bg_gate.fetch_sub(1, AcqRel);
     }
@@ -711,6 +719,7 @@ impl Hosted {
     /// Scoped `DIRECT` write guard attached to `Op::Upload` so an un-drained or in-flight CPU tail
     /// upload blocks concurrent `COMPUTE` writes without permanently disabling `COMPUTE` for later
     /// reads of the same open mip change once the `DIRECT` submission finishes.
+    #[cfg(any(test, feature = "runtime-shader-compiler"))]
     pub(crate) fn begin_direct_write(hosted: &Arc<Hosted>) -> DirectWriteGuard {
         hosted.bg_gate.fetch_add(Self::DIRECT_PENDING_ONE, AcqRel);
         DirectWriteGuard(hosted.clone())
@@ -767,12 +776,25 @@ impl Hosted {
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
+        let hosted = Hosted::make(shape, MIP_HANDLE)?;
+        #[cfg(feature = "runtime-shader-compiler")]
+        let mut hosted = hosted;
+        #[cfg(feature = "runtime-shader-compiler")]
         if crate::untile_sw4kb::background_active() {
             hosted.common_layout = true;
             hosted.waits_until_sent = AtomicBool::new(true);
             hosted.rest = D3D12_RESOURCE_STATE_COMMON;
         }
+        Some(Arc::new(hosted))
+    }
+
+    /// A private, unpublished DirectStorage destination. A failed request
+    /// discards this resource without changing the original mip change.
+    pub(crate) fn for_storage(shape: &Shape) -> Option<Arc<Hosted>> {
+        let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
+        hosted.common_layout = true;
+        hosted.waits_until_sent = AtomicBool::new(true);
+        hosted.rest = D3D12_RESOURCE_STATE_COMMON;
         Some(Arc::new(hosted))
     }
 
@@ -2475,6 +2497,10 @@ pub(crate) fn not_shown(handle: u64) {
     not_held(handle);
 }
 
+pub(crate) fn owns_slot(handle: u64) -> bool {
+    with_registry(|r| r.by_handle.contains_key(&handle) || r.lingering.contains_key(&handle))
+}
+
 /// The record at `handle` names a view that is not the registry's, or none:
 /// a hold of the slot for a registry texture is over.
 pub(crate) fn not_held(handle: u64) {
@@ -3622,7 +3648,7 @@ mod registry_tests {
         let make_view = |addr: u64| {
             let mut words = [0u32; 16];
             words[..12].copy_from_slice(&[28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, addr as u32, (addr >> 32) as u32]);
-            View::Placed(false, std::sync::Arc::new(key), std::sync::Arc::new(words))
+            View::Placed(false, key, words)
         };
         let view_old = make_view(h_old);
         let record_key_old = 0x101u64;
@@ -3715,7 +3741,7 @@ mod registry_tests {
         let make_view = |addr: u64| {
             let mut words = [0u32; 16];
             words[..12].copy_from_slice(&[28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, addr as u32, (addr >> 32) as u32]);
-            View::Placed(false, std::sync::Arc::new(key), std::sync::Arc::new(words))
+            View::Placed(false, key, words)
         };
         slot_writing(slot, 0x201);
         assert!(matches!(hold(slot, 0x201, &make_view(h_cur), HoldFor::Write), Hold::Make(Some(_), _)));
@@ -3793,7 +3819,7 @@ mod registry_tests {
         let make_view = |addr: u64, res_key: [u32; 14]| {
             let mut words = [0u32; 16];
             words[..12].copy_from_slice(&[28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, addr as u32, (addr >> 32) as u32]);
-            View::Placed(false, std::sync::Arc::new(res_key), std::sync::Arc::new(words))
+            View::Placed(false, res_key, words)
         };
         // First bind `slot` to `h_other`, then copy `h_fresh`'s descriptor into `slot` WITHOUT `slot_writing`
         // (`SHOWED_COPIED` / `SHOWED_OTHER` class!). `hold` must NOT return `k_tex` while `k_tex` is waiting!
@@ -4033,9 +4059,11 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             told(*a);
         }
         add(REMOVED, gone.len() as u64);
-        if r.entries
-            .range(start.saturating_sub(r.max_size)..start)
-            .any(|(a, e)| e.shape.meets(*a, start, end))
+        let title_memory = !crate::mips::is_handle(start);
+        if title_memory
+            && r.entries
+                .range(start.saturating_sub(r.max_size)..start)
+                .any(|(a, e)| e.shape.meets(*a, start, end))
         {
             add(OVERLAP_LEFT, 1);
         }
@@ -4053,7 +4081,8 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             // Before the memory goes: a read of it that has not ended is
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
-            for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
+            let uploads = if title_memory { q.uploads.as_slice() } else { &[] };
+            for p in uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
                 let Some(bytes) = drop_for_release(&p.late.state, &p.late.settled) else { continue };
                 freed += bytes;
                 add(DROPPED, 1);
@@ -4662,6 +4691,49 @@ pub(crate) fn object_created(resource: crate::object::This, kind: crate::resourc
             o.seen.insert(resource as usize, Seen { creation: Some(kind), chain, ..Seen::default() });
         });
     }
+}
+
+pub(crate) fn created_with_contents(resource: crate::object::This) {
+    if crate::resource::title_fills(resource) {
+        add(CREATED_TITLE_FILLS, 1);
+        return;
+    }
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+        add(CREATED_NO_MEMORY, 1);
+        return;
+    };
+    if crate::resource::lock_excluded(resource).is_some() {
+        add(CREATED_EXCLUDED, 1);
+        return;
+    }
+    add(CREATED_KEPT, 1);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 64 {
+        tracing::info!(
+            resource = ?resource,
+            shape = %crate::resource::shape(resource),
+            "texture events: a texture the host writes was created with contents: its host copy starts from them"
+        );
+    }
+    crate::resource::follow_locks(resource);
+    let address = memory as u64;
+    stated(address, Fill::Unmap, 0);
+    if let Some(host) = crate::resource::host_copy_made(resource) {
+        let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
+        feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
+    }
+}
+
+pub(crate) fn told_contents(resource: crate::object::This, into: &mut [u8]) -> Option<bool> {
+    if !object_told(resource) {
+        return None;
+    }
+    let (memory, _) = crate::resource::texture_memory(resource)?;
+    let read = crate::host::read_title(memory, into);
+    if !read {
+        into.fill(0);
+    }
+    Some(read)
 }
 
 /// The title released texture `resource`: what was kept for it goes.
@@ -6038,7 +6110,11 @@ mod at {
     /// Of the slots made null at the end of a linger, those whose record
     /// names a mip handle the registry has a texture for (`super::nulled_naming`).
     pub(super) const NULLED_NAMING: usize = 169;
-    pub(super) const COUNTS: usize = 170;
+    pub(super) const CREATED_KEPT: usize = 170;
+    pub(super) const CREATED_TITLE_FILLS: usize = 171;
+    pub(super) const CREATED_NO_MEMORY: usize = 172;
+    pub(super) const CREATED_EXCLUDED: usize = 173;
+    pub(super) const COUNTS: usize = 174;
 }
 use at::*;
 
@@ -6336,6 +6412,14 @@ pub(crate) fn report(frames: f64) {
         per(SERVED),
         per(EVENT_LOST),
     );
+    tracing::debug!(
+        "  texture events per frame, textures created with contents: kept for the host copy of one the host writes \
+         {:.2}; left: one the title fills {:.2}, no memory {:.2}, depth or multisampled {:.2}",
+        per(CREATED_KEPT),
+        per(CREATED_TITLE_FILLS),
+        per(CREATED_NO_MEMORY),
+        per(CREATED_EXCLUDED),
+    );
     if check_on() {
         tracing::debug!(
             "  texture events checked per frame: {:.1} MB hashed again in {:.2} ms on the \
@@ -6440,6 +6524,10 @@ pub mod mips {
     /// The detours are placed; `at` the title's addresses.
     pub fn hooked(at: Globals) {
         let _ = AT.set(at);
+    }
+
+    pub fn is_hooked() -> bool {
+        AT.get().is_some()
     }
 
     /// # Safety
@@ -6842,6 +6930,130 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod created_contents_tests {
+    use super::{created_with_contents, object_told, told_contents};
+    use crate::resource::addressed_for_paging_test;
+
+    const RGBA32F: u32 = 2;
+    const TARGET: u32 = 0x1;
+    const DEPTH: u32 = 0x2;
+    const UNORDERED: u32 = 0x4;
+    const LINEAR: u32 = 0x100;
+    const PAGE_WORDS: usize = 0x1_0000 / 16;
+
+    #[repr(C, align(65536))]
+    struct Memory([[f32; 4]; PAGE_WORDS]);
+
+    fn seeded(texel: [f32; 4]) -> u64 {
+        let mut memory = Box::new(Memory([[0.0; 4]; PAGE_WORDS]));
+        memory.0[0] = texel;
+        Box::into_raw(memory) as u64
+    }
+
+    fn created_at(address: u64, format: u32, flags: u32) -> crate::object::This {
+        addressed_for_paging_test(address, &[3, 0, 0, 0, 1, 0, 1, 0x1_0001, format, 1, 0, LINEAR, flags, 0])
+    }
+
+    fn row(resource: crate::object::This) -> (Option<bool>, Vec<u8>) {
+        let mut row = vec![0u8; 256];
+        (told_contents(resource, &mut row), row)
+    }
+
+    fn expected_row(texel: [f32; 4]) -> Vec<u8> {
+        let mut row = vec![0u8; 256];
+        for (bytes, value) in row.chunks_exact_mut(4).zip(texel) {
+            bytes.copy_from_slice(&value.to_le_bytes());
+        }
+        row
+    }
+
+    #[test]
+    fn a_target_created_with_contents_starts_from_them_and_one_without_stays_empty() {
+        let seed = [0.0, -12.68, 0.0, 0.0];
+        for flags in [TARGET, UNORDERED, TARGET | UNORDERED] {
+            let target = created_at(seeded(seed), RGBA32F, flags);
+            assert_eq!(row(target), (None, vec![0; 256]), "flags {flags:#x} before the event");
+            assert!(!crate::resource::contents_follow_title(target));
+
+            unsafe { crate::sga_bridge::texture_contents_created(target.cast_mut().cast()) };
+
+            assert!(object_told(target), "flags {flags:#x}");
+            assert!(crate::resource::contents_follow_title(target), "flags {flags:#x}");
+            assert_eq!(row(target), (Some(true), expected_row(seed)), "flags {flags:#x}");
+        }
+    }
+
+    fn queued_for(host: &std::sync::Arc<crate::resource::HostTexture>) -> Vec<Vec<u8>> {
+        super::with_queue(|q| {
+            let uploads = q.objects.iter().filter(|upload| std::sync::Arc::ptr_eq(&upload.host, host));
+            uploads
+                .map(|upload| {
+                    let mut start = std::ptr::null_mut();
+                    unsafe { upload.buffer.resource().Map(0, None, Some(&mut start)) }.unwrap();
+                    let offset = upload.copies[0].1.Offset as usize;
+                    let texel = unsafe { std::slice::from_raw_parts(start.cast::<u8>().add(offset), 16) }.to_vec();
+                    unsafe { upload.buffer.resource().Unmap(0, None) };
+                    texel
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn the_card_and_the_first_cpu_read_both_start_from_the_creation_contents() {
+        use crate::copyback::buffers::{Case, texture_buffer};
+
+        let seed = [0.0, -12.68, 0.0, 0.0];
+        let read = |target: crate::object::This| {
+            let data = texture_buffer(target as usize, Case::ReadMap).expect("a readback buffer");
+            unsafe { std::slice::from_raw_parts(data as *const u8, 256) }.to_vec()
+        };
+
+        let kept = created_at(seeded(seed), RGBA32F, TARGET);
+        unsafe { crate::sga_bridge::texture_contents_created(kept.cast_mut().cast()) };
+        let host = crate::resource::host_copy(kept).expect("a host copy");
+        assert_eq!(queued_for(&host), vec![expected_row(seed)[..16].to_vec()]);
+        assert_eq!(read(kept), expected_row(seed));
+
+        let unannounced = created_at(seeded(seed), RGBA32F, TARGET);
+        let host = crate::resource::host_copy(unannounced).expect("a host copy");
+        assert!(queued_for(&host).is_empty());
+        assert_eq!(read(unannounced), vec![0; 256]);
+    }
+
+    #[test]
+    fn a_target_recreated_at_the_same_address_does_not_inherit_the_earlier_contents() {
+        let address = seeded([0.0, -9.5, 0.0, 0.0]);
+        let first = created_at(address, RGBA32F, TARGET);
+        created_with_contents(first);
+        assert!(object_told(first));
+
+        let second = created_at(address, RGBA32F, TARGET);
+        assert!(!object_told(second));
+        assert_eq!(row(second), (None, vec![0; 256]));
+
+        let later = [0.0, -3.25, 0.0, 0.0];
+        unsafe { (address as *mut [f32; 4]).write(later) };
+        created_with_contents(second);
+        assert_eq!(row(second), (Some(true), expected_row(later)));
+    }
+
+    #[test]
+    fn depth_textures_and_ones_the_title_fills_keep_their_own_paths() {
+        const D32: u32 = 40;
+        let depth = created_at(seeded([1.0; 4]), D32, DEPTH);
+        let sampled = created_at(seeded([1.0; 4]), RGBA32F, 0);
+        for texture in [depth, sampled] {
+            let followed = crate::resource::contents_follow_title(texture);
+            created_with_contents(texture);
+            assert!(!object_told(texture));
+            assert_eq!(crate::resource::contents_follow_title(texture), followed);
+        }
+        unsafe { crate::sga_bridge::texture_contents_created(std::ptr::null_mut()) };
     }
 }
 

@@ -1769,7 +1769,7 @@ mod tests {
         }
         #[cfg(unix)]
         {
-            let dxv = std::path::Path::new("dxv");
+            let dxv = std::path::Path::new("./fixtures/tools/dxc/bin/dxv");
             if dxv.is_file() {
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1781,7 +1781,7 @@ mod tests {
                 std::fs::write(&tmp, &*dxil).unwrap();
                 let out = std::process::Command::new(dxv)
                     .arg(&tmp)
-                    .env("LD_LIBRARY_PATH", "")
+                    .env("LD_LIBRARY_PATH", "./fixtures/tools/dxc/lib")
                     .output()
                     .unwrap();
                 let _ = std::fs::remove_file(&tmp);
@@ -2086,7 +2086,7 @@ mod tests {
 
     #[test]
     fn real_topo19_catalog_shaders_translate_and_validate() {
-        let cat = std::path::Path::new("./shader-catalog");
+        let cat = std::path::Path::new("./fixtures/shader-night-track-a/catalog");
         if !cat.is_dir() {
             return;
         }
@@ -2437,7 +2437,7 @@ mod tests {
         std::fs::write(out.join("synth_primid.gs.dxil"), &gs_primid).unwrap();
         std::fs::write(out.join("synth_primid.ms.dxil"), &ms_primid).unwrap();
 
-        let catalog = std::path::Path::new("./shader-catalog");
+        let catalog = std::path::Path::new("./fixtures/shader-night-track-a/catalog");
         if catalog.exists() {
             for prefix in ["25ebc920", "1d7b3021", "72c739b6", "23f70fe3"] {
                 if let Some(entry) = std::fs::read_dir(catalog)

@@ -90,11 +90,22 @@ fn mode() -> Mode {
     })
 }
 
+static WITH_FG_INIT: std::sync::Once = std::sync::Once::new();
+static WITH_FG_VAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_with_fg(on: bool) {
+    WITH_FG_INIT.call_once(|| {});
+    WITH_FG_VAL.store(on, std::sync::atomic::Ordering::Release);
+}
+
 /// Whether Frame Warp runs alongside native Frame Generation (`LARP_FRAME_WARP_WITH_FG`, default on).
 #[inline]
 pub fn with_fg() -> bool {
-    static WITH_FG: OnceLock<bool> = OnceLock::new();
-    *WITH_FG.get_or_init(|| parse_with_fg(std::env::var("LARP_FRAME_WARP_WITH_FG").ok().as_deref()))
+    WITH_FG_INIT.call_once(|| {
+        let on = parse_with_fg(std::env::var("LARP_FRAME_WARP_WITH_FG").ok().as_deref());
+        WITH_FG_VAL.store(on, std::sync::atomic::Ordering::Release);
+    });
+    WITH_FG_VAL.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Enabled once at startup. The disabled path does not read guest input or create GPU work.

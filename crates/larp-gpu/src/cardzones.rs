@@ -291,8 +291,10 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
-    if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+    if list.zones.key.load(Ordering::Relaxed) != key
+        && marked(list.list(), &list.zones, key, scope, name())
+    {
+        list.note_recorded_stamps();
     }
 }
 
@@ -309,7 +311,7 @@ fn marked(
     key: u64,
     scope: Option<&'static str>,
     name: Cow<'static, str>,
-) {
+) -> bool {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
@@ -320,18 +322,20 @@ fn marked(
         }
     }
     if !m.on {
-        return;
+        return false;
     }
     if m.marks.len() == limit() {
         FULL.fetch_add(1, Ordering::Relaxed);
-        return;
+        return false;
     }
     let at = m.marks.len() as u32;
-    if let Some(stamps) = &m.stamps {
+    let stamped = m.stamps.as_ref().is_some_and(|stamps| {
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
-    }
+        true
+    });
     m.marks.push(Mark { scope, name });
+    stamped
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -340,7 +344,7 @@ pub(crate) fn close(list: &HostList) {
     if !on() {
         return;
     }
-    close_on(&list.list, &list.zones);
+    close_on(list.list(), &list.zones);
 }
 
 /// [`close`] of `list`, whose marks are `zones`.

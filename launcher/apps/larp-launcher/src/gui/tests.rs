@@ -1,9 +1,21 @@
 #[path = "combinatorial_tests.rs"]
 mod combinatorial_tests;
+#[path = "feedback_tests.rs"]
+mod feedback_tests;
+#[path = "polish_tests.rs"]
+mod polish_tests;
+#[path = "safety_tests.rs"]
+mod safety_tests;
 
 use super::*;
-use smoke::{click, fixture, frame};
-use std::sync::{Mutex, atomic::AtomicBool};
+use larp_launcher::{native_preflight as probe, native_setup as setup};
+use native_setup_view::{
+    NATIVE_SETUP_BAKE, NATIVE_SETUP_PLAY, NATIVE_SETUP_SHADER_MODE, NATIVE_SETUP_START,
+    SetupStageKind, ShaderSetupMode,
+};
+use sha2::{Digest, Sha256};
+use smoke::{click, confirm_click, fixture, frame};
+use std::sync::{Mutex, atomic::AtomicBool, mpsc};
 
 fn app(dir: &Path) -> Result<AppState> {
     let mut a = fixture(dir, None, dir.join("art"))?;
@@ -64,9 +76,13 @@ fn pixel(a: &AppState, x: f32, y: f32) -> [u8; 4] {
 }
 
 fn tab_active(a: &AppState, i: usize) -> bool {
-    let r = paint::tab_rects(0., 0.)[i];
-    let [red, green, _, _] = pixel(a, r.x + 8., r.y + r.h * 0.5);
-    green > 200 && red < 160
+    a.hits
+        .iter()
+        .find(|hit| hit.node == NAV + i as u32)
+        .is_some_and(|hit| {
+            let fill = pixel(a, hit.rect.x + 8., hit.rect.y + hit.rect.h * 0.5);
+            fill == design::SELECTED.pack().to_le_bytes()
+        })
 }
 
 struct Fake {
@@ -315,7 +331,7 @@ fn memory_and_prewarm_rows_persist_all_engine_choices() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut app = app(d.path())?;
     for memory in ["on", "auto", "off"] {
-        for tier in ["full", "fast", "off"] {
+        for tier in ["full", "smart", "essential", "fast", "off"] {
             app.save_now("Memory and shader prewarm", |cfg| {
                 ROWS[key("low_memory")].set(cfg, memory);
                 ROWS[key("prewarm_tier")].set(cfg, tier);
@@ -386,7 +402,7 @@ fn new_cache_epoch_rotates_the_default_cache_and_offers_one_click_cleanup() -> R
     frame(&mut a)?;
     click(&mut a, SHADERS)?;
     frame(&mut a)?;
-    click(&mut a, OLD_CACHE)?;
+    confirm_click(&mut a, OLD_CACHE)?;
     smoke::wait(&mut a)?;
     assert!(!old.exists(), "old cache left behind");
     assert!(fresh.join("pack.data").is_file(), "active cache touched");
@@ -717,7 +733,9 @@ fn clearing_the_cache_never_brings_back_a_carried_legacy_catalog() -> Result<()>
         "a v06 cache was offered for deletion"
     );
 
-    a.activate(CACHE_CLEAR, 1, None)?;
+    a.goto(Page::Shader);
+    frame(&mut a)?;
+    confirm_click(&mut a, CACHE_CLEAR)?;
     smoke::wait(&mut a)?;
     assert_eq!(carried(&fresh)?, [String::new(); 0]);
     assert!(saved(&a)?.meta.old_cache_dir.is_empty());
@@ -808,18 +826,10 @@ fn old_cache_cleanup_refuses_paths_the_launcher_does_not_own() -> Result<()> {
 }
 
 #[test]
-fn dlc_dualsense_vodka_and_hdr_steps() -> Result<()> {
+fn dualsense_vodka_and_hdr_steps() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    click(&mut a, NAV + 6)?;
-    frame(&mut a)?;
-    for name in ["ultimate_edition", "vice_city_pack"] {
-        show(&mut a, name)?;
-        click(&mut a, row_id(name))?;
-    }
-    a.flush()?;
-    let s = saved(&a)?;
-    assert!(s.addons.ultimate_edition && s.addons.vice_city_pack);
+    a.show_advanced = true;
     click(&mut a, NAV + 3)?;
     frame(&mut a)?;
     show(&mut a, "preset")?;
@@ -877,6 +887,7 @@ fn recomplauncher_suppresses_the_startup_update_check() -> Result<()> {
     let mut a = app(d.path())?;
     let calls = Arc::new(AtomicUsize::new(0));
     a.http = Arc::new(CountingHttp(calls.clone()));
+    a.update_fallback_api = None;
     a.smoke = false;
     assert!(a.cfg.ui.check_updates && a.release.is_some() && a.update_job.is_none());
     a.passive_update_check(Some(OsStr::new("1")));
@@ -887,7 +898,7 @@ fn recomplauncher_suppresses_the_startup_update_check() -> Result<()> {
         let job = a.update_job.take().context("update check did not start")?;
         assert!(job.join().unwrap().is_err());
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     Ok(())
 }
 
@@ -895,6 +906,7 @@ fn recomplauncher_suppresses_the_startup_update_check() -> Result<()> {
 fn wheel_scrolls_without_leaving_pointer_mode() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
+    a.show_advanced = true;
     click(&mut a, NAV + 1)?;
     frame(&mut a)?;
     assert!(a.scroll_max > 132.);
@@ -959,7 +971,7 @@ fn focus_reloads_external_edits_or_asks() -> Result<()> {
     a.check_external();
     assert!(
         a.external
-            && a.banners()
+            && a.notices()
                 .iter()
                 .any(|b| b.buttons.iter().any(|(id, _)| *id == EXT_RELOAD))
     );
@@ -1000,7 +1012,6 @@ fn typed_values_commit_on_blur_tab_switch_and_play() -> Result<()> {
     assert_eq!(a.cfg.display.frame_rate, 0);
     frame(&mut a)?;
     click(&mut a, NAV + 1)?;
-    a.typing = Some((key("extra_ids"), "ABCD1234,WXYZ9876".into()));
     frame(&mut a)?;
     click(&mut a, NAV + 0)?;
     frame(&mut a)?;
@@ -1008,7 +1019,6 @@ fn typed_values_commit_on_blur_tab_switch_and_play() -> Result<()> {
     assert_eq!(click(&mut a, PLAY)?, Action::Play);
     let s = saved(&a)?;
     assert_eq!(s.display.frame_rate, 200);
-    assert_eq!(s.addons.extra_ids, vec!["ABCD1234", "WXYZ9876"]);
     Ok(())
 }
 
@@ -1082,9 +1092,44 @@ fn cancel_stops_the_supervisor() -> Result<()> {
 }
 
 #[test]
+fn crash_page_offers_the_shader_heap_fix_only_on_nvidia() -> Result<()> {
+    for (vendor, nvidia) in [
+        (Some(0x10de), true),
+        (Some(0x1002), false),
+        (Some(0x8086), false),
+        (None, false),
+    ] {
+        let d = tempfile::tempdir()?;
+        let mut a = app(d.path())?;
+        a.hw = discover::Hardware {
+            vendor,
+            ..Default::default()
+        };
+        let (code, _) = launch(&mut a);
+        let exit = 0x887A0005_u32 as i32;
+        write_logs(
+            d.path(),
+            "session.json",
+            &format!(
+                r#"{{"start":{},"exit_code":{exit},"pending":false}}"#,
+                unix_now()
+            ),
+        )?;
+        *code.lock().unwrap() = Some(exit);
+        assert_eq!(poll_now(&mut a)?, Action::Restore);
+        assert_eq!(a.crash_fixes().contains(&Fix::Heap), nvidia, "{vendor:?}");
+        let summary = a.crash.clone().unwrap().summary;
+        assert_eq!(summary.contains("NVIDIA"), nvidia, "{vendor:?}: {summary}");
+        frame(&mut a)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn crash_page_decodes_device_removed_with_hashes() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
+    a.hw.vendor = Some(0x10de);
     let (code, _) = launch(&mut a);
     let exit = 0x887A0005_u32 as i32;
     write_logs(
@@ -1112,7 +1157,6 @@ fn crash_page_decodes_device_removed_with_hashes() -> Result<()> {
         [
             "Fix NVIDIA Shader Heap",
             "Skip Faulting Shader(s)",
-            "Switch to x86-64-v3",
             "Clear Shader Cache",
             "Restore Last Working Settings",
             "Create Bug Report Zip",
@@ -1120,7 +1164,7 @@ fn crash_page_decodes_device_removed_with_hashes() -> Result<()> {
         ]
     );
     assert!(fixes[0].recommended(&diag) && fixes[1].recommended(&diag));
-    assert!(!fixes[2].recommended(&diag));
+    assert!(!fixes.contains(&Fix::V3));
     frame(&mut a)?;
     for i in 0..fixes.len() as u32 {
         assert!(!parts(&a, CRASH + i).is_empty());
@@ -1128,15 +1172,16 @@ fn crash_page_decodes_device_removed_with_hashes() -> Result<()> {
     click(&mut a, CRASH + 1)?;
     assert!(a.message.contains("2 shader pipeline"), "{}", a.message);
     frame(&mut a)?;
-    click(&mut a, CRASH + 6)?;
+    click(&mut a, CRASH + (fixes.len() - 1) as u32)?;
     assert_eq!(a.page, Page::Home);
     Ok(())
 }
 
 #[test]
-fn crash_page_offers_v3_for_illegal_instruction() -> Result<()> {
+fn hosted_crash_page_offers_v3_for_illegal_instruction() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
+    a.hw.vendor = Some(0x10de);
     let (code, _) = launch(&mut a);
     let exit = 0xC000001D_u32 as i32;
     write_logs(
@@ -1153,13 +1198,43 @@ fn crash_page_offers_v3_for_illegal_instruction() -> Result<()> {
     let diag = a.crash.clone().unwrap();
     let fixes = a.crash_fixes();
     assert!(!fixes.iter().any(|f| matches!(f, Fix::Skip(_))));
+    assert!(!fixes.contains(&Fix::Heap));
     let v3 = fixes.iter().position(|f| *f == Fix::V3).unwrap();
-    assert!(fixes[v3].recommended(&diag) && !fixes[0].recommended(&diag));
+    assert!(fixes[v3].recommended(&diag));
+    assert!(!Fix::ClearCache.recommended(&diag));
     frame(&mut a)?;
     click(&mut a, CRASH + v3 as u32)?;
     assert!(a.message.contains("x86-64-v3"));
     a.input(Input::Key(27))?;
     assert_eq!(a.page, Page::Home);
+    Ok(())
+}
+
+#[test]
+fn native_illegal_instruction_crash_recommends_native_setup() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    fs::write(d.path().join(setup::NATIVE_EXE), [])?;
+    fs::write(d.path().join(setup::MANIFEST_FILE), "{}")?;
+    let (code, _) = launch(&mut a);
+    let exit = 0xC000001D_u32 as i32;
+    write_logs(
+        d.path(),
+        "session.json",
+        &format!(
+            r#"{{"start":{},"exit_code":{exit},"pending":false}}"#,
+            unix_now()
+        ),
+    )?;
+    *code.lock().unwrap() = Some(exit);
+    poll_now(&mut a)?;
+    assert_eq!(a.page, Page::Crash);
+    let diag = a.crash.as_ref().unwrap();
+    assert!(diag.summary.contains("Native Setup"));
+    assert!(!diag.summary.contains(r"bin\larp.exe"));
+    assert!(!a.crash_fixes().contains(&Fix::V3));
+    assert!(preflight::apply_force_v3(d.path()).is_err());
+    frame(&mut a)?;
     Ok(())
 }
 
@@ -1209,7 +1284,7 @@ fn migration_tree_and_quarantine_banners() -> Result<()> {
         .iter()
         .flat_map(|b| b.buttons.iter().map(|(_, t)| *t))
         .collect();
-    assert!(texts.contains(&"Reset tree_tessellation_enabled to Off"));
+    assert!(texts.contains(&"Turn Off"));
     click(&mut a, TREE_FIX)?;
     assert!(!saved(&a)?.graphics.tree_tessellation_enabled);
     frame(&mut a)?;
@@ -1381,6 +1456,7 @@ fn first_row_rect(a: &AppState) -> Result<(u32, Rect)> {
 fn disabled_row_click_only_focuses_and_stale_frame_is_rejected() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
+    a.show_advanced = true;
     a.save_now("HDR override", |c| {
         c.overrides
             .insert("LARP_HDR_PAPER_WHITE".into(), "203".into());
@@ -1516,6 +1592,65 @@ fn probe_failure_and_steam_consent_never_block_play() -> Result<()> {
 }
 
 #[test]
+fn a_dropped_lmb_toml_without_a_usable_game_folder_opens_setup_and_keeps_its_settings() -> Result<()>
+{
+    for (setup_done, foreign) in [(true, false), (true, true), (false, false), (false, true)] {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("launcher");
+        let mut a = fixture(&root, None, root.join("art"))?;
+        fs::remove_file(root.join("title.exe"))?;
+        for name in discover::GAME_FILES {
+            fs::remove_file(root.join(name))?;
+        }
+        let mut shared = LmbConfig::default();
+        shared.meta.setup_done = setup_done;
+        if foreign {
+            shared.meta.game_dir = d.path().join("not on this pc").to_string_lossy().into();
+        }
+        shared.graphics.frame_generation = "3x".into();
+        shared.display.hdr = true;
+        shared
+            .overrides
+            .insert("LARP_FRAME_RATE".into(), "90".into());
+        fs::remove_file(root.join("lmb.toml")).ok();
+        store::save_lmb(&root, &shared, "Shared")?;
+        a.game = discover::game(&root, &[], &[]);
+        a.load_config();
+        assert_eq!(a.page, Page::Setup(1), "{setup_done} {foreign}");
+        frame(&mut a)?;
+        assert!(a.activate(NEXT, 1, None).is_err());
+
+        let dir = d.path().join("title");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("title.exe"), [])?;
+        a.choose(dir.clone())?;
+        a.activate(NEXT, 1, None)?;
+        a.activate(NEXT, 1, None)?;
+        assert_eq!(a.page, Page::Setup(3));
+        let mut kept = saved(&a)?;
+        assert_eq!(PathBuf::from(&kept.meta.game_dir), dir);
+        kept.meta.game_dir = shared.meta.game_dir.clone();
+        assert_eq!(kept.meta, shared.meta);
+        assert_eq!(kept.graphics, shared.graphics);
+        assert_eq!(kept.display, shared.display);
+        assert_eq!(kept.controls, shared.controls);
+        assert_eq!(kept.overrides, shared.overrides);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_launch_without_a_game_folder_returns_to_the_folder_step() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.show_page_to_fix(&anyhow::Error::new(discover::GameFolderMissing {
+        configured: true,
+    }));
+    assert!(a.game.is_none() && a.page == Page::Setup(1));
+    Ok(())
+}
+
+#[test]
 fn setup_saves_resolvable_folder_or_exact_exe() -> Result<()> {
     let d = tempfile::tempdir()?;
     let root = d.path();
@@ -1636,7 +1771,11 @@ fn mods_tab_dnd_gamepad_home_pill_and_crash_clean_launch() -> Result<()> {
         d.path().join("logs/session.json"),
         r#"{"mods_active":true,"clean_launch":false,"exit_code":-1073741819}"#,
     )?;
-    a.crash = Some(preflight::decode_crash(0xC0000005u32 as i32, d.path()));
+    a.crash = Some(preflight::decode_crash(
+        0xC0000005u32 as i32,
+        d.path(),
+        a.hw.vendor_name(),
+    ));
     a.goto(Page::Crash);
     frame(&mut a)?;
     assert_eq!(a.crash_fixes()[0], Fix::CleanLaunch);
@@ -1742,17 +1881,14 @@ fn achievements_page_navigation_settings_import_reset_and_gamepad_parity() -> Re
     // 2-step safe Reset Progress with Esc cancel, then confirm + backup file verification
     frame(&mut a)?;
     click(&mut a, ACH_RESET)?;
-    assert!(a.ach_reset_armed());
+    assert!(a.armed(&Destructive::ResetAchievements));
     assert_eq!(a.achievements.summary.base_unlocked, 2); // not cleared yet
     a.input(Input::Key(27))?; // Esc disarms instead of leaving page
-    assert!(!a.ach_reset_armed());
+    assert!(!a.armed(&Destructive::ResetAchievements));
     assert_eq!(a.page, Page::Achievements);
 
-    click(&mut a, ACH_RESET)?;
-    assert!(a.ach_reset_armed());
-    frame(&mut a)?;
-    click(&mut a, ACH_RESET)?;
-    assert!(!a.ach_reset_armed());
+    confirm_click(&mut a, ACH_RESET)?;
+    assert!(!a.armed(&Destructive::ResetAchievements));
     assert_eq!(a.achievements.summary.base_unlocked, 0);
     let backups: Vec<_> = fs::read_dir(root.join(format!("data/{tid}")))?
         .flatten()
@@ -1770,6 +1906,7 @@ fn achievements_page_navigation_settings_import_reset_and_gamepad_parity() -> Re
 fn settings_interface_achievements_toggle_persists_and_hides_home_trophy_badge() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
+    a.show_advanced = true;
     frame(&mut a)?;
     assert!(a.cfg.achievements.enabled);
     assert!(
@@ -1830,20 +1967,21 @@ fn finish_update_check(a: &mut AppState) -> Result<()> {
 
 #[test]
 fn startup_update_check_silent_offline_and_tools_overlay_controls() -> Result<()> {
+    const TEST_FALLBACK_RELEASE_API: &str = "https://mirror.example/api/v1/releases";
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
+    a.show_advanced = true;
     a.version = "v0.7.0".into();
     a.smoke = false;
+
+    a.update_fallback_api = Some(TEST_FALLBACK_RELEASE_API);
 
     // 1. Offline startup check fails silently into subtle status text (no scary toast).
     a.message.clear();
     a.until = 0.;
     a.http = Arc::new(MapHttp(larp_settings::Map::from([
         (updater::DEFAULT_RELEASE_API.into(), Err("offline".into())),
-        (
-            updater::DEFAULT_FALLBACK_RELEASE_API.into(),
-            Err("offline".into()),
-        ),
+        (TEST_FALLBACK_RELEASE_API.into(), Err("offline".into())),
     ])));
     a.passive_update_check(None);
     finish_update_check(&mut a)?;
@@ -1851,16 +1989,15 @@ fn startup_update_check_silent_offline_and_tools_overlay_controls() -> Result<()
     assert!(a.message.is_empty());
     assert_eq!(a.update_status_line(), "Offline · update check unavailable");
 
-    // 2. Manual "Check for Updates" from Tools discovers v0.7.1 via GTA HUB fallback.
     let release_json = br#"[{
         "tag_name": "v0.7.1",
         "draft": false,
         "prerelease": false,
-        "html_url": "https://git.gtahub.st/larp-more-better/larp-more-better/releases/tag/v0.7.1",
+        "html_url": "https://mirror.example/larp-more-better/larp-more-better/releases/tag/v0.7.1",
         "body": "Performance and auto-update fixes",
         "assets": [
-            {"name": "LarpMoreBetter-v0.7.1.zip", "browser_download_url": "https://git.gtahub.st/dl/lmb-071.zip"},
-            {"name": "SHA256SUMS.txt", "browser_download_url": "https://git.gtahub.st/dl/SHA256SUMS.txt"}
+            {"name": "LarpMoreBetter-v0.7.1.zip", "browser_download_url": "https://mirror.example/dl/lmb-071.zip"},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://mirror.example/dl/SHA256SUMS.txt"}
         ]
     }]"#;
     a.http = Arc::new(MapHttp(larp_settings::Map::from([
@@ -1868,12 +2005,9 @@ fn startup_update_check_silent_offline_and_tools_overlay_controls() -> Result<()
             updater::DEFAULT_RELEASE_API.into(),
             Err("HTTP 403 rate limit".into()),
         ),
-        (
-            updater::DEFAULT_FALLBACK_RELEASE_API.into(),
-            Ok(release_json.to_vec()),
-        ),
+        (TEST_FALLBACK_RELEASE_API.into(), Ok(release_json.to_vec())),
     ])));
-    a.goto(Page::Tools);
+    a.goto(Page::PreLaunch);
     frame(&mut a)?;
     click(&mut a, UPDATE_CHECK)?;
     finish_update_check(&mut a)?;
@@ -1999,6 +2133,7 @@ fn gui_update_apply_downloads_verifies_sha256_and_preserves_user_files() -> Resu
 fn hdr_defaults_display_auto_edid_and_vanilla_without_clamping_zero() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
+    a.show_advanced = true;
     assert_eq!(a.cfg.display.hdr_tonemap, "vanilla");
     assert_eq!(a.cfg.display.hdr_peak_nits, 0);
     assert_eq!(a.cfg.display.hdr_paper_white, 203);
@@ -2170,6 +2305,7 @@ fn gui_save_import_replaces_fresh_prologue_save_with_backup() -> Result<()> {
 fn task4_sync_interval_hdr_1nit_tonemappers_and_classic_overlay_schema() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
+    a.show_advanced = true;
     assert_eq!(a.cfg.display.sync_interval, 0);
     assert_eq!(a.cfg.display.hdr_paper_white, 203);
     assert_eq!(a.cfg.ui.perf_overlay_style, "modern");
@@ -2227,194 +2363,44 @@ fn task4_sync_interval_hdr_1nit_tonemappers_and_classic_overlay_schema() -> Resu
     Ok(())
 }
 
-fn override_keys_on_disk(a: &AppState) -> Result<Vec<String>> {
-    let text = fs::read_to_string(a.root.join("lmb.toml"))?;
-    Ok(larp_settings_core::toml::LmbDoc::parse(&text)
-        .section("overrides")
-        .map(|(key, _)| key.to_owned())
-        .collect())
-}
-
-fn reopened_at_home(dir: &Path) -> Result<AppState> {
-    let mut a = fixture(dir, None, dir.join("art"))?;
-    a.goto(Page::Home);
-    a.until = 0.;
-    frame(&mut a)?;
-    Ok(a)
-}
-
 #[test]
-fn home_dlc_chip_click_folds_a_blocking_owned_override_into_addons() -> Result<()> {
-    for (key, list, ultimate_shown, vice_city_shown, carried) in [
-        (
-            "LARP_OWNED",
-            "9PN4LLBR8RCH, abcd1234",
-            true,
-            false,
-            vec!["ABCD1234"],
-        ),
-        ("larp_owned", "", false, false, vec![]),
-        ("larp_owned", "9PN4LLBR8RCH", true, false, vec![]),
-        ("Larp_Owned", "9PLVSSH8849X", false, true, vec![]),
-        ("LARP_OWNED", "9PLVSSH8849X,NONE", false, true, vec![]),
-    ] {
-        let d = tempfile::tempdir()?;
-        let mut a = app(d.path())?;
-        a.save_now("Stale override", |c| {
-            c.addons.ultimate_edition = !ultimate_shown;
-            c.addons.vice_city_pack = !vice_city_shown;
-            c.addons.extra_ids = vec!["KEEP5678".into()];
-            c.overrides.insert(key.into(), list.into());
-            c.overrides
-                .insert("LARP_CUSTOM_FLAG".into(), "hello".into());
-            Ok(())
-        })?;
-        assert_eq!(frontier::owned_override(&saved(&a)?), Some(list), "{key}");
-        assert_eq!(override_keys_on_disk(&a)?, ["LARP_CUSTOM_FLAG", key]);
-        drop(a);
-        let mut a = reopened_at_home(d.path())?;
-        assert_eq!(
-            a.home_dlc_owned(HOME_DLC_ULTIMATE),
-            ultimate_shown,
-            "{list}"
-        );
-        assert_eq!(
-            a.home_dlc_owned(HOME_DLC_VICE_CITY),
-            vice_city_shown,
-            "{list}"
-        );
-
-        click(&mut a, HOME_DLC_VICE_CITY)?;
-        assert_eq!(override_keys_on_disk(&a)?, ["LARP_CUSTOM_FLAG"], "{key}");
-        assert!(
-            !fs::read_to_string(a.root.join("lmb.toml"))?
-                .to_ascii_lowercase()
-                .contains("larp_owned"),
-            "{key}"
-        );
-        let disk = saved(&a)?;
-        assert!(frontier::owned_override(&disk).is_none(), "{list}");
-        assert_eq!(disk.overrides["LARP_CUSTOM_FLAG"], "hello");
-        assert_eq!(disk.overrides.len(), 1, "{list}");
-        assert_eq!(disk.addons.ultimate_edition, ultimate_shown, "{list}");
-        assert_eq!(disk.addons.vice_city_pack, !vice_city_shown, "{list}");
-        let mut extras = vec!["KEEP5678"];
-        extras.extend(&carried);
-        assert_eq!(disk.addons.extra_ids, extras, "{list}");
-        assert_eq!(
-            a.home_dlc_owned(HOME_DLC_ULTIMATE),
-            ultimate_shown,
-            "{list}"
-        );
-        assert_eq!(
-            a.home_dlc_owned(HOME_DLC_VICE_CITY),
-            !vice_city_shown,
-            "{list}"
-        );
-        let state = if vice_city_shown {
-            "disabled"
-        } else {
-            "enabled"
-        };
-        assert_eq!(
-            a.message,
-            format!(
-                "Vice City Pack DLC {state} · removed the LARP_OWNED override that was blocking your DLC choices"
-            )
-        );
-        let (env, _) = frontier::v07_env(&a.root, &disk, &frontier::Host::default())?;
-        assert!(!env.contains_key("LARP_OWNED"), "{list}");
-
-        frame(&mut a)?;
-        click(&mut a, HOME_DLC_ULTIMATE)?;
-        let disk = saved(&a)?;
-        assert_eq!(disk.addons.ultimate_edition, !ultimate_shown, "{list}");
-        assert_eq!(disk.addons.vice_city_pack, !vice_city_shown, "{list}");
-        let state = if ultimate_shown {
-            "disabled"
-        } else {
-            "enabled"
-        };
-        assert_eq!(a.message, format!("Ultimate Edition DLC {state}"));
-    }
-    Ok(())
-}
-
-#[test]
-fn a_built_in_dlc_listed_in_extra_ids_turns_off_from_home_and_pre_launch() -> Result<()> {
+fn the_f10_menu_style_row_sits_after_the_fps_monitor_style_and_saves_classic() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    a.save_now("Listed DLC", |c| {
-        c.addons.extra_ids = vec!["9PLVSSH8849X".into(), "CUSTOM77".into()];
-        Ok(())
-    })?;
-    drop(a);
-    let mut a = reopened_at_home(d.path())?;
-    assert!(a.home_dlc_owned(HOME_DLC_VICE_CITY) && !a.cfg.addons.vice_city_pack);
-
-    click(&mut a, HOME_DLC_VICE_CITY)?;
-    assert_eq!(a.message, "Vice City Pack DLC disabled");
-    assert!(!a.home_dlc_owned(HOME_DLC_VICE_CITY));
-    let disk = saved(&a)?;
-    assert!(!disk.addons.vice_city_pack && !disk.addons.ultimate_edition);
-    assert_eq!(disk.addons.extra_ids, ["CUSTOM77"]);
-    assert_eq!(disk.owned_addon_ids(), ["CUSTOM77"]);
-    assert!(!fs::read_to_string(a.root.join("lmb.toml"))?.contains("9PLVSSH8849X"));
-
-    frame(&mut a)?;
-    click(&mut a, HOME_DLC_VICE_CITY)?;
-    assert!(a.home_dlc_owned(HOME_DLC_VICE_CITY));
-    let disk = saved(&a)?;
-    assert!(disk.addons.vice_city_pack);
-    assert_eq!(disk.addons.extra_ids, ["CUSTOM77"]);
-
-    a.save_now("Listed DLC", |c| {
-        c.addons.extra_ids = vec!["custom77, 9pn4llbr8rch".into()];
-        Ok(())
-    })?;
-    drop(a);
-    let mut a = reopened_at_home(d.path())?;
-    assert!(a.home_dlc_owned(HOME_DLC_ULTIMATE) && !a.cfg.addons.ultimate_edition);
-    click(&mut a, NAV + 6)?;
-    frame(&mut a)?;
-    show(&mut a, "ultimate_edition")?;
-    click(&mut a, row_id("ultimate_edition"))?;
-    a.flush()?;
-    let disk = saved(&a)?;
-    assert!(disk.addons.ultimate_edition && disk.addons.vice_city_pack);
-    assert_eq!(disk.addons.extra_ids, ["CUSTOM77"]);
-    show(&mut a, "ultimate_edition")?;
-    click(&mut a, row_id("ultimate_edition"))?;
-    a.flush()?;
-    let disk = saved(&a)?;
-    assert!(!disk.addons.ultimate_edition && disk.addons.vice_city_pack);
-    assert_eq!(disk.owned_addon_ids(), ["9PLVSSH8849X", "CUSTOM77"]);
-    assert!(
-        !fs::read_to_string(a.root.join("lmb.toml"))?
-            .to_ascii_uppercase()
-            .contains("9PN4LLBR8RCH")
+    assert_eq!(a.cfg.ui.overlay_style, "modern");
+    let row = ROWS[key("overlay_style")];
+    assert_eq!(key("overlay_style"), key("perf_overlay_style") + 1);
+    assert_eq!(row.section, Section::Overlay);
+    assert_eq!(row.default(), "modern");
+    assert_eq!(
+        row.choices(),
+        [
+            ("modern".to_owned(), "Modern (v0.8)".to_owned()),
+            ("classic".to_owned(), "Classic (Legacy OG)".to_owned()),
+        ]
     );
+    assert!(row.about.contains("original OG F10 settings menu"));
+    assert!(row.about.contains("multi-language"));
+    assert!(row.about.contains("Press M"));
+
+    a.goto(Page::Overlay);
+    frame(&mut a)?;
+    a.set_row(key("overlay_style"), "classic")?;
+    a.flush()?;
+    let disk = saved(&a)?;
+    assert_eq!(disk.ui.overlay_style, "classic");
+    assert_eq!(row.get(&disk), "classic");
+    let (env, _) = frontier::v07_env(&a.root, &disk, &frontier::Host::default())?;
+    assert!(!env.contains_key("LARP_OVERLAY_STYLE"), "the launcher never locks the F10 style row");
+
+    a.set_row(key("overlay_style"), "modern")?;
+    a.flush()?;
+    assert_eq!(saved(&a)?.ui.overlay_style, "modern");
     Ok(())
 }
 
 #[test]
-fn home_dlc_chips_toggle_addons_and_recomplauncher_manifest_is_valid() -> Result<()> {
-    let d = tempfile::tempdir()?;
-    let mut a = app(d.path())?;
-    a.goto(Page::Home);
-    frame(&mut a)?;
-
-    assert!(!a.cfg.addons.ultimate_edition);
-    assert!(!a.cfg.addons.vice_city_pack);
-    click(&mut a, HOME_DLC_ULTIMATE)?;
-    click(&mut a, HOME_DLC_VICE_CITY)?;
-    let disk = saved(&a)?;
-    assert!(disk.addons.ultimate_edition);
-    assert!(disk.addons.vice_city_pack);
-    let owned = disk.owned_addon_ids();
-    assert!(owned.contains(&larp_settings::lmb_config::ADDON_ULTIMATE_EDITION.to_string()));
-    assert!(owned.contains(&larp_settings::lmb_config::ADDON_VICE_CITY_PACK.to_string()));
-
+fn recomplauncher_manifest_is_valid() -> Result<()> {
     // Verify official recomplauncher.json at workspace root (#148)
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recomplauncher.json");
     let raw = fs::read(&manifest_path).context("recomplauncher.json missing at workspace root")?;
@@ -2452,18 +2438,22 @@ fn preset_import_export_custom_exe_bypass_and_portable_cache_work_end_to_end() -
     assert!(port.join("pack.data").is_file());
 
     click(&mut a, BACK)?;
+    assert_eq!(a.page, Page::Tools);
+    a.goto(Page::Graphics);
     frame(&mut a)?;
     assert_eq!(click(&mut a, PRESET_IMPORT)?, Action::PickPresetImport);
     assert_eq!(click(&mut a, PRESET_EXPORT)?, Action::None);
-    assert!(
-        fs::read_dir(d.path())?
-            .filter_map(std::result::Result::ok)
-            .any(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("lmb-preset-")
-            })
+    let exported = fs::read_dir(d.path())?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("lmb-preset-"))
+        })
+        .context("No exported preset")?;
+    assert_eq!(
+        a.message,
+        format!("Preset exported to {}", exported.display())
     );
 
     let preset_path = d.path().join("community.toml");
@@ -2495,6 +2485,8 @@ bvh_quality = 'ultra'
     assert!(!exported.contains("cache_dir"));
 
     assert!(!a.cfg.launcher.allow_custom_binary);
+    a.goto(Page::Tools);
+    frame(&mut a)?;
     click(&mut a, ALLOW_CUSTOM_EXE)?;
     assert!(a.cfg.launcher.allow_custom_binary);
     assert!(saved(&a)?.launcher.allow_custom_binary);
@@ -2642,6 +2634,10 @@ fn gui_update_rollback_button_restores_previous_version_and_lmb_toml() -> Result
     a.goto(Page::PreLaunch);
     frame(&mut a)?;
     click(&mut a, UPDATE_ROLLBACK)?;
+    a.input(Input::Key(27))?;
+    assert!(a.confirm.is_none() && !a.busy() && a.page == Page::PreLaunch);
+    assert!(a.rollback.is_some());
+    confirm_click(&mut a, UPDATE_ROLLBACK)?;
     finish_task(&mut a)?;
 
     assert!(a.rollback.is_none());
@@ -2734,5 +2730,2501 @@ fn large_pages_ui_renders_active_button_and_post_uac_states() -> Result<()> {
             "GrantedRebootAndRunAsAdmin must replace button with non-looping admin notice on {page:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn fps_cap_slider_supports_expanded_hit_area_drag_and_clamping() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.goto(Page::Display);
+    frame(&mut a)?;
+    show(&mut a, "frame_rate")?;
+    let rate_idx = key("frame_rate");
+    let rate_id = ROW + rate_idx as u32;
+    let track = a
+        .hits
+        .iter()
+        .find(|h| h.node == rate_id && h.part == Part::SliderTrack)
+        .unwrap()
+        .rect;
+    assert!(track.h >= 30.0, "expected expanded slider hit height, got {}", track.h);
+
+    // Press off-center vertically inside expanded target (outside legacy 6px strip).
+    let start_y = track.y + 4.0;
+    a.input(Input::Down(track.x + track.w * 0.5, start_y))?;
+    assert_eq!(a.cfg.display.frame_rate, 500);
+
+    // Drag vertically far outside the track bounds to 144 fps.
+    a.input(Input::Move(track.x + track.w * 0.144, start_y - 60.0))?;
+    assert_eq!(a.cfg.display.frame_rate, 144);
+
+    // Drag past left edge and release -> clamps to 0.
+    a.input(Input::Move(track.x - 100.0, start_y + 80.0))?;
+    assert_eq!(a.cfg.display.frame_rate, 0);
+    a.input(Input::Up(track.x - 100.0, start_y + 80.0))?;
+    assert_eq!(a.cfg.display.frame_rate, 0);
+
+    // Grab knob overhang at 0 and drag past right edge -> clamps to 1000.
+    frame(&mut a)?;
+    let knob = a
+        .hits
+        .iter()
+        .find(|h| h.node == rate_id && h.part == Part::SliderKnob)
+        .unwrap()
+        .rect;
+    a.input(Input::Down(knob.x + 2.0, knob.y + 2.0))?;
+    a.input(Input::Move(track.right() + 100.0, knob.y + 90.0))?;
+    assert_eq!(a.cfg.display.frame_rate, 1000);
+    a.input(Input::Up(track.right() + 100.0, knob.y + 90.0))?;
+    assert_eq!(a.cfg.display.frame_rate, 1000);
+    Ok(())
+}
+
+#[test]
+fn fps_cap_slider_releases_on_capture_loss_before_hover_or_next_click() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.goto(Page::Display);
+    frame(&mut a)?;
+    show(&mut a, "frame_rate")?;
+    let track = a
+        .hits
+        .iter()
+        .find(|h| h.node == row_id("frame_rate") && h.part == Part::SliderTrack)
+        .unwrap()
+        .rect;
+    let y = track.y + track.h * 0.5;
+    a.input(Input::Down(track.x + track.w * 0.5, y))?;
+    assert_eq!(a.cfg.display.frame_rate, 500);
+    a.clear_pointer(false);
+    a.input(Input::Move(track.x + track.w * 0.25, y))?;
+    assert_eq!(a.cfg.display.frame_rate, 500);
+    click(&mut a, NAV)?;
+    assert_eq!(a.page, Page::Home);
+    assert_eq!(a.cfg.display.frame_rate, 500);
+    Ok(())
+}
+
+#[test]
+fn wine_skips_heap_action_and_allows_play_without_blocking() -> Result<()> {
+    let _wine = nv_heap::override_wine_for_test(true);
+    let d = tempfile::tempdir()?;
+    let mut a = fixture(d.path(), None, d.path().join("art"))?;
+    a.hw.vendor = Some(0x10de);
+    a.hw.dedicated_mib = Some(24 * 1024);
+    assert_eq!(a.activate(HEAP, 1, None)?, Action::None);
+    assert_eq!(a.heap_status, nv_heap::WINE_SKIP_STATUS);
+    assert!(a.task.is_none());
+    a.first_steam = false;
+    a.goto(Page::Setup(3));
+    assert_eq!(a.activate(PLAY, 1, None)?, Action::Play);
+    Ok(())
+}
+
+#[test]
+fn shipped_preset_stamps_survive_upgrade_and_personal_edits() -> Result<()> {
+    for version in ["v0.8.0", "v0.8.1"] {
+        for (name, label) in [
+            ("ps5_pro", "PS5 Pro"),
+            ("series_x", "Series X"),
+            ("series_s", "Series S"),
+            ("low_spec_8gb", "Low-Spec 8GB"),
+            ("high_end_pc", "High-End PC"),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(version)
+                .join(format!("{name}.toml"));
+            let text = fs::read_to_string(path)?;
+            let original = LmbDoc::parse(&text);
+            let stored = original
+                .get("meta", "launcher_preset_settings")
+                .unwrap()
+                .as_str()
+                .unwrap();
+            let computed = match version {
+                "v0.8.0" => preset_library::legacy_v080_settings_fingerprint(&original),
+                _ => preset_library::legacy_v081_settings_fingerprint(&original),
+            };
+            assert_eq!(computed, stored, "{version} {name}");
+
+            let d = tempfile::tempdir()?;
+            let mut a = fixture(d.path(), None, d.path().join("art"))?;
+            a.hw.dedicated_mib = Some(16 * 1024);
+            let config = d.path().join("lmb.toml");
+            fs::write(&config, &text)?;
+            a.reload_cfg();
+            assert_eq!(a.preset_label(), label, "{version} before migration");
+            assert_eq!(fs::read_to_string(&config)?, text);
+
+            ship(&mut a, "v0.8.2", None, None);
+            let disk = LmbDoc::parse(&fs::read_to_string(&config)?);
+            let current = preset_library::settings_fingerprint(&disk);
+            assert_ne!(stored, current);
+            assert_eq!(
+                disk.get("meta", "launcher_preset_settings")
+                    .and_then(|v| v.as_str()),
+                Some(current.as_str()),
+                "{version} {name}"
+            );
+            if version == "v0.8.0" && name == "low_spec_8gb" {
+                assert_eq!(
+                    original.get("graphics", "ui_half").unwrap().as_str(),
+                    Some("half")
+                );
+                assert_eq!(
+                    disk.get("graphics", "ui_half").unwrap().as_str(),
+                    Some("default")
+                );
+            }
+            assert_eq!(a.preset_label(), label, "{version} after migration");
+
+            a.set_row(key("gamma"), "22")?;
+            a.set_row(key("prompts"), "xbox")?;
+            a.flush()?;
+            a.reload_cfg();
+            assert_eq!(a.cfg.controls.prompts, "xbox");
+            assert_eq!(a.preset_label(), label, "{version} personal edits");
+
+            a.set_row(key("upscaler_mode"), "perf")?;
+            a.flush()?;
+            a.reload_cfg();
+            assert_eq!(
+                a.preset_label(),
+                format!("{label} (modified)"),
+                "{version} quality edit"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn low_spec_v080_via_v081_to_v082_preserves_preset_label() -> Result<()> {
+    const V080_LOW_SPEC_STAMP: &str =
+        "d9ff72afad05afc95b4bdcb928498273ffb187f735e7b3f8917f589bedb2c0f7";
+    let mut doc = LmbDoc::parse(include_str!(
+        "../../tests/fixtures/v0.8.0/low_spec_8gb.toml"
+    ));
+    assert_eq!(
+        doc.get("meta", "launcher_preset_settings")
+            .and_then(|v| v.as_str()),
+        Some(V080_LOW_SPEC_STAMP)
+    );
+    // Simulate v0.8.1 migrating ui_half = "half" -> "default" without updating the v0.8.0 stamp.
+    larp_settings_core::toml::migrate_in_place(&mut doc);
+    assert_eq!(
+        doc.get("graphics", "ui_half").and_then(|v| v.as_str()),
+        Some("default")
+    );
+    assert_eq!(
+        doc.get("meta", "launcher_preset_settings")
+            .and_then(|v| v.as_str()),
+        Some(V080_LOW_SPEC_STAMP)
+    );
+    assert_ne!(
+        preset_library::legacy_v080_settings_fingerprint(&doc),
+        V080_LOW_SPEC_STAMP
+    );
+    assert_ne!(
+        preset_library::legacy_v081_settings_fingerprint(&doc),
+        V080_LOW_SPEC_STAMP
+    );
+    assert_eq!(
+        preset_library::preset_stamp(&doc),
+        preset_library::PresetStamp::Legacy
+    );
+
+    let d = tempfile::tempdir()?;
+    let mut a = fixture(d.path(), None, d.path().join("art"))?;
+    a.hw.dedicated_mib = Some(8 * 1024);
+    let config = d.path().join("lmb.toml");
+    let v081_text = doc.to_toml();
+    fs::write(&config, &v081_text)?;
+
+    a.reload_cfg();
+    assert_eq!(a.active_preset(), "low_spec_8gb");
+    assert_eq!(a.preset_label(), "Low-Spec 8GB");
+    assert_eq!(fs::read_to_string(&config)?, v081_text);
+
+    ship(&mut a, "v0.8.2", None, None);
+    let disk = LmbDoc::parse(&fs::read_to_string(&config)?);
+    let current = preset_library::settings_fingerprint(&disk);
+    assert_ne!(current, V080_LOW_SPEC_STAMP);
+    assert_eq!(
+        disk.get("meta", "launcher_preset_settings")
+            .and_then(|v| v.as_str()),
+        Some(current.as_str())
+    );
+    assert_eq!(a.active_preset(), "low_spec_8gb");
+    assert_eq!(a.preset_label(), "Low-Spec 8GB");
+
+    a.set_row(key("gamma"), "22")?;
+    a.set_row(key("prompts"), "xbox")?;
+    a.flush()?;
+    a.reload_cfg();
+    assert_eq!(a.preset_label(), "Low-Spec 8GB");
+
+    a.set_row(key("upscaler_mode"), "perf")?;
+    a.flush()?;
+    a.reload_cfg();
+    assert_eq!(a.preset_label(), "Low-Spec 8GB (modified)");
+
+    // Editing ui_half to "off" or changing a quality setting still fails the legacy stamp.
+    let mut ui_off = doc.clone();
+    ui_off.set("graphics", "ui_half", "off");
+    assert_eq!(
+        preset_library::preset_stamp(&ui_off),
+        preset_library::PresetStamp::Modified
+    );
+    let mut quality_edited = doc.clone();
+    quality_edited.set("graphics", "upscaler_mode", "perf");
+    assert_eq!(
+        preset_library::preset_stamp(&quality_edited),
+        preset_library::PresetStamp::Modified
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_or_missing_legacy_stamp_does_not_override_quality_edits() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = fixture(d.path(), None, d.path().join("art"))?;
+    let mut doc = LmbDoc::parse(include_str!(
+        "../../tests/fixtures/v0.8.0/low_spec_8gb.toml"
+    ));
+    doc.set("graphics", "upscaler_mode", "perf");
+    let config = d.path().join("lmb.toml");
+    fs::write(&config, doc.to_toml())?;
+    ship(&mut a, "v0.8.2", None, None);
+    assert_eq!(a.preset_label(), "Low-Spec 8GB (modified)");
+    assert_eq!(
+        saved(&a)?
+            .document()
+            .get("meta", "launcher_preset_settings"),
+        doc.get("meta", "launcher_preset_settings")
+    );
+    doc.remove("meta", "launcher_preset_settings");
+    fs::write(&config, doc.to_toml())?;
+    a.reload_cfg();
+    assert_eq!(a.preset_label(), "Low-Spec 8GB (modified)");
+    Ok(())
+}
+
+#[test]
+fn preset_label_keeps_personal_edits_and_marks_quality_edits_modified() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.hw.dedicated_mib = Some(16 * 1024);
+    a.preset(0)?; // PS5 Pro
+    assert_eq!(a.active_preset(), "ps5_pro");
+    assert_eq!(a.preset_label(), "PS5 Pro");
+    assert_eq!(a.selected(), Some(0));
+    assert_eq!(a.modified_base_index(), None);
+
+    // Personal edits (gamma, controller icons, card_budget) must not drop PS5 Pro label.
+    a.set_row(key("gamma"), "22")?;
+    a.set_row(key("prompts"), "xbox")?;
+    a.set_row(key("card_budget"), "8192")?;
+    assert_eq!(a.active_preset(), "ps5_pro");
+    assert_eq!(a.preset_label(), "PS5 Pro");
+    assert_eq!(a.selected(), Some(0));
+
+    // Editing a quality key retains "PS5 Pro (modified)" and marks its base card.
+    a.set_row(key("upscaler_mode"), "quality")?;
+    assert_eq!(a.active_preset(), "Custom");
+    assert_eq!(a.preset_label(), "PS5 Pro (modified)");
+    assert_eq!(a.value_label(key("profile")), "PS5 Pro (modified)");
+    assert_eq!(a.selected(), None);
+    assert_eq!(a.modified_base_index(), Some(0));
+    a.flush()?;
+    a.reload_cfg();
+    assert_eq!(a.preset_label(), "PS5 Pro (modified)");
+    assert_eq!(a.modified_base_index(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn cache_picker_replaces_overrides_and_only_moves_into_empty_folders() -> Result<()> {
+    for populated in [false, true] {
+        let d = tempfile::tempdir()?;
+        let mut a = app(d.path())?;
+        let src = d.path().join("old shaders");
+        let dst = d.path().join("new shaders");
+        pack(&src)?;
+        fs::create_dir(&dst)?;
+        if populated {
+            fs::write(dst.join("pack.data"), b"keep")?;
+        }
+        a.save_now("Override", |cfg| {
+            cfg.overrides
+                .insert("Larp_Cache_Dir".into(), src.display().to_string());
+            cfg.overrides.insert("LARP_KEEP".into(), "1".into());
+            Ok(())
+        })?;
+        a.load_config();
+        assert_eq!(a.cache_dir(), src);
+        a.choose_cache_dir(dst.clone())?;
+        assert_eq!(a.task.is_some(), !populated);
+        finish_task(&mut a)?;
+        assert_eq!(src.join("pack.data").exists(), populated);
+        let expected: &[u8] = if populated { b"keep" } else { b"cached" };
+        assert_eq!(fs::read(dst.join("pack.data"))?, expected);
+        assert_eq!(a.cache_bytes, expected.len() as u64);
+        let cfg = saved(&a)?;
+        assert_eq!(cfg.overrides.len(), 1);
+        assert_eq!(cfg.overrides["LARP_KEEP"], "1");
+        assert_eq!(Path::new(&cfg.meta.cache_dir), dst);
+        assert_eq!(a.cache_dir(), dst);
+        let (vars, _) = frontier::v07_env(&a.root, &cfg, &frontier::Host::default())?;
+        assert_eq!(Path::new(&vars["LARP_CACHE_DIR"]), dst);
+    }
+    Ok(())
+}
+
+fn assert_cache_switch_without_move(a: &mut AppState, src: &Path, dst: &Path) -> Result<()> {
+    a.save_now("Override", |cfg| {
+        cfg.overrides
+            .insert("larp_cache_dir".into(), src.display().to_string());
+        Ok(())
+    })?;
+    a.choose_cache_dir(dst.to_owned())?;
+    assert!(a.task.is_none());
+    assert!(
+        a.message.contains("old cache left in place"),
+        "{}",
+        a.message
+    );
+    let cfg = saved(a)?;
+    assert!(cfg.overrides.is_empty());
+    assert_eq!(Path::new(&cfg.meta.cache_dir), dst);
+    assert_eq!(a.cache_dir(), dst);
+    assert_eq!(fs::read(src.join("pack.data"))?, b"cached");
+    assert!(fs::read_dir(dst)?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn switching_from_a_mixed_folder_leaves_all_files_in_place() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let src = d.path().join("shared");
+    let dst = d.path().join("new");
+    pack(&src)?;
+    fs::write(src.join("notes.txt"), b"personal")?;
+    fs::create_dir(&dst)?;
+    assert_cache_switch_without_move(&mut a, &src, &dst)?;
+    assert_eq!(fs::read(src.join("notes.txt"))?, b"personal");
+    Ok(())
+}
+
+#[test]
+fn cache_picker_accepts_excluded_and_overlapping_paths_without_moving() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    for (from, to) in [
+        ("first", "Cache"),
+        ("Cache/second", "other"),
+        ("cache-v07", "cache-v07/nested"),
+    ] {
+        let src = d.path().join(from);
+        let dst = d.path().join(to);
+        pack(&src)?;
+        fs::create_dir_all(&dst)?;
+        assert_cache_switch_without_move(&mut a, &src, &dst)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_picker_saves_writable_destination_under_read_only_parent() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let src = d.path().join("old");
+    let parent = d.path().join("drive");
+    let dst = parent.join("LarpCache");
+    pack(&src)?;
+    fs::create_dir_all(&dst)?;
+    let original = parent.metadata()?.permissions();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555))?;
+    fs::write(dst.join("probe"), b"writable")?;
+    fs::remove_file(dst.join("probe"))?;
+    let result = assert_cache_switch_without_move(&mut a, &src, &dst);
+    fs::set_permissions(&parent, original)?;
+    result?;
+    assert_eq!(fs::read_dir(parent)?.count(), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_picker_accepts_a_directory_link_without_moving() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let src = d.path().join("old");
+    let dst = d.path().join("link");
+    let target = d.path().join("target-dir");
+    pack(&src)?;
+    fs::create_dir(&target)?;
+    std::os::unix::fs::symlink(&target, &dst)?;
+    assert_cache_switch_without_move(&mut a, &src, &dst)?;
+    assert!(dst.is_symlink());
+    Ok(())
+}
+
+#[test]
+fn portable_and_reset_replace_cache_overrides_even_at_the_same_path() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let default = a.cache_dir();
+    let port = frontier::portable_cache_dir(&a.root, &a.cfg);
+    a.cfg
+        .overrides
+        .insert(" Larp_CACHE_Dir ".into(), port.display().to_string());
+    a.use_portable_cache()?;
+    assert!(a.cfg.overrides.is_empty());
+    assert!(a.is_portable_cache());
+    assert_eq!(Path::new(&saved(&a)?.meta.cache_dir), port);
+
+    for inherited in [false, true] {
+        let mut host = frontier::Host::default();
+        host.local = a.local_app_data.clone();
+        if inherited {
+            let parent = d.path().join("parent");
+            host.inherited
+                .insert("LARP_CACHE_DIR".into(), parent.display().to_string());
+            a.inherited_cache_dir = Some(parent);
+        }
+        a.save_now("Override", |cfg| {
+            cfg.overrides
+                .insert("larp_cache_dir".into(), port.display().to_string());
+            Ok(())
+        })?;
+        a.activate(CACHE_RESET, 1, None)?;
+        let cfg = saved(&a)?;
+        assert!(cfg.overrides.is_empty());
+        if inherited {
+            assert_eq!(Path::new(&cfg.meta.cache_dir), default);
+        } else {
+            assert!(cfg.meta.cache_dir.is_empty());
+        }
+        assert_eq!(a.cache_dir(), default);
+        let (vars, _) = frontier::v07_env(&a.root, &cfg, &host)?;
+        assert_eq!(Path::new(&vars["LARP_CACHE_DIR"]), a.cache_dir());
+    }
+    Ok(())
+}
+
+#[test]
+fn read_only_cache_actions_explain_why_they_failed() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.release = None;
+    for id in [CACHE_PICK, CACHE_PORTABLE, CACHE_RESET] {
+        assert_eq!(
+            a.activate(id, 1, None).unwrap_err().to_string(),
+            "Read only"
+        );
+    }
+    Ok(())
+}
+
+fn cold_install(root: &Path) -> Result<AppState> {
+    let mut a = app(root)?;
+    ship(&mut a, "v0.8.2", Some("v082"), Some(HASH_A));
+    a.smoke = false;
+    a.preset(0)?;
+    a.save_now("Legacy full prewarm", |c| {
+        c.graphics.prewarm_tier = "full".into();
+        c.meta.smart_prewarm_offered = false;
+        Ok(())
+    })?;
+    a.flush()?;
+    a.goto(Page::Home);
+    frame(&mut a)?;
+    Ok(a)
+}
+
+#[test]
+fn smart_prewarm_offer_saves_each_choice_before_play_and_never_repeats() -> Result<()> {
+    for choice in [USE_SMART, KEEP_FULL] {
+        let d = tempfile::tempdir()?;
+        let mut a = cold_install(d.path())?;
+        let stamp = preset_library::settings_fingerprint(&a.settings);
+        assert_eq!(click(&mut a, PLAY)?, Action::None);
+        assert!(a.smart_offer);
+        assert_eq!(a.focus, KEEP_FULL);
+        assert!(!saved(&a)?.meta.smart_prewarm_offered);
+        for (w, h) in [(1280, 800), (1024, 680)] {
+            a.paint(OutputSpec::new(w, h, 1))?;
+            a.soft_publish();
+            assert_eq!(
+                a.hits.iter().map(|h| h.node).collect::<Vec<_>>(),
+                [USE_SMART, KEEP_FULL]
+            );
+            for hit in a.hits.iter() {
+                let x = hit.rect.x + hit.rect.w / 2.;
+                let y = hit.rect.y + hit.rect.h / 2.;
+                assert_eq!(
+                    a.hits.test(x, y, a.displayed, a.mask).unwrap().node,
+                    hit.node
+                );
+            }
+        }
+        assert_eq!(click(&mut a, choice)?, Action::Play);
+        assert!(!a.smart_offer);
+        let cfg = saved(&a)?;
+        assert!(cfg.meta.smart_prewarm_offered);
+        let tier = if choice == USE_SMART { "smart" } else { "full" };
+        assert_eq!(cfg.graphics.prewarm_tier, tier);
+        assert_eq!(
+            cfg.document()
+                .get("graphics", "prewarm_tier")
+                .and_then(|v| v.as_str()),
+            Some(tier)
+        );
+        assert_eq!(preset_library::settings_fingerprint(&cfg.document()), stamp);
+        assert_eq!(
+            preset_library::preset_stamp(&cfg.document()),
+            preset_library::PresetStamp::Current
+        );
+        let (vars, _) = frontier::v07_env(&a.root, &cfg, &frontier::Host::default())?;
+        assert_eq!(
+            vars.get("LARP_PREWARM_TIER").map(String::as_str),
+            (choice == USE_SMART).then_some("smart")
+        );
+        a.reload_cfg();
+        assert_eq!(a.activate(PLAY, 1, None)?, Action::Play);
+        assert!(!a.smart_offer);
+    }
+    Ok(())
+}
+
+#[test]
+fn smart_prewarm_offer_supports_keyboard_and_gamepad_and_blocks_background_actions() -> Result<()> {
+    for (navigate, choose, tier) in [
+        (Input::Key(9), Input::Key(27), "full"),
+        (Input::Pad(4), Input::Pad(8192), "full"),
+        (Input::Pad(4), Input::Pad(4096), "smart"),
+        (Input::Key(37), Input::Key(13), "smart"),
+    ] {
+        let d = tempfile::tempdir()?;
+        let mut a = cold_install(d.path())?;
+        assert_eq!(a.input(Input::Key(13))?, Action::None);
+        frame(&mut a)?;
+        a.input(Input::Search)?;
+        a.input(Input::Pad(512))?;
+        assert_eq!(a.page, Page::Home);
+        a.input(navigate)?;
+        assert_eq!(a.focus, USE_SMART);
+        assert_eq!(a.input(choose)?, Action::Play);
+        let cfg = saved(&a)?;
+        assert_eq!(cfg.graphics.prewarm_tier, tier);
+        assert!(cfg.meta.smart_prewarm_offered);
+    }
+    Ok(())
+}
+
+#[test]
+fn smart_prewarm_offer_does_not_repeat_after_a_failed_save() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = cold_install(d.path())?;
+    assert_eq!(click(&mut a, PLAY)?, Action::None);
+    let lock = core::lock(d.path(), ".launcher-start.lock")?;
+    assert!(a.activate(USE_SMART, 1, None).is_err());
+    drop(lock);
+    assert!(!a.smart_offer && !a.cfg.meta.smart_prewarm_offered);
+    assert_eq!(saved(&a)?.graphics.prewarm_tier, "full");
+    assert_eq!(a.activate(PLAY, 1, None)?, Action::Play);
+    assert!(!a.smart_offer);
+    Ok(())
+}
+
+#[test]
+fn smart_prewarm_offer_allows_play_with_read_only_settings() -> Result<()> {
+    for choice in [USE_SMART, KEEP_FULL, 0] {
+        let d = tempfile::tempdir()?;
+        let mut a = cold_install(d.path())?;
+        let path = d.path().join("lmb.toml");
+        let before = fs::read(&path)?;
+        let original = path.metadata()?.permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&path, read_only)?;
+
+        assert_eq!(click(&mut a, PLAY)?, Action::None);
+        assert!(a.smart_offer);
+        frame(&mut a)?;
+        let answer = if choice == 0 {
+            a.input(Input::Key(27))
+        } else {
+            click(&mut a, choice)
+        };
+        assert!(answer.is_err() && a.save_error.is_some());
+        assert!(!a.smart_offer && !a.cfg.meta.smart_prewarm_offered);
+        assert_eq!(a.cfg.graphics.prewarm_tier, "full");
+        frame(&mut a)?;
+        assert_eq!(click(&mut a, PLAY)?, Action::Play);
+        assert!(!a.smart_offer);
+        assert_eq!(fs::read(&path)?, before);
+        fs::set_permissions(&path, original)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn smart_prewarm_offer_skips_warm_smoke_overridden_and_manual_choices() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = cold_install(d.path())?;
+    a.smoke = true;
+    assert_eq!(a.activate(PLAY, 1, None)?, Action::Play);
+    a.smoke = false;
+    a.cache_bytes = 10;
+    assert_eq!(a.activate(PLAY, 1, None)?, Action::Play);
+    a.cache_bytes = 0;
+    pack(&a.cache_dir())?;
+    assert_eq!(a.activate(PLAY, 1, None)?, Action::Play);
+    fs::remove_file(a.cache_dir().join("pack.data"))?;
+    a.cfg
+        .overrides
+        .insert("LARP_PREWARM_TIER".into(), "fast".into());
+    assert_eq!(a.activate(PLAY, 1, None)?, Action::Play);
+    a.cfg.overrides.remove("LARP_PREWARM_TIER");
+    for tier in ["smart", "essential", "fast", "off"] {
+        a.cfg.graphics.prewarm_tier = tier.into();
+        assert_eq!(a.activate(PLAY, 1, None)?, Action::Play);
+    }
+    assert!(!a.cfg.meta.smart_prewarm_offered);
+    a.reload_cfg();
+    a.goto(Page::Shader);
+    a.activate(row_id("prewarm_tier"), 1, None)?;
+    a.activate(row_id("prewarm_tier"), -1, None)?;
+    a.flush()?;
+    assert_eq!(saved(&a)?.graphics.prewarm_tier, "full");
+    assert!(saved(&a)?.meta.smart_prewarm_offered);
+    a.goto(Page::Home);
+    assert_eq!(a.activate(PLAY, 1, None)?, Action::Play);
+    Ok(())
+}
+
+#[test]
+fn shader_page_controls_persist_without_changing_the_preset() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.preset(0)?;
+    a.flush()?;
+    let stamp = preset_library::settings_fingerprint(&a.settings);
+    let host = frontier::Host::default();
+    let (mut baseline, _) = frontier::v07_env(&a.root, &saved(&a)?, &host)?;
+    assert_eq!(
+        baseline.remove("LARP_PREWARM_TIER").as_deref(),
+        Some("smart")
+    );
+    assert!(!baseline.contains_key("LARP_PIPELINE_WORKERS"));
+    a.goto(Page::Shader);
+    let prewarm = rows::index("prewarm_tier");
+    assert_eq!(a.value_label(prewarm), "Smart (Recommended)");
+    for (tier, speed) in [
+        ("essential", "max"),
+        ("fast", "high"),
+        ("off", "low"),
+        ("full", "auto"),
+        ("smart", "auto"),
+    ] {
+        for (w, h) in [(1280, 800), (1024, 680)] {
+            a.paint(OutputSpec::new(w, h, 1))?;
+            a.soft_publish();
+            for id in [row_id("prewarm_tier"), row_id("compile_speed")] {
+                assert!(parts(&a, id).contains(&Part::StepRight));
+                for hit in a.hits.iter().filter(|hit| hit.node == id) {
+                    let x = hit.rect.x + hit.rect.w * 0.5;
+                    let y = hit.rect.y + hit.rect.h * 0.5;
+                    let got = a.hits.test(x, y, a.displayed, a.mask).unwrap();
+                    assert_eq!((got.node, got.part), (id, hit.part));
+                }
+            }
+        }
+        click(&mut a, row_id("prewarm_tier"))?;
+        if tier == "smart" {
+            assert_eq!(a.value_label(prewarm), "Smart (Recommended)");
+        } else {
+            click(&mut a, row_id("compile_speed"))?;
+        }
+        a.flush()?;
+        let cfg = saved(&a)?;
+        assert_eq!(cfg.graphics.prewarm_tier, tier);
+        assert_eq!(cfg.graphics.compile_speed, speed);
+        assert_eq!(preset_library::settings_fingerprint(&cfg.document()), stamp);
+        assert_eq!(
+            preset_library::preset_stamp(&cfg.document()),
+            preset_library::PresetStamp::Current
+        );
+        let (mut vars, _) = frontier::v07_env(&a.root, &cfg, &host)?;
+        assert_eq!(
+            vars.remove("LARP_PREWARM_TIER").as_deref(),
+            (tier == "smart").then_some("smart")
+        );
+        assert_eq!(
+            vars.remove("LARP_PIPELINE_WORKERS").as_deref(),
+            (speed != "auto").then_some(speed)
+        );
+        assert_eq!(vars, baseline);
+    }
+    Ok(())
+}
+
+#[test]
+fn cache_dir_ui_matches_v07_env_for_inherited_parent_cache() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let parent = d.path().join("env-cache");
+    a.inherited_cache_dir = Some(parent.clone());
+    let mut host = frontier::Host::default();
+    host.local = a.local_app_data.clone();
+    host.inherited
+        .insert("LARP_CACHE_DIR".into(), parent.to_string_lossy().into_owned());
+    let (vars, _) = frontier::v07_env(&a.root, &a.cfg, &host)?;
+    assert_eq!(a.cache_dir(), PathBuf::from(&vars["LARP_CACHE_DIR"]));
+    assert_eq!(a.cache_dir(), parent);
+    Ok(())
+}
+
+#[test]
+fn fit_does_not_pretruncate_long_strings_at_150_chars() {
+    let mut packet = larp_ui::primitives::FramePacket::with_capacity();
+    packet.reset(OutputSpec::new(1280, 800, 1), 1);
+    let mut text = larp_ui::text::TextSystem::new();
+    text.set_scale(1.0);
+    let mut p = larp_ui::views::Painter::new(&mut packet, &mut text);
+    p.s = 1.0;
+    let long = "a".repeat(220);
+    assert_eq!(paint::fit(&mut p, &long, 4000.0, design::font::LABEL), long);
+    let clipped = paint::fit(&mut p, &long, 120.0, design::font::LABEL);
+    assert!(clipped.ends_with('…'));
+    assert!(clipped.len() < long.len());
+}
+
+#[test]
+fn sun_shadow_sharpness_row_persistence_env_and_preset_invariance() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let idx = key("sun_shadow_sharpness");
+    assert_eq!(idx, key("directional_shadow_quality") + 1);
+    let row = ROWS[idx];
+    assert_eq!(row.section, Section::Core);
+    assert_eq!(row.title, "Sun shadow sharpness");
+    assert_eq!(row.default(), "100");
+    assert_eq!(row.help, "Can be changed in F10 during play.");
+    assert!(row.about.contains("100 = stock"));
+    assert_eq!(
+        row.choices(),
+        [
+            ("100".to_owned(), "100%".to_owned()),
+            ("150".to_owned(), "150%".to_owned()),
+            ("200".to_owned(), "200%".to_owned()),
+            ("300".to_owned(), "300%".to_owned()),
+            ("400".to_owned(), "400%".to_owned()),
+            ("500".to_owned(), "500%".to_owned()),
+            ("700".to_owned(), "700%".to_owned()),
+            ("1000".to_owned(), "1000%".to_owned()),
+            ("2000".to_owned(), "2000%".to_owned()),
+        ]
+    );
+    assert_eq!(row.get(&a.cfg), "100");
+
+    let (default_env, _) = frontier::v07_env(&a.root, &a.cfg, &frontier::Host::default())?;
+    assert!(!default_env.contains_key("LARP_SUN_SHADOW_SHARPNESS"));
+
+    a.goto(Page::Graphics);
+    frame(&mut a)?;
+    a.set_row(idx, "1000")?;
+    a.flush()?;
+    let reloaded = saved(&a)?;
+    assert_eq!(row.get(&reloaded), "1000");
+    assert_eq!(
+        reloaded
+            .document()
+            .get("graphics", "sun_shadow_sharpness")
+            .and_then(|v| v.as_str()),
+        Some("1000")
+    );
+    let (set_env, _) = frontier::v07_env(&a.root, &reloaded, &frontier::Host::default())?;
+    assert!(!set_env.contains_key("LARP_SUN_SHADOW_SHARPNESS"));
+
+    let mut pinned = reloaded.clone();
+    pinned
+        .overrides
+        .insert("LARP_SUN_SHADOW_SHARPNESS".into(), "1000".into());
+    let (override_env, _) = frontier::v07_env(&a.root, &pinned, &frontier::Host::default())?;
+    assert_eq!(
+        override_env.get("LARP_SUN_SHADOW_SHARPNESS").map(String::as_str),
+        Some("1000")
+    );
+
+    a.set_row(idx, "100")?;
+    a.flush()?;
+    assert_eq!(row.get(&saved(&a)?), "100");
+
+    let mut ini_cfg = LmbConfig::default();
+    larp_settings::preset_io::import_preset_str(
+        &mut ini_cfg,
+        "sun_shadow_sharpness = 1000\n",
+        Some("sharp.ini"),
+    )?;
+    assert_eq!(
+        ini_cfg
+            .document()
+            .get("graphics", "sun_shadow_sharpness")
+            .and_then(|v| v.as_str()),
+        Some("1000")
+    );
+
+    a.hw.dedicated_mib = Some(16 * 1024);
+    for (preset_idx, label) in [
+        (0, "PS5 Pro"),
+        (1, "Series X"),
+        (2, "Series S"),
+        (3, "Low-Spec 8GB"),
+        (4, "High-End PC"),
+    ] {
+        a.preset(preset_idx)?;
+        assert_eq!(a.preset_label(), label);
+        assert_eq!(row.get(&a.cfg), "100");
+        a.set_row(idx, "1000")?;
+        assert_eq!(a.preset_label(), format!("{label} (modified)"));
+        a.set_row(idx, "100")?;
+        assert_eq!(a.preset_label(), label);
+    }
+
+    for version in ["v0.8.0", "v0.8.1"] {
+        for name in [
+            "ps5_pro",
+            "series_x",
+            "series_s",
+            "low_spec_8gb",
+            "high_end_pc",
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(version)
+                .join(format!("{name}.toml"));
+            let original = LmbDoc::parse(&fs::read_to_string(path)?);
+            assert_eq!(
+                preset_library::preset_stamp(&original),
+                preset_library::PresetStamp::Legacy,
+                "{version} {name}"
+            );
+            let mut at_default = original.clone();
+            at_default.set("graphics", "sun_shadow_sharpness", "100");
+            assert_eq!(
+                preset_library::preset_stamp(&at_default),
+                preset_library::PresetStamp::Legacy,
+                "{version} {name} default"
+            );
+            let mut edited = original.clone();
+            edited.set("graphics", "sun_shadow_sharpness", "1000");
+            assert_eq!(
+                preset_library::preset_stamp(&edited),
+                preset_library::PresetStamp::Modified,
+                "{version} {name} edited"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn native_setup_ready_state(root: &Path) -> native_setup_view::NativeSetupViewState {
+    let mut state = native_setup_view::NativeSetupViewState::new(Some(root.join("native-install")));
+    state.source_dir = Some(root.join("source-title"));
+    state.source_status = native_setup_view::SourceFolderStatus::Ready;
+    state.available_bytes = 128 * 1024 * 1024 * 1024;
+    state
+}
+
+#[test]
+fn native_setup_idle_fresh_renders_and_starts_or_toggles_shader_mode() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    a.open_native_setup(native_setup_ready_state(dir.path()));
+    frame(&mut a)?;
+
+    assert!(!parts(&a, native_setup_view::NATIVE_SETUP_START).is_empty());
+    assert!(parts(&a, native_setup_view::NATIVE_SETUP_RESUME).is_empty());
+    assert!(parts(&a, native_setup_view::NATIVE_SETUP_CANCEL).is_empty());
+    assert!(!parts(&a, native_setup_view::NATIVE_SETUP_SHADER_MODE).is_empty());
+
+    // Toggle Local Shader Setup mode: Runtime Compiler -> Local Baker
+    assert_eq!(
+        a.native_setup().shader_mode,
+        native_setup_view::ShaderSetupMode::RuntimeCompiler
+    );
+    click(&mut a, native_setup_view::NATIVE_SETUP_SHADER_MODE)?;
+    assert_eq!(
+        a.native_setup().shader_mode,
+        native_setup_view::ShaderSetupMode::LocalBaker
+    );
+    assert_eq!(
+        a.take_native_setup_actions(),
+        vec![SetupUiAction::ToggleShaderMode(
+            native_setup_view::ShaderSetupMode::LocalBaker
+        )]
+    );
+
+    // Mutate current item through native_setup_mut() and click Start Setup
+    a.native_setup_mut().current_item = "Ready to bake native packs".into();
+    frame(&mut a)?;
+    click(&mut a, native_setup_view::NATIVE_SETUP_START)?;
+    assert_eq!(a.take_native_setup_actions(), vec![SetupUiAction::StartSetup]);
+
+    // Verify HiDPI 2x scaling renders cleanly with no packet errors
+    a.paint(OutputSpec::new(2560, 1600, 2))?;
+    a.soft_publish();
+    assert!(!parts(&a, native_setup_view::NATIVE_SETUP_START).is_empty());
+    Ok(())
+}
+
+#[test]
+fn native_setup_partial_resume_23_of_57_renders_resume_action() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    let mut state = native_setup_ready_state(dir.path());
+    state.set_stage_status(
+        native_setup_view::SetupStageKind::ConvertExecutable,
+        SetupStageStatus::Done {
+            summary: "Converted executable".into(),
+        },
+    );
+    state.set_stage_status(
+        native_setup_view::SetupStageKind::BakeTexturePacks,
+        SetupStageStatus::Resumable {
+            done: 23,
+            total: 57,
+        },
+    );
+    a.open_native_setup(state);
+    frame(&mut a)?;
+
+    assert!(a.native_setup().has_partial_resume());
+    assert!(parts(&a, native_setup_view::NATIVE_SETUP_START).is_empty());
+    assert!(!parts(&a, native_setup_view::NATIVE_SETUP_RESUME).is_empty());
+
+    click(&mut a, native_setup_view::NATIVE_SETUP_RESUME)?;
+    assert_eq!(a.take_native_setup_actions(), vec![SetupUiAction::ResumeSetup]);
+    Ok(())
+}
+
+#[test]
+fn native_setup_active_baking_renders_progress_and_handles_cancel() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    let mut state = native_setup_ready_state(dir.path());
+    state.running = true;
+    state.elapsed_secs = 95;
+    state.current_item = "Baking texture pack 31/57".into();
+    state.set_stage_status(
+        native_setup_view::SetupStageKind::ConvertExecutable,
+        SetupStageStatus::Done {
+            summary: "Converted executable".into(),
+        },
+    );
+    state.set_stage_status(
+        native_setup_view::SetupStageKind::BakeTexturePacks,
+        SetupStageStatus::Running {
+            done: 31,
+            total: 57,
+            detail: "pack_031.txp".into(),
+        },
+    );
+    a.open_native_setup(state);
+    frame(&mut a)?;
+
+    // No dead Start/Resume/Browse/ShaderMode controls while baking
+    assert!(parts(&a, native_setup_view::NATIVE_SETUP_START).is_empty());
+    assert!(parts(&a, native_setup_view::NATIVE_SETUP_BROWSE_SOURCE).is_empty());
+    assert!(parts(&a, native_setup_view::NATIVE_SETUP_SHADER_MODE).is_empty());
+    assert!(parts(&a, BACK).is_empty());
+    assert!(!parts(&a, native_setup_view::NATIVE_SETUP_CANCEL).is_empty());
+
+    // Esc is ignored while setup is running
+    assert_eq!(a.input(Input::Key(27))?, Action::None);
+    assert_eq!(a.page, Page::NativeSetup);
+
+    click(&mut a, native_setup_view::NATIVE_SETUP_CANCEL)?;
+    assert!(a.native_setup().canceling);
+    assert_eq!(a.take_native_setup_actions(), vec![SetupUiAction::CancelSetup]);
+
+    // After cancel requested, Cancel button disappears (no dead control)
+    frame(&mut a)?;
+    assert!(parts(&a, native_setup_view::NATIVE_SETUP_CANCEL).is_empty());
+    Ok(())
+}
+
+#[test]
+fn native_setup_error_and_retry_recovers_to_resumable_state() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    let mut state = native_setup_ready_state(dir.path());
+    state.texture_packs_done = 14;
+    state.last_error = Some("Read error on source archive 15".into());
+    state.set_stage_status(
+        native_setup_view::SetupStageKind::BakeTexturePacks,
+        SetupStageStatus::Failed {
+            error: "Read error on source archive 15".into(),
+        },
+    );
+    a.open_native_setup(state);
+    frame(&mut a)?;
+
+    assert!(!parts(&a, native_setup_view::NATIVE_SETUP_RETRY).is_empty());
+    assert!(parts(&a, native_setup_view::NATIVE_SETUP_START).is_empty());
+
+    click(&mut a, native_setup_view::NATIVE_SETUP_RETRY)?;
+    assert_eq!(a.take_native_setup_actions(), vec![SetupUiAction::RetrySetup]);
+    assert!(!a.native_setup().has_error());
+    assert!(a.native_setup().has_partial_resume());
+
+    frame(&mut a)?;
+    assert!(!parts(&a, native_setup_view::NATIVE_SETUP_RESUME).is_empty());
+    Ok(())
+}
+
+#[test]
+fn native_setup_blocked_capabilities_and_advisory_rebar_behave_correctly() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+
+    // Low disk space blocks native setup.
+    let mut low_disk = native_setup_ready_state(dir.path());
+    low_disk.available_bytes = 22 * 1024 * 1024 * 1024;
+    low_disk.capabilities[4] = CapabilityBadge::required(
+        "disk_space",
+        "NTFS / Disk Space",
+        "Only 22 GiB free on target drive",
+        "Free space for the required texture packs.",
+    );
+    a.open_native_setup(low_disk);
+    frame(&mut a)?;
+    assert!(parts(&a, native_setup_view::NATIVE_SETUP_START).is_empty());
+    assert!(parts(&a, native_setup_view::NATIVE_SETUP_RESUME).is_empty());
+    assert!(!parts(&a, native_setup_view::NATIVE_SETUP_BROWSE_INSTALL).is_empty());
+    // Clicking a capability badge selects it cleanly
+    click(&mut a, native_setup_view::NATIVE_SETUP_BADGE_BASE + 4)?;
+    assert_eq!(a.native_setup().selected_badge, Some(4));
+
+    // 2. Missing ReBAR is Advisory -> Start Setup remains live
+    let mut no_rebar = native_setup_ready_state(dir.path());
+    no_rebar.capabilities[1] = CapabilityBadge::advisory(
+        "rebar",
+        "ReBAR / GPU Upload",
+        "Resizable BAR disabled",
+        "Enable Above 4G Decoding and Resizable BAR in BIOS for faster streaming.",
+    );
+    a.open_native_setup(no_rebar);
+    frame(&mut a)?;
+    assert!(!parts(&a, native_setup_view::NATIVE_SETUP_START).is_empty());
+    assert_eq!(a.native_setup().active_badge_index(None), Some(1));
+
+    // 3. Missing SM 6.6 Bindless when Required -> blocks Start Setup cleanly
+    let mut no_sm66 = native_setup_ready_state(dir.path());
+    no_sm66.capabilities[2] = CapabilityBadge::required(
+        "sm66",
+        "SM 6.6 Bindless",
+        "Shader Model 6.6 not reported by adapter",
+        "Install a DirectX 12 Ultimate driver supporting Shader Model 6.6 dynamic resources.",
+    );
+    a.open_native_setup(no_sm66);
+    frame(&mut a)?;
+    assert!(parts(&a, native_setup_view::NATIVE_SETUP_START).is_empty());
+    assert_eq!(a.native_setup().active_badge_index(None), Some(2));
+    Ok(())
+}
+
+#[test]
+fn native_setup_ready_to_play_triggers_play_and_settings_navigation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    let mut state = native_setup_ready_state(dir.path());
+    for kind in native_setup_view::SetupStageKind::ALL {
+        state.set_stage_status(
+            kind,
+            SetupStageStatus::Done {
+                summary: "Complete".into(),
+            },
+        );
+    }
+    state.ready_to_play = true;
+    a.open_native_setup(state);
+    frame(&mut a)?;
+
+    assert!(!parts(&a, native_setup_view::NATIVE_SETUP_PLAY).is_empty());
+    assert!(!parts(&a, native_setup_view::NATIVE_SETUP_SETTINGS).is_empty());
+    assert!(parts(&a, native_setup_view::NATIVE_SETUP_START).is_empty());
+
+    assert_eq!(click(&mut a, native_setup_view::NATIVE_SETUP_PLAY)?, Action::Play);
+    assert_eq!(a.take_native_setup_actions(), vec![SetupUiAction::Play]);
+
+    click(&mut a, native_setup_view::NATIVE_SETUP_SETTINGS)?;
+    assert_eq!(
+        a.take_native_setup_actions(),
+        vec![SetupUiAction::OpenSettings]
+    );
+    assert_eq!(a.page, Page::Graphics);
+    Ok(())
+}
+
+#[test]
+fn native_setup_page_runs_setup_and_reaches_direct_launch() -> Result<()> {
+    run_native_setup_page(false)
+}
+
+#[test]
+fn hosted_update_offers_native_setup_and_keeps_the_hosted_install_until_success() -> Result<()> {
+    run_native_setup_page(true)
+}
+
+struct Script {
+    in_conversion: mpsc::Sender<()>,
+    continue_conversion: Mutex<mpsc::Receiver<()>>,
+    pause_first_bake: AtomicBool,
+    in_bake: mpsc::Sender<()>,
+    wait_for_shader_cancel: AtomicBool,
+    fail_shaders: AtomicBool,
+    shader_profiles: Mutex<Vec<String>>,
+    packs_before_verify_pause: AtomicUsize,
+}
+
+impl setup::ToolRunner for Script {
+    fn run(
+        &self,
+        command: &setup::ToolCommand,
+        cancel: &AtomicBool,
+        output: &mut dyn FnMut(setup::ToolStream, &str),
+    ) -> Result<setup::ToolExit> {
+        let args = &command.args;
+        let path = |flag: &str| -> PathBuf {
+            let at = args.iter().position(|arg| arg == flag).unwrap();
+            PathBuf::from(&args[at + 1])
+        };
+        let mut say = |line: &str| output(setup::ToolStream::Stdout, line);
+        if command.tool == setup::Tool::ShaderBaker && args[0] != "--version" {
+            if self.wait_for_shader_cancel.load(Ordering::Relaxed) {
+                self.in_bake.send(())?;
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !cancel.load(Ordering::Relaxed) {
+                    ensure!(Instant::now() < deadline, "Shader bake was not canceled");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                return Err(setup::SetupCancelled.into());
+            }
+            if self.fail_shaders.load(Ordering::Relaxed) {
+                output(setup::ToolStream::Stderr, "the graphics card stopped");
+                return Ok(setup::ToolExit { code: Some(1) });
+            }
+            let baking = args[0] == "bake";
+            let report = serde_json::json!({
+                "record_format": setup::BINDLESS_RECORDS, "profile_name": "auto", "build_digest": "b",
+                "host_profile_digest": "h", "alias_build": "a", "variants_attempted": 1,
+                "variants_baked": 1, "variants_failed": 0, "variants_panicked": 0,
+                "dropped_puts": 0, "pack_entries": 1, "checked_variants": 1, "misses": 0,
+                "compiler_free": true, "passed": true,
+            });
+            if baking {
+                for name in setup::SHADER_PACK_FILES {
+                    fs::write(path("--out").join(name), name)?;
+                }
+                fs::write(path("--summary-out"), report.to_string())?;
+                let profile = path("--profile").to_string_lossy().into_owned();
+                self.shader_profiles.lock().unwrap().push(profile);
+            } else {
+                say(&report.to_string());
+            }
+            return Ok(setup::ToolExit { code: Some(0) });
+        }
+        match args[0].to_str().unwrap() {
+            "--version" => say("fixture 1.0"),
+            "convert" => {
+                say("[1/5] Preparing fixture executable");
+                self.in_conversion.send(())?;
+                self.continue_conversion
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20))?;
+                let root = path("--out-dir");
+                let source = path("--game-dir");
+                let runtime = fs::read(path("--runtime-dll"))?;
+                let hal = fs::read(path("--tools-dir").join(setup::HAL_DLL))?;
+                let source_hint = source.to_string_lossy().into_owned();
+                let mut hashes = serde_json::Map::new();
+                fs::create_dir_all(&root)?;
+                for (name, bytes) in [
+                    (setup::NATIVE_EXE, b"converted fixture".as_slice()),
+                    (setup::RUNTIME_DLL, runtime.as_slice()),
+                    (setup::HAL_DLL, hal.as_slice()),
+                    (setup::GAME_DIR_FILE, source_hint.as_bytes()),
+                ] {
+                    fs::write(root.join(name), bytes)?;
+                    hashes.insert(name.into(), format!("{:x}", Sha256::digest(bytes)).into());
+                }
+                let manifest = serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 1,
+                    "input_sha256": {
+                        "title_exe": format!("{:x}", Sha256::digest(fs::read(source.join(setup::SOURCE_EXE))?)),
+                    },
+                    "output_sha256": hashes,
+                    "flags": {"direct_boot": true, "skip_shaders": true},
+                }))?;
+                fs::write(root.join(setup::MANIFEST_FILE), &manifest)?;
+                fs::write(
+                    root.join(setup::MANIFEST_SHA_FILE),
+                    format!("{:x}\n", Sha256::digest(&manifest)),
+                )?;
+            }
+            "verify" => say("PASS"),
+            "verify-pack" => {
+                if self.packs_before_verify_pause.load(Ordering::Relaxed) == 0 {
+                    self.in_bake.send(())?;
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !cancel.load(Ordering::Relaxed) {
+                        ensure!(Instant::now() < deadline, "Verification was not canceled");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    return Err(setup::SetupCancelled.into());
+                }
+                self.packs_before_verify_pause.fetch_sub(1, Ordering::Relaxed);
+                say("verify-pack PASS NVTXP001");
+            }
+            "ttpf-bake" => {
+                let first_bake = self.pause_first_bake.swap(false, Ordering::Relaxed);
+                let folder = path("--out-dir").join("sub");
+                fs::create_dir_all(&folder)?;
+                for index in 0..55 {
+                    let pack = folder.join(format!("{index:02}.txp"));
+                    if first_bake && index == 37 {
+                        fs::write(pack.with_extension("txp.part"), b"incomplete")?;
+                        self.in_bake.send(())?;
+                        while !cancel.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        return Err(setup::SetupCancelled.into());
+                    }
+                    let kept = pack.exists();
+                    let mut header = [0; 128];
+                    header[..12].copy_from_slice(b"NVTXP001\x01\x00\x00\x00");
+                    header[16..20].copy_from_slice(&1u32.to_le_bytes());
+                    header[80..88].copy_from_slice(&128u64.to_le_bytes());
+                    header[96..].fill(1);
+                    if !kept {
+                        fs::write(&pack, header)?;
+                    }
+                    say(&format!(
+                        "TXP_COMPLETE {}",
+                        serde_json::json!({
+                            "archive": format!("sub/{index:02}.ttpf"),
+                            "kept": kept, "units": 1, "size": 128, "blake3": "01".repeat(32),
+                        })
+                    ));
+                }
+            }
+            action => bail!("Unexpected test tool action {action}"),
+        }
+        Ok(setup::ToolExit { code: Some(0) })
+    }
+}
+
+struct NativeFixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    source: PathBuf,
+    free_bytes: u64,
+    capabilities: probe::NativeCapabilities,
+    runner: Arc<Script>,
+    entered: mpsc::Receiver<()>,
+    resume: mpsc::Sender<()>,
+    bake_entered: mpsc::Receiver<()>,
+}
+
+impl NativeFixture {
+    fn new(hosted: bool) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let base = core::resolved_root(dir.path())?;
+        let root = base.join("install");
+        let source = base.join("source");
+        let tools = root.join(setup::TOOLS_DIR);
+        fs::create_dir_all(&tools)?;
+        for name in [
+            setup::CONVERTER,
+            setup::PE_TOOL,
+            setup::TEXTURE_BAKER,
+            setup::DETOURS_MANIFEST,
+            setup::SHADER_BAKER,
+            setup::RUNTIME_DLL,
+            setup::HAL_DLL,
+        ] {
+            fs::write(tools.join(name), name)?;
+        }
+        for name in setup::DIRECT_STORAGE_DLLS {
+            fs::write(root.join(name), name)?;
+        }
+        fs::write(
+            root.join(setup::RELEASE_MANIFEST),
+            r#"{"version":"0.8.3","shader_cache_epoch":"fixture"}"#,
+        )?;
+        fs::create_dir_all(source.join("sub"))?;
+        for (name, data) in [
+            (setup::SOURCE_EXE, "source fixture"),
+            (
+                setup::SOURCE_CONFIG,
+                "<Game><TitleId>1234ABCD</TitleId></Game>",
+            ),
+            (setup::SOURCE_SHADERS, "synthetic shader archive"),
+            ("content.rpf", "synthetic archive"),
+        ] {
+            fs::write(source.join(name), data)?;
+        }
+
+        for index in 0..55 {
+            fs::write(
+                source.join(format!("sub/{index:02}.ttpf")),
+                b"synthetic texture archive",
+            )?;
+        }
+
+        if hosted {
+            fs::create_dir_all(root.join("bin"))?;
+            fs::write(root.join("bin/larp.exe"), b"hosted fixture")?;
+            fs::write(root.join("bin/version.json"), br#"{"version":"0.8.1"}"#)?;
+            fs::create_dir(root.join("saves"))?;
+            fs::create_dir(root.join("mods"))?;
+            fs::write(root.join("saves/profile.sav"), b"saved progress")?;
+            fs::write(root.join("mods/addon.ini"), b"mod settings")?;
+
+            let mut cfg = LmbConfig::default();
+            cfg.launcher.allow_custom_binary = true;
+            cfg.meta.setup_done = true;
+            cfg.meta.game_dir = source.to_string_lossy().into_owned();
+            cfg.edit_document(|doc| {
+                doc.set("graphics", "upscaler", "off");
+                doc.set("personal", "saved_setting", "keep");
+            });
+            store::save_lmb(&root, &cfg, "fixture")?;
+            // The hosted launch checks for its dependencies beside the source executable.
+            for name in discover::GAME_FILES {
+                if !source.join(name).is_file() {
+                    fs::write(source.join(name), b"hosted dependency")?;
+                }
+            }
+        }
+        let free_bytes = 128 << 30;
+        let disk = probe::VolumeCapabilities {
+            file_system: probe::FileSystem::Ntfs,
+            free_bytes: Some(free_bytes),
+            nvme: Some(true),
+        };
+        let dll = probe::DllMetadata {
+            bytes: 20,
+            file_version: None,
+        };
+        let capabilities = probe::NativeCapabilities {
+            windows: Some(probe::WindowsBuild {
+                build: 26100,
+                revision: 1,
+            }),
+            gpu: Some(probe::GpuCapabilities::default()),
+            d3d12: probe::D3d12Runtime::Agility { sdk_version: 621 },
+            cpu: probe::CpuCapabilities {
+                avx2: true,
+                fma: true,
+                bmi2: true,
+                ..Default::default()
+            },
+            source: disk.clone(),
+            install: disk,
+            dstorage: Some(dll.clone()),
+            dstoragecore: Some(dll.clone()),
+            d3d12core: Some(dll),
+            pack_gpu_match: probe::PackGpuMatch::Absent,
+        };
+        let (in_conversion, entered) = mpsc::channel();
+        let (resume, continue_conversion) = mpsc::channel();
+        let (in_bake, bake_entered) = mpsc::channel();
+        let runner = Arc::new(Script {
+            in_conversion,
+            continue_conversion: Mutex::new(continue_conversion),
+            pause_first_bake: AtomicBool::new(!hosted),
+            in_bake,
+            wait_for_shader_cancel: AtomicBool::new(false),
+            fail_shaders: AtomicBool::new(true),
+            shader_profiles: Mutex::default(),
+            packs_before_verify_pause: AtomicUsize::new(usize::MAX),
+        });
+        Ok(Self {
+            _dir: dir,
+            root,
+            source,
+            free_bytes,
+            capabilities,
+            runner,
+            entered,
+            resume,
+            bake_entered,
+        })
+    }
+
+    fn open(&self) -> Result<AppState> {
+        let mut app = AppState::open(&self.root, self.root.join("art"), true)?;
+        self.use_tools(&mut app, self.capabilities.clone());
+        Ok(app)
+    }
+
+    fn use_tools(&self, app: &mut AppState, capabilities: probe::NativeCapabilities) {
+        app.use_native_test_tools(
+            Arc::new(probe::FixtureCapabilityProbe(capabilities)),
+            self.runner.clone(),
+        );
+    }
+
+    fn rescan(&self, app: &mut AppState, source: &Path) -> Result<()> {
+        app.choose_native_source(source.to_owned())?;
+        finish_scan(app)
+    }
+
+    fn set_up(&self) -> Result<AppState> {
+        let mut app = self.open()?;
+        self.rescan(&mut app, &self.source)?;
+        self.resume.send(())?;
+        app.activate_native_setup(NATIVE_SETUP_START)?;
+        finish_task(&mut app)?;
+        self.runner.pause_first_bake.store(false, Ordering::Relaxed);
+        app.activate_native_setup(NATIVE_SETUP_BAKE)?;
+        finish_task(&mut app)?;
+        ensure!(app.native_setup().ready_to_play, "{:?}", app.native_setup());
+        Ok(app)
+    }
+
+    fn reopen_ready(&self) -> Result<AppState> {
+        drop(self.set_up()?);
+        let mut app = self.open()?;
+        app.start_native_scan()?;
+        Ok(app)
+    }
+}
+
+fn finish_scan(app: &mut AppState) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.native_polling() {
+        ensure!(Instant::now() < deadline, "Installation check did not finish");
+        app.poll()?;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+fn run_native_setup_page(hosted: bool) -> Result<()> {
+    let fixture = NativeFixture::new(hosted)?;
+    let (root, source) = (fixture.root.as_path(), &fixture.source);
+    let mut app = AppState::open(root, root.join("art"), true)?;
+    let hosted_settings = if hosted {
+        assert_eq!(app.page, Page::Home);
+        assert_eq!(app.version, "0.8.3");
+        assert!(app.has_hosted_release());
+        frame(&mut app)?;
+        assert_eq!(click(&mut app, PLAY)?, Action::Play);
+        app.preflight()?;
+        let settings = fs::read(root.join("lmb.toml"))?;
+        assert_eq!(click(&mut app, OPEN_NATIVE_SETUP)?, Action::None);
+        Some(settings)
+    } else {
+        None
+    };
+    assert_eq!(app.page, Page::NativeSetup);
+    fixture.use_tools(&mut app, fixture.capabilities.clone());
+    fixture.rescan(&mut app, source)?;
+
+    assert_eq!(app.native_setup().available_bytes, fixture.free_bytes);
+    assert_eq!(app.native_setup().texture_packs_total, 55);
+    assert_eq!(app.native_setup().capabilities.len(), 5);
+    assert!(
+        app.native_setup()
+            .capabilities
+            .iter()
+            .any(|badge| badge.id == "native.dstorage")
+    );
+    assert_eq!(
+        app.native_setup().primary_action(),
+        Some(SetupUiAction::StartSetup)
+    );
+    assert!(app.native_setup().shader_baker_available);
+    assert_eq!(
+        app.native_setup().shader_mode,
+        ShaderSetupMode::RuntimeCompiler
+    );
+    app.activate_native_setup(NATIVE_SETUP_START)?;
+    fixture.entered.recv_timeout(Duration::from_secs(20))?;
+    app.poll()?;
+    assert!(app.native_setup().running);
+    assert_eq!(
+        app.native_setup().texture_progress_text(),
+        "Texture packs: Pending — waiting for Shader setup"
+    );
+    assert_eq!(app.native_setup().texture_percent(), None);
+    assert!(
+        app.native_setup()
+            .stage(SetupStageKind::ConvertExecutable)
+            .status
+            .is_active()
+    );
+    assert!(updater::ensure_idle_for_update(root).is_err());
+    if hosted {
+        assert_eq!(
+            migrate::detect_hosted_install(root)?.unwrap().state,
+            migrate::HostedMigrationState::LegacyAvailable
+        );
+    }
+    fixture.resume.send(())?;
+
+    finish_task(&mut app)?;
+    assert!(
+        !app.native_setup().ready_to_play,
+        "{:?}",
+        app.native_setup()
+    );
+    assert_eq!(
+        app.native_setup().texture_progress_text(),
+        "0 / 55 texture packs ready — 55 remaining"
+    );
+    assert_eq!(app.activate_native_setup(NATIVE_SETUP_PLAY)?, Action::None);
+    assert!(app.native_setup().free_space_text().contains("~65 GB"));
+    assert!(app.native_setup().can_bake_textures());
+
+    if let Some(settings) = hosted_settings {
+        let hosted = migrate::detect_hosted_install(root)?.unwrap();
+        assert_eq!(hosted.version.as_deref(), Some("0.8.1"));
+        assert_eq!(hosted.state, migrate::HostedMigrationState::Superseded);
+        assert_eq!(fs::read(root.join("lmb.toml"))?, settings);
+        assert_eq!(fs::read(root.join("saves/profile.sav"))?, b"saved progress");
+        assert_eq!(fs::read(root.join("mods/addon.ini"))?, b"mod settings");
+        assert_eq!(fs::read(root.join("bin/larp.exe"))?, b"hosted fixture");
+    }
+    let hardware = discover::Hardware {
+        vendor: Some(0x1002),
+        ..Default::default()
+    };
+    assert!(launch::preflight(root, &hardware).is_err());
+    let pack_directory = root.join(setup::PACKS_DIR);
+    app.activate_native_setup(NATIVE_SETUP_BAKE)?;
+    if !hosted {
+        fixture.bake_entered.recv_timeout(Duration::from_secs(20))?;
+        app.poll()?;
+        assert_eq!(app.native_setup().texture_packs_done, 37);
+        assert_eq!(
+            app.native_setup().texture_progress_text(),
+            "Baking texture packs: 37 / 55"
+        );
+        assert_eq!(app.native_setup().texture_percent(), Some(67));
+        assert!(!app.native_setup().ready_to_play);
+        assert_eq!(app.activate_native_setup(NATIVE_SETUP_PLAY)?, Action::None);
+        assert!(!app.native_setup().play_pending);
+        app.activate_native_setup(native_setup_view::NATIVE_SETUP_CANCEL)?;
+        finish_task(&mut app)?;
+        assert!(!pack_directory.join("sub/37.txp.part").exists());
+        let first_stamp = fs::metadata(pack_directory.join("sub/00.txp"))?.modified()?;
+        drop(app);
+
+        app = fixture.open()?;
+        fixture.rescan(&mut app, source)?;
+        assert_eq!(
+            app.native_setup().texture_progress_text(),
+            "37 / 55 texture packs ready — 18 remaining"
+        );
+        assert!(!app.native_setup().ready_to_play);
+        assert!(app.native_setup().can_bake_textures());
+        app.goto(Page::Home);
+        frame(&mut app)?;
+        assert!(!app.available(PLAY));
+        app.goto(Page::NativeSetup);
+
+        let mut low_space = fixture.capabilities.clone();
+        low_space.install.free_bytes = Some(15 << 30);
+        fixture.use_tools(&mut app, low_space);
+        fixture.rescan(&mut app, source)?;
+        assert_eq!(app.native_setup().available_bytes, 15 << 30);
+        assert_eq!(app.native_setup().texture_packs_done, 37);
+        assert!(!app.native_setup().can_bake_textures());
+        assert_eq!(app.activate_native_setup(NATIVE_SETUP_PLAY)?, Action::None);
+
+        fixture.use_tools(&mut app, fixture.capabilities.clone());
+        fixture.rescan(&mut app, source)?;
+        app.activate_native_setup(NATIVE_SETUP_BAKE)?;
+        finish_task(&mut app)?;
+        assert_eq!(
+            fs::metadata(pack_directory.join("sub/00.txp"))?.modified()?,
+            first_stamp
+        );
+    } else {
+        finish_task(&mut app)?;
+    }
+    assert!(app.native_setup().ready_to_play);
+    assert_eq!(
+        app.native_setup().texture_progress_text(),
+        "55 / 55 texture packs ready"
+    );
+    assert_eq!(
+        launch::preflight(root, &hardware)?.runtime_variables()["LARP_TTPF_PACKS"],
+        pack_directory.to_string_lossy()
+    );
+    assert_eq!(
+        setup::SetupJournal::load(root)?
+            .unwrap()
+            .textures
+            .verified
+            .len(),
+        55
+    );
+    let exe = fs::metadata(root.join(setup::NATIVE_EXE))?.modified()?;
+    frame(&mut app)?;
+    assert!(!parts(&app, NATIVE_SETUP_SHADER_MODE).is_empty());
+    app.activate_native_setup(NATIVE_SETUP_SHADER_MODE)?;
+    assert!(app.native_setup().running && app.native_setup().ready_to_play);
+    finish_task(&mut app)?;
+    assert!(app.native_setup().ready_to_play);
+    assert_eq!(
+        app.native_setup().shader_mode,
+        ShaderSetupMode::RuntimeCompiler
+    );
+    let problem = app.native_setup().error_message().unwrap();
+    assert!(problem.contains("the graphics card stopped"), "{problem}");
+    fixture.runner.fail_shaders.store(false, Ordering::Relaxed);
+    app.activate_native_setup(NATIVE_SETUP_SHADER_MODE)?;
+    finish_task(&mut app)?;
+    assert!(app.native_setup().ready_to_play);
+    assert_eq!(app.native_setup().error_message(), None);
+    assert_eq!(app.native_setup().shader_mode, ShaderSetupMode::LocalBaker);
+    assert_eq!(*fixture.runner.shader_profiles.lock().unwrap(), ["auto"]);
+    let plan = launch::preflight(root, &hardware)?;
+    assert_eq!(
+        Path::new(&plan.runtime_variables()["LARP_CACHE_DIR"]),
+        root.join("cache/baked")
+    );
+    drop(plan);
+    app.activate_native_setup(NATIVE_SETUP_SHADER_MODE)?;
+    finish_task(&mut app)?;
+    assert_eq!(
+        app.native_setup().shader_mode,
+        ShaderSetupMode::RuntimeCompiler
+    );
+    assert_eq!(
+        fs::metadata(root.join(setup::NATIVE_EXE))?.modified()?,
+        exe
+    );
+    assert_eq!(app.activate_native_setup(NATIVE_SETUP_PLAY)?, Action::Play);
+    app.preflight()?;
+    let plan = launch::preflight(
+        root,
+        &discover::Hardware {
+            vendor: Some(0x1002),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(
+        plan.release().launch_target(),
+        discover::LaunchTarget::NativeDirect
+    );
+    assert_eq!(plan.release().exe, root.join(setup::NATIVE_EXE));
+    let vars = plan.runtime_variables();
+    assert!(vars.contains_key("LARP_TTPF_PACKS"));
+    assert_eq!(vars["LARP_PC_DSTORAGE"], "1");
+    assert_eq!(vars["LARP_SHADER_PACK_ONLY"], "0");
+    assert!(
+        !vars
+            .keys()
+            .any(|key| larp_settings::lmb_config::is_retired_ownership_override(key))
+    );
+    updater::ensure_idle_for_update(root)?;
+    Ok(())
+}
+
+fn assert_buttons_are_apart(a: &AppState) {
+    let hits: Vec<_> = a.hits.iter().collect();
+    for (n, first) in hits.iter().enumerate() {
+        for second in &hits[n + 1..] {
+            let apart = first.rect.right() <= second.rect.x
+                || second.rect.right() <= first.rect.x
+                || first.rect.bottom() <= second.rect.y
+                || second.rect.bottom() <= first.rect.y;
+            assert!(apart, "{} covers {}", first.node, second.node);
+        }
+    }
+}
+
+fn assert_recovery_actions(a: &AppState) {
+    for id in [LOGS, REPORT, UPDATE_CHECK] {
+        assert_eq!(parts(a, id).len(), 1, "{id} on {:?}", a.native_setup().phase());
+    }
+    assert_buttons_are_apart(a);
+}
+
+#[test]
+fn ready_native_install_opens_on_home_and_back_or_esc_returns_there() -> Result<()> {
+    let fixture = NativeFixture::new(false)?;
+    drop(fixture.set_up()?);
+    let mut app = fixture.open()?;
+    assert!(app.cfg.meta.setup_done);
+    assert_eq!(app.page, Page::Home);
+    assert!(app.native_setup().ready_to_play && app.native_polling());
+    assert!(!app.available(PLAY));
+    app.start_native_scan()?;
+    finish_scan(&mut app)?;
+    assert_eq!(app.page, Page::Home);
+    assert!(app.native_setup().ready_to_play && !app.native_setup_needs_attention());
+    assert_eq!(app.request_play()?, Action::Play);
+    app.preflight()?;
+
+    for leave in [None, Some(Input::Key(27)), Some(Input::Pad(8192))] {
+        frame(&mut app)?;
+        assert_eq!(click(&mut app, OPEN_NATIVE_SETUP)?, Action::None);
+        assert_eq!(app.page, Page::NativeSetup);
+        finish_scan(&mut app)?;
+        assert_eq!(app.page, Page::NativeSetup);
+        frame(&mut app)?;
+        let left = match leave {
+            Some(input) => app.input(input)?,
+            None => click(&mut app, BACK)?,
+        };
+        assert_eq!((left, app.page), (Action::None, Page::Home));
+    }
+    Ok(())
+}
+
+#[test]
+fn unfinished_native_setup_opens_on_setup_without_a_back_button_and_esc_stays() -> Result<()> {
+    let fixture = NativeFixture::new(false)?;
+    let mut app = fixture.open()?;
+    for scanned in [false, true] {
+        if scanned {
+            fixture.rescan(&mut app, &fixture.source)?;
+        }
+        frame(&mut app)?;
+        assert!(parts(&app, BACK).is_empty());
+        for input in [Input::Key(27), Input::Pad(8192)] {
+            assert_eq!(app.input(input)?, Action::None);
+            assert_eq!(app.page, Page::NativeSetup);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_moved_source_reopens_setup_and_still_leaves_for_home() -> Result<()> {
+    let fixture = NativeFixture::new(false)?;
+    drop(fixture.set_up()?);
+    fs::rename(&fixture.source, fixture.source.with_extension("moved"))?;
+    let mut app = fixture.open()?;
+    assert_eq!(app.page, Page::NativeSetup);
+    app.start_native_scan()?;
+    finish_scan(&mut app)?;
+    assert!(matches!(
+        app.native_setup().source_status,
+        native_setup_view::SourceFolderStatus::Moved { .. }
+    ));
+    app.input(Input::Key(27))?;
+    assert_eq!(app.page, Page::Home);
+    assert!(app.writable());
+    frame(&mut app)?;
+    assert!(!parts(&app, OPEN_NATIVE_SETUP).is_empty());
+    assert!(
+        app.banners()
+            .iter()
+            .any(|banner| banner.text.starts_with("Native Setup needs attention"))
+    );
+    assert_eq!(click(&mut app, PLAY)?, Action::None);
+    assert_eq!(app.page, Page::NativeSetup);
+    Ok(())
+}
+
+#[test]
+fn esc_on_home_never_quits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    for input in [Input::Key(27), Input::Key(27), Input::Pad(8192)] {
+        assert_eq!(a.input(input)?, Action::None);
+        assert_eq!(a.page, Page::Home);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_pack_removed_after_setup_disables_home_play_until_repaired() -> Result<()> {
+    let fixture = NativeFixture::new(false)?;
+    let mut app = fixture.reopen_ready()?;
+    finish_scan(&mut app)?;
+    assert_eq!(app.page, Page::Home);
+    assert!(app.available(PLAY));
+    fs::remove_file(fixture.root.join(setup::PACKS_DIR).join("sub/00.txp"))?;
+    assert!(app.preflight().is_err());
+    assert_eq!(app.page, Page::NativeSetup);
+    finish_scan(&mut app)?;
+    assert_eq!(
+        app.native_setup().texture_progress_text(),
+        "54 / 55 texture packs ready — 1 remaining"
+    );
+    app.input(Input::Key(27))?;
+    assert_eq!(app.page, Page::Home);
+    assert!(!app.available(PLAY));
+    assert_eq!(app.request_play()?, Action::None);
+
+    finish_scan(&mut app)?;
+    app.activate_native_setup(NATIVE_SETUP_BAKE)?;
+    finish_task(&mut app)?;
+    assert!(app.native_setup().ready_to_play);
+    app.preflight()
+}
+
+#[test]
+fn change_game_on_a_native_install_opens_native_setup_on_browse() -> Result<()> {
+    let fixture = NativeFixture::new(false)?;
+    let mut app = fixture.reopen_ready()?;
+    finish_scan(&mut app)?;
+    frame(&mut app)?;
+    assert_eq!(click(&mut app, GAME)?, Action::None);
+    assert_eq!(app.page, Page::NativeSetup);
+    assert_eq!(app.focus, NATIVE_SETUP_BROWSE_SOURCE);
+    finish_scan(&mut app)?;
+    assert_eq!(app.focus, NATIVE_SETUP_BROWSE_SOURCE);
+    frame(&mut app)?;
+    assert_eq!(
+        click(&mut app, NATIVE_SETUP_BROWSE_SOURCE)?,
+        Action::PickNativeSource
+    );
+
+    let other = fixture.source.with_extension("other");
+    fs::create_dir(&other)?;
+    fixture.rescan(&mut app, &other)?;
+    assert!(!app.native_setup().ready_to_play);
+    app.input(Input::Key(27))?;
+    assert_eq!(app.page, Page::Home);
+    assert!(app.native_setup().ready_to_play);
+    finish_scan(&mut app)?;
+    assert!(app.native_setup().ready_to_play);
+    assert_eq!(app.native_setup().source_dir.as_ref(), Some(&fixture.source));
+    Ok(())
+}
+
+#[test]
+fn change_game_on_a_hosted_install_keeps_the_hosted_wizard() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    click(&mut a, GAME)?;
+    assert_eq!(a.page, Page::Setup(1));
+    Ok(())
+}
+
+#[test]
+fn native_setup_shows_one_checking_state_during_a_scan() -> Result<()> {
+    use native_setup_view::{CapabilityLevel, SetupPhase};
+
+    let fixture = NativeFixture::new(false)?;
+    let mut app = fixture.open()?;
+    app.choose_native_source(fixture.source.clone())?;
+    let state = app.native_setup();
+    assert_eq!(state.phase(), SetupPhase::Checking);
+    assert_eq!(state.capabilities.len(), 5);
+    assert!(
+        state
+            .capabilities
+            .iter()
+            .all(|badge| badge.level == CapabilityLevel::Checking)
+    );
+    assert_eq!((state.primary_action(), state.blocked_summary()), (None, None));
+    frame(&mut app)?;
+    assert_recovery_actions(&app);
+    for id in [
+        NATIVE_SETUP_START,
+        NATIVE_SETUP_PLAY,
+        native_setup_view::NATIVE_SETUP_RETRY,
+        native_setup_view::NATIVE_SETUP_RESUME,
+    ] {
+        assert!(parts(&app, id).is_empty());
+    }
+    for (x, y) in [(1130., 46.), (1130., 730.)] {
+        let [red, green, _, _] = pixel(&app, x, y);
+        assert!(red < 120 && green < 120, "coloured status at {x},{y}");
+    }
+
+    finish_scan(&mut app)?;
+    assert_eq!(app.native_setup().phase(), SetupPhase::Fresh);
+    assert!(
+        app.native_setup()
+            .capabilities
+            .iter()
+            .all(|badge| badge.level != CapabilityLevel::Checking)
+    );
+    Ok(())
+}
+
+#[test]
+fn every_native_setup_state_offers_logs_a_report_and_updates() -> Result<()> {
+    use native_setup_view::SetupPhase;
+
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    let fresh = native_setup_ready_state(dir.path());
+    let with = |change: &dyn Fn(&mut NativeSetupViewState)| {
+        let mut state = fresh.clone();
+        change(&mut state);
+        state
+    };
+    for (expected, state) in [
+        (SetupPhase::Fresh, fresh.clone()),
+        (SetupPhase::Checking, with(&|s| s.scanning = true)),
+        (SetupPhase::Checking, with(&|s| (s.scanning, s.ready_to_play) = (true, true))),
+        (SetupPhase::Ready, with(&|s| s.ready_to_play = true)),
+        (SetupPhase::Ready, with(&|s| (s.running, s.ready_to_play) = (true, true))),
+        (SetupPhase::Running, with(&|s| s.running = true)),
+        (SetupPhase::Failed, with(&|s| s.last_error = Some("Tool stopped".into()))),
+        (SetupPhase::Blocked, with(&|s| s.source_status = Default::default())),
+        (SetupPhase::Resumable, with(&|s| s.texture_packs_done = 3)),
+    ] {
+        a.open_native_setup(state);
+        assert_eq!(a.native_setup().phase(), expected);
+        frame(&mut a)?;
+        assert_recovery_actions(&a);
+    }
+    Ok(())
+}
+
+#[test]
+fn long_native_setup_errors_wrap_and_copy_in_full() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    let error = format!(
+        "The converter stopped while reading {} because {}",
+        "segment/".repeat(30),
+        "the staged runtime does not match the converted executable ".repeat(4)
+    );
+    let mut state = native_setup_ready_state(dir.path());
+    state.last_error = Some(error.clone());
+    a.open_native_setup(state);
+    frame(&mut a)?;
+    assert_recovery_actions(&a);
+    assert_eq!(
+        click(&mut a, native_setup_view::NATIVE_SETUP_COPY_ERROR)?,
+        Action::Copy(error.clone())
+    );
+
+    let mut packet = FramePacket::with_capacity();
+    packet.reset(smoke::SPEC, 1);
+    let mut text = TextSystem::new();
+    let mut p = Painter::new(&mut packet, &mut text);
+    let token = design::font::CAPTION;
+    let lines = paint::wrap_clamped(&mut p, &error, 540., token, 3);
+    assert_eq!(lines.len(), 3);
+    assert!(lines.iter().all(|line| p.measure(line, token, false) <= 540.));
+    assert!(lines[2].ends_with('…') && error.starts_with(&lines[0]));
+    assert_eq!(
+        paint::wrap_clamped(&mut p, "Tool stopped", 540., token, 3),
+        ["Tool stopped"]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_broken_native_setup_can_still_reach_logs_reports_and_updates() -> Result<()> {
+    let fixture = NativeFixture::new(false)?;
+    drop(fixture.set_up()?);
+    fs::write(
+        fixture.root.join(setup::TOOLS_DIR).join(setup::RUNTIME_DLL),
+        b"replaced runtime",
+    )?;
+    let mut app = fixture.open()?;
+    app.start_native_scan()?;
+    finish_scan(&mut app)?;
+    assert_eq!(app.page, Page::NativeSetup);
+    assert!(app.release.is_none() && app.native_setup().error_message().is_some());
+
+    frame(&mut app)?;
+    assert_recovery_actions(&app);
+    let Action::Open(log) = click(&mut app, LOGS)? else {
+        bail!("setup log not opened")
+    };
+    assert_eq!(log, fixture.root.join("logs").join(setup::SETUP_LOG));
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    app.http = Arc::new(CountingHttp(calls.clone()));
+    app.update_fallback_api = None;
+    click(&mut app, UPDATE_CHECK)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.update_job.is_some() {
+        ensure!(Instant::now() < deadline, "The update check did not finish");
+        app.poll()?;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    app.ensure_update_allowed()?;
+    app.game_running = true;
+    assert!(app.ensure_update_allowed().is_err());
+    app.game_running = false;
+
+    frame(&mut app)?;
+    click(&mut app, REPORT)?;
+    let mut reported = Action::None;
+    while app.busy() {
+        ensure!(Instant::now() < deadline, "The report did not finish");
+        reported = app.poll()?;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(reported, Action::Reveal(path) if path.is_file()));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn updates_need_a_writable_install_folder() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = NativeFixture::new(false)?;
+    let mut app = fixture.open()?;
+    finish_scan(&mut app)?;
+    app.ensure_update_allowed()?;
+    let original = fs::metadata(&fixture.root)?.permissions();
+    fs::set_permissions(&fixture.root, fs::Permissions::from_mode(0o555))?;
+    let refused = app.ensure_update_allowed();
+    fs::set_permissions(&fixture.root, original)?;
+    assert!(format!("{:#}", refused.unwrap_err()).contains("not writable"));
+    app.ensure_update_allowed()
+}
+
+#[test]
+fn fresh_install_defaults_to_smart_prewarm_and_reveals_bug_reports_folder() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    assert_eq!(a.cfg.graphics.prewarm_tier, "smart");
+    let (vars, _) = frontier::v07_env(&a.root, &a.cfg, &frontier::Host::default())?;
+    assert_eq!(
+        vars.get("LARP_PREWARM_TIER").map(String::as_str),
+        Some("smart")
+    );
+    assert_eq!(a.bug_reports_dir(), d.path().join("bug-reports"));
+    a.goto(Page::Tools);
+    frame(&mut a)?;
+    assert!(!parts(&a, BUG_REPORTS).is_empty());
+    let Action::Open(opened) = click(&mut a, BUG_REPORTS)? else {
+        bail!("expected Action::Open for BUG_REPORTS");
+    };
+    assert_eq!(opened, d.path().join("bug-reports"));
+    assert!(opened.is_dir());
+    Ok(())
+}
+
+#[test]
+fn converted_game_crash_screen_gates_nvidia_heap_action_by_relevance_and_support() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.hw.vendor = Some(0x10de);
+    let release = a.release.as_mut().unwrap();
+    release.exe = d.path().join(core::native_setup::NATIVE_EXE);
+    release.target = core::discover::LaunchTarget::NativeDirect;
+    assert!(a.nv_heap_supported());
+
+    a.crash = Some(preflight::decode_crash(
+        0x887A0005_u32 as i32,
+        d.path(),
+        "nvidia",
+    ));
+    assert!(a.crash_fixes().contains(&Fix::Heap));
+
+    a.crash = Some(preflight::decode_crash(
+        0xC0000005_u32 as i32,
+        d.path(),
+        "nvidia",
+    ));
+    assert!(!a.crash_fixes().contains(&Fix::Heap));
+
+    // Arbitrary unsupported executable leaf -> never offers Fix NVIDIA Shader Heap.
+    a.release.as_mut().unwrap().exe = d.path().join("evil.exe");
+    assert!(!a.nv_heap_supported());
+    a.crash = Some(preflight::decode_crash(
+        0x887A0005_u32 as i32,
+        d.path(),
+        "nvidia",
+    ));
+    assert!(!a.crash_fixes().contains(&Fix::Heap));
+    Ok(())
+}
+
+#[test]
+fn gui_start_returns_while_verification_is_blocked() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().to_owned();
+    let (entered, wait_for_entry) = mpsc::channel();
+    let (resume, blocked) = mpsc::channel();
+    let caller = std::thread::current().id();
+    let startup = AppState::start_gui(root.clone(), move || {
+        entered.send(std::thread::current().id())?;
+        blocked.recv_timeout(Duration::from_secs(10))?;
+        Ok(root.join("art"))
+    })?;
+    assert_ne!(
+        wait_for_entry.recv_timeout(Duration::from_secs(10))?,
+        caller
+    );
+    assert!(!startup.is_finished());
+    resume.send(())?;
+    let a = startup.join().unwrap()?;
+    assert_eq!(a.page, Page::Home);
+    Ok(())
+}
+
+#[test]
+fn slider_changes_and_ticks_share_one_background_process_probe() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    a.goto(Page::Display);
+    let count = Arc::new(AtomicUsize::new(0));
+    let ui = std::thread::current().id();
+    let tick = |a: &mut AppState| {
+        let count = count.clone();
+        a.refresh_game_owner(move |_| {
+            assert_ne!(std::thread::current().id(), ui);
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    };
+    a.next_game_probe = Instant::now();
+    tick(&mut a);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while a.game_probe.is_some() {
+        ensure!(Instant::now() < deadline, "Process probe did not finish");
+        tick(&mut a);
+        std::thread::yield_now();
+    }
+    for i in 1..=20 {
+        a.row_activate(key("frame_rate"), 1, Some(i as f32 / 100.))?;
+        assert!(!tick(&mut a));
+    }
+    a.flush()?;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(a.game_probe.is_none());
+    let (exit, _) = launch(&mut a);
+    assert!(a.process_running);
+    *exit.lock().unwrap() = Some(0);
+    assert_eq!(a.poll()?, Action::Restore);
+    assert!(!a.process_running && a.next_game_probe <= Instant::now());
+    Ok(())
+}
+
+#[test]
+fn common_defaults_and_search_reach_every_advanced_setting() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    assert!(!a.show_advanced);
+    let mut common = 0;
+    for page in PAGES.into_iter().filter(|page| page.list()) {
+        a.goto(page);
+        for item in a.items() {
+            if let Item::Row(i) = item {
+                assert!(ROWS[i].common() && !ROWS[i].about.is_empty());
+                common += 1;
+            }
+        }
+    }
+    assert_eq!(common, 24);
+    assert!(
+        ROWS[key("stream_budget")]
+            .about
+            .contains("MB (0 = Automatic)")
+    );
+    a.goto(Page::Graphics);
+    for (i, row) in ROWS.iter().enumerate() {
+        a.settings_search = row.key.into();
+        assert!(a.items().contains(&Item::Row(i)), "{}", row.key);
+        assert_eq!(a.row_badge(i), (!row.common()).then_some("Advanced"));
+    }
+    a.settings_search.clear();
+    frame(&mut a)?;
+    click(&mut a, ADVANCED_TOGGLE)?;
+    assert!(a.items().contains(&Item::Row(key("fg_camera"))));
+    a.goto(Page::Display);
+    assert!(a.items().contains(&Item::Row(key("hdr_peak_nits"))));
+    frame(&mut a)?;
+    click(&mut a, ADVANCED_TOGGLE)?;
+    assert!(!a.items().contains(&Item::Row(key("hdr_peak_nits"))));
+    for mib in [None, Some(0)] {
+        a.hw.dedicated_mib = mib;
+        assert!(a.recommendation_label().starts_with("Recommended preset: "));
+    }
+    Ok(())
+}
+
+#[test]
+fn fresh_setup_has_no_invented_hardware_results() {
+    let state = NativeSetupViewState::new(None);
+    assert_eq!(state.filesystem_name, "Checking…");
+    assert_eq!(state.free_space_text(), "Checking…");
+    assert_eq!(launching::format_gib(54_169_444_352), "50.4 GB");
+    assert_eq!(state.capabilities.len(), 5);
+    assert!(
+        state
+            .capabilities
+            .iter()
+            .all(|badge| badge.status_text == "Checking…")
+    );
+}
+
+#[test]
+fn native_setup_respects_existing_quality_choices() -> Result<()> {
+    for custom in [true, false] {
+        let fixture = NativeFixture::new(false)?;
+        let mut cfg = LmbConfig::default();
+        if custom {
+            ROWS[key("upscaler")].set(&mut cfg, "off");
+        } else {
+            preset_library::apply(&mut cfg, &BUILTIN_PRESETS[2]);
+        }
+        store::save_lmb(&fixture.root, &cfg, "Personal settings")?;
+        let path = fixture.root.join("lmb.toml");
+        let before = fs::read(&path)?;
+        let a = fixture.set_up()?;
+        assert!(a.recommendation.is_none());
+        assert_eq!(fs::read(path)?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn play_stops_optional_shaders_then_launches_once() -> Result<()> {
+    let fixture = NativeFixture::new(false)?;
+    let mut a = fixture.set_up()?;
+    fixture
+        .runner
+        .wait_for_shader_cancel
+        .store(true, Ordering::Relaxed);
+    frame(&mut a)?;
+    click(&mut a, NATIVE_SETUP_SHADER_MODE)?;
+    fixture.bake_entered.recv_timeout(Duration::from_secs(20))?;
+    frame(&mut a)?;
+    assert!(a.native_setup().ready_to_play && a.native_busy());
+    assert_eq!(click(&mut a, NATIVE_SETUP_PLAY)?, Action::None);
+    assert!(a.native_setup.play_pending);
+    assert_eq!(a.request_play()?, Action::None);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut plays = 0;
+    while a.native_busy() {
+        ensure!(Instant::now() < deadline, "Shader bake did not stop");
+        plays += usize::from(a.poll()? == Action::Play);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(plays, 1);
+    assert_eq!(a.native_setup.shader_mode, ShaderSetupMode::RuntimeCompiler);
+    a.preflight()
+}
+
+#[test]
+fn verifying_existing_packs_moves_the_live_count_and_bar() -> Result<()> {
+    use native_setup_view::{NATIVE_SETUP_BAKE, NATIVE_SETUP_CANCEL, SetupStageKind};
+
+    let fixture = NativeFixture::new(false)?;
+    for index in 0..57 {
+        fs::write(
+            fixture.source.join(format!("sub/{index:02}.ttpf")),
+            b"synthetic texture archive",
+        )?;
+    }
+    let mut app = fixture.open()?;
+    fixture.rescan(&mut app, &fixture.source)?;
+    fixture.resume.send(())?;
+    app.activate_native_setup(NATIVE_SETUP_START)?;
+    finish_task(&mut app)?;
+    let packs = fixture.root.join(setup::PACKS_DIR).join("sub");
+    fs::create_dir_all(&packs)?;
+    for index in 0..57 {
+        fs::write(packs.join(format!("{index:02}.txp")), [index; 128])?;
+    }
+
+    fixture
+        .runner
+        .packs_before_verify_pause
+        .store(22, Ordering::Relaxed);
+    app.activate_native_setup(NATIVE_SETUP_BAKE)?;
+    assert_eq!(
+        app.native_setup().texture_progress_text(),
+        "Checking texture packs…"
+    );
+    assert_eq!(app.native_setup().texture_percent(), None);
+    fixture.bake_entered.recv_timeout(Duration::from_secs(20))?;
+    app.poll()?;
+    let state = app.native_setup();
+    assert_eq!(
+        state.texture_progress_text(),
+        "Verifying existing texture packs: 22 / 57"
+    );
+    assert_eq!(state.texture_percent(), Some(39));
+    assert_eq!(state.texture_fraction(), 22.0 / 57.0);
+    assert_eq!(
+        state
+            .stage(SetupStageKind::BakeTexturePacks)
+            .status
+            .badge_text(),
+        "22/57"
+    );
+    assert!(state.current_item.contains("pack 23 of 57"));
+    frame(&mut app)?;
+    app.activate_native_setup(NATIVE_SETUP_CANCEL)?;
+    finish_task(&mut app)?;
+    assert_eq!(
+        app.native_setup().texture_progress_text(),
+        "22 / 57 texture packs ready — 35 remaining"
+    );
+    assert_eq!(app.native_setup().texture_percent(), Some(39));
+    Ok(())
+}
+
+fn put_launcher_package(root: &Path) -> Result<()> {
+    fs::write(root.join(setup::LAUNCHER_EXE), b"launcher")?;
+    let files: serde_json::Map<_, _> = files_under(root)?
+        .into_iter()
+        .map(|(path, _)| {
+            let name = path.to_string_lossy().replace('\\', "/");
+            (name, serde_json::json!({}))
+        })
+        .collect();
+    fs::write(
+        root.join(setup::RELEASE_MANIFEST),
+        serde_json::json!({
+            "version": "0.8.3", "shader_cache_epoch": "fixture", "files": files,
+        })
+        .to_string(),
+    )?;
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    for (path, bytes) in files_under(from)? {
+        let copy = to.join(path);
+        fs::create_dir_all(copy.parent().unwrap())?;
+        fs::write(copy, bytes)?;
+    }
+    Ok(())
+}
+
+fn restart_target(app: &mut AppState) -> Result<PathBuf> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        ensure!(Instant::now() < deadline, "The launcher was not copied");
+        if let Action::Restart(exe) = app.poll()? {
+            return Ok(exe);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_launcher_in_or_under_the_source_folder_is_never_ready_and_moves_to_a_sibling() -> Result<()> {
+    use native_setup_view::{
+        NATIVE_SETUP_BROWSE_INSTALL, SetupPhase, SourceFolderStatus::InstallInsideSource,
+    };
+
+    for nested in [false, true] {
+        let mut fixture = NativeFixture::new(false)?;
+        put_launcher_package(&fixture.root)?;
+        if nested {
+            let root = fixture.source.join("launcher");
+            copy_tree(&fixture.root, &root)?;
+            fixture.root = root;
+        } else {
+            copy_tree(&fixture.source, &fixture.root)?;
+            fixture.source = fixture.root.clone();
+        }
+        let suggested = fixture
+            .source
+            .with_file_name(setup::SUGGESTED_INSTALL);
+        let mut app = fixture.open()?;
+        if nested {
+            fixture.rescan(&mut app, &fixture.source)?;
+        } else {
+            finish_scan(&mut app)?;
+            app.start_native_scan()?;
+            finish_scan(&mut app)?;
+        }
+        let state = app.native_setup();
+        assert_eq!(state.source_dir.as_ref(), Some(&fixture.source));
+        assert_eq!(
+            state.source_status,
+            InstallInsideSource {
+                suggested: Some(suggested.clone())
+            }
+        );
+        assert_eq!(
+            state.source_status.pill_label(),
+            "Choose different install folder"
+        );
+        assert_eq!(state.phase(), SetupPhase::Blocked);
+        assert!(!state.can_start_or_resume());
+        assert!(
+            state
+                .blocked_summary()
+                .unwrap()
+                .contains(suggested.to_str().unwrap())
+        );
+        frame(&mut app)?;
+        assert_buttons_are_apart(&app);
+        assert!(parts(&app, NATIVE_SETUP_START).is_empty());
+        app.activate_native_setup(NATIVE_SETUP_START)?;
+        assert!(!app.busy());
+        assert_eq!(
+            click(&mut app, NATIVE_SETUP_BROWSE_INSTALL)?,
+            Action::PickNativeInstall
+        );
+        assert!(
+            app.choose_native_install(&fixture.source.join("sub"))
+                .is_err()
+        );
+
+        frame(&mut app)?;
+        assert_eq!(click(&mut app, NATIVE_SETUP_MOVE_INSTALL)?, Action::None);
+        assert_eq!(
+            restart_target(&mut app)?,
+            suggested.join(setup::LAUNCHER_EXE)
+        );
+        assert!(fixture.root.join(setup::LAUNCHER_EXE).is_file());
+        assert!(!suggested.join(setup::SOURCE_EXE).exists());
+        drop(app);
+
+        fixture.root = suggested;
+        let mut moved = fixture.open()?;
+        finish_scan(&mut moved)?;
+        moved.start_native_scan()?;
+        finish_scan(&mut moved)?;
+        let state = moved.native_setup();
+        assert_eq!(state.source_dir.as_ref(), Some(&fixture.source));
+        assert_eq!(state.source_status.pill_label(), "Ready");
+        assert_eq!(state.primary_action(), Some(SetupUiAction::StartSetup));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_install_conflict_accepts_an_empty_folder_and_explains_a_missing_package() -> Result<()> {
+    let mut fixture = NativeFixture::new(false)?;
+    copy_tree(&fixture.source, &fixture.root)?;
+    fixture.source = fixture.root.clone();
+    let mut app = fixture.open()?;
+    fixture.rescan(&mut app, &fixture.source)?;
+    assert_eq!(app.native_setup().suggested_install(), None);
+    assert_eq!(app.native_setup().primary_action(), None);
+    frame(&mut app)?;
+    assert!(parts(&app, NATIVE_SETUP_MOVE_INSTALL).is_empty());
+    assert_eq!(
+        click(&mut app, NATIVE_SETUP_CHOOSE_INSTALL)?,
+        Action::PickNativeInstall
+    );
+
+    put_launcher_package(&fixture.root)?;
+    let chosen = fixture.root.with_file_name("chosen");
+    fs::create_dir(&chosen)?;
+    assert_eq!(app.choose_native_install(&chosen)?, Action::None);
+    assert_eq!(restart_target(&mut app)?, chosen.join(setup::LAUNCHER_EXE));
     Ok(())
 }

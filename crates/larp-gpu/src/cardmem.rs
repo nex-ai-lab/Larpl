@@ -226,6 +226,14 @@ struct Look {
     looked: u64,
 }
 
+impl Look {
+    fn record_memory(&mut self, figures: Option<Figures>, heap_bytes: Option<[u64; 2]>, room_word: &AtomicU64) {
+        self.figures = figures;
+        self.heaps = heap_bytes.map_or(0, |[heaps, _]| heaps);
+        publish_room(room_word, figures.map(room_under_target));
+    }
+}
+
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, slabs: 0, placed: 0, looked: 0 });
 
 /// The card's room under the target at the last look, with the count of
@@ -250,9 +258,14 @@ fn read_room(word: &AtomicU64) -> (u64, Option<u64>) {
 }
 
 /// The card's room under the target as of the last look ([`ROOM_LOOK`]),
-/// lock-free so `crate::pager`'s loan can read it under title locks.
+/// lock-free so `crate::pager`'s loan can read it under title locks. Committed
+/// texture heap slack stays in DXGI usage.
 pub(crate) fn room() -> (u64, Option<u64>) {
     read_room(&ROOM_LOOK)
+}
+
+fn room_under_target(f: Figures) -> u64 {
+    f.target().saturating_sub(f.used)
 }
 
 #[cfg(test)]
@@ -290,21 +303,19 @@ fn look_with(force: bool) -> (std::sync::MutexGuard<'static, Look>, Option<Refre
         (p, 0) => p,
         (p, a) => p.min(a),
     };
-    l.figures = video_memory().map(|[system, used, shared_budget, shared_used]| Figures {
+    let figures = video_memory().map(|[system, used, shared_budget, shared_used]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
         non_local: [shared_budget, shared_used],
     });
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    l.record_memory(figures, crate::texheap::bytes(), &ROOM_LOOK);
     l.slabs = crate::ownedslab::stats().1;
-    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
     LEDGER.observe(l.figures.map(|f| (f.target(), f.budget, f.used)));
     let prev_state = LookState::of(prev_figures);
     let next_state = LookState::of(l.figures);
     LOOK_STATE.store(next_state as u8, Relaxed);
     LOOK_PRESSURE_NEAR_TARGET.store(l.figures.is_some_and(Figures::pressure_near_target), Relaxed);
-    publish_headroom(&HEADROOM, l.figures);
     let budget_moved = match (prev_figures, l.figures) {
         (Some(prev), Some(curr)) => {
             curr.budget < prev.budget
@@ -1337,48 +1348,6 @@ pub(crate) fn look_state() -> LookState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum Headroom {
-    Unpublished = 0,
-    Unreported = 1,
-    NearTarget = 2,
-    Clear = 3,
-    PastTarget = 4,
-}
-
-impl Headroom {
-    pub(crate) fn of(figures: Option<Figures>) -> Self {
-        match figures {
-            Some(f) if f.budget == 0 || f.used == 0 => Self::Unreported,
-            Some(f) if f.used > f.target() => Self::PastTarget,
-            Some(f) if f.near_target() => Self::NearTarget,
-            Some(_) => Self::Clear,
-            None => Self::Unreported,
-        }
-    }
-}
-
-static HEADROOM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Headroom::Unpublished as u8);
-
-pub(crate) fn publish_headroom(word: &std::sync::atomic::AtomicU8, figures: Option<Figures>) {
-    word.store(Headroom::of(figures) as u8, std::sync::atomic::Ordering::Release);
-}
-
-pub(crate) fn read_headroom(word: &std::sync::atomic::AtomicU8) -> Headroom {
-    match word.load(std::sync::atomic::Ordering::Acquire) {
-        1 => Headroom::Unreported,
-        2 => Headroom::NearTarget,
-        3 => Headroom::Clear,
-        4 => Headroom::PastTarget,
-        _ => Headroom::Unpublished,
-    }
-}
-
-pub(crate) fn headroom() -> Headroom {
-    read_headroom(&HEADROOM)
-}
-
 static LOOK_PRESSURE_NEAR_TARGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Current streaming pressure level (`0..=MOST_PRESSURE`), lock-free.
@@ -1421,17 +1390,14 @@ pub(crate) fn share_pool_why() -> Option<&'static str> {
     by_card().or_else(|| BY_NEED.get().copied())
 }
 
+/// Read the live decision without initializing the device or freezing a budget.
+pub(crate) fn sharing_active() -> bool {
+    DECIDED.get().is_some_and(Option::is_some) || BY_NEED.get().is_some()
+}
+
 // By the first figures there are, and then for the run: the budget moves
 // while the title runs, and a pool laid out is not taken apart.
 static DECIDED: std::sync::OnceLock<Option<&str>> = std::sync::OnceLock::new();
-
-/// Reports the current policy without sampling the budget or making a decision.
-pub(crate) fn alias_share_snapshot() -> Option<bool> {
-    if BY_NEED.get().is_some() {
-        return Some(true);
-    }
-    DECIDED.get().map(Option::is_some)
-}
 
 /// Why the pool shares by the card alone ([`share_decision`]), if it does.
 fn by_card() -> Option<&'static str> {
@@ -1468,7 +1434,7 @@ fn by_card() -> Option<&'static str> {
                 threshold >> 20,
                 crate::host::on_wine(),
                 if !decision.share && by_need_budget(!crate::host::on_wine() && asked.is_none(), budget) {
-                    if crate::rrraw::armed() {
+                    if !shares_by_size(budget) {
                         "; sharing can still turn on under local memory pressure".to_owned()
                     } else {
                         format!("; sharing can still turn on above {SHARE_OVER}% of budget or under local memory pressure")
@@ -1499,7 +1465,9 @@ pub(crate) fn may_share_by_need() -> bool {
 
 pub(crate) fn share_pool_of(own: u64, figures: Option<Figures>, non_alias_local: u64) -> Option<&'static str> {
     share_pool_why().or_else(|| {
-        let need = shares_by_need(!crate::host::on_wine() && share_asked().is_none(), figures?.budget, own, non_alias_local, crate::rrraw::armed())?;
+        let native_auto = !crate::host::on_wine() && share_asked().is_none();
+        let budget = figures?.budget;
+        let need = shares_by_need(native_auto, budget, own, non_alias_local, shares_by_size(budget))?;
         let why = need.why();
         // Member size is stable across placements. A pressure sample can
         // include transient caches and own backing from the previous layout.
@@ -1532,11 +1500,29 @@ impl ShareNeed {
     }
 }
 
-pub(crate) fn shares_by_need(native_auto: bool, budget: u64, own: u64, non_alias_local: u64, raw_title_armed: bool) -> Option<ShareNeed> {
+fn shares_by_size(budget: u64) -> bool {
+    by_size_with(budget, crate::upscaler::control::rr_active(), rr_alias_share())
+}
+
+fn by_size_with(budget: u64, rr_active: bool, rr_alias_share: bool) -> bool {
+    !rr_active || (rr_alias_share && budget < RR_SHARE_BY_SIZE_UNDER)
+}
+
+fn rr_alias_share() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| parse_rr_alias_share(std::env::var("LARP_RR_ALIAS_SHARE").ok().as_deref()));
+    *ON
+}
+
+fn parse_rr_alias_share(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+pub(crate) fn shares_by_need(native_auto: bool, budget: u64, own: u64, non_alias_local: u64, by_size: bool) -> Option<ShareNeed> {
     if !by_need_budget(native_auto, budget) {
         return None;
     }
-    if !raw_title_armed && own > budget * SHARE_OVER / 100 {
+    if by_size && own > budget * SHARE_OVER / 100 {
         return Some(ShareNeed::Size);
     }
     let total = own.saturating_add(non_alias_local);
@@ -1613,6 +1599,8 @@ const SHARE_OVER: u64 = 20;
 /// ([`shares_by_need`]): 16 GB cards have budgets under this line; 20/24/32 GB
 /// cards are at or above it.
 const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
+
+const RR_SHARE_BY_SIZE_UNDER: u64 = 14 << 30;
 
 fn share_under(wine: bool) -> u64 {
     if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
@@ -1728,44 +1716,94 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 mod share_tests {
     use std::ffi::OsStr;
 
-    use super::{ShareNeed, parse_alias_share_override, share_decision, shares_by_need};
+    use super::{
+        RR_SHARE_BY_SIZE_UNDER, ShareNeed, by_size_with, parse_alias_share_override, parse_rr_alias_share, share_decision,
+        shares_by_need,
+    };
+
+    fn need_with(rr_active: bool, switch: Option<&str>, budget: u64, own: u64, non_alias_local: u64) -> Option<ShareNeed> {
+        let by_size = by_size_with(budget, rr_active, parse_rr_alias_share(switch));
+        shares_by_need(true, budget, own, non_alias_local, by_size)
+    }
 
     #[test]
-    fn raw_title_mode_keeps_own_memory_over_the_size_line() {
-        let budget = 15209 << 20;
-        let own = 3_441_229_824;
-        assert_eq!(shares_by_need(true, budget, own, 0, false), Some(ShareNeed::Size));
-        assert_eq!(shares_by_need(true, budget, own, 0, true), None);
-        assert_eq!(shares_by_need(true, budget, own, budget * 85 / 100, true), Some(ShareNeed::Headroom));
-        assert_eq!(shares_by_need(true, 8192 << 20, 2048 << 20, 3200 << 20, true), Some(ShareNeed::WorldReserve));
+    fn ray_reconstruction_shares_by_size_on_a_12_gb_card_unless_opted_out() {
+        let mb = |n: u64| n << 20;
+        for (budget, own) in [(mb(11_059), mb(2_774)), (mb(11_325), mb(2_774)), (RR_SHARE_BY_SIZE_UNDER - 1, mb(3_441))] {
+            assert_eq!(need_with(true, None, budget, own, 0), Some(ShareNeed::Size));
+            assert_eq!(need_with(true, Some("1"), budget, own, 0), Some(ShareNeed::Size));
+            assert_eq!(need_with(true, Some("0"), budget, own, 0), None);
+            assert_eq!(need_with(true, Some("0"), budget, own, budget * 85 / 100), Some(ShareNeed::Headroom));
+        }
+        assert_eq!(need_with(true, Some("0"), mb(8192), mb(2048), mb(3200)), Some(ShareNeed::WorldReserve));
+    }
+
+    #[test]
+    fn ray_reconstruction_shares_on_a_16_gb_card_only_without_headroom() {
+        let mb = |n: u64| n << 20;
+        for (budget, own) in [
+            (RR_SHARE_BY_SIZE_UNDER, mb(3_441)),
+            (mb(14_745), mb(3_441)),
+            (mb(15_104), mb(3_441)),
+            (mb(15_209), 3_441_229_824),
+        ] {
+            let room = budget * 85 / 100 - own;
+            for switch in [None, Some("1"), Some("0")] {
+                assert_eq!(need_with(true, switch, budget, own, 0), None);
+                assert_eq!(need_with(true, switch, budget, own, room), None);
+                assert_eq!(need_with(true, switch, budget, own, room + 1), Some(ShareNeed::Headroom));
+            }
+        }
+        assert_eq!(need_with(true, None, mb(31_419), mb(8_000), 0), None);
+    }
+
+    #[test]
+    fn without_ray_reconstruction_every_card_under_16_gib_shares_by_size() {
+        let mb = |n: u64| n << 20;
+        for budget in [mb(11_325), RR_SHARE_BY_SIZE_UNDER, mb(15_104), mb(16_383)] {
+            for switch in [None, Some("1"), Some("0")] {
+                assert_eq!(need_with(false, switch, budget, mb(3_441), 0), Some(ShareNeed::Size));
+                assert_eq!(need_with(false, switch, mb(16_384), mb(3_441), 0), None);
+            }
+        }
+    }
+
+    #[test]
+    fn the_ray_reconstruction_sharing_switch_defaults_on() {
+        for on in [None, Some(""), Some("1"), Some("on")] {
+            assert!(parse_rr_alias_share(on), "{on:?}");
+        }
+        for off in ["0", " false ", "OFF", "no"] {
+            assert!(!parse_rr_alias_share(Some(off)), "{off}");
+        }
     }
 
     #[test]
     fn a_larger_card_shares_its_pool_only_where_the_pool_takes_much_of_it() {
         let mb = |n: u64| n << 20;
         // A 2,774 MiB layout at this budget exceeds 20%.
-        assert_eq!(shares_by_need(true, mb(11229), mb(2774), 0, false), Some(ShareNeed::Size));
-        assert!(shares_by_need(true, mb(31419), mb(7000), mb(30000), false).is_none());
-        assert!(shares_by_need(true, mb(14500), mb(1000), mb(11325), false).is_none());
-        assert_eq!(shares_by_need(true, mb(14500), mb(1000), mb(11325) + 1, false), Some(ShareNeed::Headroom));
-        assert!(shares_by_need(true, mb(8192), mb(1000), mb(4120), false).is_none());
-        assert_eq!(shares_by_need(true, mb(8192), mb(1000), mb(4120) + 1, false), Some(ShareNeed::WorldReserve));
-        assert!(shares_by_need(true, mb(9216), mb(1000), mb(5400), false).is_none());
-        assert!(shares_by_need(true, mb(11323), mb(5500), 0, false).is_some());
-        assert!(shares_by_need(true, mb(11323), mb(3400), 0, false).is_some());
-        assert!(shares_by_need(true, mb(12200), mb(3400), 0, false).is_some());
-        assert!(shares_by_need(true, mb(11323), mb(1800), 0, false).is_none());
+        assert_eq!(shares_by_need(true, mb(11229), mb(2774), 0, true), Some(ShareNeed::Size));
+        assert!(shares_by_need(true, mb(31419), mb(7000), mb(30000), true).is_none());
+        assert!(shares_by_need(true, mb(14500), mb(1000), mb(11325), true).is_none());
+        assert_eq!(shares_by_need(true, mb(14500), mb(1000), mb(11325) + 1, true), Some(ShareNeed::Headroom));
+        assert!(shares_by_need(true, mb(8192), mb(1000), mb(4120), true).is_none());
+        assert_eq!(shares_by_need(true, mb(8192), mb(1000), mb(4120) + 1, true), Some(ShareNeed::WorldReserve));
+        assert!(shares_by_need(true, mb(9216), mb(1000), mb(5400), true).is_none());
+        assert!(shares_by_need(true, mb(11323), mb(5500), 0, true).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(3400), 0, true).is_some());
+        assert!(shares_by_need(true, mb(12200), mb(3400), 0, true).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(1800), 0, true).is_none());
         // The by-need gate ends at a 16 GiB process budget.
-        assert!(shares_by_need(true, mb(14400), mb(3800), 0, false).is_some());
-        assert!(shares_by_need(true, mb(15200), mb(5855), 0, false).is_some());
-        assert!(shares_by_need(true, mb(16383), mb(5855), 0, false).is_some());
-        assert!(shares_by_need(true, mb(16384), mb(5855), 0, false).is_none());
-        assert!(shares_by_need(true, mb(16384), u64::MAX, 0, false).is_none());
-        assert!(shares_by_need(true, mb(23400), mb(5855), 0, false).is_none());
-        assert!(shares_by_need(true, mb(31000), mb(5855), 0, false).is_none());
+        assert!(shares_by_need(true, mb(14400), mb(3800), 0, true).is_some());
+        assert!(shares_by_need(true, mb(15200), mb(5855), 0, true).is_some());
+        assert!(shares_by_need(true, mb(16383), mb(5855), 0, true).is_some());
+        assert!(shares_by_need(true, mb(16384), mb(5855), 0, true).is_none());
+        assert!(shares_by_need(true, mb(16384), u64::MAX, 0, true).is_none());
+        assert!(shares_by_need(true, mb(23400), mb(5855), 0, true).is_none());
+        assert!(shares_by_need(true, mb(31000), mb(5855), 0, true).is_none());
         // An explicit override or Wine bypasses the by-need policy.
-        assert!(shares_by_need(false, mb(11323), mb(5500), 0, false).is_none());
-        assert!(shares_by_need(false, mb(15500), mb(15000), 0, false).is_none());
+        assert!(shares_by_need(false, mb(11323), mb(5500), 0, true).is_none());
+        assert!(shares_by_need(false, mb(15500), mb(15000), 0, true).is_none());
     }
 
     #[test]
@@ -1912,11 +1950,32 @@ mod room_tests {
     use std::ffi::OsStr;
 
     use super::{
-        SPARE_MOST, parse_upscaler_room_mb, placement_cap, spare_bytes, spare_least_for, upscaler_room,
+        Figures, LOOK, ROOM_LOOK, SPARE_MOST, isolated_gpu_test, parse_upscaler_room_mb, placement_cap, room, spare_bytes,
+        spare_least_for, upscaler_room,
     };
 
     const MB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn published_room_preserves_budget_pressure_with_committed_heap_slack() {
+        isolated_gpu_test(
+            concat!(module_path!(), "::published_room_preserves_budget_pressure_with_committed_heap_slack"),
+            None,
+            || {
+                let mut look = LOOK.lock().unwrap();
+                let at = |used: u64| Figures { budget: 8 * GIB, system: 8 * GIB, used, non_local: [0, 0] };
+                let heap_bytes = Some([1000 * MB, 700 * MB]);
+                assert_eq!(at(0).target(), 7680 * MB);
+                look.record_memory(Some(at(7600 * MB)), heap_bytes, &ROOM_LOOK);
+                assert_eq!(room().1, Some(80 * MB));
+                look.record_memory(Some(at(7800 * MB)), heap_bytes, &ROOM_LOOK);
+                assert_eq!(room().1, Some(0));
+                look.record_memory(Some(at(8500 * MB)), heap_bytes, &ROOM_LOOK);
+                assert_eq!(room().1, Some(0));
+            },
+        );
+    }
 
     #[test]
     fn spare_least_keeps_two_heaps_of_the_cards_block() {
@@ -2467,12 +2526,11 @@ mod ledger_tests {
 #[cfg(test)]
 mod pressure_tests {
     use std::ffi::OsStr;
-    use std::sync::atomic::AtomicU8;
 
     use super::{
-        BOUNCE_FRAMES, CARD_OVER_MOST, Figures, Headroom, LOWER_FRAMES, MOST_BOUNCES, MOST_PRESSURE, Pressure,
-        RAISE_FRAMES, Sample, adaptive_drop, band_drop_with, compaction_threshold_for, figures_readonly, growth_room,
-        headroom, hold_look_for_test, parse_pressure, publish_headroom, read_headroom, refusals_since, slabs_since,
+        BOUNCE_FRAMES, CARD_OVER_MOST, Figures, LOWER_FRAMES, MOST_BOUNCES, MOST_PRESSURE, Pressure,
+        RAISE_FRAMES, Sample, adaptive_drop, band_drop_with, compaction_threshold_for, growth_room,
+        parse_pressure, refusals_since, slabs_since,
     };
 
     const GIB: u64 = 1 << 30;
@@ -2488,41 +2546,6 @@ mod pressure_tests {
 
     fn card(budget: u64, used: u64) -> Figures {
         Figures { budget, system: budget, used, non_local: [0, 0] }
-    }
-
-    #[test]
-    fn headroom_comes_only_from_a_reported_budget_and_use() {
-        let roomy = card(32 * GIB, 16 * GIB);
-        let (target, reserve) = (roomy.target(), roomy.reserve());
-        for (figures, headroom) in [
-            (None, Headroom::Unreported),
-            (Some(card(0, 16 * GIB)), Headroom::Unreported),
-            (Some(card(32 * GIB, 0)), Headroom::Unreported),
-            (Some(roomy), Headroom::Clear),
-            (Some(card(32 * GIB, target - reserve - 1)), Headroom::Clear),
-            (Some(card(32 * GIB, target - reserve)), Headroom::NearTarget),
-            (Some(card(32 * GIB, target)), Headroom::NearTarget),
-            (Some(card(32 * GIB, target + 1)), Headroom::PastTarget),
-            (Some(card(32 * GIB, 33 * GIB)), Headroom::PastTarget),
-        ] {
-            assert_eq!(Headroom::of(figures), headroom, "{figures:?}");
-        }
-    }
-
-    #[test]
-    fn a_held_look_never_hides_published_headroom() {
-        let word = AtomicU8::new(Headroom::Unpublished as u8);
-        assert_eq!(read_headroom(&word), Headroom::Unpublished);
-        for (figures, published) in [(card(32 * GIB, 16 * GIB), Headroom::Clear), (card(32 * GIB, 31 * GIB), Headroom::PastTarget)] {
-            publish_headroom(&word, Some(figures));
-            hold_look_for_test(|| {
-                assert!(figures_readonly(false).is_none(), "try_lock on a held look reads no figures");
-                assert_eq!(read_headroom(&word), published);
-                let _ = headroom();
-            });
-        }
-        publish_headroom(&word, None);
-        assert_eq!(read_headroom(&word), Headroom::Unreported);
     }
 
     #[test]

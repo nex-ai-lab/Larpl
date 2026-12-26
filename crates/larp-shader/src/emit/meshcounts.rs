@@ -193,6 +193,12 @@ impl Lower<'_> {
             return r;
         }
         let e = self.s.entry;
+        if let Some(pc) = self.pc.as_mut() {
+            pc.note_access(
+                larp_shader_abi::pc::PcAccessFlags::USES_MESH_REPORT
+                    .union(larp_shader_abi::pc::PcAccessFlags::WRITES_UAV),
+            );
+        }
         let h = self.s.mesh_report_handle(e);
         let super::Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
             unreachable!("a group id is a value")

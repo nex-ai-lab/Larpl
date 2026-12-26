@@ -36,6 +36,14 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
 /// `D3D12_FEATURE_D3D12_OPTIONS22`.
 const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
+
+/// Two BOOLs (reordering and byte views), then the 1D dispatch and mesh limits.
+pub(crate) fn options22(device: &ID3D12Device) -> Option<[u32; 4]> {
+    let mut options = [0u32; 4];
+    // SAFETY: four 32-bit fields as specified by OPTIONS22.
+    unsafe { device.CheckFeatureSupport(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32) }
+        .ok().map(|()| options)
+}
 /// `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`.
 const BYTE_OFFSET: D3D12_SRV_DIMENSION = D3D12_SRV_DIMENSION(12);
 /// Maximum byte end offset accepted for element-based SRVs by the runtime
@@ -97,13 +105,8 @@ fn by_offset_init(device: &ID3D12Device) -> Option<&'static ByOffset> {
                 );
                 return None;
             }
-            // `D3D12_FEATURE_DATA_D3D12_OPTIONS22`: BOOL ShaderExecutionReorderingActuallyReorders,
-            // BOOL CreateByteOffsetViewsSupported, UINT Max1DDispatchSize, UINT Max1DDispatchMeshSize.
-            let mut options = [0i32; 4];
-            // SAFETY: writes `options` of the given size.
-            let asked =
-                unsafe { device.CheckFeatureSupport(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32) };
-            let supported = asked.is_ok() && options[1] != 0;
+            let options = options22(device);
+            let supported = options.is_some_and(|options| options[1] != 0);
             let mut raw: *mut c_void = std::ptr::null_mut();
             // SAFETY: a live device; `raw` takes a reference of its own.
             let device15 = unsafe { device.query(&DEVICE15, &mut raw) }
@@ -114,7 +117,7 @@ fn by_offset_init(device: &ID3D12Device) -> Option<&'static ByOffset> {
                 .map(|()| unsafe { IUnknown::from_raw(raw) });
             tracing::info!(
                 device15 = device15.is_some(),
-                asked = ?asked.as_ref().err(),
+                options22 = options.is_some(),
                 supported,
                 "buffer views by byte offset (ID3D12Device15, D3D12_OPTIONS22): without them a view ending past a \
                  buffer's first 4 GiB is refused by Microsoft's runtime, which removes the device"
@@ -133,6 +136,30 @@ fn by_offset_init(device: &ID3D12Device) -> Option<&'static ByOffset> {
 }
 
 impl ByOffset {
+    fn try_view_at(
+        &self,
+        buffer: &ID3D12Resource,
+        desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+        element: u64,
+        base: u64,
+        width: u64,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> bool {
+        if element == 0 {
+            return false;
+        }
+        // SAFETY: the caller passes a buffer view.
+        let view = unsafe { desc.Anonymous.Buffer };
+        let Some(offset) = view.FirstElement.checked_mul(element).and_then(|start| base.checked_add(start)) else {
+            return false;
+        };
+        if !offset.is_multiple_of(byte_alignment(&view, element)) {
+            return false;
+        }
+        let count = u64::from(view.NumElements).min(width.saturating_sub(offset) / element);
+        count > 0 && self.create_view(buffer, desc, offset, count * element, at).is_ok()
+    }
+
     fn create_view(
         &self,
         buffer: &ID3D12Resource,
@@ -162,8 +189,7 @@ impl ByOffset {
 }
 
 /// Use the title view's exact starting byte in a host buffer whose element
-/// grid does not match. Keep the view within the resource and let the
-/// runtime check the format's byte alignment.
+/// grid does not match. Keep the view within the resource.
 pub(crate) fn try_srv_at(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
@@ -173,14 +199,12 @@ pub(crate) fn try_srv_at(
     width: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> bool {
-    let Some(device) = by_offset(device).filter(|_| element != 0) else { return false };
-    // SAFETY: the caller passes a buffer view.
-    let view = unsafe { desc.Anonymous.Buffer };
-    let Some(offset) = view.FirstElement.checked_mul(element).and_then(|start| base.checked_add(start)) else {
-        return false;
-    };
-    let count = u64::from(view.NumElements).min(width.saturating_sub(offset) / element);
-    count > 0 && device.create_view(buffer, desc, offset, count * element, at).is_ok()
+    by_offset(device).is_some_and(|device| device.try_view_at(buffer, desc, element, base, width, at))
+}
+
+fn byte_alignment(view: &D3D12_BUFFER_SRV, element: u64) -> u64 {
+    let raw = u64::from(D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
+    if view.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { raw } else { raw.min(1 << element.trailing_zeros()) }
 }
 
 /// Returns `Some(end)` when an element-based buffer view exceeds the 4 GiB runtime limit ([`LIMIT`]).
@@ -278,5 +302,60 @@ pub(crate) fn srv(
         // SAFETY: a slot of our heap; a null resource is allowed with a desc.
         unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&safe_desc), at) };
         crate::shows::wrote(at, None, "null after refused byteview");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    static ASKED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+    unsafe extern "system" fn asked(_: *mut c_void, _: *mut c_void, desc: *const Desc, _: D3D12_CPU_DESCRIPTOR_HANDLE) -> HRESULT {
+        let desc = unsafe { &*desc };
+        ASKED.lock().unwrap().push((desc.offset, desc.size));
+        HRESULT(0)
+    }
+
+    #[test]
+    fn views_off_their_formats_alignment_never_reach_the_device() {
+        const WIDTH: u64 = 0x1000;
+        let host = crate::host::host().expect("a D3D12 device");
+        let (buffer, _) = host.upload_buffer(crate::hostmem::Pool::Bind, WIDTH).unwrap();
+        let device = ByOffset { device: host.device.cast().unwrap(), create: asked };
+        let view = |format, stride, flags| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { FirstElement: 3, NumElements: 2, StructureByteStride: stride, Flags: flags },
+            },
+        };
+        let none = D3D12_BUFFER_SRV_FLAG_NONE;
+        let [float4, float3, uint, half4, uint8] = [
+            (DXGI_FORMAT_R32G32B32A32_FLOAT, 16), (DXGI_FORMAT_R32G32B32_FLOAT, 12), (DXGI_FORMAT_R32_UINT, 4),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, 8), (DXGI_FORMAT_R8_UINT, 1),
+        ].map(|(format, element)| (view(format, 0, none), element));
+        let structure = |stride| (view(DXGI_FORMAT_UNKNOWN, stride, none), u64::from(stride));
+        let raw = (view(DXGI_FORMAT_R32_TYPELESS, 0, D3D12_BUFFER_SRV_FLAG_RAW), 4);
+        let cases = [
+            (float4, 260, false), (float4, 308, false), (float4, 516, false), (float4, 564, false), (float4, 264, false), (float4, 256, true),
+            (float3, 260, true), (float3, 256, true), (float3, 258, false),
+            (uint, 260, true), (uint, 258, false),
+            (half4, 264, true), (half4, 260, false),
+            (uint8, 257, true),
+            (structure(104), 264, true), (structure(104), 260, false),
+            (structure(20), 260, true), (structure(48), 264, false), (structure(64), 272, true),
+            (raw, 260, true), (raw, 256, false),
+        ];
+        for ((desc, element), base, reaches) in cases {
+            ASKED.lock().unwrap().clear();
+            let made = device.try_view_at(&buffer, &desc, element, base, WIDTH, D3D12_CPU_DESCRIPTOR_HANDLE::default());
+            let asked = std::mem::take(&mut *ASKED.lock().unwrap());
+            let expected = if reaches { vec![(base + 3 * element, 2 * element)] } else { Vec::new() };
+            assert_eq!((made, asked), (reaches, expected), "format {} element {element} at {base}", desc.Format.0);
+        }
     }
 }

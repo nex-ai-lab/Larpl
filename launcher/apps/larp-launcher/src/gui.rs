@@ -2,18 +2,15 @@
 use anyhow::{Context, Result, bail, ensure};
 use larp_launcher::{
     self as core, achievements, discover, frontier, large_pages, launch, mfg_unlocker, migrate,
-    mods, nv_heap, pagefile, preflight, preset_library, report, saves, steam_shortcut as steam,
-    store, updater,
+    mods, nv_heap, pagefile, preflight, preset_library, report, saves, sm86_fg,
+    steam_shortcut as steam, store, updater,
 };
-use larp_settings::{
-    legacy,
-    lmb_config::{ADDON_ULTIMATE_EDITION, ADDON_VICE_CITY_PACK, LmbConfig},
-};
+use larp_settings::{legacy, lmb_config::LmbConfig};
 use larp_settings_core::{
     pipeline::EffectivePipeline,
     presets::{self, BUILTIN_PRESETS, Preset},
     registry::{SearchHit, SurfaceFilter, search_settings},
-    toml::LmbDoc,
+    toml::{LmbDoc, LmbValue},
 };
 use larp_ui::{
     hits::{HitMap, Part},
@@ -34,31 +31,50 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 mod achievements_view;
-mod beer_rr;
+mod design;
 #[cfg(windows)]
 mod desktop;
+mod feedback;
 mod launching;
 mod legacy_cache;
+mod mod_slots;
 mod mods_view;
+mod native_setup_backend;
+pub(crate) mod native_setup_view;
 mod paint;
 mod rows;
 pub mod smoke;
 #[cfg(test)]
 mod tests;
 use achievements_view::AchievementFilter;
+pub(crate) use feedback::Banner;
+use feedback::{BannerRank, ConfigError, Destructive, PendingConfirm};
 pub(crate) use launching::GameProcess;
 use launching::{Fix, Launch, Outcome};
+use mod_slots::ModSlots;
 use mods_view::ModFilter;
+#[allow(unused_imports)]
+pub(crate) use native_setup_view::{
+    CapabilityBadge, NATIVE_SETUP_BROWSE_SOURCE, NATIVE_SETUP_CHOOSE_INSTALL,
+    NATIVE_SETUP_CHOOSE_SOURCE, NATIVE_SETUP_MOVE_INSTALL, NATIVE_SETUP_PLAY, NATIVE_SETUP_RESUME,
+    NATIVE_SETUP_RETRY, NATIVE_SETUP_START, NativeSetupViewState,
+    SetupStageStatus, SetupUiAction,
+};
 use rows::{Kind, ROWS, Section};
+
+fn clear_cache_dir_override(cfg: &mut LmbConfig) {
+    cfg.overrides
+        .retain(|key, _| !key.trim().eq_ignore_ascii_case("LARP_CACHE_DIR"));
+}
 
 const TABS: [&str; 9] = [
     "Home",
     "Graphics",
-    "Display & HDR",
+    "Display",
     "Controls",
-    "Overlay & HUD",
+    "Overlay",
     "Experimental",
-    "Pre-Launch",
+    "Launch",
     "Mods",
     "Tools",
 ];
@@ -90,10 +106,10 @@ const MORE: u32 = 42;
 const ACCOUNT: u32 = 43;
 const CONSENT: u32 = 46;
 const CLEAN: u32 = 47;
-const CONFIRM_CLEAN: u32 = 48;
 const DEVELOPER: u32 = 49;
 const DESKTOP: u32 = 53;
 const INCLUDE_SAVE: u32 = 54;
+const SHADER_ROWS: [&str; 2] = ["prewarm_tier", "compile_speed"];
 const CACHE_PICK: u32 = 55;
 const CACHE_RESET: u32 = 56;
 const RAW_TOGGLE: u32 = 57;
@@ -109,10 +125,8 @@ const CACHE_OPEN: u32 = 68;
 const CACHE_CLEAR: u32 = 69;
 const LOGS: u32 = 70;
 const LMB_FILE: u32 = 71;
-const OVERRIDES: u32 = 72;
 const SAVES: u32 = 73;
 const HISTORY: u32 = 74;
-const OVERLAY_PAGE: u32 = 75;
 const SAVE_BACKUP: u32 = 76;
 const SAVE_PICK: u32 = 77;
 const SHADERS: u32 = 78;
@@ -120,6 +134,7 @@ const LAUNCH_DISMISS: u32 = 79;
 const REPORT_REVEAL: u32 = 80;
 const UPDATE_DISMISS: u32 = 81;
 const OLD_CACHE: u32 = 82;
+const BUG_REPORTS: u32 = 83;
 const HOME_MODS_PILL: u32 = 84;
 const MOD_VISE_INSTALL: u32 = 85;
 const MOD_VISE_ROLLBACK: u32 = 86;
@@ -134,12 +149,21 @@ const ROW: u32 = 100;
 const TITLE: u32 = 300;
 const RESTORE: u32 = 500;
 const PAGE_SIZE: usize = 7;
+const LIST_PAGE: usize = 5;
+const KEY_TAB: u32 = 9;
+const KEY_BACK_TAB: u32 = 0x109;
+const KEY_PAGE_UP: u32 = 33;
+const KEY_PAGE_DOWN: u32 = 34;
+const KEY_END: u32 = 35;
+const KEY_HOME: u32 = 36;
 const GUARD: u32 = 600;
 const CRASH: u32 = 700;
 const SAVE_SOURCE: u32 = 800;
 const BACKUP: u32 = 850;
-const MOD_ITEM_BASE: u32 = 1000;
-const MOD_CONFLICT_FIX: u32 = 1800;
+const MOD_ITEM_BASE: u32 = 0x0100_0000;
+const MOD_ITEM_END: u32 = 0x0200_0000;
+const MOD_CONFLICT_FIX: u32 = 0x0200_0000;
+const MOD_CONFLICT_END: u32 = 0x0300_0000;
 const MOD_DIR_SCRIPTS: u32 = 1900;
 const MOD_DIR_PLUGINS: u32 = 1901;
 const MOD_DIR_STREAM: u32 = 1902;
@@ -166,17 +190,35 @@ const PRESET_IMPORT: u32 = 2046;
 const PRESET_EXPORT: u32 = 2047;
 const ALLOW_CUSTOM_EXE: u32 = 2048;
 const CACHE_PORTABLE: u32 = 2049;
-const HOME_DLC_ULTIMATE: u32 = 2050;
-const HOME_DLC_VICE_CITY: u32 = 2051;
 const LARGE_PAGES: u32 = 2052;
 const POWER_SETTINGS: u32 = 2054;
-const BEER_RR: u32 = 2055;
 const PAGEFILE: u32 = 2056;
 const PAGEFILE_SETTINGS: u32 = 2057;
 const MFG_INSTALL: u32 = 2058;
 const MFG_REMOVE: u32 = 2059;
 const HEALTH_ROW: u32 = 2060;
+const SM86_DOWNLOAD: u32 = 2061;
+const SM86_INSTALL: u32 = 2062;
+const SM86_REMOVE: u32 = 2063;
+const SM86_TOGGLE: u32 = 2064;
+const SM86_ENGINE: u32 = 2065;
+const SM86_HUD: u32 = 2066;
 const MFG_DOWNLOAD: u32 = 2080;
+const USE_SMART: u32 = 2081;
+const KEEP_FULL: u32 = 2082;
+const OPEN_NATIVE_SETUP: u32 = 2083;
+const TOAST: u32 = 2084;
+const UPDATE_CANCEL: u32 = 2085;
+const CONFIG_RESTORE: u32 = 2086;
+const SAVE_ERROR_DISMISS: u32 = 2087;
+const BANNER_MORE: u32 = 2088;
+const MIG_SHADER_DISMISS: u32 = 2089;
+const MIG_ENV_DISMISS: u32 = 2090;
+const MIG_TREE_DISMISS: u32 = 2091;
+const QUAR_DISMISS: u32 = 2092;
+const ADVANCED_TOGGLE: u32 = 2093;
+const PRESET_UNDO: u32 = 2094;
+const PRESET_KEEP: u32 = 2095;
 const ACH_ITEM_BASE: u32 = 2100;
 const CHOICE: u32 = 2700;
 const TEMPLATE: u32 = 3000;
@@ -185,6 +227,7 @@ const RELEASES: &str = "https://github.com/larp-more-better/larp-more-better/rel
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Page {
     Setup(u8),
+    NativeSetup,
     Home,
     Graphics,
     Display,
@@ -224,6 +267,19 @@ impl Page {
         self.section().is_some()
     }
 }
+fn select_streamline(doc: &mut LmbDoc) {
+    doc.set("graphics", "fg_backend", "dlss_streamline");
+    if doc
+        .get("graphics", "fg_multiplier")
+        .is_none_or(|value| value.as_str() == Some("off"))
+    {
+        doc.set("graphics", "fg_multiplier", "2x");
+    }
+}
+fn enable_sm86(doc: &mut LmbDoc) {
+    select_streamline(doc);
+    doc.set("graphics", "sm86_fg", "on");
+}
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Item {
     Head(Section),
@@ -232,21 +288,26 @@ pub(crate) enum Item {
     Choice(usize, usize),
     Guard(usize),
     MfgUnlocker,
+    Sm86Fg,
 }
 #[derive(Debug, PartialEq)]
 pub enum Action {
     None,
     Play,
     Pick,
+    PickNativeSource,
+    PickNativeInstall,
     PickCache,
     PickSave,
     PickModFiles,
     PickViseZip,
     PickPresetImport,
     PickMfgUnlocker,
+    PickSm86Fg,
     Reveal(PathBuf),
     Open(PathBuf),
     Draft(String),
+    Copy(String),
     DeveloperMode,
     PagefileSettings,
     PowerSettings,
@@ -262,10 +323,19 @@ pub enum Input {
     Up(f32, f32),
     Wheel(f32),
     Key(u32),
+    BackTab,
     Char(char),
     Search,
     Pad(u16),
     DropFiles(Vec<PathBuf>),
+}
+/// The pointer shape the window shows over whatever sits under the mouse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cursor {
+    #[default]
+    Arrow,
+    Hand,
+    Text,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LargePageNotice {
@@ -293,20 +363,33 @@ enum Job {
     CacheMoved { dst: PathBuf, bytes: u64 },
     OldCache(u64),
     Imported(saves::ImportResult),
+    SavesRestored(saves::ImportResult),
     Backup(Option<PathBuf>),
     ViseInstalled(mods::ViseInstallResult),
     ViseChecked(mods::ViseReleaseInfo),
     ViseRolledBack(String),
     ModsImported(mods::ImportSummary),
     MfgDownloaded(mfg_unlocker::DownloadedUnlocker),
+    Sm86Staged(sm86_fg::StagedSm86),
     AchievementsImported(achievements::ImportResult),
+    InstallMoved(PathBuf),
 }
 struct Task {
     worker: std::thread::JoinHandle<Result<Job>>,
     label: &'static str,
     progress: Arc<AtomicUsize>,
     update_progress: Option<Arc<std::sync::Mutex<updater::UpdateProgress>>>,
+    cancel: Option<updater::CancelToken>,
 }
+
+impl Task {
+    fn canceling(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(updater::CancelToken::is_canceled)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum UpdateCheckState {
     #[default]
@@ -317,6 +400,14 @@ pub(crate) enum UpdateCheckState {
     Skipped(String),
     Failed(String),
 }
+#[derive(Clone, Copy, Debug)]
+struct SettingsChangedOutside;
+impl std::fmt::Display for SettingsChangedOutside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("lmb.toml changed outside the launcher")
+    }
+}
+impl std::error::Error for SettingsChangedOutside {}
 struct HeapReading {
     dir: PathBuf,
     gpu: String,
@@ -338,12 +429,8 @@ impl HeapReading {
     }
 }
 pub(crate) type Http = Arc<dyn updater::HttpClient + Send + Sync>;
+const GAME_PROBE_INTERVAL: Duration = Duration::from_millis(1750);
 type Stamp = Option<(SystemTime, u64)>;
-pub(crate) struct Banner {
-    text: String,
-    buttons: Vec<(u32, &'static str)>,
-    alert: bool,
-}
 pub struct AppState {
     root: PathBuf,
     art: PathBuf,
@@ -356,24 +443,29 @@ pub struct AppState {
     banner: Option<String>,
     cfg: LmbConfig,
     settings: LmbDoc,
-    settings_fingerprint: String,
+    preset_stamp: preset_library::PresetStamp,
     pipeline: EffectivePipeline,
     presets: Vec<Preset>,
     preset_open: bool,
     open_choice: Option<usize>,
     preset_notice: Option<String>,
+    recommendation: Option<(Box<LmbConfig>, Stamp)>,
     game_running: bool,
     next_game_probe: Instant,
+    game_probe: Option<std::thread::JoinHandle<bool>>,
+    process_running: bool,
     saved: LmbConfig,
     stamp: Stamp,
     pending: Option<Instant>,
     note: String,
     save_error: Option<String>,
+    config_error: Option<ConfigError>,
     external: bool,
     guardrails: Vec<frontier::Guardrail>,
     migration: Option<migrate::MigrationReport>,
     quarantine: Option<migrate::ShaderQuarantineNotice>,
     local_app_data: Option<PathBuf>,
+    inherited_cache_dir: Option<PathBuf>,
     update_notice: Option<String>,
     health: Option<preflight::HealthReport>,
     health_job: Option<std::thread::JoinHandle<Result<preflight::HealthReport>>>,
@@ -385,20 +477,25 @@ pub struct AppState {
     update_dismissed: bool,
     rollback: Option<updater::RollbackInfo>,
     http: Http,
+    update_fallback_api: Option<&'static str>,
     page: Page,
     focus: u32,
     down: Option<(u32, Part)>,
+    slider_drag: Option<(u32, f32, f32)>,
     hover: Option<u32>,
     pointer: Option<(f32, f32)>,
     mode: InputMode,
     scroll: f32,
     scroll_max: f32,
+    show_advanced: bool,
     raw_tweaks: bool,
     reveal: bool,
     typing: Option<(usize, String)>,
     settings_search: String,
     search_focused: bool,
     cache_bytes: u64,
+    smart_offer: bool,
+    smart_prewarm_answered: bool,
     offset: usize,
     libraries: Vec<PathBuf>,
     steam: Vec<(PathBuf, u32)>,
@@ -419,13 +516,15 @@ pub struct AppState {
     mod_inv: mods::ModInventory,
     mod_filter: ModFilter,
     mod_selected: usize,
-    mod_delete_arm: Option<(String, Instant)>,
+    mod_slots: ModSlots,
+    conflict_slots: ModSlots,
     vise_latest: Option<mods::ViseReleaseInfo>,
     achievements: achievements::AchievementsSnapshot,
     ach_filter: AchievementFilter,
     ach_selected: usize,
-    ach_reset_arm: Option<Instant>,
     developer_mode: Option<bool>,
+    confirm: Option<PendingConfirm>,
+    banner_page: usize,
     undo: Option<String>,
     message: String,
     until: f64,
@@ -435,6 +534,10 @@ pub struct AppState {
     launch: Option<Launch>,
     launch_error: Option<String>,
     crash: Option<preflight::CrashDiagnosis>,
+    native_setup: NativeSetupViewState,
+    native_backend: Option<native_setup_backend::NativeSetupBackend>,
+    native_shader_mode: Option<core::native_setup::ShaderMode>,
+    native_setup_actions: Vec<SetupUiAction>,
     pub hits: HitMap,
     displayed: larp_ui::primitives::Stamp,
     mask: u32,
@@ -519,6 +622,17 @@ impl AppState {
         self.developer_mode = developer_mode();
     }
 
+    // Construct all installation-dependent state off the window thread. The
+    // caller keeps pumping messages until the complete state can be adopted.
+    pub fn start_gui(
+        root: PathBuf,
+        art: impl FnOnce() -> Result<PathBuf> + Send + 'static,
+    ) -> Result<std::thread::JoinHandle<Result<Self>>> {
+        Ok(std::thread::Builder::new()
+            .name("launcher-startup".into())
+            .spawn(move || Self::open(&root, art()?, false))?)
+    }
+
     pub fn open(root: &Path, art: PathBuf, smoke: bool) -> Result<Self> {
         Self::open_with(root, art, smoke, Arc::new(updater::WinHttpClient))
     }
@@ -526,22 +640,29 @@ impl AppState {
     pub(crate) fn open_with(root: &Path, art: PathBuf, smoke: bool, http: Http) -> Result<Self> {
         let real_root = legacy_cache::real_directory(root);
         let root = core::resolved_root(root)?;
+        let native_install = discover::launch_target(&root) == discover::LaunchTarget::NativeDirect;
+        let verify = || match discover::verify(&root) {
+            Ok(release) => Ok(Some(release)),
+            Err(_) if native_install => Ok(None),
+            Err(e) => Err(e),
+        };
         #[cfg(windows)]
-        let (verified, probe) = match nv_heap::open(&root) {
-            Ok((release, probe)) => (Ok(release), probe),
-            Err(e) => (Err(e), None),
+        let (verified, probe) = if smoke {
+            (verify(), None)
+        } else {
+            match nv_heap::open(&root) {
+                Ok((release, probe)) => (Ok(Some(release)), probe),
+                Err(_) if native_install => (Ok(None), None),
+                Err(e) => (Err(e), None),
+            }
         };
         #[cfg(not(windows))]
-        let verified = discover::verify(&root);
+        let verified = verify();
         let (release, banner) = match verified {
-            Ok(r) => (Some(r), None),
+            Ok(r) => (r, None),
             Err(e) => (None, Some(format!("Read only · {e:#}"))),
         };
-        let version = release
-            .as_ref()
-            .map(|r| r.version.clone())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| updater::installed_version(&root));
+        let version = updater::installed_version(&root);
         let (libraries, xbox) = if smoke {
             (vec![root.join("fake-steam")], Vec::new())
         } else {
@@ -558,25 +679,43 @@ impl AppState {
                     .map(move |a| (p.clone(), a))
             })
             .collect();
-        let hw = discover::hardware();
+        let hw = if smoke {
+            discover::Hardware {
+                gpu: Some("NVIDIA GeForce RTX 5090".into()),
+                vendor: Some(0x10de),
+                dedicated_mib: Some(32 * 1024),
+                vram_budget_mib: Some(32 * 1024),
+                ..Default::default()
+            }
+        } else {
+            discover::hardware()
+        };
         let rollback = updater::available_rollback(&root);
         let presets = preset_library::discover(&root);
         let cfg = LmbConfig::default();
         let pipeline = frontier::effective_pipeline(&root, &cfg, &hw);
+        let release_running = release.is_some() && launch::check_game_processes(&root).is_err();
         let mut s = Self {
             local_app_data: if smoke {
                 Some(root.join("fixture-local"))
             } else {
                 std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
             },
-            root,
+            inherited_cache_dir: if smoke {
+                None
+            } else {
+                frontier::inherited_env_cache_dir()
+            },
+            root: root.clone(),
             art,
             smoke,
             game,
             titles,
             release,
             version,
-            heap_status: if hw.vendor == Some(0x10de) {
+            heap_status: if nv_heap::is_running_under_wine() {
+                nv_heap::WINE_SKIP_STATUS
+            } else if hw.vendor == Some(0x10de) {
                 "NVIDIA driver profile unavailable for this build"
             } else {
                 "Requires a supported NVIDIA graphics card"
@@ -586,19 +725,23 @@ impl AppState {
             banner,
             cfg,
             settings: LmbDoc::new(),
-            settings_fingerprint: String::new(),
+            preset_stamp: preset_library::PresetStamp::Missing,
             pipeline,
             presets,
             preset_open: false,
             open_choice: None,
             preset_notice: None,
+            recommendation: None,
             game_running: false,
-            next_game_probe: Instant::now(),
+            next_game_probe: Instant::now() + GAME_PROBE_INTERVAL,
+            game_probe: None,
+            process_running: release_running,
             saved: LmbConfig::default(),
             stamp: None,
             pending: None,
             note: String::new(),
             save_error: None,
+            config_error: None,
             external: false,
             guardrails: vec![],
             migration: None,
@@ -614,20 +757,25 @@ impl AppState {
             update_dismissed: false,
             rollback,
             http,
+            update_fallback_api: updater::DEFAULT_FALLBACK_RELEASE_API,
             page: Page::Home,
             focus: PLAY,
             down: None,
+            slider_drag: None,
             hover: None,
             pointer: None,
             mode: InputMode::Pointer,
             scroll: 0.,
             scroll_max: 0.,
+            show_advanced: false,
             raw_tweaks: false,
             reveal: false,
             typing: None,
             settings_search: String::new(),
             search_focused: false,
             cache_bytes: 0,
+            smart_offer: false,
+            smart_prewarm_answered: false,
             offset: 0,
             libraries,
             steam,
@@ -647,13 +795,15 @@ impl AppState {
             mod_inv: mods::ModInventory::default(),
             mod_filter: ModFilter::All,
             mod_selected: 0,
-            mod_delete_arm: None,
+            mod_slots: ModSlots::default(),
+            conflict_slots: ModSlots::default(),
             vise_latest: None,
             achievements: achievements::AchievementsSnapshot::default(),
             ach_filter: AchievementFilter::All,
             ach_selected: 0,
-            ach_reset_arm: None,
             developer_mode: developer_mode(),
+            confirm: None,
+            banner_page: 0,
             undo: None,
             message: String::new(),
             until: 0.,
@@ -663,6 +813,11 @@ impl AppState {
             launch: None,
             launch_error: None,
             crash: None,
+            native_setup: NativeSetupViewState::new(Some(root.to_path_buf())),
+            native_backend: (native_install || discover::has_native_setup_payload(&root))
+                .then(Default::default),
+            native_shader_mode: None,
+            native_setup_actions: Vec::new(),
             hits: HitMap::default(),
             displayed: Default::default(),
             mask: 0,
@@ -683,7 +838,8 @@ impl AppState {
             animate: false,
             os_reduce: false,
         };
-        s.check_game_owner();
+        s.game_running =
+            s.live() && launch::ensure_settings_idle(&s.root, s.process_running).is_err();
         s.load_config();
         if s.writable() {
             if let Ok(restored) = mods::inventory::restore_stashed_proxies(&s.root)
@@ -711,6 +867,11 @@ impl AppState {
         if !smoke
             && let Some(r) = &s.release
             && s.banner.is_none()
+            && nv_heap::should_probe_drs(
+                s.hw.vendor,
+                s.hw.dedicated_mib,
+                nv_heap::is_running_under_wine(),
+            )
             && let Some(target) = nv_heap::target(s.hw.vendor, s.hw.dedicated_mib)
             && let Some(leaf) = r.exe.file_name().and_then(|n| n.to_str())
         {
@@ -722,21 +883,32 @@ impl AppState {
                     .unwrap_or_else(|| "unknown".into());
             match std::thread::Builder::new().spawn(move || {
                 let dir = nv_heap::profile_dir().context("Cannot access NVIDIA profile folder")?;
-                let v = probe.context("NVIDIA profile unavailable")?.query()?;
+                let heap = probe.context("NVIDIA profile unavailable")?.query()?;
                 Ok(HeapReading {
                     dir,
                     gpu,
                     driver,
                     leaf,
-                    target,
-                    value: v,
+                    target: heap.wanted(target),
+                    value: heap.configured,
                 })
             }) {
                 Ok(p) => s.probe = Some(p),
                 Err(e) => s.heap_status = format!("Cannot start NVIDIA profile check · {e}"),
             }
         }
-        if !smoke && s.probe.is_none() {
+        if native_install {
+            s.native_setup.texture_packs_total = 0;
+            s.native_setup.shader_baker_available = core::native_setup::has_shader_baker(&root);
+            s.native_setup.ready_to_play = s.recorded_setup_is_ready();
+            if s.native_setup.ready_to_play {
+                s.game = core::native_setup::recorded_source(&root)
+                    .and_then(|source| discover::resolve_executable(&source));
+            } else {
+                s.goto(Page::NativeSetup);
+            }
+            s.start_native_scan()?;
+        } else if !smoke && s.probe.is_none() {
             s.start_health();
         }
         Ok(s)
@@ -746,10 +918,15 @@ impl AppState {
         self.migration = None;
         self.quarantine = None;
         self.update_notice = None;
+        self.config_error = None;
         let loaded = if self.writable() && self.release.as_ref().is_some_and(|r| r.is_v07) {
             migrate::migrate_if_needed_with_hardware(&self.root, Some(&self.hw)).map(
                 |(cfg, report)| {
-                    if report.migrated || report.tree_tess_carryover {
+                    if report.migrated
+                        || report.tree_tess_carryover
+                        || report.ignored_env_ini
+                        || report.shader_replace_normalized
+                    {
                         self.migration = Some(report);
                     }
                     cfg
@@ -762,13 +939,9 @@ impl AppState {
             Ok(cfg) => {
                 self.saved = cfg.clone();
                 self.cfg = cfg;
+                self.remember_last_good();
             }
-            Err(e) => {
-                self.log(&format!("lmb.toml unavailable: {e:#}"));
-                if self.banner.is_none() {
-                    self.banner = Some(format!("Settings unavailable · {e:#}"));
-                }
-            }
+            Err(e) => self.set_config_error(&e),
         }
         self.stamp = file_stamp(&self.root);
         if self.writable()
@@ -778,17 +951,42 @@ impl AppState {
                 Ok(notice) => self.quarantine = notice,
                 Err(e) => self.log(&format!("Shader check failed: {e:#}")),
             }
+            if let Some(msg) = migrate::normalize_missing_shader_replace(&self.root, &mut self.cfg) {
+                self.log(&msg);
+                self.save_quietly("Shader Replace switched to Auto");
+                let report = self.migration.get_or_insert_with(Default::default);
+                report.shader_replace_normalized = true;
+                report.warnings.push(msg);
+            }
         }
         self.reconcile_shader_cache();
+        self.adopt_game_dir();
+        self.recheck();
+        let playable = self
+            .game
+            .as_deref()
+            .is_some_and(discover::is_in_game_folder);
+        let setup = self.writable()
+            && !self.native_install()
+            && (!self.cfg.meta.setup_done || !playable);
+        self.goto(if setup { Page::Setup(1) } else { Page::Home });
+    }
+
+    fn adopt_game_dir(&mut self) {
         let dir = PathBuf::from(self.cfg.meta.game_dir.trim());
         if dir.is_absolute()
             && let Some(exe) = discover::resolve_executable(&dir)
         {
             self.game = Some(exe);
         }
-        self.recheck();
-        let setup = self.writable() && (!self.cfg.meta.setup_done || self.game.is_none());
-        self.goto(if setup { Page::Setup(1) } else { Page::Home });
+    }
+
+    fn remember_last_good(&self) {
+        if self.settings_unlocked()
+            && let Err(e) = store::remember_last_good(&self.root)
+        {
+            self.log(&format!("Could not keep a good copy of lmb.toml: {e:#}"));
+        }
     }
 
     fn reconcile_shader_cache(&mut self) {
@@ -798,11 +996,12 @@ impl AppState {
         let Some(release) = self.release.as_ref().filter(|r| r.is_v07) else {
             return;
         };
-        let outcome = frontier::reconcile_cache_epoch(
+        let outcome = frontier::reconcile_cache_epoch_with_inherited(
             &self.root,
             &mut self.cfg,
             frontier::ReleaseShaders::of(release),
             self.local_app_data.as_deref(),
+            self.inherited_cache_dir.as_deref(),
         );
         self.update_notice = outcome.notice;
         if let Some(carry) = outcome.carry {
@@ -874,6 +1073,7 @@ impl AppState {
             Ok(_) => {
                 self.saved = self.cfg.clone();
                 self.stamp = file_stamp(&self.root);
+                self.remember_last_good();
             }
             Err(e) => {
                 self.log(&format!("Could not save lmb.toml: {e:#}"));
@@ -893,8 +1093,13 @@ impl AppState {
     }
 
     pub(crate) fn old_cache(&self) -> Option<PathBuf> {
-        frontier::old_cache_dir(&self.root, &self.cfg, self.local_app_data.as_deref())
-            .filter(|dir| dir.is_dir())
+        frontier::old_cache_dir_with_inherited(
+            &self.root,
+            &self.cfg,
+            self.local_app_data.as_deref(),
+            self.inherited_cache_dir.as_deref(),
+        )
+        .filter(|dir| dir.is_dir())
     }
 
     fn start_health(&mut self) {
@@ -904,25 +1109,22 @@ impl AppState {
         let root = self.root.clone();
         let cfg = self.cfg.clone();
         let hw = self.hw.clone();
-        let heap = self.heap.as_ref().and_then(|r| {
-            r.last_read.or_else(|| {
-                matches!(
-                    r.state,
-                    nv_heap::State::Offer
-                        | nv_heap::State::Failed
-                        | nv_heap::State::Declined
-                        | nv_heap::State::Unknown
-                )
-                .then_some(512)
-            })
-        });
+        let under_wine = nv_heap::is_running_under_wine();
+        let heap = nv_heap::effective_health_heap_mib(self.heap.as_ref(), under_wine);
         let game_dir = self
             .game
             .as_ref()
             .and_then(|g| g.parent())
             .map(Path::to_path_buf);
         if let Ok(job) = std::thread::Builder::new().spawn(move || {
-            preflight::run_health_checks(&root, &cfg, &hw, heap, game_dir.as_deref())
+            preflight::run_health_checks_with_wine(
+                &root,
+                &cfg,
+                &hw,
+                heap,
+                game_dir.as_deref(),
+                under_wine,
+            )
         }) {
             self.health_job = Some(job);
         }
@@ -932,7 +1134,7 @@ impl AppState {
         if !self.smoke
             && self.cfg.updates.check_on_startup
             && self.cfg.ui.check_updates
-            && self.release.is_some()
+            && (self.live() || self.native_backend.is_some())
             && updater::startup_check_allowed(external_updater)
         {
             self.start_update_check(false);
@@ -947,6 +1149,7 @@ impl AppState {
             return;
         }
         let http = self.http.clone();
+        let fallback_api = self.update_fallback_api;
         let version = if self.version.trim().is_empty() {
             updater::installed_version(&self.root)
         } else {
@@ -968,7 +1171,7 @@ impl AppState {
             updater::check_for_updates_with_options(
                 &version,
                 updater::DEFAULT_RELEASE_API,
-                Some(updater::DEFAULT_FALLBACK_RELEASE_API),
+                fallback_api,
                 &opts,
                 &*http,
             )
@@ -982,13 +1185,9 @@ impl AppState {
 
     pub(crate) fn update_status_line(&self) -> String {
         match &self.update_check_state {
-            UpdateCheckState::Idle => format!(
-                "Installed {} · {}",
-                updater::format_display_version(&self.version),
-                updater::UpdateChannel::parse(&self.cfg.updates.channel).label()
-            ),
+            UpdateCheckState::Idle => "Not checked yet".into(),
             UpdateCheckState::Checking => "Checking for updates…".into(),
-            UpdateCheckState::UpToDate(v) => format!("Up to date ({v})"),
+            UpdateCheckState::UpToDate(_) => "Up to date".into(),
             UpdateCheckState::Available(tag) => format!("Update available ({tag})"),
             UpdateCheckState::Skipped(msg) => msg.clone(),
             UpdateCheckState::Failed(_) => "Offline · update check unavailable".into(),
@@ -1013,16 +1212,51 @@ impl AppState {
     }
     fn recheck(&mut self) {
         self.settings = self.cfg.document();
-        self.settings_fingerprint = preset_library::settings_fingerprint(&self.settings);
+        self.preset_stamp = preset_library::preset_stamp(&self.settings);
         self.pipeline = frontier::effective_pipeline(&self.root, &self.cfg, &self.hw);
         self.guardrails =
             frontier::guardrails_for_pipeline(&self.root, &self.cfg, &self.hw, &self.pipeline);
     }
+    fn has_hosted_release(&self) -> bool {
+        self.release
+            .as_ref()
+            .is_some_and(|release| release.launch_target() == discover::LaunchTarget::Hosted)
+    }
+
+    fn native_install(&self) -> bool {
+        discover::launch_target(&self.root) == discover::LaunchTarget::NativeDirect
+    }
+
     pub fn live(&self) -> bool {
         self.release.is_some()
     }
-    fn writable(&self) -> bool {
+    fn ensure_update_allowed(&self) -> Result<()> {
+        ensure!(
+            !self.canceling_update(),
+            "The last update is still canceling. Try again in a moment"
+        );
+        ensure!(
+            !self.busy() && !self.native_polling(),
+            "Wait for the current operation"
+        );
+        ensure!(
+            !self.game_running && self.launch.is_none(),
+            "Close the game first"
+        );
+        tempfile::Builder::new()
+            .prefix(".update-check-")
+            .tempfile_in(&self.root)
+            .context("The install folder is not writable")?;
+        updater::ensure_idle_for_update(&self.root)
+    }
+    fn settings_unlocked(&self) -> bool {
         self.live() && self.banner.is_none() && !self.game_running && self.launch.is_none()
+    }
+    fn writable(&self) -> bool {
+        self.settings_unlocked() && self.config_error.is_none()
+    }
+    fn saves_paused(&self) -> bool {
+        self.external || self.config_error.is_some()
     }
     fn title_id(&self) -> String {
         discover::title_id(&self.root, self.game.as_ref().and_then(|g| g.parent()))
@@ -1030,7 +1264,7 @@ impl AppState {
     /// If `lmb.toml` changed on disk (e.g., user edited `[overrides]` in Notepad or F10 flushed
     /// an update) while the launcher has no unsaved in-memory edits, reload disk state first so
     /// subsequent launcher changes never fail on stale stamps or wipe `[overrides]`.
-    fn sync_external_if_clean(&mut self) {
+    fn sync_external_if_clean(&mut self) -> Result<()> {
         if self.writable()
             && self.launch.is_none()
             && self.pending.is_none()
@@ -1040,18 +1274,20 @@ impl AppState {
         {
             self.reload_cfg();
         }
+        self.ensure_config_readable()
     }
     fn require_settings_writer(&self) -> Result<()> {
         ensure!(
             !self.game_running && self.launch.is_none(),
             "Close the game first"
         );
+        self.ensure_config_readable()?;
         ensure!(self.writable(), "Read only");
-        launch::ensure_idle(&self.root)
+        launch::ensure_settings_idle(&self.root, self.process_running)
     }
     fn edit(&mut self, note: &str, change: impl FnOnce(&mut LmbConfig)) -> Result<()> {
         self.require_settings_writer()?;
-        self.sync_external_if_clean();
+        self.sync_external_if_clean()?;
         change(&mut self.cfg);
         self.pending = Some(Instant::now() + Duration::from_millis(250));
         self.note = note.into();
@@ -1064,7 +1300,7 @@ impl AppState {
         change: impl FnOnce(&mut LmbConfig) -> Result<()>,
     ) -> Result<()> {
         self.require_settings_writer()?;
-        self.sync_external_if_clean();
+        self.sync_external_if_clean()?;
         change(&mut self.cfg)?;
         self.pending = None;
         self.note = note.into();
@@ -1089,13 +1325,16 @@ impl AppState {
             } else {
                 self.note.as_str()
             };
-            store::save_lmb_checked(&self.root, &self.cfg, summary, || {
-                ensure!(
-                    file_stamp(&self.root) == self.stamp,
-                    "lmb.toml changed outside the launcher"
-                );
-                before_save()
-            })
+            store::save_lmb_checked(
+                &self.root,
+                &self.cfg,
+                summary,
+                Some(self.process_running),
+                || {
+                    ensure!(file_stamp(&self.root) == self.stamp, SettingsChangedOutside);
+                    before_save()
+                },
+            )
         })();
         match result {
             Ok(id) => {
@@ -1105,6 +1344,7 @@ impl AppState {
                     self.save_error = None;
                 }
                 if id.is_some() {
+                    self.remember_last_good();
                     let note = std::mem::take(&mut self.note);
                     self.toast(note, id);
                 }
@@ -1113,13 +1353,13 @@ impl AppState {
             Err(e) => {
                 let reason = format!("{e:#}");
                 self.log(&format!("Could not save changes: {reason}"));
-                if reason.contains("outside the launcher") {
+                if e.is::<SettingsChangedOutside>() {
                     self.external = true;
                 }
-                self.save_error = Some(if reason.contains("game already running") {
+                self.save_error = Some(if e.is::<launch::GameRunning>() {
                     "Could not save · close the game first".into()
                 } else if self.external {
-                    "Could not save · lmb.toml changed outside the launcher".into()
+                    format!("Could not save · {SettingsChangedOutside}")
                 } else {
                     format!("Could not save lmb.toml · {reason}")
                 });
@@ -1127,28 +1367,46 @@ impl AppState {
             }
         }
     }
-    fn reload_cfg(&mut self) {
+    fn reload_cfg(&mut self) -> bool {
         let loaded = store::load_lmb(&self.root);
-        self.accept_reloaded_config(loaded);
+        self.accept_reloaded_config(loaded)
     }
-    fn reload_after_game(&mut self) {
+    fn reload_after_game(&mut self) -> bool {
         let loaded = store::reload_after_game(&self.root).or_else(|_| store::load_lmb(&self.root));
-        self.accept_reloaded_config(loaded);
+        self.accept_reloaded_config(loaded)
     }
-    fn accept_reloaded_config(&mut self, loaded: Result<LmbConfig>) {
-        match loaded {
+    fn accept_reloaded_config(&mut self, loaded: Result<LmbConfig>) -> bool {
+        let reloaded = match loaded {
             Ok(cfg) => {
                 self.saved = cfg.clone();
                 self.cfg = cfg;
                 self.save_error = None;
+                if self.config_error.take().is_some() {
+                    self.adopt_game_dir();
+                }
+                self.remember_last_good();
+                true
             }
-            Err(e) => self.save_error = Some(format!("Could not read lmb.toml · {e:#}")),
-        }
+            Err(e) => {
+                self.cfg = self.saved.clone();
+                self.set_config_error(&e);
+                false
+            }
+        };
         self.pending = None;
         self.external = false;
         self.typing = None;
+        self.slider_drag = None;
         self.stamp = file_stamp(&self.root);
         self.recheck();
+        reloaded
+    }
+    fn game_closed_message(reloaded: bool) -> String {
+        if reloaded {
+            "Game closed · Settings reloaded".into()
+        } else {
+            "Game closed".into()
+        }
     }
     pub(crate) fn activated(&mut self) {
         self.refresh_developer_mode();
@@ -1162,11 +1420,38 @@ impl AppState {
         }
     }
     pub fn check_game_owner(&mut self) -> bool {
-        if Instant::now() < self.next_game_probe || !self.live() || self.launch.is_some() {
+        self.refresh_game_owner(launch::check_game_processes)
+    }
+
+    fn refresh_game_owner(
+        &mut self,
+        probe: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+    ) -> bool {
+        if !self.live() || self.launch.is_some() {
             return false;
         }
-        self.next_game_probe = Instant::now() + Duration::from_millis(750);
-        let running = launch::ensure_idle(&self.root).is_err();
+        if self
+            .game_probe
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            self.process_running = self.game_probe.take().unwrap().join().unwrap_or(true);
+            self.next_game_probe = Instant::now() + GAME_PROBE_INTERVAL;
+        } else if Instant::now() >= self.next_game_probe {
+            self.next_game_probe = Instant::now() + GAME_PROBE_INTERVAL;
+            if self.game_probe.is_none() {
+                let root = self.root.clone();
+                self.game_probe = std::thread::Builder::new()
+                    .spawn(move || probe(&root).is_err())
+                    .ok();
+                if self.game_probe.is_none() {
+                    self.process_running = true;
+                }
+            }
+        } else {
+            return false;
+        }
+        let running = launch::ensure_settings_idle(&self.root, self.process_running).is_err();
         if running == self.game_running {
             return false;
         }
@@ -1196,31 +1481,44 @@ impl AppState {
             self.recheck();
         } else {
             self.game_running = false;
-            self.reload_after_game();
-            self.toast("Game closed · Settings reloaded".into(), None);
+            let reloaded = self.reload_after_game();
+            self.toast(Self::game_closed_message(reloaded), None);
         }
         true
     }
     pub fn check_external(&mut self) {
         self.check_game_owner();
-        if !self.writable() || self.launch.is_some() || file_stamp(&self.root) == self.stamp {
+        if !self.settings_unlocked() || file_stamp(&self.root) == self.stamp {
             return;
         }
         if self.pending.is_none() && self.cfg == self.saved && self.typing.is_none() {
-            self.reload_cfg();
-            self.toast("Reloaded lmb.toml changes".into(), None);
-        } else if self.typing.is_none()
-            && let Ok(disk) = store::load_lmb(&self.root)
-            && !self.cfg.has_rebase_conflict(&self.saved, &disk)
-        {
-            self.cfg.rebase_document(&self.saved, &disk);
-            self.saved = disk;
-            self.stamp = file_stamp(&self.root);
-            self.external = false;
-            self.recheck();
-            self.toast("Merged external lmb.toml changes".into(), None);
-        } else {
-            self.external = true;
+            if self.reload_cfg() {
+                self.toast("Reloaded lmb.toml changes".into(), None);
+            }
+            return;
+        }
+        match store::load_lmb(&self.root) {
+            Ok(disk)
+                if self.typing.is_none() && !self.cfg.has_rebase_conflict(&self.saved, &disk) =>
+            {
+                self.cfg.rebase_document(&self.saved, &disk);
+                self.saved = disk;
+                self.stamp = file_stamp(&self.root);
+                self.config_error = None;
+                self.external = false;
+                self.remember_last_good();
+                self.recheck();
+                self.toast("Merged external lmb.toml changes".into(), None);
+            }
+            Ok(_) => {
+                self.config_error = None;
+                self.external = true;
+            }
+            Err(e) => {
+                self.set_config_error(&e);
+                self.external = false;
+                self.stamp = file_stamp(&self.root);
+            }
         }
     }
     fn active_preset(&self) -> &str {
@@ -1228,24 +1526,72 @@ impl AppState {
             .settings
             .get("meta", "launcher_preset")
             .and_then(|v| v.as_str());
-        if self
-            .settings
-            .get("meta", "launcher_preset_settings")
-            .and_then(|value| value.as_str())
-            .is_some_and(|fingerprint| fingerprint != self.settings_fingerprint)
-        {
+        if self.preset_stamp == preset_library::PresetStamp::Modified {
             return "Custom";
         }
         if let Some(preset) =
             preferred.and_then(|name| self.presets.iter().find(|p| p.name == name))
         {
+            if self.preset_stamp != preset_library::PresetStamp::Missing {
+                return &preset.name;
+            }
             return presets::detect_active_preset(&self.settings, std::slice::from_ref(preset));
         }
         presets::detect_active_preset(&self.settings, &self.presets)
     }
+    fn preset_base(&self) -> Option<&str> {
+        let preferred = self
+            .settings
+            .get("meta", "launcher_preset")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("custom"));
+        if preferred.is_some() {
+            return preferred;
+        }
+        self.settings
+            .get("meta", "profile")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && !matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "custom" | "auto" | "default"
+                    )
+            })
+    }
+    pub(crate) fn preset_label(&self) -> String {
+        let active = self.active_preset();
+        if active != "Custom" {
+            return preset_library::display_name(active).to_owned();
+        }
+        match self.preset_base() {
+            Some(base) => format!("{} (modified)", preset_library::display_name(base)),
+            None => "Custom".to_owned(),
+        }
+    }
+    fn modified_base_index(&self) -> Option<usize> {
+        if self.selected().is_some() {
+            return None;
+        }
+        let base = self.preset_base()?;
+        let found = preset_library::find(&BUILTIN_PRESETS[..], base)?;
+        BUILTIN_PRESETS.iter().position(|p| p.name == found.name)
+    }
     fn selected(&self) -> Option<usize> {
         let name = self.active_preset();
         self.presets.iter().position(|preset| preset.name == name)
+    }
+    fn recommendation_label(&self) -> String {
+        let name = preset_library::display_name(&BUILTIN_PRESETS[self.recommended()].name);
+        match self.hw.dedicated_mib.filter(|n| *n >= 512) {
+            Some(mib) => format!(
+                "Recommended for your {} GPU: {name}",
+                paint::readable_mib(mib)
+            ),
+            None => format!("Recommended preset: {name}"),
+        }
     }
     fn recommended(&self) -> usize {
         let key = preflight::recommended_profile_for_vram(self.hw.dedicated_mib);
@@ -1256,6 +1602,45 @@ impl AppState {
             "high-end" => 4,
             _ => 1,
         }
+    }
+    fn apply_native_recommendation(&mut self) -> Result<()> {
+        self.sync_external_if_clean()?;
+        if !self.writable()
+            || self.cfg != self.saved
+            || !matches!(
+                self.cfg.meta.profile.trim().to_ascii_lowercase().as_str(),
+                "" | "auto" | "default"
+            )
+            || self.settings.get("meta", "launcher_preset").is_some()
+            || self.preset_stamp != preset_library::PresetStamp::Missing
+            || !self.cfg.overrides.is_empty()
+            || self.settings.section("raw_block").next().is_some()
+            || preset_library::settings_fingerprint(&self.settings)
+                != preset_library::settings_fingerprint(&LmbConfig::default().document())
+        {
+            return Ok(());
+        }
+        let preset = &BUILTIN_PRESETS[self.recommended()];
+        let mut prior = self.cfg.clone();
+        let note = format!(
+            "Applied recommended preset: {}",
+            preset_library::display_name(&preset.name)
+        );
+        if let Err(e) = self.save_now(&note, |cfg| {
+            ensure!(*cfg == prior, "Settings changed during setup");
+            preset_library::apply(cfg, preset);
+            cfg.meta.setup_done = true;
+            Ok(())
+        }) {
+            self.cfg = self.saved.clone();
+            self.recheck();
+            return Err(e);
+        }
+        // Undo restores quality choices without reopening first-run setup.
+        prior.meta.setup_done = true;
+        self.recommendation = Some((Box::new(prior), self.stamp));
+        self.toast(note, None);
+        Ok(())
     }
     fn apply_template(&mut self, preset: &Preset) -> Result<()> {
         let name = preset_library::display_name(&preset.name);
@@ -1282,13 +1667,15 @@ impl AppState {
             "upscaler" => &["upscaler"],
             "ray_reconstruction" => &["ray_reconstruction"],
             "mfg_unlocker" => &["mfg_unlocker"],
+            "sm86_fg" => &["sm86_fg"],
             "dlss_nr" => &["dlss_nr"],
             "hdr" => &["hdr"],
             _ => &[],
         }
     }
     fn visible(&self, i: usize) -> bool {
-        ROWS[i].listed() && (self.raw_tweaks || ROWS[i].section != Section::Raw)
+        (self.show_advanced || ROWS[i].common())
+            && (self.raw_tweaks || ROWS[i].section != Section::Raw)
     }
     fn overridden(&self, i: usize) -> bool {
         match ROWS[i].source {
@@ -1300,12 +1687,14 @@ impl AppState {
         self.writable() && !self.overridden(i)
     }
     fn row_badge(&self, i: usize) -> Option<&'static str> {
-        if self.overridden(i) {
-            Some("Overridden by [overrides]")
-        } else if ROWS[i].key == "rr_raw" && self.beer_rr_inactive() {
-            Some(beer_rr::INACTIVE)
-        } else {
-            None
+        match (
+            self.overridden(i),
+            !ROWS[i].common() && !self.settings_search.trim().is_empty(),
+        ) {
+            (true, true) => Some("Advanced · Overridden by [overrides]"),
+            (true, false) => Some("Overridden by [overrides]"),
+            (false, true) => Some("Advanced"),
+            _ => None,
         }
     }
     fn pagefile_done(&mut self, outcome: Result<pagefile::FixOutcome, String>) -> Result<()> {
@@ -1325,72 +1714,15 @@ impl AppState {
             }
             pagefile::FixOutcome::LowDisk(low_disk) => bail!("{}", low_disk.summary()),
             pagefile::FixOutcome::Canceled => {
-                self.toast("Canceled — no system changes made.".into(), None)
+                self.toast("Canceled. No system changes made.".into(), None)
             }
         }
         Ok(())
-    }
-    pub(crate) fn home_dlc_owned(&self, chip: u32) -> bool {
-        let addon = if chip == HOME_DLC_ULTIMATE {
-            ADDON_ULTIMATE_EDITION
-        } else {
-            ADDON_VICE_CITY_PACK
-        };
-        frontier::addon_owned(&self.cfg, addon)
-    }
-    fn toggle_home_dlc(&mut self, chip: u32) -> Result<()> {
-        let next = !self.home_dlc_owned(chip);
-        let name = if chip == HOME_DLC_ULTIMATE {
-            "Ultimate Edition"
-        } else {
-            "Vice City Pack"
-        };
-        let state = if next { "enabled" } else { "disabled" };
-        let overridden = frontier::owned_override(&self.cfg).is_some();
-        let note = if overridden {
-            format!(
-                "{name} DLC {state} · removed the {} override that was blocking your DLC choices",
-                frontier::OWNED_OVERRIDE
-            )
-        } else {
-            format!("{name} DLC {state}")
-        };
-        self.save_now(&note, |c| {
-            frontier::reconcile_addons(c);
-            if chip == HOME_DLC_ULTIMATE {
-                c.addons.ultimate_edition = next;
-            } else {
-                c.addons.vice_city_pack = next;
-            }
-            Ok(())
-        })
-    }
-    fn beer_rr_inactive(&self) -> bool {
-        frontier::beer_rr_requested(&self.settings)
-            && !frontier::beer_rr_active(&self.settings, &self.pipeline)
-    }
-    fn beer_rr_offered(&self) -> bool {
-        frontier::rtx_capable(&self.hw)
-    }
-    fn enable_beer_rr(&mut self) -> Result<()> {
-        ensure!(self.enabled(rows::index("rr_raw")), "Setting unavailable");
-        ensure!(
-            self.hw.vendor.is_none() || self.beer_rr_offered(),
-            beer_rr::NEEDS_RTX
-        );
-        let mut note = String::new();
-        self.edit(beer_rr::PILL, |cfg| note = beer_rr::enable(cfg))?;
-        self.note = note;
-        Ok(())
-    }
-    fn toggle_beer_rr(&mut self) -> Result<()> {
-        if beer_rr::is_on(&self.settings) {
-            self.set_row(rows::index("rr_raw"), "off")
-        } else {
-            self.enable_beer_rr()
-        }
     }
     pub(crate) fn items(&self) -> Vec<Item> {
+        if self.page == Page::Shader {
+            return SHADER_ROWS.map(|key| Item::Row(rows::index(key))).into();
+        }
         let Some(current) = self.page.section() else {
             return vec![];
         };
@@ -1398,7 +1730,7 @@ impl AppState {
         let matches = if query.is_empty() {
             Vec::new()
         } else {
-            search_settings(query, self.raw_tweaks, SurfaceFilter::Launcher)
+            search_settings(query, true, SurfaceFilter::Launcher)
         };
         let mut out = Vec::new();
         for section in Section::ALL {
@@ -1412,18 +1744,23 @@ impl AppState {
                 .iter()
                 .enumerate()
                 .filter(|(i, row)| {
-                    row.section == section
-                        && self.visible(*i)
-                        && (query.is_empty()
-                            || matches.iter().any(|hit| match (*hit, row.source) {
-                                (SearchHit::Setting(a), SearchHit::Setting(b)) => a.id == b.id,
-                                (SearchHit::RawBlock(a), SearchHit::RawBlock(b)) => a.key == b.key,
-                                _ => false,
-                            }))
+                    if row.section != section {
+                        return false;
+                    }
+                    if query.is_empty() {
+                        return self.visible(*i);
+                    }
+                    matches.iter().any(|hit| match (*hit, row.source) {
+                        (SearchHit::Setting(a), SearchHit::Setting(b)) => a.id == b.id,
+                        (SearchHit::RawBlock(a), SearchHit::RawBlock(b)) => a.key == b.key,
+                        _ => false,
+                    })
                 })
                 .map(|(i, _)| i)
                 .collect::<Vec<_>>();
-            if (!query.is_empty() && !matched.is_empty()) || section == Section::Raw {
+            if (!query.is_empty() && !matched.is_empty())
+                || (query.is_empty() && self.show_advanced && section == Section::Raw)
+            {
                 out.push(Item::Head(section));
             }
             for i in matched {
@@ -1432,6 +1769,18 @@ impl AppState {
                     && self.mfg_controls_visible()
                 {
                     out.push(Item::MfgUnlocker);
+                }
+                if self.page == Page::Graphics
+                    && ROWS[i].key == "fg_backend"
+                    && self.sm86_controls_visible()
+                {
+                    out.push(Item::Sm86Fg);
+                    out.extend(
+                        self.guardrails
+                            .iter()
+                            .position(|guard| guard.id == "sm86_fg")
+                            .map(Item::Guard),
+                    );
                 }
                 out.push(Item::Row(i));
                 if self.preset_open && matches!(ROWS[i].kind, Kind::Preset) {
@@ -1469,7 +1818,7 @@ impl AppState {
     pub(crate) fn value_label(&self, i: usize) -> String {
         let row = ROWS[i];
         if matches!(row.kind, Kind::Preset) {
-            return preset_library::display_name(self.active_preset()).into();
+            return self.preset_label();
         }
         let raw = row.value(&self.settings);
         if matches!(row.kind, Kind::Monitor) {
@@ -1484,15 +1833,12 @@ impl AppState {
     fn set_row(&mut self, i: usize, v: &str) -> Result<()> {
         let row = ROWS[i];
         ensure!(self.enabled(i) && row.accepts(v), "Setting unavailable");
-        if row.key == "rr_raw" && v == "on" {
-            return self.enable_beer_rr();
-        }
         let note = format!("{} · {}", row.title, row.label(v));
         self.edit(&note, |cfg| {
-            if row.grants_addon() {
-                frontier::canonicalize_addons(cfg);
+            row.set(cfg, v);
+            if row.key == "prewarm_tier" {
+                cfg.meta.smart_prewarm_offered = true;
             }
-            row.set(cfg, v)
         })
     }
     fn row_activate(&mut self, i: usize, dir: i32, fraction: Option<f32>) -> Result<()> {
@@ -1519,7 +1865,11 @@ impl AppState {
                 } else {
                     value
                 };
-                self.set_row(i, &value.to_string())
+                let next = value.to_string();
+                if next == row.value(&self.settings) {
+                    return Ok(());
+                }
+                self.set_row(i, &next)
             }
             Kind::Text => {
                 self.typing = Some((i, current));
@@ -1577,10 +1927,79 @@ impl AppState {
     fn highlighted(&self, id: u32) -> bool {
         id != 0
             && if self.mode == InputMode::Pointer {
-                self.hover == Some(id)
+                self.hover == Some(id) && self.available(id)
             } else {
                 self.focus == id
             }
+    }
+    /// Whether activating `id` can do its job now. Unavailable controls look disabled but still
+    /// answer a click with the reason.
+    fn available(&self, id: u32) -> bool {
+        let idle = self.task.is_none();
+        match id {
+            0 => false,
+            ROW..TITLE => {
+                let row = (id - ROW) as usize;
+                row < ROWS.len() && self.enabled(row)
+            }
+            PLAY => {
+                !self.game_running
+                    && (!self.native_install()
+                        || (self.native_setup.ready_to_play && !self.native_setup.scanning))
+            }
+            NEXT => self.page != Page::Setup(1) || self.game.is_some(),
+            UPDATE_CHECK => self.update_job.is_none(),
+            STEAM if self.page == Page::Setup(3) => true,
+            STEAM => self.writable() && idle && !self.steam.is_empty(),
+            HOME_MODS_PILL => {
+                self.writable()
+                    || !(self.cfg.mods.clean_launch || self.mod_inv.mods_active(false))
+            }
+            MFG_INSTALL | MFG_DOWNLOAD | MFG_REMOVE | SM86_DOWNLOAD | SM86_INSTALL | SM86_REMOVE => {
+                self.writable() && !self.busy()
+            }
+            SM86_TOGGLE => self.enabled(rows::index("sm86_fg")) && !self.busy(),
+            SM86_ENGINE => self.enabled(rows::index("sm86_fg_engine")) && !self.busy(),
+            SM86_HUD => self.enabled(rows::index("sm86_fg_hud")) && !self.busy(),
+            REPORT | PAGEFILE | LARGE_PAGES | NATIVE_SETUP_MOVE_INSTALL => idle,
+            HEAP | CACHE_CLEAR | OLD_CACHE | SAVE_BACKUP | SAVE_PICK | ACH_IMPORT
+            | MOD_VISE_INSTALL | MOD_VISE_ROLLBACK => self.writable() && idle,
+            SAVE_SOURCE..900 => self.writable() && idle,
+            DESKTOP | UNDO | PRESET_IMPORT | CACHE_PICK | CACHE_PORTABLE | CACHE_RESET
+            | MOD_VISE_MASTER | MOD_VISE_MENU | MOD_VISE_ZIP | MOD_ADD | MOD_CLEAN_LAUNCH
+            | ACH_RESET => self.writable(),
+            ACH_SET_ENABLED..=ACH_SET_PROGRESS_TOASTS => self.writable(),
+            PRESET..=14 | RESTORE..CRASH | CHOICE..NATIVE_SETUP_BROWSE_SOURCE => self.writable(),
+            MOD_CONFLICT_FIX..MOD_CONFLICT_END => self.writable(),
+            MOD_ITEM_BASE..MOD_ITEM_END => {
+                self.writable() || !matches!((id - MOD_ITEM_BASE) % 4, 1 | 3)
+            }
+            _ => true,
+        }
+    }
+    pub fn pointer_inside(&self) -> bool {
+        self.pointer.is_some()
+    }
+    pub fn cursor(&self) -> Cursor {
+        if self.slider_drag.is_some() {
+            return Cursor::Hand;
+        }
+        let hit = self
+            .pointer
+            .and_then(|(x, y)| self.hits.test(x, y, self.displayed, self.mask));
+        match hit {
+            Some(h) if h.part == Part::Label || !self.available(h.node) => Cursor::Arrow,
+            Some(h) if h.part == Part::Value && self.is_text_field(h.node) => Cursor::Text,
+            Some(_) => Cursor::Hand,
+            None => Cursor::Arrow,
+        }
+    }
+    fn is_text_field(&self, id: u32) -> bool {
+        id == SETTINGS_SEARCH
+            || (ROW..TITLE).contains(&id)
+                && ROWS
+                    .get((id - ROW) as usize)
+                    .is_some_and(|row| matches!(row.kind, Kind::Text))
     }
     fn first_row(&self) -> u32 {
         self.items()
@@ -1589,31 +2008,34 @@ impl AppState {
                 Item::Row(i) => Some(ROW + *i as u32),
                 _ => None,
             })
-            .unwrap_or(BACK)
+            .unwrap_or(ADVANCED_TOGGLE)
     }
     fn goto(&mut self, page: Page) {
         if let Err(e) = self.commit_edits(false) {
             self.log(&format!("Could not keep typed value: {e:#}"));
         }
         self.reset_focus();
-        self.cleanup.disarm();
+        self.confirm = None;
+        self.banner_page = 0;
         self.page = page;
+        self.smart_offer = false;
         self.typing = None;
         self.settings_search.clear();
         self.preset_open = false;
         self.open_choice = None;
         self.search_focused = false;
-        self.save_error = None;
         self.close_steam = false;
         self.hover = None;
         self.offset = 0;
         self.scroll = 0.;
         self.springs.remove(&902);
         self.down = None;
+        self.slider_drag = None;
         self.mask = 0;
         self.focus = match page {
             Page::Home | Page::Setup(3) => PLAY,
             Page::Setup(1) => NEXT,
+            Page::NativeSetup => self.native_setup_initial_focus(),
             Page::Setup(_) => {
                 PRESET
                     + self
@@ -1628,7 +2050,6 @@ impl AppState {
             | Page::Experimental
             | Page::PreLaunch => self.first_row(),
             Page::Mods => {
-                self.mod_delete_arm = None;
                 self.refresh_mods();
                 MOD_VISE_INSTALL
             }
@@ -1637,7 +2058,6 @@ impl AppState {
                 SHADERS
             }
             Page::Achievements => {
-                self.ach_reset_arm = None;
                 self.refresh_mods();
                 self.refresh_achievements();
                 ACH_FILTER_BASE
@@ -1678,6 +2098,7 @@ impl AppState {
             label,
             progress,
             update_progress: None,
+            cancel: None,
             worker: std::thread::Builder::new().spawn(move || work(p))?,
         });
         Ok(())
@@ -1685,6 +2106,7 @@ impl AppState {
     fn start_update(
         &mut self,
         label: &'static str,
+        cancel: Option<updater::CancelToken>,
         work: impl FnOnce(Arc<std::sync::Mutex<updater::UpdateProgress>>) -> Result<Job>
         + Send
         + 'static,
@@ -1702,6 +2124,7 @@ impl AppState {
             label,
             progress,
             update_progress: Some(upd_prog),
+            cancel,
             worker: std::thread::Builder::new().spawn(move || work(p))?,
         });
         Ok(())
@@ -1746,6 +2169,7 @@ impl AppState {
                 }
                 Ok(Ok(updater::UpdateStatus::UpToDate(ver))) => {
                     self.update = None;
+                    self.discard_partial_update();
                     let disp = updater::format_display_version(&ver);
                     self.update_check_state = UpdateCheckState::UpToDate(disp.clone());
                     if manual {
@@ -1780,15 +2204,12 @@ impl AppState {
     pub fn poll(&mut self) -> Result<Action> {
         self.check_game_owner();
         self.cleanup.poll();
-        if self
-            .mod_delete_arm
-            .as_ref()
-            .is_some_and(|(_, until)| Instant::now() >= *until)
-        {
-            self.mod_delete_arm = None;
-        }
+        self.expire_confirm();
         self.background_jobs();
-        if !self.external && self.pending.is_some_and(|due| Instant::now() >= due) {
+        if self.poll_native_setup() {
+            return self.request_play();
+        }
+        if !self.saves_paused() && self.pending.is_some_and(|due| Instant::now() >= due) {
             self.flush()?;
         }
         if let Some(action) = self.poll_launch()? {
@@ -1797,15 +2218,24 @@ impl AppState {
         if self.task.as_ref().is_none_or(|t| !t.worker.is_finished()) {
             return Ok(Action::None);
         }
-        let worker = self.task.take().unwrap().worker;
+        let task = self.task.take().unwrap();
+        let canceled = task.canceling();
         let after = self.after.take();
-        let job = worker
+        let job = task
+            .worker
             .join()
             .map_err(|_| anyhow::anyhow!("Tool stopped"))
             .and_then(|r| r);
         let job = match job {
             Err(e) if after.is_some() => {
                 self.optional_failed(e);
+                return Ok(Action::None);
+            }
+            Err(_) if canceled => {
+                self.toast(
+                    "Update canceled · the next try picks up where it stopped".into(),
+                    None,
+                );
                 return Ok(Action::None);
             }
             other => other?,
@@ -1818,6 +2248,7 @@ impl AppState {
                 ),
                 None,
             ),
+            Job::InstallMoved(exe) => return Ok(Action::Restart(exe)),
             Job::Steam => {
                 self.check_steam();
                 self.first_steam = false;
@@ -1856,21 +2287,21 @@ impl AppState {
                 Ok(large_pages::EnableOutcome::EnabledNeedsSignOut) => {
                     self.large_pages_note = Some(LargePageNotice::EnabledNeedsSignOut);
                     self.toast(
-                        "Enabled — sign out or reboot Windows once to activate.".into(),
+                        "Enabled. Sign out or reboot Windows once to activate.".into(),
                         None,
                     );
                 }
                 Ok(large_pages::EnableOutcome::GrantedRebootAndRunAsAdmin) => {
                     self.large_pages_note = Some(LargePageNotice::GrantedRebootAndRunAsAdmin);
                     self.toast(
-                        "Granted — reboot once, then launch as Administrator (or use a standard user account)."
+                        "Granted. Reboot once, then launch as Administrator (or use a standard user account)."
                             .into(),
                         None,
                     );
                 }
                 Ok(large_pages::EnableOutcome::Canceled) => {
                     self.large_pages_note = Some(LargePageNotice::Canceled);
-                    self.toast("Canceled — no system changes made.".into(), None);
+                    self.toast("Canceled. No system changes made.".into(), None);
                 }
                 Err(reason) => {
                     self.large_pages_note = Some(LargePageNotice::Error(reason.clone()));
@@ -1894,9 +2325,25 @@ impl AppState {
                 if r.awaiting_exit {
                     return Ok(Action::Quit);
                 }
-                if let discover::Inventory::Verified(rel) = discover::discover(&self.root) {
-                    self.version = rel.version.clone();
-                    self.release = Some(*rel);
+                if discover::launch_target(&self.root) == discover::LaunchTarget::NativeDirect {
+                    self.native_backend.get_or_insert_with(Default::default);
+                    if !r.plan.post_update_actions.is_empty() {
+                        self.goto(Page::NativeSetup);
+                    }
+                    self.native_setup.ready_to_play = false;
+                    self.start_native_scan()?;
+                } else {
+                    if discover::has_native_setup_payload(&self.root) {
+                        self.native_backend.get_or_insert_with(Default::default);
+                    } else {
+                        self.native_backend = None;
+                        if self.page == Page::NativeSetup {
+                            self.goto(Page::Home);
+                        }
+                    }
+                    if let discover::Inventory::Verified(rel) = discover::discover(&self.root) {
+                        self.release = Some(*rel);
+                    }
                 }
                 if r.rolled_back {
                     self.toast(
@@ -1930,19 +2377,8 @@ impl AppState {
                 );
             }
             Job::CacheMoved { dst, bytes } => {
-                let raw = dst.to_string_lossy().into_owned();
-                let _ = self.save_now("Portable shader cache enabled", |c| {
-                    c.meta.cache_dir = raw;
-                    Ok(())
-                });
-                self.refresh_cache_size();
-                self.toast(
-                    format!(
-                        "Moved shader cache ({}) beside launcher",
-                        legacy_cache::readable(bytes)
-                    ),
-                    None,
-                );
+                let note = format!("Moved shader cache · {}", legacy_cache::readable(bytes));
+                self.save_cache_dir(&dst, &note)?;
             }
             Job::OldCache(bytes) => {
                 self.cfg.meta.old_cache_dir.clear();
@@ -1962,6 +2398,17 @@ impl AppState {
                         "Copied {} save files · {} kept",
                         r.copied_files, r.skipped_existing
                     ),
+                    None,
+                )
+            }
+            Job::SavesRestored(r) => {
+                self.refresh_saves();
+                let safety = match &r.backup_dir {
+                    Some(dir) => format!(" · previous saves in {}", dir.display()),
+                    None => String::new(),
+                };
+                self.toast(
+                    format!("Restored {} save files{safety}", r.copied_files),
                     None,
                 )
             }
@@ -1996,7 +2443,7 @@ impl AppState {
                 self.cfg.mods.last_vise_check_epoch = unix_now().max(0) as u64;
                 self.save_quietly("Checked VISE release");
                 let msg = if newer {
-                    format!("VISE v{} available — click Update to install", info.version)
+                    format!("VISE v{} available · Select Update to install", info.version)
                 } else {
                     format!("VISE is up to date (v{})", info.version)
                 };
@@ -2009,6 +2456,7 @@ impl AppState {
                 self.toast(format!("Rolled back VISE to v{ver}"), None);
             }
             Job::MfgDownloaded(dll) => self.finish_mfg_install(|root| dll.install(root))?,
+            Job::Sm86Staged(staged) => self.finish_sm86_install(staged)?,
             Job::ModsImported(sum) => {
                 self.refresh_mods();
                 self.recheck();
@@ -2071,17 +2519,21 @@ impl AppState {
         self.launch_error = None;
         self.crash = None;
         self.goto(Page::Launching);
+        self.game_probe = None;
+        self.process_running = true;
         self.launch = Some(Launch::new(process, unix_now()));
     }
     fn finish_launch(&mut self, code: i32, started: i64, canceled: bool) {
         self.game_running = false;
+        self.process_running = false;
         self.next_game_probe = Instant::now();
-        self.reload_after_game();
+        let reloaded = self.reload_after_game();
         self.refresh_achievements();
-        match launching::outcome(&self.root, code, started, canceled) {
+        let vendor = self.hw.vendor_name();
+        match launching::outcome(&self.root, code, started, canceled, vendor) {
             Outcome::Success => {
                 self.goto(Page::Home);
-                self.toast("Game closed · Settings reloaded".into(), None);
+                self.toast(Self::game_closed_message(reloaded), None);
             }
             Outcome::Canceled => {
                 self.goto(Page::Home);
@@ -2103,6 +2555,9 @@ impl AppState {
         self.toast(format!("Play now · Retry in Tools · {e:#}"), None);
     }
     pub fn closing(&mut self) {
+        self.confirm = None;
+        self.cancel_update();
+        self.cancel_native_worker();
         self.stop_catalog_carry();
         self.cleanup.cancel();
         self.after = None;
@@ -2135,22 +2590,17 @@ impl AppState {
         Ok(())
     }
     pub fn choose_cache_dir(&mut self, dir: PathBuf) -> Result<()> {
-        let raw = dir.to_str().context("Path encoding")?.trim().to_owned();
+        let raw = dir.to_str().context("Path encoding")?.trim();
         ensure!(
             !raw.contains(['"', '\'', '\r', '\n', '\0']),
             "Select a folder without quotes"
         );
-        let path = Path::new(&raw);
+        let path = Path::new(raw);
         ensure!(
             path.is_absolute() && path.is_dir(),
             "Select an existing folder"
         );
-        self.save_now("Shader cache folder saved", |c| {
-            c.meta.cache_dir = raw;
-            Ok(())
-        })?;
-        self.refresh_cache_size();
-        Ok(())
+        self.switch_cache_dir(path.to_owned())
     }
     pub(crate) fn refresh_cache_size(&mut self) {
         self.cache_bytes = frontier::cache_size_bytes(&self.cache_dir());
@@ -2160,40 +2610,40 @@ impl AppState {
         !self.cfg.meta.cache_dir.trim().is_empty() && self.cache_dir() == port
     }
     pub fn use_portable_cache(&mut self) -> Result<()> {
-        ensure!(self.writable(), "Read only");
+        self.switch_cache_dir(frontier::portable_cache_dir(&self.root, &self.cfg))
+    }
+    fn switch_cache_dir(&mut self, dst: PathBuf) -> Result<()> {
+        self.require_settings_writer()?;
+        self.sync_external_if_clean()?;
         self.carry_settled()?;
         let src = self.cache_dir();
-        let dst = frontier::portable_cache_dir(&self.root, &self.cfg);
-        if src == dst {
-            let raw = dst.to_string_lossy().into_owned();
-            if self.cfg.meta.cache_dir.trim() != raw {
-                self.save_now("Portable shader cache enabled", |c| {
-                    c.meta.cache_dir = raw;
-                    Ok(())
-                })?;
+        fs::create_dir_all(&dst)?;
+        let saved = "Shader cache folder saved";
+        if src == dst || !src.exists() {
+            return self.save_cache_dir(&dst, saved);
+        }
+        match frontier::CacheMove::plan(&self.root, self.local_app_data.as_deref(), &src, &dst) {
+            Ok(plan) if plan.has_data() => {
+                let root = self.root.clone();
+                self.start("Moving shader cache", move |_| {
+                    launch::ensure_idle(&root)?;
+                    let bytes = plan.run()?;
+                    Ok(Job::CacheMoved { dst, bytes })
+                })
             }
-            self.refresh_cache_size();
-            return Ok(());
+            Ok(_) => self.save_cache_dir(&dst, saved),
+            Err(_) => self.save_cache_dir(&dst, "Folder saved · old cache left in place"),
         }
-        let src_bytes = frontier::cache_size_bytes(&src);
-        let dst_bytes = frontier::cache_size_bytes(&dst);
-        if src_bytes > 0 && dst_bytes == 0 {
-            let root = self.root.clone();
-            self.start("Moving shader cache", move |_| {
-                launch::ensure_idle(&root)?;
-                let bytes = frontier::move_cache(&src, &dst)?;
-                Ok(Job::CacheMoved { dst, bytes })
-            })
-        } else {
-            fs::create_dir_all(&dst)?;
-            let raw = dst.to_string_lossy().into_owned();
-            self.save_now("Portable shader cache enabled", |c| {
-                c.meta.cache_dir = raw;
-                Ok(())
-            })?;
-            self.refresh_cache_size();
+    }
+    fn save_cache_dir(&mut self, dst: &Path, note: &str) -> Result<()> {
+        let raw = dst.to_str().context("Path encoding")?.to_owned();
+        self.save_now(note, |c| {
+            clear_cache_dir_override(c);
+            c.meta.cache_dir = raw;
             Ok(())
-        }
+        })?;
+        self.refresh_cache_size();
+        Ok(())
     }
     fn mfg_controls_visible(&self) -> bool {
         self.live()
@@ -2210,18 +2660,109 @@ impl AppState {
             }
     }
 
-    fn update_mfg_unlocker<T>(
+    fn sm86_controls_visible(&self) -> bool {
+        self.live()
+            && self.hw.vendor == Some(0x10de)
+            && matches!(self.hw.arch_name(), "turing" | "ampere" | "ada" | "blackwell")
+    }
+
+    fn ensure_sm86_allowed(&self) -> Result<()> {
+        ensure!(!self.busy(), "Wait for the current operation");
+        ensure!(
+            self.sm86_controls_visible(),
+            "SM86 frame generation requires an NVIDIA RTX GPU"
+        );
+        self.require_settings_writer()
+    }
+
+    fn stage_sm86(
+        &mut self,
+        stage: impl FnOnce(
+            &Path,
+            &updater::CancelToken,
+            &mut dyn FnMut(updater::UpdateProgress),
+        ) -> Result<sm86_fg::StagedSm86>
+        + Send
+        + 'static,
+    ) -> Result<()> {
+        self.ensure_sm86_allowed()?;
+        let root = self.root.clone();
+        let cancel = updater::CancelToken::default();
+        self.start_update("Installing SM86 frame generation", Some(cancel.clone()), move |progress| {
+            let staged = stage(&root, &cancel, &mut |update| {
+                if let Ok(mut current) = progress.lock() {
+                    *current = update;
+                }
+            })?;
+            cancel.commit()?;
+            Ok(Job::Sm86Staged(staged))
+        })
+    }
+
+    pub fn install_sm86_file(&mut self, path: PathBuf) -> Result<()> {
+        self.stage_sm86(move |root, cancel, progress| {
+            sm86_fg::RELEASE.stage_zip(root, &path, cancel, progress)
+        })
+    }
+
+    fn finish_sm86_install(&mut self, staged: sm86_fg::StagedSm86) -> Result<()> {
+        self.update_installed(
+            "Configured SM86 frame generation",
+            "Could not install SM86 frame generation",
+            enable_sm86,
+            |root| staged.install(root),
+        )?;
+        self.toast("Installed SM86 frame generation · bin\\sm86".into(), None);
+        Ok(())
+    }
+
+    fn remove_sm86(&mut self) -> Result<()> {
+        self.ensure_sm86_allowed()?;
+        let removed = self.update_installed(
+            "Turned off SM86 frame generation",
+            "Could not remove SM86 frame generation",
+            |doc| doc.set("graphics", "sm86_fg", "off"),
+            sm86_fg::remove,
+        )?;
+        self.toast(
+            if removed { "Removed bin\\sm86" } else { "SM86 frame generation is not installed" }.into(),
+            None,
+        );
+        Ok(())
+    }
+
+    fn change_sm86(&mut self, id: u32) -> Result<()> {
+        self.ensure_sm86_allowed()?;
+        let (key, choices) = match id {
+            SM86_ENGINE => ("sm86_fg_engine", ["xess", "dlss"]),
+            SM86_HUD => ("sm86_fg_hud", ["off", "on"]),
+            _ => ("sm86_fg", ["off", "on"]),
+        };
+        let row = rows::index(key);
+        ensure!(self.enabled(row), "Setting unavailable");
+        let next = choices[usize::from(ROWS[row].value(&self.settings) == choices[0])];
+        if id == SM86_TOGGLE && next == "on" {
+            return self.save_now("SM86 frame generation · On", |cfg| {
+                cfg.edit_document(enable_sm86);
+                Ok(())
+            });
+        }
+        self.set_row(row, next)
+    }
+
+    fn update_installed<T>(
         &mut self,
         note: &str,
-        configure: impl FnOnce(&mut LmbConfig),
+        failure: &'static str,
+        configure: impl FnOnce(&mut LmbDoc),
         update: impl FnOnce(&Path) -> Result<T>,
     ) -> Result<T> {
         self.require_settings_writer()?;
-        self.sync_external_if_clean();
+        self.sync_external_if_clean()?;
         let prior_cfg = self.cfg.clone();
         let prior_note = std::mem::replace(&mut self.note, note.into());
         let prior_pending = self.pending.take();
-        configure(&mut self.cfg);
+        self.cfg.edit_document(configure);
         let root = self.root.clone();
         let mut updated = None;
         let previous_error = self.save_error.clone();
@@ -2233,7 +2774,7 @@ impl AppState {
             }
             Err(e) => {
                 update_error = Some(e);
-                bail!("Could not update the MFG Unlocker")
+                bail!(failure)
             }
         });
         if updated.is_none() {
@@ -2247,7 +2788,7 @@ impl AppState {
             return Err(e);
         }
         saved?;
-        updated.context("Could not update the MFG Unlocker")
+        updated.context(failure)
     }
 
     pub fn install_mfg_unlocker_file(&mut self, path: PathBuf) -> Result<()> {
@@ -2277,30 +2818,27 @@ impl AppState {
         &mut self,
         install: impl FnOnce(&Path) -> Result<&'static str>,
     ) -> Result<()> {
-        let name = self.update_mfg_unlocker(
+        let replaces_sm86 = self.settings.get("graphics", "sm86_fg").and_then(LmbValue::as_str) == Some("on");
+        let name = self.update_installed(
             "Configured Streamline frame generation",
-            |cfg| {
-                cfg.edit_document(|doc| {
-                    use larp_settings_core::toml::LmbValue;
-                    doc.set("graphics", "fg_backend", "dlss_streamline");
-                    if doc
-                        .get("graphics", "fg_multiplier")
-                        .is_none_or(|value| value.as_str() == Some("off"))
-                    {
-                        doc.set("graphics", "fg_multiplier", "2x");
-                    }
-                    if doc
-                        .get("graphics", "mfg_unlocker")
-                        .and_then(LmbValue::as_str)
-                        == Some("off")
-                    {
-                        doc.set("graphics", "mfg_unlocker", "auto");
-                    }
-                });
+            "Could not update the MFG Unlocker",
+            |doc| {
+                select_streamline(doc);
+                if doc
+                    .get("graphics", "mfg_unlocker")
+                    .and_then(LmbValue::as_str)
+                    == Some("off")
+                {
+                    doc.set("graphics", "mfg_unlocker", "auto");
+                }
+                if replaces_sm86 {
+                    doc.set("graphics", "sm86_fg", "off");
+                }
             },
             install,
         )?;
-        self.toast(format!("Installed MFG Unlocker · bin\\mfg\\{name}"), None);
+        let suffix = if replaces_sm86 { " · SM86 frame generation turned off" } else { "" };
+        self.toast(format!("Installed MFG Unlocker · bin\\mfg\\{name}{suffix}"), None);
         Ok(())
     }
 
@@ -2309,11 +2847,13 @@ impl AppState {
             self.mfg_controls_visible(),
             "MFG Unlocker setup is unavailable"
         );
-        let removed = self.update_mfg_unlocker(
+        let forced = self.cfg.graphics.mfg_unlocker == "on";
+        let removed = self.update_installed(
             "Reset MFG Unlocker to Auto",
-            |cfg| {
-                if cfg.graphics.mfg_unlocker == "on" {
-                    cfg.edit_document(|doc| doc.set("graphics", "mfg_unlocker", "auto"));
+            "Could not update the MFG Unlocker",
+            |doc| {
+                if forced {
+                    doc.set("graphics", "mfg_unlocker", "auto");
                 }
             },
             mfg_unlocker::remove_mfg_unlocker,
@@ -2354,12 +2894,16 @@ impl AppState {
             preset_library::display_name(self.active_preset()),
         );
         core::atomic(&path, toml_text.as_bytes()).context("Cannot write preset file")?;
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        self.toast(format!("Exported preset · {name}"), None);
+        self.toast(format!("Preset exported to {}", path.display()), None);
         Ok(())
     }
     pub fn toggle_allow_custom_binary(&mut self) -> Result<()> {
+        ensure!(
+            !self.native_install(),
+            "Custom larp.exe applies only to hosted installs"
+        );
         ensure!(self.launch.is_none(), "Close the game first");
+        self.ensure_config_readable()?;
         let next = !self.cfg.launcher.allow_custom_binary;
         self.cfg.launcher.allow_custom_binary = next;
         if self.writable() {
@@ -2384,7 +2928,7 @@ impl AppState {
         }
         match discover::discover(&self.root) {
             discover::Inventory::Verified(rel) => {
-                self.version = rel.version.clone();
+                self.version = updater::installed_version(&self.root);
                 self.release = Some(*rel);
                 self.banner = None;
             }
@@ -2421,10 +2965,9 @@ impl AppState {
         self.backups = saves::list_backups(&self.root, &tid).unwrap_or_default();
     }
     pub(crate) fn refresh_mods(&mut self) {
-        self.mod_inv = mods::inventory::scan(&self.root, &self.cfg, self.local_app_data.as_deref());
-        if self.mod_selected >= self.mod_inv.mods.len() {
-            self.mod_selected = self.mod_inv.mods.len().saturating_sub(1);
-        }
+        let inventory =
+            mods::inventory::scan(&self.root, &self.cfg, self.local_app_data.as_deref());
+        self.replace_mod_inventory(inventory);
     }
     pub(crate) fn refresh_achievements(&mut self) {
         let tid = self.title_id();
@@ -2454,8 +2997,84 @@ impl AppState {
             )?))
         })
     }
+    pub(crate) fn cache_dir_source(&self) -> frontier::CacheDirSource {
+        frontier::resolve_cache_dir(
+            &self.root,
+            &self.cfg,
+            self.local_app_data.as_deref(),
+            self.inherited_cache_dir.as_deref(),
+        )
+    }
     pub(crate) fn cache_dir(&self) -> PathBuf {
-        frontier::resolved_cache_dir(&self.root, &self.cfg, self.local_app_data.as_deref())
+        self.cache_dir_source().display_path().to_path_buf()
+    }
+    fn should_offer_smart(&self) -> bool {
+        if self.smoke
+            || !self.writable()
+            || !self.release.as_ref().is_some_and(|r| r.is_v07)
+            || self.external
+            || self.cfg != self.saved
+            || self.smart_prewarm_answered
+            || self.cfg.meta.smart_prewarm_offered
+            || self.cfg.graphics.prewarm_tier != "full"
+            || self.overridden(rows::index("prewarm_tier"))
+            || self.carry_job.is_some()
+            || self.cache_bytes != 0
+        {
+            return false;
+        }
+        // Home starts with a zero counter even on a warm install. Confirm an
+        // empty or missing cache without walking a populated shader tree.
+        match fs::read_dir(self.cache_dir()) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+    fn set_smart_offer(&mut self, open: bool) {
+        self.smart_offer = open;
+        self.reset_focus();
+        self.focus = match self.page {
+            _ if open => KEEP_FULL,
+            Page::NativeSetup => self.native_setup_initial_focus(),
+            _ => PLAY,
+        };
+        self.hover = None;
+        self.down = None;
+        self.mask = 0;
+        self.until = 0.;
+    }
+    fn request_play(&mut self) -> Result<Action> {
+        if self.native_setup.play_pending || self.launch.is_some() {
+            return Ok(Action::None);
+        }
+        ensure!(self.task.is_none(), "Wait for the current operation");
+        if self.native_install() {
+            if self.native_setup.scanning || !self.native_setup.ready_to_play {
+                self.show_native_setup(false)?;
+                return Ok(Action::None);
+            }
+        } else {
+            ensure!(!self.native_busy(), "Wait for the current operation");
+            if self.game.is_none() && self.writable() {
+                self.goto(Page::Setup(1));
+                return Ok(Action::None);
+            }
+        }
+        if let Some(reason) = &self.banner {
+            bail!("{reason}");
+        }
+        self.ensure_config_readable()?;
+        self.commit_edits(false)?;
+        self.flush()?;
+        self.sync_external_if_clean()?;
+        if self.should_offer_smart() {
+            self.set_smart_offer(true);
+            return Ok(Action::None);
+        }
+        if self.defer_play_for_shader_bake() {
+            return Ok(Action::None);
+        }
+        Ok(Action::Play)
     }
     fn finish_setup(&mut self) -> Result<()> {
         if !self.cfg.meta.setup_done {
@@ -2475,11 +3094,64 @@ impl AppState {
         }
         Ok(())
     }
+    pub(crate) fn bug_reports_dir(&self) -> PathBuf {
+        self.root.join("bug-reports")
+    }
+
+    pub(crate) fn nv_heap_supported(&self) -> bool {
+        self.hw.vendor_name() == "nvidia"
+            && !nv_heap::is_running_under_wine()
+            && self.release.as_ref().is_some_and(|rel| {
+                (rel.legacy
+                    || rel.is_v07
+                    || rel.launch_target() == discover::LaunchTarget::NativeDirect)
+                    && rel
+                        .exe
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(nv_heap::is_valid_leaf)
+            })
+    }
+
+    fn start_report(&mut self, launch_id: Option<String>) -> Result<()> {
+        let root = self.root.clone();
+        let include_save = std::mem::take(&mut self.include_save);
+        let version = self.version.clone();
+        let libraries = self.libraries.clone();
+        let hw = self.hw.clone();
+        self.start("Creating report", move |_| {
+            let canaries = report::runtime_canaries(&root, &libraries);
+            Ok(Job::Report(report::build_for_launch(
+                report::ReportPlan {
+                    root: &root,
+                    include_save,
+                    version: &version,
+                    canaries: &canaries.iter().map(String::as_str).collect::<Vec<_>>(),
+                    hardware: Some(&hw),
+                },
+                launch_id.as_deref(),
+            )?))
+        })
+    }
+
     pub(crate) fn crash_fixes(&self) -> Vec<Fix> {
         self.crash
             .as_ref()
-            .map(|d| launching::fixes(d, !matches!(self.hw.vendor_name(), "amd" | "intel")))
+            .map(|d| launching::fixes(d, self.nv_heap_supported()))
             .unwrap_or_default()
+    }
+    fn clear_shader_cache(&mut self) -> Result<()> {
+        let root = self.root.clone();
+        let dir = self.cache_dir();
+        self.start("Clearing shader cache", move |_| {
+            launch::ensure_idle(&root)?;
+            Ok(Job::Cache(frontier::clear_cache(&dir)?))
+        })
+    }
+    fn discard_partial_update(&self) {
+        if self.task.is_none() {
+            updater::discard_partial_downloads(&self.root);
+        }
     }
     fn crash_fix(&mut self, fix: Fix) -> Result<Action> {
         let root = self.root.clone();
@@ -2491,7 +3163,7 @@ impl AppState {
                 })?;
                 self.crash = None;
                 self.goto(Page::Home);
-                return Ok(Action::Play);
+                return self.request_play();
             }
             Fix::Heap => return self.activate(HEAP, 1, None),
             Fix::Skip(hashes) => {
@@ -2507,7 +3179,7 @@ impl AppState {
                 self.reload_cfg();
                 self.toast("Next launch uses the x86-64-v3 build".into(), None);
             }
-            Fix::ClearCache => return self.activate(CACHE_CLEAR, 1, None),
+            Fix::ClearCache => self.clear_shader_cache()?,
             Fix::Restore => {
                 let last = store::list_snapshots(&root)?
                     .into_iter()
@@ -2517,7 +3189,11 @@ impl AppState {
                 self.reload_cfg();
                 self.toast(format!("Restored settings from {}", last.display_time), id);
             }
-            Fix::Report => return self.activate(REPORT, 1, None),
+            Fix::Report => {
+                let launch_id = self.crash.as_ref().and_then(|d| d.launch_id.clone());
+                self.start_report(launch_id)?;
+                return Ok(Action::None);
+            }
             Fix::Dismiss => {
                 self.crash = None;
                 self.goto(Page::Home);
@@ -2526,91 +3202,53 @@ impl AppState {
         Ok(Action::None)
     }
     pub(crate) fn banners(&self) -> Vec<Banner> {
+        use BannerRank::*;
         let mut out = vec![];
-        if self.game_running || self.launch.is_some() {
-            out.push(Banner {
-                text: "Game is running — edit settings in F10 (changes reload automatically when you exit)".into(),
-                buttons: vec![],
-                alert: false,
-            });
-        }
-        if self.external {
-            out.push(Banner {
-                text: "lmb.toml changed outside the launcher".into(),
-                buttons: vec![(EXT_RELOAD, "Reload"), (EXT_KEEP, "Keep mine")],
-                alert: true,
-            });
-        }
         if let Some(reason) = &self.launch_error {
-            out.push(Banner {
-                text: format!("Could not start the game · {reason}"),
-                buttons: vec![(LOGS, "Open logs"), (LAUNCH_DISMISS, "Dismiss")],
-                alert: true,
-            });
+            out.push(Banner::new(
+                Blocker,
+                format!("Could not start the game · {reason}"),
+                &[(LOGS, "Open Logs"), (LAUNCH_DISMISS, "Dismiss")],
+            ));
+        }
+        let critical = self
+            .health
+            .iter()
+            .flat_map(|report| &report.checks)
+            .find(|check| check.severity == preflight::HealthSeverity::Critical);
+        if let Some(check) = critical {
+            out.push(Banner::new(
+                Blocker,
+                format!("{} · {}", check.title, check.detail),
+                &[],
+            ));
+        }
+        if self.native_setup_needs_attention() {
+            let reason = self
+                .native_setup
+                .error_message()
+                .map(str::to_owned)
+                .or_else(|| self.native_setup.blocked_summary())
+                .unwrap_or_else(|| "Finish setup to play".into());
+            out.push(Banner::new(
+                Blocker,
+                format!("Native Setup needs attention · {reason}"),
+                &[(OPEN_NATIVE_SETUP, "Open Native Setup")],
+            ));
         }
         if let Some(reason) = &self.banner {
-            out.push(Banner {
-                text: reason.clone(),
-                buttons: vec![],
-                alert: true,
-            });
+            out.push(Banner::new(Blocker, reason, &[]));
         }
-        if self.cfg.launcher.allow_custom_binary
-            || self
-                .release
-                .as_ref()
-                .is_some_and(|r| r.custom_binary_bypass)
+        if let Some((_, stamp)) = &self.recommendation
+            && *stamp == self.stamp
+            && self.cfg == self.saved
+            && self.writable()
         {
-            out.push(Banner {
-                text: "Custom larp.exe bypass active — binary SHA-256 verification is skipped"
-                    .into(),
-                buttons: vec![(ALLOW_CUSTOM_EXE, "Disable bypass")],
-                alert: true,
-            });
-        }
-        if let Some(q) = &self.quarantine {
-            out.push(Banner {
-                text: format!(
-                    "{} old shader file(s) moved to {}",
-                    q.dxil_count,
-                    q.quarantined_to.display()
-                ),
-                buttons: vec![(QUAR_RESTORE, "Restore shaders")],
-                alert: false,
-            });
-        }
-        if let Some(text) = &self.update_notice {
-            out.push(Banner {
-                text: text.clone(),
-                buttons: vec![(UPDATE_DISMISS, "Dismiss")],
-                alert: false,
-            });
-        }
-        if let Some(text) = self.carry_status() {
-            out.push(Banner {
-                text,
-                buttons: vec![],
-                alert: false,
-            });
-        }
-        if let Some(m) = &self.migration {
-            if m.tree_tess_carryover && self.cfg.graphics.tree_tessellation_enabled {
-                out.push(Banner {
-                    text: "Tree tessellation is on".into(),
-                    buttons: vec![(TREE_FIX, "Reset tree_tessellation_enabled to Off")],
-                    alert: false,
-                });
-            }
-            if m.migrated {
-                out.push(Banner {
-                    text: format!(
-                        "Settings moved to lmb.toml · {} kept",
-                        m.migrated_keys.len()
-                    ),
-                    buttons: vec![(MIG_DISMISS, "Dismiss")],
-                    alert: false,
-                });
-            }
+            out.push(Banner::new(
+                Tip,
+                format!("Applied recommended preset: {}", self.preset_label()),
+                &[(PRESET_UNDO, "Undo"), (PRESET_KEEP, "Keep")],
+            ));
         }
         if let Some(u) = &self.update
             && !self.update_dismissed
@@ -2628,28 +3266,127 @@ impl AppState {
             }
             buttons.push((UPDATE_OPEN, "Release Notes"));
             buttons.push((UPDATE_LATER, "Later"));
-            out.push(Banner {
-                text,
-                buttons,
-                alert: false,
-            });
+            out.push(Banner::new(Update, text, &buttons));
         }
+        let bypassed = self.cfg.launcher.allow_custom_binary
+            || self
+                .release
+                .as_ref()
+                .is_some_and(|r| r.custom_binary_bypass);
+        if bypassed && !self.native_install() {
+            out.push(Banner::new(
+                Warning,
+                "Custom larp.exe bypass active · Binary SHA-256 verification is skipped",
+                &[(ALLOW_CUSTOM_EXE, "Disable Bypass")],
+            ));
+        }
+        if let Some(q) = &self.quarantine {
+            out.push(Banner::new(
+                Warning,
+                format!(
+                    "{} old shader file(s) moved to {}",
+                    q.dxil_count,
+                    q.quarantined_to.display()
+                ),
+                &[(QUAR_RESTORE, "Restore Shaders"), (QUAR_DISMISS, "Dismiss")],
+            ));
+        }
+        let notices = self.migration.as_ref();
+        if self.cfg.graphics.tree_tessellation_enabled
+            && notices.is_some_and(|m| m.tree_tess_carryover)
+        {
+            out.push(Banner::new(
+                Warning,
+                "Tree tessellation is on",
+                &[(TREE_FIX, "Turn Off"), (MIG_TREE_DISMISS, "Keep On")],
+            ));
+        }
+        if let Some(text) = &self.update_notice {
+            out.push(Banner::new(Tip, text, &[(UPDATE_DISMISS, "Dismiss")]));
+        }
+        if let Some(text) = self.carry_status() {
+            out.push(Banner::new(Tip, text, &[]));
+        }
+        if let Some(m) = notices {
+            if m.shader_replace_normalized {
+                out.push(Banner::new(
+                    Tip,
+                    "Shader Replace switched from On to Auto (bin/shader-replace has no .dxil files)",
+                    &[(MIG_SHADER_DISMISS, "Dismiss")],
+                ));
+            }
+            if m.ignored_env_ini {
+                out.push(Banner::new(
+                    Tip,
+                    migrate::IGNORED_ENV_INI_WARNING,
+                    &[(MIG_ENV_DISMISS, "Dismiss")],
+                ));
+            }
+            if m.migrated {
+                out.push(Banner::new(
+                    Tip,
+                    format!(
+                        "Settings moved to lmb.toml · {} kept",
+                        m.migrated_keys.len()
+                    ),
+                    &[(MIG_DISMISS, "Dismiss")],
+                ));
+            }
+        }
+        out.sort_by_key(|banner| banner.rank);
         out
     }
     fn activate(&mut self, id: u32, dir: i32, fraction: Option<f32>) -> Result<Action> {
         use Page::*;
+        if id == TOAST {
+            self.dismiss_toast();
+            return Ok(Action::None);
+        }
+        if id == UPDATE_CANCEL {
+            self.cancel_update();
+            return Ok(Action::None);
+        }
         let root = self.root.clone();
-        if id != CONFIRM_CLEAN {
-            self.cleanup.disarm();
-        }
-        if id != ACH_RESET {
-            self.ach_reset_arm = None;
-        }
-        if !(ROW..TITLE).contains(&id) && !self.external {
+        let destructive = self.destructive_action(id);
+        self.disarm_other(destructive.as_ref());
+        if !(ROW..TITLE).contains(&id) && !self.saves_paused() {
             self.flush()?;
         }
         if self.launch.is_some() && id != CANCEL {
             return Ok(Action::None);
+        }
+        if self.smart_offer {
+            let tier = match id {
+                USE_SMART => "smart",
+                KEEP_FULL => "full",
+                _ => return Ok(Action::None),
+            };
+            self.smart_prewarm_answered = true;
+            self.set_smart_offer(false);
+            if let Err(error) = self.save_now("Shader prewarm saved", |cfg| {
+                ROWS[rows::index("prewarm_tier")].set(cfg, tier);
+                cfg.meta.smart_prewarm_offered = true;
+                Ok(())
+            }) {
+                // The next Play uses the saved tier without repeating this session’s offer.
+                self.cfg = self.saved.clone();
+                self.recheck();
+                return Err(error);
+            }
+            return self.request_play();
+        }
+        let approved_deletion = destructive.as_ref().and_then(Destructive::deleted_mod_path);
+        if let Some(action) = destructive {
+            if let Some(index) = self.mod_index(id) {
+                self.mod_selected = index;
+            }
+            if let Err(e) = self.ensure_allowed(&action) {
+                self.confirm = None;
+                return Err(e);
+            }
+            if !self.confirmed(action) {
+                return Ok(Action::None);
+            }
         }
         match id {
             NAV..=28 => self.goto(PAGES[(id - NAV) as usize]),
@@ -2774,30 +3511,19 @@ impl AppState {
                 })?;
             }
             ACH_RESET => {
-                ensure!(self.writable(), "Read only");
-                launch::ensure_idle(&root)?;
-                if self.ach_reset_armed() {
-                    self.ach_reset_arm = None;
-                    let tid = self.title_id();
-                    let res = achievements::reset_progress_with_backup(&root, &tid)?;
-                    self.refresh_achievements();
-                    let msg = match res
-                        .backup_path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .map(|n| n.to_string_lossy().into_owned())
-                    {
-                        Some(name) => format!("Progress reset · backup saved ({name})"),
-                        None => "Achievement progress cleared".into(),
-                    };
-                    self.toast(msg, None);
-                } else {
-                    self.ach_reset_arm = Some(Instant::now() + Duration::from_secs(5));
-                    self.toast(
-                        "Click Reset again within 5s to confirm (backup saved)".into(),
-                        None,
-                    );
-                }
+                let tid = self.title_id();
+                let res = achievements::reset_progress_with_backup(&root, &tid)?;
+                self.refresh_achievements();
+                let msg = match res
+                    .backup_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                {
+                    Some(name) => format!("Progress reset · backup saved ({name})"),
+                    None => "Achievement progress cleared".into(),
+                };
+                self.toast(msg, None);
             }
             ACH_ITEM_BASE..=2355 => {
                 let idx = (id - ACH_ITEM_BASE) as usize;
@@ -2805,7 +3531,6 @@ impl AppState {
                     self.ach_selected = idx;
                 }
             }
-            BEER_RR => self.toggle_beer_rr()?,
             HOME_MODS_PILL => {
                 if self.cfg.mods.clean_launch || self.mod_inv.mods_active(false) {
                     let next = !self.cfg.mods.clean_launch;
@@ -2925,15 +3650,10 @@ impl AppState {
                     self.scroll = 0.;
                 }
             }
-            MOD_ITEM_BASE..MOD_CONFLICT_FIX => {
-                let mod_idx = ((id - MOD_ITEM_BASE) / 4) as usize;
+            MOD_ITEM_BASE..MOD_ITEM_END => {
+                let mod_idx = self.mod_index(id).context("Mod no longer present")?;
                 let slot = (id - MOD_ITEM_BASE) % 4;
-                let entry = self
-                    .mod_inv
-                    .mods
-                    .get(mod_idx)
-                    .context("Mod no longer present")?
-                    .clone();
+                let entry = self.mod_inv.mods[mod_idx].clone();
                 self.mod_selected = mod_idx;
                 match slot {
                     0 => {
@@ -2965,44 +3685,27 @@ impl AppState {
                     }
                     2 => return Ok(Action::Reveal(entry.path)),
                     3 => {
-                        ensure!(self.writable(), "Read only");
-                        if self.mod_delete_armed_for(&entry.id) {
-                            self.mod_delete_arm = None;
-                            mods::inventory::remove_mod(&root, &entry)?;
-                            self.refresh_mods();
-                            self.recheck();
-                            self.toast(format!("Removed {}", entry.name), None);
-                        } else {
-                            self.mod_delete_arm =
-                                Some((entry.id.clone(), Instant::now() + Duration::from_secs(5)));
-                            self.toast(
-                                format!("Press Sure? within 5s to remove {}", entry.name),
-                                None,
-                            );
-                        }
+                        mods::inventory::remove_mod(&root, &entry)?;
+                        self.refresh_mods();
+                        self.recheck();
+                        self.toast(format!("Removed {}", entry.name), None);
                     }
                     _ => {}
                 }
             }
-            MOD_CONFLICT_FIX..MOD_DIR_SCRIPTS => {
+            MOD_CONFLICT_FIX..MOD_CONFLICT_END => {
                 ensure!(self.writable(), "Read only");
-                let c_idx = (id - MOD_CONFLICT_FIX) as usize;
+                self.refresh_mods();
                 let conflict = self
-                    .mod_inv
-                    .conflicts
-                    .get(c_idx)
+                    .conflict_for(id)
                     .context("Conflict no longer present")?
                     .clone();
-                let mut cfg_copy = self.cfg.clone();
-                let note = mods::inventory::resolve_conflict(&root, &conflict, &mut cfg_copy)?;
-                if cfg_copy != self.cfg {
-                    self.save_now(&note, |c| {
-                        *c = cfg_copy;
-                        Ok(())
-                    })?;
-                } else {
-                    self.toast(note, None);
-                }
+                let note = mods::inventory::resolve_conflict(
+                    &root,
+                    &conflict,
+                    approved_deletion.as_deref(),
+                )?;
+                self.toast(note, None);
                 self.refresh_mods();
                 self.recheck();
             }
@@ -3017,12 +3720,13 @@ impl AppState {
                 fs::create_dir_all(&dir)?;
                 return Ok(Action::Open(dir));
             }
+            GAME if self.native_install() => self.show_native_setup(true)?,
             GAME if !self.writable() => bail!("Read only"),
             GAME => self.goto(Setup(1)),
             DEVELOPER => return Ok(Action::DeveloperMode),
             PAGEFILE_SETTINGS => return Ok(Action::PagefileSettings),
             POWER_SETTINGS => return Ok(Action::PowerSettings),
-            CLEAN | CONFIRM_CLEAN => self.clean_old(id == CONFIRM_CLEAN)?,
+            CLEAN => self.clean_old()?,
             BROWSE => return Ok(Action::Pick),
             TITLE..RESTORE => {
                 let dir = self
@@ -3044,6 +3748,8 @@ impl AppState {
                         && unset
                         && self.settings.get("meta", "launcher_preset").is_none()
                         && self.selected().is_none()
+                        && self.cfg.graphics == Default::default()
+                        && self.cfg.display == Default::default()
                     {
                         self.preset(self.recommended())?
                     }
@@ -3051,15 +3757,22 @@ impl AppState {
                 }
                 _ => {}
             },
-            BACK if self.page == Setup(1) && !self.cfg.meta.setup_done => return Ok(Action::Quit),
+            OPEN_NATIVE_SETUP => self.show_native_setup(false)?,
+            NATIVE_SETUP_BROWSE_SOURCE..=NATIVE_SETUP_MOVE_INSTALL => {
+                return self.activate_native_setup(id);
+            }
+            BACK if self.page == NativeSetup => self.leave_native_setup()?,
+            BACK if self.page == Setup(1) && !self.cfg.meta.setup_done => {
+                return Ok(Action::Quit);
+            }
             BACK => self.goto(match self.page {
                 Setup(n) if n > 1 => Setup(n - 1),
-                Shader | Saves | Snapshots | Overlay => Tools,
+                Shader | Saves | Snapshots => Tools,
                 _ => Home,
             }),
             PLAY | DONE => {
-                ensure!(!self.busy(), "Wait for the current operation");
                 if self.page == Setup(3) {
+                    ensure!(!self.busy(), "Wait for the current operation");
                     self.finish_setup()?;
                 }
                 if self.page == Setup(3) && self.first_steam {
@@ -3070,14 +3783,8 @@ impl AppState {
                     }
                 } else if id == DONE {
                     self.goto(Home)
-                } else if self.game.is_none() && self.writable() {
-                    self.goto(Setup(1))
-                } else if let Some(reason) = &self.banner {
-                    bail!("{reason}");
                 } else {
-                    self.commit_edits(false)?;
-                    self.flush()?;
-                    return Ok(Action::Play);
+                    return self.request_play();
                 }
             }
             CANCEL => {
@@ -3090,6 +3797,34 @@ impl AppState {
                 }
             }
             PRESET..=14 => self.preset((id - PRESET) as usize)?,
+            PRESET_KEEP => self.recommendation = None,
+            PRESET_UNDO => {
+                self.sync_external_if_clean()?;
+                let (prior, stamp) = self
+                    .recommendation
+                    .as_ref()
+                    .context("Preset already handled")?;
+                ensure!(
+                    *stamp == self.stamp && self.cfg == self.saved,
+                    "Settings changed since setup"
+                );
+                let prior = prior.as_ref().clone();
+                let applied = self.cfg.clone();
+                self.save_now("Previous settings restored", |cfg| {
+                    ensure!(*cfg == applied, "Settings changed since setup");
+                    *cfg = prior;
+                    Ok(())
+                })?;
+                self.recommendation = None;
+            }
+            ADVANCED_TOGGLE => {
+                self.show_advanced = !self.show_advanced;
+                self.open_choice = None;
+                self.preset_open = false;
+                self.scroll = 0.;
+                self.springs.remove(&902);
+                self.focus = self.first_row();
+            }
             RAW_TOGGLE => {
                 self.raw_tweaks = !self.raw_tweaks;
                 self.focus = RAW_TOGGLE;
@@ -3119,8 +3854,14 @@ impl AppState {
                 self.reveal = true;
             }
             EXT_RELOAD => {
-                self.reload_cfg();
-                self.toast("Reloaded lmb.toml".into(), None);
+                if self.reload_cfg() {
+                    self.toast("Reloaded lmb.toml".into(), None);
+                }
+            }
+            CONFIG_RESTORE => self.restore_last_good()?,
+            SAVE_ERROR_DISMISS => self.save_error = None,
+            BANNER_MORE => {
+                self.banner_page = (self.banner_page + 1) % self.banner_pages().len().max(1)
             }
             EXT_KEEP => {
                 let disk = store::load_lmb(&root)?;
@@ -3138,6 +3879,22 @@ impl AppState {
                     m.migrated = false;
                 }
             }
+            MIG_SHADER_DISMISS => {
+                if let Some(m) = &mut self.migration {
+                    m.shader_replace_normalized = false;
+                }
+            }
+            MIG_ENV_DISMISS => {
+                if let Some(m) = &mut self.migration {
+                    m.ignored_env_ini = false;
+                }
+            }
+            MIG_TREE_DISMISS => {
+                if let Some(m) = &mut self.migration {
+                    m.tree_tess_carryover = false;
+                }
+            }
+            QUAR_DISMISS => self.quarantine = None,
             TREE_FIX => self.save_now("Tree tessellation off", |c| {
                 c.graphics.tree_tessellation_enabled = false;
                 Ok(())
@@ -3151,8 +3908,6 @@ impl AppState {
             LAUNCH_DISMISS => self.launch_error = None,
             UPDATE_DISMISS => self.acknowledge_update()?,
             OLD_CACHE => {
-                ensure!(self.writable(), "Read only");
-                self.carry_settled()?;
                 let old = self.old_cache().context("No old shader cache found")?;
                 self.start("Deleting old shader cache", move |_| {
                     launch::ensure_idle(&root)?;
@@ -3178,6 +3933,7 @@ impl AppState {
                 })?;
                 self.update_dismissed = true;
                 self.update = None;
+                self.discard_partial_update();
                 self.update_check_state = UpdateCheckState::Skipped(format!("Skipped {tag}"));
                 self.toast(
                     format!("Skipped {tag} · Newer releases will still notify"),
@@ -3193,34 +3949,33 @@ impl AppState {
                 return Ok(Action::Draft(url));
             }
             UPDATE_APPLY => {
-                ensure!(self.writable(), "Read only");
-                updater::ensure_idle_for_update(&root)?;
+                self.ensure_update_allowed()?;
                 let info = self.update.clone().context("No update available")?;
                 ensure!(info.has_download(), "No update package");
                 let http = self.http.clone();
-                self.start_update("Updating launcher", move |prog| {
+                let token = updater::CancelToken::default();
+                let cancel = token.clone();
+                self.start_update("Updating launcher", Some(token), move |prog| {
                     Ok(Job::Updated(updater::download_and_apply_update(
                         &root,
                         &info,
                         &*http,
                         Some(&prog),
+                        &cancel,
                     )?))
                 })?;
             }
             UPDATE_ROLLBACK => {
-                ensure!(self.writable(), "Read only");
-                updater::ensure_idle_for_update(&root)?;
-                ensure!(
-                    updater::available_rollback(&root).is_some(),
-                    "No previous update backup available"
-                );
-                self.start_update("Rolling back previous update", move |_prog| {
+                self.start_update("Rolling back previous update", None, move |_prog| {
                     Ok(Job::Updated(updater::rollback_previous_update(
                         &root, true,
                     )?))
                 })?;
             }
             GUARD..CRASH => {
+                if approved_deletion.is_some() {
+                    self.recheck();
+                }
                 let (g, f) = (((id - GUARD) / 4) as usize, ((id - GUARD) % 4) as usize);
                 let fix = self
                     .guardrails
@@ -3230,7 +3985,12 @@ impl AppState {
                     .clone();
                 let mut note_override = None;
                 self.save_now(&fix.label, |c| {
-                    note_override = frontier::apply_guardrail_fix_with_root(&root, c, &fix.action)?;
+                    note_override = frontier::apply_guardrail_fix_with_root(
+                        &root,
+                        c,
+                        &fix.action,
+                        approved_deletion.as_deref(),
+                    )?;
                     Ok(())
                 })?;
                 self.refresh_mods();
@@ -3256,10 +4016,6 @@ impl AppState {
                 self.snapshots = store::list_snapshots(&root)?;
                 self.goto(Snapshots)
             }
-            OVERLAY_PAGE => self.goto(Overlay),
-            HOME_DLC_ULTIMATE | HOME_DLC_VICE_CITY if self.writable() => {
-                self.toggle_home_dlc(id)?
-            }
             MFG_DOWNLOAD => self.download_mfg_unlocker(|| {
                 mfg_unlocker::RELEASE.download(&updater::WinHttpClient)
             })?,
@@ -3272,21 +4028,39 @@ impl AppState {
                 self.require_settings_writer()?;
                 return Ok(Action::PickMfgUnlocker);
             }
-            MFG_REMOVE => {
-                ensure!(!self.busy(), "Wait for the current operation");
-                self.remove_mfg_unlocker_file()?;
+            MFG_REMOVE => self.remove_mfg_unlocker_file()?,
+            SM86_DOWNLOAD => self.stage_sm86(|root, cancel, progress| {
+                sm86_fg::RELEASE.download_and_stage(&updater::WinHttpClient, cancel, root, progress)
+            })?,
+            SM86_INSTALL => {
+                self.ensure_sm86_allowed()?;
+                return Ok(Action::PickSm86Fg);
             }
+            SM86_REMOVE => self.remove_sm86()?,
+            SM86_TOGGLE | SM86_ENGINE | SM86_HUD => self.change_sm86(id)?,
             PRESET_IMPORT if self.writable() => return Ok(Action::PickPresetImport),
             PRESET_EXPORT => {
                 let file = format!("lmb-preset-{}.toml", core::nonce());
                 self.export_preset_file(root.join(file))?;
             }
             ALLOW_CUSTOM_EXE => self.toggle_allow_custom_binary()?,
-            CACHE_PICK if self.writable() => return Ok(Action::PickCache),
-            CACHE_PORTABLE if self.writable() => self.use_portable_cache()?,
-            CACHE_RESET if self.writable() => {
+            CACHE_PICK => {
+                self.require_settings_writer()?;
+                return Ok(Action::PickCache);
+            }
+            CACHE_PORTABLE => self.use_portable_cache()?,
+            CACHE_RESET => {
+                let inherited = self.inherited_cache_dir.is_some();
+                let local = self.local_app_data.clone();
                 self.save_now("Shader cache reset to default", |c| {
+                    clear_cache_dir_override(c);
                     c.meta.cache_dir.clear();
+                    if inherited {
+                        // Export the same managed path the UI shows instead of unsetting
+                        // the variable and letting the engine choose a different default.
+                        let managed = frontier::resolved_cache_dir(&root, c, local.as_deref());
+                        c.meta.cache_dir = managed.to_str().context("Path encoding")?.to_owned();
+                    }
                     Ok(())
                 })?;
                 self.refresh_cache_size();
@@ -3297,20 +4071,12 @@ impl AppState {
                     .with_context(|| format!("Cannot open {}", dir.display()))?;
                 return Ok(Action::Open(dir));
             }
-            CACHE_CLEAR => {
-                ensure!(self.writable(), "Read only");
-                self.carry_settled()?;
-                let dir = self.cache_dir();
-                self.start("Clearing shader cache", move |_| {
-                    launch::ensure_idle(&root)?;
-                    Ok(Job::Cache(frontier::clear_cache(&dir)?))
-                })?;
-            }
+            CACHE_CLEAR => self.clear_shader_cache()?,
             SAVE_BACKUP => {
                 ensure!(self.writable(), "Read only");
                 let tid = self.title_id();
                 self.start("Backing up saves", move |_| {
-                    Ok(Job::Backup(saves::backup_saves(&root, &tid)?))
+                    Ok(Job::Backup(saves::backup_saves_now(&root, &tid)?))
                 })?;
             }
             SAVE_PICK if self.writable() => return Ok(Action::PickSave),
@@ -3324,7 +4090,6 @@ impl AppState {
                 self.import_saves_from(source)?;
             }
             BACKUP..900 => {
-                ensure!(self.writable(), "Read only");
                 let dir = self
                     .backups
                     .get((id - BACKUP) as usize)
@@ -3332,15 +4097,19 @@ impl AppState {
                     .clone();
                 let tid = self.title_id();
                 self.start("Restoring saves", move |_| {
-                    Ok(Job::Imported(saves::restore_backup(&root, &tid, &dir)?))
+                    Ok(Job::SavesRestored(saves::restore_backup(
+                        &root, &tid, &dir,
+                    )?))
                 })?;
             }
             LOGS => {
                 let dir = core::inside(&root, Path::new("logs"))?;
                 fs::create_dir_all(&dir)?;
-                return Ok(Action::Open(dir));
+                let setup_log = dir.join(core::native_setup::SETUP_LOG);
+                let on_setup = self.page == NativeSetup && setup_log.is_file();
+                return Ok(Action::Open(if on_setup { setup_log } else { dir }));
             }
-            LMB_FILE | OVERRIDES => {
+            LMB_FILE => {
                 let path = core::inside(&root, Path::new("lmb.toml"))?;
                 if !path.try_exists()? {
                     self.save_now("Created lmb.toml", |_| Ok(()))?;
@@ -3359,6 +4128,15 @@ impl AppState {
                 return Ok(Action::Reveal(
                     self.last_report.clone().context("Create a report first")?,
                 ));
+            }
+            BUG_REPORTS => {
+                let dir = core::inside(&root, Path::new("bug-reports"))?;
+                if self.writable() {
+                    fs::create_dir_all(&dir)?;
+                } else {
+                    ensure!(dir.is_dir(), "No Ctrl+F12 bug-reports folder yet");
+                }
+                return Ok(Action::Open(dir));
             }
             MORE => self.offset += PAGE_SIZE,
             PREV => self.offset = self.offset.saturating_sub(PAGE_SIZE),
@@ -3400,21 +4178,11 @@ impl AppState {
                 desktop::create(&root, &desktop::folder()?)?;
                 self.toast("Desktop shortcut created".into(), None);
             }
-            REPORT => {
-                let include_save = std::mem::take(&mut self.include_save);
-                let version = self.version.clone();
-                let libraries = self.libraries.clone();
-                let hw = self.hw.clone();
-                self.start("Creating report", move |_| {
-                    let canaries = report::runtime_canaries(&root, &libraries);
-                    Ok(Job::Report(report::build(report::ReportPlan {
-                        root: &root,
-                        include_save,
-                        version: &version,
-                        canaries: &canaries.iter().map(String::as_str).collect::<Vec<_>>(),
-                        hardware: Some(&hw),
-                    })?))
-                })?;
+            REPORT => self.start_report(None)?,
+            HEAP if nv_heap::is_running_under_wine() => {
+                self.heap_status = nv_heap::WINE_SKIP_STATUS.into();
+                self.toast(nv_heap::WINE_SKIP_STATUS.into(), None);
+                return Ok(Action::None);
             }
             #[cfg(windows)]
             HEAP => {
@@ -3534,13 +4302,19 @@ impl AppState {
         self.mask = self.packet.slot_mask();
     }
     pub fn busy(&self) -> bool {
-        self.task.is_some()
+        self.task.is_some() || self.native_busy()
     }
     pub fn finishing(&self) -> bool {
-        self.busy() || self.carry_job.is_some()
+        let working = self.task.as_ref().is_some_and(|task| !task.canceling());
+        working || self.native_busy() || self.carry_job.is_some()
+    }
+    fn canceling_update(&self) -> bool {
+        self.task.as_ref().is_some_and(Task::canceling)
     }
     pub fn polling(&self) -> bool {
         self.busy()
+            || self.native_polling()
+            || self.game_probe.is_some()
             || self.carry_job.is_some()
             || self.probe.is_some()
             || self.pending.is_some()
@@ -3548,10 +4322,10 @@ impl AppState {
             || self.update_job.is_some()
             || self.launch.is_some()
             || self.cleanup.pending()
-            || self.cleanup.armed()
-            || self.mod_delete_arm.is_some()
+            || self.confirm.is_some()
     }
     pub fn clear_pointer(&mut self, leave: bool) {
+        self.slider_drag = None;
         if leave {
             self.pointer = None;
             if self.hover == Some(self.focus) {
@@ -3575,16 +4349,23 @@ impl AppState {
         if let Some(reason) = &self.banner {
             bail!("{reason}")
         }
-        if let Err(e) = launch::preflight(&self.root, &self.hw) {
-            let reason = format!("{e:#}");
-            if reason.contains("Select target executable") {
-                self.game = None;
-                self.goto(Page::Setup(1));
-            } else if reason.contains("conflict") {
-                self.goto(Page::Graphics);
-            } else if reason.contains("Refresh") || reason.contains("display rate") {
-                self.goto(Page::Display)
+        self.ensure_config_readable()?;
+        if discover::launch_target(&self.root) == discover::LaunchTarget::NativeDirect {
+            // The play process verifies the converted files and prepares the launch.
+            ensure!(
+                self.native_setup.ready_to_play && !self.native_setup.scanning,
+                "Complete Native Setup before playing"
+            );
+            let result = core::native_setup::recorded_source(&self.root)
+                .context("Select the source folder in Native Setup")
+                .and_then(|source| core::native_setup::require_texture_bake(&self.root, &source));
+            if result.is_err() {
+                self.native_setup.ready_to_play = false;
+                self.show_native_setup(false)?;
             }
+            result?;
+        } else if let Err(e) = launch::preflight(&self.root, &self.hw) {
+            self.show_page_to_fix(&e);
             return Err(e);
         }
         let progress = self.root.join("logs/prewarm-progress.json");
@@ -3592,6 +4373,25 @@ impl AppState {
             fs::remove_file(&progress).context("Cannot reset launch progress")?;
         }
         Ok(())
+    }
+    fn show_page_to_fix(&mut self, error: &anyhow::Error) {
+        if error.is::<discover::GameFolderMissing>() {
+            self.game = None;
+            if self.native_backend.is_some() {
+                self.goto(Page::NativeSetup);
+                let _ = self.start_native_scan();
+            } else {
+                self.goto(Page::Setup(1));
+            }
+            return;
+        }
+        match error.downcast_ref::<launch::LaunchBlocked>() {
+            Some(launch::LaunchBlocked::Conflicts(_)) => self.goto(Page::Graphics),
+            Some(launch::LaunchBlocked::RefreshUnknown | launch::LaunchBlocked::DisplayRate) => {
+                self.goto(Page::Display)
+            }
+            None => {}
+        }
     }
     pub(crate) fn wheel(&mut self, notches: f32) {
         if self.page.list() || matches!(self.page, Page::Mods | Page::Achievements) {
@@ -3604,95 +4404,122 @@ impl AppState {
             }
         }
     }
-    fn list_step(&mut self, key: u32) -> bool {
-        if self.page == Page::Achievements
-            && (ACH_ITEM_BASE..ACH_ITEM_BASE + 256).contains(&self.focus)
-        {
-            let visible = self.filtered_achievement_indices();
-            let cur_idx = (self.focus - ACH_ITEM_BASE) as usize;
-            let Some(pos) = visible.iter().position(|&idx| idx == cur_idx) else {
-                return false;
-            };
-            let next_pos = if key == 38 {
-                pos.checked_sub(1)
-            } else {
-                Some(pos + 1).filter(|&n| n < visible.len())
-            };
-            if let Some(np) = next_pos {
-                let next_idx = visible[np];
-                self.ach_selected = next_idx;
-                self.focus = ACH_ITEM_BASE + next_idx as u32;
-                self.reveal = true;
-                return true;
+    fn list_ids(&self) -> Vec<u32> {
+        match self.page {
+            Page::Achievements => self
+                .filtered_achievement_indices()
+                .into_iter()
+                .take(256)
+                .map(|idx| ACH_ITEM_BASE + idx as u32)
+                .collect(),
+            Page::Mods => {
+                let slot = if (MOD_ITEM_BASE..MOD_ITEM_END).contains(&self.focus) {
+                    (self.focus - MOD_ITEM_BASE) % 4
+                } else {
+                    0
+                };
+                self.filtered_mod_indices()
+                    .into_iter()
+                    .filter_map(|idx| Some(self.mod_hit(&self.mod_inv.mods[idx].id)? + slot))
+                    .collect()
             }
-            return false;
+            _ if self.page.list() => self
+                .items()
+                .iter()
+                .filter_map(|item| self.item_focus(*item))
+                .collect(),
+            _ => Vec::new(),
         }
-        if self.page == Page::Mods && (MOD_ITEM_BASE..MOD_CONFLICT_FIX).contains(&self.focus) {
-            let visible = self.filtered_mod_indices();
-            let cur_idx = ((self.focus - MOD_ITEM_BASE) / 4) as usize;
-            let slot = (self.focus - MOD_ITEM_BASE) % 4;
-            let Some(pos) = visible.iter().position(|&idx| idx == cur_idx) else {
-                return false;
-            };
-            let next_pos = if key == 38 {
-                pos.checked_sub(1)
-            } else {
-                Some(pos + 1).filter(|&n| n < visible.len())
-            };
-            if let Some(np) = next_pos {
-                let next_idx = visible[np];
-                self.mod_selected = next_idx;
-                self.focus = MOD_ITEM_BASE + next_idx as u32 * 4 + slot;
-                self.reveal = true;
-                return true;
+    }
+    fn item_focus(&self, item: Item) -> Option<u32> {
+        match item {
+            Item::Row(i) => Some(ROW + i as u32),
+            Item::Head(Section::Raw) if self.settings_search.trim().is_empty() => Some(RAW_TOGGLE),
+            Item::Preset(i) => Some(TEMPLATE + i as u32),
+            Item::Choice(_, j) => Some(CHOICE + j as u32),
+            Item::Guard(i) if self.writable() && !self.guardrails[i].fixes.is_empty() => {
+                Some(GUARD + i as u32 * 4)
             }
-            return false;
+            Item::MfgUnlocker if self.writable() && !self.busy() => {
+                let installed = mfg_unlocker::installed_mfg_unlockers(&self.root)
+                    .next()
+                    .is_some();
+                Some(if installed { MFG_INSTALL } else { MFG_DOWNLOAD })
+            }
+            Item::Sm86Fg if self.writable() && !self.busy() => {
+                Some(if sm86_fg::is_installed(&self.root) { SM86_TOGGLE } else { SM86_DOWNLOAD })
+            }
+            Item::Guard(_) | Item::Head(_) | Item::MfgUnlocker | Item::Sm86Fg => None,
         }
-        if !self.page.list() {
-            return false;
-        }
-        let ids: Vec<u32> = self
-            .items()
-            .iter()
-            .filter_map(|item| match item {
-                Item::Row(i) => Some(ROW + *i as u32),
-                Item::Head(Section::Raw) => Some(RAW_TOGGLE),
-                Item::Preset(i) => Some(TEMPLATE + *i as u32),
-                Item::Choice(_, j) => Some(CHOICE + *j as u32),
-                Item::Guard(i) if self.writable() && !self.guardrails[*i].fixes.is_empty() => {
-                    Some(GUARD + *i as u32 * 4)
+    }
+    fn focus_list_item(&mut self, id: u32) {
+        match id {
+            ACH_ITEM_BASE..CHOICE => self.ach_selected = (id - ACH_ITEM_BASE) as usize,
+            MOD_ITEM_BASE..MOD_ITEM_END => {
+                if let Some(index) = self.mod_index(id) {
+                    self.mod_selected = index;
                 }
-                Item::MfgUnlocker if self.writable() && !self.busy() => Some(
-                    if mfg_unlocker::installed_mfg_unlockers(&self.root)
-                        .next()
-                        .is_some()
-                    {
-                        MFG_INSTALL
-                    } else {
-                        MFG_DOWNLOAD
-                    },
-                ),
-                Item::Guard(_) | Item::Head(_) | Item::MfgUnlocker => None,
-            })
-            .collect();
+            }
+            _ => {}
+        }
+        self.focus = id;
+        self.reveal = true;
+    }
+    fn list_step(&mut self, key: u32) -> bool {
+        let ids = self.list_ids();
         let Some(at) = ids.iter().position(|id| *id == self.focus) else {
             return false;
         };
         let next = if key == 38 {
             at.checked_sub(1)
         } else {
-            Some(at + 1).filter(|n| *n < ids.len())
+            Some(at + 1)
         };
-        match next {
-            Some(n) => {
-                self.focus = ids[n];
-                self.reveal = true;
-                true
-            }
-            None => false,
+        let Some(id) = next.and_then(|n| ids.get(n)) else {
+            return false;
+        };
+        self.focus_list_item(*id);
+        true
+    }
+    fn jump(&mut self, key: u32) {
+        if self.page == Page::Snapshots {
+            let last = self.snapshots.len().saturating_sub(1) / PAGE_SIZE * PAGE_SIZE;
+            self.offset = match key {
+                KEY_PAGE_UP => self.offset.saturating_sub(PAGE_SIZE),
+                KEY_PAGE_DOWN => (self.offset + PAGE_SIZE).min(last),
+                KEY_HOME => 0,
+                _ => last,
+            };
+            return;
         }
+        let ids = self.list_ids();
+        let Some(last) = ids.len().checked_sub(1) else {
+            return;
+        };
+        let at = ids.iter().position(|id| *id == self.focus);
+        let next = match key {
+            KEY_PAGE_UP => at.unwrap_or(0).saturating_sub(LIST_PAGE),
+            KEY_PAGE_DOWN => at.map_or(0, |at| (at + LIST_PAGE).min(last)),
+            KEY_HOME => 0,
+            _ => last,
+        };
+        self.focus_list_item(ids[next]);
     }
     pub fn input(&mut self, input: Input) -> Result<Action> {
+        if self.smart_offer {
+            match input {
+                Input::Key(27) | Input::Pad(8192) => return self.activate(KEEP_FULL, 1, None),
+                Input::Search
+                | Input::Char(_)
+                | Input::DropFiles(_)
+                | Input::Wheel(_)
+                | Input::Pad(256 | 512) => return Ok(Action::None),
+                _ => {}
+            }
+        }
+        if matches!(input, Input::Key(27) | Input::Pad(8192)) && self.cancel_confirm() {
+            return Ok(Action::None);
+        }
         if let Input::DropFiles(paths) = input {
             let (presets, paths): (Vec<_>, Vec<_>) = paths
                 .into_iter()
@@ -3728,6 +4555,7 @@ impl AppState {
         if mode != self.mode {
             self.reset_focus();
             self.hover = None;
+            self.slider_drag = None;
             self.mode = mode;
         }
         let hit = |x, y| self.hits.test(x, y, self.displayed, self.mask);
@@ -3738,19 +4566,63 @@ impl AppState {
         let key = match input {
             Input::Wheel(_) | Input::DropFiles(_) => return Ok(Action::None),
             Input::Move(x, y) => {
+                if let Some((node, tx, tw)) = self.slider_drag {
+                    self.focus = node;
+                    self.hover = Some(node);
+                    let fraction = ((x - tx) / tw).clamp(0., 1.);
+                    self.activate(node, 1, Some(fraction))?;
+                    return Ok(Action::None);
+                }
                 self.hover = hit(x, y).map(|h| h.node);
-                if let Some(h) = hit(x, y) {
+                if let Some(h) = hit(x, y).filter(|h| h.node != TOAST) {
                     self.focus = h.node;
                 }
                 return Ok(Action::None);
             }
             Input::Down(x, y) => {
-                self.down = hit(x, y).map(|h| (h.node, h.part));
+                let h = hit(x, y);
+                self.down = h.map(|h| (h.node, h.part));
+                if let Some(h) = h
+                    && matches!(h.part, Part::SliderTrack | Part::SliderKnob)
+                    && (ROW..TITLE).contains(&h.node)
+                    && self.enabled((h.node - ROW) as usize)
+                {
+                    if typing_id.is_some() && Some(h.node) != typing_id {
+                        self.commit_edits(false)?;
+                    }
+                    if self.search_focused {
+                        self.search_focused = false;
+                    }
+                    if let Some((tx, tw)) = if h.part == Part::SliderTrack {
+                        Some((h.rect.x, h.rect.w))
+                    } else {
+                        self.hits
+                            .iter()
+                            .filter(|entry| entry.node == h.node && entry.part == Part::SliderTrack)
+                            .last()
+                            .map(|entry| (entry.rect.x, entry.rect.w))
+                    } {
+                        self.focus = h.node;
+                        self.hover = Some(h.node);
+                        let fraction = ((x - tx) / tw).clamp(0., 1.);
+                        self.activate(h.node, 1, Some(fraction))?;
+                        self.slider_drag = Some((h.node, tx, tw));
+                    }
+                }
                 return Ok(Action::None);
             }
             Input::Up(x, y) => {
+                if let Some((node, tx, tw)) = self.slider_drag.take() {
+                    self.down = None;
+                    self.focus = node;
+                    self.hover = hit(x, y).map(|h| h.node);
+                    let fraction = ((x - tx) / tw).clamp(0., 1.);
+                    self.activate(node, 1, Some(fraction))?;
+                    return Ok(Action::None);
+                }
                 let h = hit(x, y);
-                let pressed = h.filter(|h| Some((h.node, h.part)) == self.down.take());
+                let down = self.down.take();
+                let pressed = h.filter(|h| Some((h.node, h.part)) == down);
                 if typing_id.is_some() && pressed.is_none_or(|h| Some(h.node) != typing_id) {
                     self.commit_edits(false)?;
                 }
@@ -3760,7 +4632,9 @@ impl AppState {
                 let Some(h) = pressed else {
                     return Ok(Action::None);
                 };
-                self.focus = h.node;
+                if h.node != TOAST {
+                    self.focus = h.node;
+                }
                 if h.part == Part::Label {
                     return Ok(Action::None);
                 }
@@ -3790,7 +4664,10 @@ impl AppState {
             }
             Input::Search => {
                 if self.launch.is_none()
-                    && !matches!(self.page, Page::Setup(_) | Page::Launching | Page::Crash)
+                    && !matches!(
+                        self.page,
+                        Page::Setup(_) | Page::NativeSetup | Page::Launching | Page::Crash
+                    )
                 {
                     if !self.page.list() {
                         self.goto(Page::Graphics);
@@ -3805,14 +4682,8 @@ impl AppState {
                 if c == '/' && self.typing.is_none() && !self.search_focused {
                     return self.input(Input::Search);
                 }
-                if let Some((i, s)) = &mut self.typing {
-                    let digits = ROWS[*i].key != "extra_ids";
-                    if digits {
-                        if c.is_ascii_digit() && s.len() < 10 {
-                            s.push(c)
-                        }
-                    } else if (c.is_ascii_alphanumeric() || matches!(c, ',' | ' ')) && s.len() < 256
-                    {
+                if let Some((_, s)) = &mut self.typing {
+                    if c.is_ascii_digit() && s.len() < 10 {
                         s.push(c);
                     }
                 } else if self.page.list() && self.launch.is_none() {
@@ -3839,9 +4710,7 @@ impl AppState {
                 4 => 37,
                 8 => 39,
                 4096 => 13,
-                8192 if self.page == Page::Home
-                    || (self.page == Page::Setup(1) && !self.cfg.meta.setup_done) =>
-                {
+                8192 if self.page == Page::Setup(1) && !self.cfg.meta.setup_done => {
                     self.toast("Press Esc to quit".into(), None);
                     return Ok(Action::None);
                 }
@@ -3850,7 +4719,7 @@ impl AppState {
                     if self.launch.is_none()
                         && let Some(i) = self.page.tab()
                     {
-                        if !self.external {
+                        if !self.saves_paused() {
                             self.flush()?;
                         }
                         self.goto(
@@ -3866,16 +4735,22 @@ impl AppState {
                     return self.activate(ACH_IMPORT, 1, None);
                 }
                 16384 if self.page == Page::Mods && self.launch.is_none() => {
-                    if (MOD_ITEM_BASE..MOD_CONFLICT_FIX).contains(&self.focus) {
-                        let mod_idx = ((self.focus - MOD_ITEM_BASE) / 4) as usize;
-                        return self.activate(MOD_ITEM_BASE + mod_idx as u32 * 4 + 3, 1, None);
+                    if (MOD_ITEM_BASE..MOD_ITEM_END).contains(&self.focus) {
+                        let row = (self.focus - MOD_ITEM_BASE) / 4;
+                        return self.activate(MOD_ITEM_BASE + row * 4 + 3, 1, None);
                     }
                     return self.activate(MOD_OPEN_ROOT, 1, None);
                 }
                 _ => 0,
             },
             Input::Key(k) => k,
+            Input::BackTab => KEY_BACK_TAB,
         };
+        let tab = matches!(key, KEY_TAB | KEY_BACK_TAB);
+        if tab {
+            self.commit_edits(true)?;
+            self.search_focused = false;
+        }
         if let Some((_, s)) = &mut self.typing {
             match key {
                 8 => {
@@ -3899,7 +4774,7 @@ impl AppState {
                     self.scroll = 0.;
                     self.focus = self.first_row();
                 }
-                13 | 40 => {
+                13 | 40 | KEY_PAGE_DOWN => {
                     self.search_focused = false;
                     self.focus = self.first_row();
                     self.reveal = true;
@@ -3926,17 +4801,8 @@ impl AppState {
                 self.focus = self.first_row();
                 return Ok(Action::None);
             }
-            if self.page == Page::Mods && self.mod_delete_arm.take().is_some() {
-                self.toast("Delete canceled".into(), None);
-                return Ok(Action::None);
-            }
-            if self.page == Page::Achievements && self.ach_reset_arm.take().is_some() {
-                self.toast("Reset canceled".into(), None);
-                return Ok(Action::None);
-            }
             return match self.page {
-                Page::Home => Ok(Action::Quit),
-                Page::Launching => Ok(Action::None),
+                Page::Home | Page::Launching => Ok(Action::None),
                 Page::Crash => self.crash_fix(Fix::Dismiss),
                 _ => self.activate(BACK, 1, None),
             };
@@ -3944,7 +4810,7 @@ impl AppState {
         let mut ids: Vec<_> = self
             .hits
             .iter()
-            .filter(|h| h.slot & self.mask != 0)
+            .filter(|h| h.slot & self.mask != 0 && h.node != TOAST)
             .map(|h| h.node)
             .collect();
         ids.dedup();
@@ -3967,8 +4833,12 @@ impl AppState {
         if matches!(key, 38 | 40) && self.list_step(key) {
             return Ok(Action::None);
         }
-        if matches!(key, 9 | 37..=40) {
-            let step = if matches!(key, 37 | 38) {
+        if matches!(key, KEY_PAGE_UP..=KEY_HOME) {
+            self.jump(key);
+            return Ok(Action::None);
+        }
+        if tab || matches!(key, 37..=40) {
+            let step = if matches!(key, 37 | 38 | KEY_BACK_TAB) {
                 ids.len() - 1
             } else {
                 1

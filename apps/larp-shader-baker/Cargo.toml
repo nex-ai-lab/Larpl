@@ -1,0 +1,35 @@
+[package]
+name = "larp-shader-baker"
+description = "Offline builder and verifier for the PC Bindless shader pack."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+clap.workspace = true
+flate2 = "1.1"
+larp-gpu = { workspace = true, features = ["runtime-shader-compiler"] }
+larp-pipeline.workspace = true
+larp-shader.workspace = true
+larp-shader-abi.workspace = true
+memchr.workspace = true
+mimalloc.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[lints]
+workspace = true

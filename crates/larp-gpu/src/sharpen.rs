@@ -22,7 +22,7 @@
 //! title's output, so the output's first subresource is copied into a
 //! texture of ours (made for its size and format, again when they change)
 //! and NIS writes from that back into the output. The output stands in the
-//! unordered access layout the title hands it in (`crate::dlss` `output`):
+//! unordered access layout the title hands it in:
 //! it is taken to the copy's layout and back around the copy, and NIS
 //! writes it there. Our texture rests in the common layout, which holds
 //! the shader's read, and is taken to the copy's layout and back around
@@ -70,6 +70,10 @@ pub fn ask(strength: f64) {
 /// The strength asked for, 0 (off) to 1.
 pub fn strength() -> f32 {
     f32::from_bits(ASKED.load(Relaxed))
+}
+
+fn enabled_strength(strength: f32) -> Option<f32> {
+    (strength.is_finite() && strength > 0.0).then(|| strength.min(1.0))
 }
 
 /// Which post-DLSS compute sharpener runs when `strength() > 0.0`.
@@ -125,14 +129,10 @@ pub fn resolve_mode(sharpen_mode: Option<&str>, cas_sharpen: Option<&str>) -> Mo
 
 fn default_mode() -> Mode {
     *DEFAULT_MODE.get_or_init(|| {
-        let mode = resolve_mode(
+        resolve_mode(
             std::env::var("LARP_SHARPEN_MODE").ok().as_deref(),
             std::env::var("LARP_CAS_SHARPEN").ok().as_deref(),
-        );
-        if mode == Mode::Cas {
-            tracing::info!("sharpening: FidelityFX CAS enabled for DLSS post-upscale pass");
-        }
-        mode
+        )
     })
 }
 
@@ -245,7 +245,6 @@ fn give_up(scope: Scope, why: String) {
 /// (read by the shader alone, from the bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 struct Config {
     detect_ratio: f32,
     detect_thres: f32,
@@ -372,6 +371,7 @@ struct Pass {
 #[derive(Clone)]
 struct Scratch {
     texture: ID3D12Resource,
+    desc: D3D12_RESOURCE_DESC,
     requested: bool,
     direct: bool,
 }
@@ -556,6 +556,36 @@ impl Pass {
         }
     }
 
+    fn write_views(
+        &self,
+        device: &ID3D12Device,
+        slot: u32,
+        input: &ID3D12Resource,
+        output: &ID3D12Resource,
+        format: DXGI_FORMAT,
+    ) {
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + ((slot + at) * self.step) as usize };
+        let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            },
+        };
+        let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        };
+        unsafe {
+            device.CreateShaderResourceView(input, Some(&read), cpu(0));
+            device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
+        }
+        crate::shows::wrote(cpu(0), Some(input), "as sharpener's view of its input");
+        crate::shows::wrote(cpu(1), Some(output), "as sharpener's view of the upscaled picture");
+    }
+
     fn input(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool, mode: Mode, direct: bool) -> Option<Scratch> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
         if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 {
@@ -563,8 +593,7 @@ impl Pass {
             return None;
         }
         if let Some(c) = copy.as_ref() {
-            // SAFETY: a live resource.
-            let d = unsafe { c.texture.GetDesc() };
+            let d = c.desc;
             if c.requested == direct && (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
                 return Some(c.clone());
             }
@@ -621,7 +650,7 @@ impl Pass {
             "sharpening: {} on DLSS's picture; its input made for the output's size and format",
             mode.label()
         );
-        let input = Scratch { texture: made, requested: direct, direct: writable };
+        let input = Scratch { texture: made, desc: made_desc, requested: direct, direct: writable };
         *copy = Some(input.clone());
         Some(input)
     }
@@ -684,10 +713,22 @@ pub(crate) struct Output {
 }
 
 pub(crate) fn prepare(list: &HostList, title: *mut c_void, upscale: [u32; 2], hdr: bool, allow_direct: bool) -> Output {
-    let strength = strength();
-    let mode = mode();
+    prepare_with_strength(list, title, upscale, hdr, allow_direct, strength())
+}
+
+/// Prepares post-upscale sharpening with the explicit strength from a PC frame.
+pub(crate) fn prepare_with_strength(
+    list: &HostList,
+    title: *mut c_void,
+    upscale: [u32; 2],
+    hdr: bool,
+    allow_direct: bool,
+    strength: f32,
+) -> Output {
     let prepared = (|| {
-        if strength <= 0.0 || FAILURES.blocking(mode).is_some() {
+        let strength = enabled_strength(strength)?;
+        let mode = mode();
+        if FAILURES.blocking(mode).is_some() {
             return None;
         }
         let output = unsafe { ID3D12Resource::from_raw_borrowed(&title) }?;
@@ -722,9 +763,9 @@ impl Output {
         };
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        unsafe { list.list.ResourceBarrier(&[crate::host::transition(input, read, write)]) };
+        unsafe { list.list().ResourceBarrier(&[crate::host::transition(input, read, write)]) };
         let result = eval(input.as_raw());
-        unsafe { list.list.ResourceBarrier(&[crate::host::transition(input, write, read)]) };
+        unsafe { list.list().ResourceBarrier(&[crate::host::transition(input, write, read)]) };
         if result.is_none() && !COPY_ONLY.swap(true, Relaxed) {
             tracing::warn!("sharpening: NGX evaluation into the pass input failed; the copy path is used from now on");
         }
@@ -744,20 +785,6 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, target: Ou
     let nis_constants = config(strength, width, height, hdr);
     let cas_constants = cas_config(strength, width, height, hdr);
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
-    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
-    let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: desc.Format,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-        },
-    };
-    let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: desc.Format,
-        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
-    };
     let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -773,39 +800,39 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, target: Ou
         Mode::Nis => format!("NIS sharpening (ours): direct NGX output {direct}"),
         Mode::Cas => format!("FidelityFX CAS sharpening (ours): direct NGX output {direct}"),
     });
-    let l = &list.list;
+    let l = list.list();
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
     // live as long as the process; constants of the root signature's count.
     list.foreign(|| unsafe {
-        device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
-        crate::shows::wrote(cpu(0), Some(&copy), "as sharpener's view of its input");
-        device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
-        crate::shows::wrote(cpu(1), Some(output), "as sharpener's view of the upscaled picture");
+        pass.write_views(device, slot, &copy, output, desc.Format);
         if !direct {
             let [output_there, output_back] =
                 crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
             let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-            crate::barriers::record_textures(l, &[output_there, copy_there]);
+            crate::barriers::record_textures_q(l, &[output_there, copy_there], list.is_compute());
             l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-            crate::barriers::record_textures(l, &[output_back, copy_back]);
+            crate::barriers::record_textures_q(l, &[output_back, copy_back], list.is_compute());
         }
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
         l.SetComputeRootSignature(root);
         l.SetPipelineState(pipeline);
-        match mode {
+        let (backend, block) = match mode {
             Mode::Nis => {
                 l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const nis_constants).cast(), 0);
-                l.SetComputeRootDescriptorTable(1, table);
-                l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+                ("nis", BLOCK)
             }
             Mode::Cas => {
                 l.SetComputeRoot32BitConstants(0, CAS_CONSTANTS, (&raw const cas_constants).cast(), 0);
-                l.SetComputeRootDescriptorTable(1, table);
-                l.Dispatch(width.div_ceil(CAS_BLOCK), height.div_ceil(CAS_BLOCK), 1);
+                ("cas", CAS_BLOCK)
             }
-        }
+        };
+        l.SetComputeRootDescriptorTable(1, table);
+        let dims = [width, height];
+        crate::mini_pix::record_upscaler(list, backend, dims, dims, || {
+            l.Dispatch(width.div_ceil(block), height.div_ceil(block), 1);
+        });
     });
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
@@ -869,8 +896,58 @@ mod tests {
 
     use super::{NIS_MAIN, NIS_SCALER, source};
 
+    #[test]
+    fn post_upscale_sharpening_skips_disabled_strength() {
+        for disabled in [0.0, -0.0, -0.25, f32::NAN, f32::INFINITY] {
+            assert_eq!(super::enabled_strength(disabled), None);
+        }
+        assert_eq!(super::enabled_strength(0.5), Some(0.5));
+        assert_eq!(super::enabled_strength(2.0), Some(1.0));
+    }
+
     const FP16_MAX: f32 = 65504.0;
     const HDR_COMPRESSION_FACTOR: f32 = 0.282_842_712;
+
+    #[test]
+    fn sharpen_views_do_not_hold_the_output() {
+        use super::Pass;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+
+        let device = crate::fsr::test_pc_device().expect("D3D12 adapter for the sharpening refcount probe");
+        let pass = Pass::new(&device).unwrap();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let make_texture = || {
+            let mut texture: Option<ID3D12Resource> = None;
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut texture,
+                )
+            }.unwrap();
+            texture.unwrap()
+        };
+
+        let input = make_texture();
+        let output = make_texture();
+        assert_eq!(crate::host::references(&output), 1);
+        pass.write_views(&device, 0, &input, &output, desc.Format);
+        assert_eq!(crate::host::references(&output), 1, "sharpening retained the title output");
+    }
 
     fn scaler_source(hdr: bool) -> String {
         let options = format!(

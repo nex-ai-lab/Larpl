@@ -125,7 +125,7 @@ struct List {
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), whose fused `RecorderGate` also
     /// guards the draw state the title set.
-    uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    uploads: std::sync::Mutex<Vec<UploadSource>>,
     host: Option<Box<crate::host::HostList>>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
@@ -156,6 +156,28 @@ struct List {
 impl Drop for List {
     fn drop(&mut self) {
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+    }
+}
+
+/// A recorded upload keeps both its backing bytes and its exact readable
+/// payload alive when the list moves to Detached or returns to the pool.
+struct UploadSource {
+    _block: Vec<u8>,
+    base: usize,
+}
+
+impl UploadSource {
+    fn new(block: Vec<u8>, base: usize, len: usize) -> Self {
+        // SAFETY: both allocate_upload paths align inside this live Vec and
+        // hand out exactly len bytes. The Vec is kept until after retirement.
+        unsafe { crate::regions::note_live_read_source(base, len) };
+        Self { _block: block, base }
+    }
+}
+
+impl Drop for UploadSource {
+    fn drop(&mut self) {
+        crate::regions::forget_live_read_source(self.base);
     }
 }
 
@@ -200,109 +222,374 @@ fn init_recorder_owner_mode() -> u8 {
 /// Strictly monotonic non-zero 64-bit thread tag (never `0`, never reused,
 /// safe even during thread teardown because `const { Cell::new(0) }` needs no
 /// TLS destructor).
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn current_thread_tag() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    thread_local! {
-        static TAG: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    current_thread_slot().tid
+}
+
+const RECORDER_REVOKING_BIT: usize = 1;
+
+#[repr(align(64))]
+pub(crate) struct RecorderThreadSlot {
+    tid: u64,
+    active_gate: std::sync::atomic::AtomicUsize,
+}
+
+const _: () = assert!(std::mem::align_of::<RecorderThreadSlot>() > RECORDER_REVOKING_BIT);
+
+impl RecorderThreadSlot {
+    #[inline(always)]
+    fn addr(&self) -> usize {
+        self as *const Self as usize
     }
-    let id = TAG.get();
-    if id != 0 {
-        id
+
+    #[inline(always)]
+    unsafe fn from_addr(addr: usize) -> &'static Self {
+        unsafe { &*(addr as *const Self) }
+    }
+
+    #[inline(always)]
+    fn leave(&self, gate_addr: usize) {
+        debug_assert_eq!(self.active_gate.load(Ordering::Relaxed), gate_addr);
+        self.active_gate.store(0, Ordering::Release);
+    }
+}
+
+#[inline(always)]
+fn current_thread_slot() -> &'static RecorderThreadSlot {
+    thread_local! {
+        static SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let addr = SLOT.get();
+    if addr != 0 {
+        unsafe { RecorderThreadSlot::from_addr(addr) }
     } else {
-        init_thread_tag(&TAG, &NEXT)
+        init_thread_slot(&SLOT)
     }
 }
 
 #[cold]
 #[inline(never)]
-fn init_thread_tag(
-    tag: &'static std::thread::LocalKey<std::cell::Cell<u64>>,
-    next: &std::sync::atomic::AtomicU64,
-) -> u64 {
-    let id = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    tag.set(id);
-    id
+fn init_thread_slot(
+    cache: &'static std::thread::LocalKey<std::cell::Cell<usize>>,
+) -> &'static RecorderThreadSlot {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let slot: &'static RecorderThreadSlot = Box::leak(Box::new(RecorderThreadSlot {
+        tid: NEXT.fetch_add(1, Ordering::Relaxed),
+        active_gate: std::sync::atomic::AtomicUsize::new(0),
+    }));
+    cache.set(slot.addr());
+    slot
+}
+
+#[cfg(test)]
+thread_local! {
+    static PRE_BUSY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_test_pre_busy_hook() {
+    let hook = PRE_BUSY_HOOK.try_with(|hook| hook.borrow_mut().take()).ok().flatten();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+const RECORDER_STATS_FLUSH_STRIDE: u32 = 4096;
+
+static RECORDER_LEASE_OUTER_ACQUIRES: AtomicU64 = AtomicU64::new(0);
+static RECORDER_LEASE_FAST_HITS: AtomicU64 = AtomicU64::new(0);
+static RECORDER_LEASE_SELF_UNBIASES: AtomicU64 = AtomicU64::new(0);
+static RECORDER_LEASE_REVOKES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[inline]
+unsafe fn linux_sys_membarrier(cmd: i32) -> i64 {
+    let ret: i64;
+    // SAFETY: `SYS_membarrier` (324) with flags=0 is a process-wide memory barrier syscall.
+    unsafe {
+        std::arch::asm!(
+            "syscall",
+            in("rax") 324_i64,
+            in("rdi") cmd as i64,
+            in("rsi") 0_i64,
+            lateout("rax") ret,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+/// Whether the host OS provides an asymmetric process-wide memory barrier
+/// (`FlushProcessWriteBuffers` on Windows, `MEMBARRIER_CMD_PRIVATE_EXPEDITED` on Linux x86-64).
+pub(crate) fn recorder_lease_fast_supported() -> bool {
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        static REGISTERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *REGISTERED.get_or_init(|| {
+            const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: i32 = 16;
+            unsafe { linux_sys_membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED) == 0 }
+        })
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+    {
+        false
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn asymmetric_process_barrier() {
+    #[cfg(windows)]
+    // SAFETY: Win32 `FlushProcessWriteBuffers` takes no parameters and issues a
+    // process-wide memory barrier across all logical processors running threads of this process.
+    unsafe {
+        windows_sys::Win32::System::Threading::FlushProcessWriteBuffers();
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        const MEMBARRIER_CMD_PRIVATE_EXPEDITED: i32 = 8;
+        const NEG_EINTR: i64 = -4;
+        loop {
+            match unsafe { linux_sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED) } {
+                0 => break,
+                NEG_EINTR => {}
+                _ => std::process::abort(),
+            }
+        }
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+    {
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+}
+
+/// Logs final telemetry for opt-in `LARP_RECORDER_LEASE_FAST=1`.
+pub(crate) fn log_recorder_lease_stats() {
+    let outer = RECORDER_LEASE_OUTER_ACQUIRES.load(Ordering::Relaxed);
+    let hits = RECORDER_LEASE_FAST_HITS.load(Ordering::Relaxed);
+    let self_unbiases = RECORDER_LEASE_SELF_UNBIASES.load(Ordering::Relaxed);
+    let revokes = RECORDER_LEASE_REVOKES.load(Ordering::Relaxed);
+    tracing::info!(
+        "recorder_lease_fast: enabled={} outer_acquires={} fast_hits={} coalesced_calls={} self_unbiases={} revokes={}",
+        crate::perf_flags::recorder_lease_fast(),
+        outer,
+        hits,
+        hits,
+        self_unbiases,
+        revokes,
+    );
 }
 
 /// Single-recorder synchronization and borrow gate for a command list's
 /// fused host recording state and attached `draw::State`.
 ///
 /// Protocol:
-/// - `active_tid == 0`: unlocked; no thread holds any reference to the guarded
-///   state or mutates any `Cell` field.
-/// - `active_tid == T` (non-zero `current_thread_tag()`): thread `T` owns
-///   exclusive access acquired with `Ordering::Acquire`. Only thread `T` may
-///   read or write `outer_depth`, `rec_borrow`, `state_borrowed`,
-///   `last_recorder`, and the guarded `UnsafeCell` payloads until thread `T`
-///   restores `active_tid` to `0` with `Ordering::Release`.
-/// - Re-entrant calls on thread `T` observe `active_tid.load(Relaxed) == T`
-///   by single-writer program order and skip all atomic RMWs and barriers.
+/// - Default (`fast_enabled == false`):
+///   - `active_tid == 0`: unlocked; no thread holds any reference to the guarded
+///     state or mutates any `Cell` field.
+///   - `active_tid == T` (non-zero `current_thread_tag()`): thread `T` owns
+///     exclusive access acquired with `Ordering::Acquire` until outermost exit
+///     restores `active_tid` to `0` with `Ordering::Release`.
+///   - Re-entrant calls on thread `T` observe `active_tid.load(Relaxed) == T`
+///     by single-writer program order and skip all atomic RMWs and barriers.
 pub(crate) struct RecorderGate {
     active_tid: std::sync::atomic::AtomicU64,
+    biased_slot: std::sync::atomic::AtomicUsize,
     last_recorder: std::cell::Cell<u64>,
     outer_depth: std::cell::Cell<u32>,
     /// `0` = unborrowed, `> 0` = active shared borrows, `-1` = active mutable borrow.
     rec_borrow: std::cell::Cell<i32>,
     /// `true` while an exclusive `&mut draw::State` borrow is live.
     state_borrowed: std::cell::Cell<bool>,
+    /// Set by `clear_owner_locked()` so the outermost lease drops bias on exit.
+    unbias_pending: std::cell::Cell<bool>,
+    /// Batched per-gate telemetry counters (flushed on unbias/drop/stride with zero hot atomics).
+    local_outer_acquires: std::cell::Cell<u32>,
+    local_fast_hits: std::cell::Cell<u32>,
     owner_mode: u8,
+    fast_enabled: bool,
 }
 
-// SAFETY: Every access to the `Cell` fields happens strictly while the calling
-// thread holds `active_tid == current_thread_tag()` (Acquire on entry, Release
-// on outermost exit).
 unsafe impl Sync for RecorderGate {}
+
+impl Drop for RecorderGate {
+    fn drop(&mut self) {
+        if self.fast_enabled {
+            self.flush_local_stats_locked();
+        }
+    }
+}
 
 impl RecorderGate {
     #[cfg(test)]
     #[inline]
     pub(crate) fn new() -> Self {
-        Self::with_mode(recorder_owner_mode())
+        Self::with_mode_and_fast(recorder_owner_mode(), crate::perf_flags::recorder_lease_fast())
     }
 
+    #[cfg(test)]
     pub(crate) const fn with_mode(owner_mode: u8) -> Self {
+        Self::with_mode_and_fast(owner_mode, false)
+    }
+
+    pub(crate) const fn with_mode_and_fast(owner_mode: u8, fast_enabled: bool) -> Self {
         Self {
             active_tid: std::sync::atomic::AtomicU64::new(0),
+            biased_slot: std::sync::atomic::AtomicUsize::new(0),
             last_recorder: std::cell::Cell::new(0),
             outer_depth: std::cell::Cell::new(0),
             rec_borrow: std::cell::Cell::new(0),
             state_borrowed: std::cell::Cell::new(false),
+            unbias_pending: std::cell::Cell::new(false),
+            local_outer_acquires: std::cell::Cell::new(0),
+            local_fast_hits: std::cell::Cell::new(0),
             owner_mode,
+            fast_enabled,
         }
     }
 
-    /// Outer COM-entry / batch acquisition: tries an uncontended `0 -> tid`
-    /// CAS directly on the hot path, handling re-entry or contention cold.
+    #[inline(always)]
+    fn addr(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    #[inline(always)]
+    fn claim_bias(&self, slot: &'static RecorderThreadSlot) -> bool {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        if self.biased_slot.load(Relaxed) != slot.addr() {
+            return false;
+        }
+        #[cfg(test)]
+        run_test_pre_busy_hook();
+        slot.active_gate.store(self.addr(), Release);
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        if self.biased_slot.load(Relaxed) == slot.addr() {
+            self.outer_depth.set(1);
+            true
+        } else {
+            slot.leave(self.addr());
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn record_outer_acquire(&self, fast_hit: bool) {
+        let o = self.local_outer_acquires.get().wrapping_add(1);
+        self.local_outer_acquires.set(o);
+        if fast_hit {
+            let h = self.local_fast_hits.get().wrapping_add(1);
+            self.local_fast_hits.set(h);
+        }
+        if o >= RECORDER_STATS_FLUSH_STRIDE {
+            self.flush_local_stats_cold();
+        }
+    }
+
+    #[inline(always)]
+    fn flush_local_stats_locked(&self) {
+        let o = self.local_outer_acquires.replace(0);
+        let h = self.local_fast_hits.replace(0);
+        if o != 0 {
+            RECORDER_LEASE_OUTER_ACQUIRES.fetch_add(o as u64, Ordering::Relaxed);
+        }
+        if h != 0 {
+            RECORDER_LEASE_FAST_HITS.fetch_add(h as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_local_stats_cold(&self) {
+        self.flush_local_stats_locked();
+    }
+
+    /// Outer COM-entry / batch acquisition: when `LARP_RECORDER_LEASE_FAST=1`,
+    /// reuses the calling thread's asymmetric bias with zero atomic RMWs;
+    /// otherwise tries an uncontended `0 -> tid` CAS directly on the hot path.
     #[inline(always)]
     pub(crate) fn enter_outer(&self, recording: bool) -> GateLease<'_> {
         use std::sync::atomic::Ordering::{Acquire, Relaxed};
-        let tid = current_thread_tag();
-        if self.active_tid.compare_exchange(0, tid, Acquire, Relaxed).is_ok() {
-            self.outer_depth.set(1);
+        let slot = current_thread_slot();
+        let tid = slot.tid;
+        let fast = if self.fast_enabled {
+            let cur_gate = slot.active_gate.load(Relaxed);
+            if cur_gate == self.addr() {
+                self.outer_depth.set(self.outer_depth.get() + 1);
+                self.record_outer_acquire(true);
+                true
+            } else if cur_gate == 0 && self.claim_bias(slot) {
+                self.record_outer_acquire(true);
+                true
+            } else {
+                self.enter_outer_slow_fast(slot)
+            }
         } else {
-            self.enter_outer_slow(tid);
-        }
-        let lease = GateLease { gate: self, _not_send_sync: std::marker::PhantomData };
+            if self.active_tid.compare_exchange(0, tid, Acquire, Relaxed).is_ok() {
+                self.outer_depth.set(1);
+            } else {
+                self.enter_outer_slow(tid);
+            }
+            false
+        };
+        let lease = GateLease {
+            gate: self,
+            slot,
+            fast,
+            recording,
+            _not_send_sync: std::marker::PhantomData,
+        };
         if recording && self.owner_mode != OWNER_MODE_DEFAULT && self.last_recorder.get() != tid {
             self.check_recorder_cold(tid);
         }
         lease
     }
 
-    /// Inner helper acquisition: checks `active_tid == tid` first so calls
+    /// Inner helper acquisition: checks current-thread ownership first so calls
     /// nested inside an active outer scope perform zero atomic RMWs.
     #[inline(always)]
     pub(crate) fn enter_inner(&self, recording: bool) -> GateLease<'_> {
         use std::sync::atomic::Ordering::Relaxed;
-        let tid = current_thread_tag();
-        if self.active_tid.load(Relaxed) == tid {
-            let depth = self.outer_depth.get();
-            self.outer_depth.set(depth + 1);
+        let slot = current_thread_slot();
+        let tid = slot.tid;
+        let fast = if self.fast_enabled {
+            let cur_gate = slot.active_gate.load(Relaxed);
+            if cur_gate == self.addr() {
+                // Nested inside an active biased CS (even if a foreign thread set REVOKING_BIT).
+                self.outer_depth.set(self.outer_depth.get() + 1);
+                true
+            } else if cur_gate == 0 && self.claim_bias(slot) {
+                true
+            } else if self.active_tid.load(Relaxed) == tid {
+                self.outer_depth.set(self.outer_depth.get() + 1);
+                false
+            } else {
+                self.enter_inner_slow_fast(slot)
+            }
         } else {
-            self.enter_inner_slow(tid);
-        }
-        let lease = GateLease { gate: self, _not_send_sync: std::marker::PhantomData };
+            if self.active_tid.load(Relaxed) == tid {
+                let depth = self.outer_depth.get();
+                self.outer_depth.set(depth + 1);
+            } else {
+                self.enter_inner_slow(tid);
+            }
+            false
+        };
+        let lease = GateLease {
+            gate: self,
+            slot,
+            fast,
+            recording,
+            _not_send_sync: std::marker::PhantomData,
+        };
         if recording && self.owner_mode != OWNER_MODE_DEFAULT && self.last_recorder.get() != tid {
             self.check_recorder_cold(tid);
         }
@@ -310,17 +597,46 @@ impl RecorderGate {
     }
 
     fn try_enter_inner(&self, tries: usize) -> Option<GateLease<'_>> {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed};
-        let tid = current_thread_tag();
-        let lease = || GateLease { gate: self, _not_send_sync: std::marker::PhantomData };
-        if self.active_tid.load(Relaxed) == tid {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let slot = current_thread_slot();
+        let make_lease = |fast: bool| GateLease {
+            gate: self,
+            slot,
+            fast,
+            recording: false,
+            _not_send_sync: std::marker::PhantomData,
+        };
+        if self.fast_enabled && slot.active_gate.load(Relaxed) == self.addr() {
             self.outer_depth.set(self.outer_depth.get() + 1);
-            return Some(lease());
+            return Some(make_lease(true));
+        }
+        if self.active_tid.load(Relaxed) == slot.tid {
+            self.outer_depth.set(self.outer_depth.get() + 1);
+            return Some(make_lease(false));
         }
         for _ in 0..tries {
-            if self.active_tid.compare_exchange(0, tid, Acquire, Relaxed).is_ok() {
+            if self.active_tid.compare_exchange(0, slot.tid, Acquire, Relaxed).is_ok() {
+                if self.fast_enabled {
+                    if let Some(owner_slot) = self.begin_revoke(slot) {
+                        let mut revoked = false;
+                        for _ in 0..tries {
+                            if owner_slot.active_gate.load(Acquire) != self.addr() {
+                                revoked = true;
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                        if !revoked {
+                            // Leave REVOKING_BIT set so the biased owner will fall back on next
+                            // entry; release active_tid and report busy.
+                            self.active_tid.store(0, Release);
+                            return None;
+                        }
+                        self.finish_revoke();
+                    }
+                }
                 self.outer_depth.set(1);
-                return Some(lease());
+                return Some(make_lease(false));
             }
             std::thread::yield_now();
         }
@@ -341,12 +657,141 @@ impl RecorderGate {
 
     #[cold]
     #[inline(never)]
+    fn enter_outer_slow_fast(&self, slot: &'static RecorderThreadSlot) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let tid = slot.tid;
+        if slot.active_gate.load(Relaxed) == self.addr() {
+            // Re-entry on biased owner while a foreign thread is revoking.
+            self.outer_depth.set(self.outer_depth.get() + 1);
+            self.record_outer_acquire(true);
+            return true;
+        }
+        if self.active_tid.load(Relaxed) == tid {
+            self.outer_depth.set(self.outer_depth.get() + 1);
+            self.record_outer_acquire(false);
+            return false;
+        }
+        if self.active_tid.compare_exchange(0, tid, Acquire, Relaxed).is_err() {
+            self.acquire_contended_cold(tid);
+        }
+        self.revoke_if_biased(slot);
+        self.outer_depth.set(1);
+        self.record_outer_acquire(false);
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
     fn enter_inner_slow(&self, tid: u64) {
         use std::sync::atomic::Ordering::{Acquire, Relaxed};
         if self.active_tid.compare_exchange(0, tid, Acquire, Relaxed).is_err() {
             self.acquire_contended_cold(tid);
         }
         self.outer_depth.set(1);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enter_inner_slow_fast(&self, slot: &'static RecorderThreadSlot) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let tid = slot.tid;
+        if slot.active_gate.load(Relaxed) == self.addr() {
+            self.outer_depth.set(self.outer_depth.get() + 1);
+            return true;
+        }
+        if self.active_tid.load(Relaxed) == tid {
+            self.outer_depth.set(self.outer_depth.get() + 1);
+            return false;
+        }
+        if self.active_tid.compare_exchange(0, tid, Acquire, Relaxed).is_err() {
+            self.acquire_contended_cold(tid);
+        }
+        self.revoke_if_biased(slot);
+        self.outer_depth.set(1);
+        false
+    }
+
+    #[inline(always)]
+    fn revoke_if_biased(&self, slot: &'static RecorderThreadSlot) {
+        if self.biased_slot.load(Ordering::Acquire) != 0 {
+            self.revoke_biased_cold(slot);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn revoke_biased_cold(&self, slot: &'static RecorderThreadSlot) {
+        let Some(owner_slot) = self.begin_revoke(slot) else { return };
+        let mut spins = 0u32;
+        while owner_slot.active_gate.load(Ordering::Acquire) == self.addr() {
+            if spins < 16 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        self.finish_revoke();
+    }
+
+    #[inline]
+    fn begin_revoke(
+        &self,
+        slot: &'static RecorderThreadSlot,
+    ) -> Option<&'static RecorderThreadSlot> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
+        let owner_addr = self.biased_slot.load(Acquire) & !RECORDER_REVOKING_BIT;
+        if owner_addr == 0 {
+            return None;
+        }
+        if owner_addr == slot.addr() {
+            debug_assert_ne!(slot.active_gate.load(Relaxed), self.addr());
+            self.biased_slot.store(0, Release);
+            return None;
+        }
+        self.biased_slot.store(owner_addr | RECORDER_REVOKING_BIT, SeqCst);
+        asymmetric_process_barrier();
+        Some(unsafe { RecorderThreadSlot::from_addr(owner_addr) })
+    }
+
+    #[inline]
+    fn finish_revoke(&self) {
+        self.biased_slot.store(0, Ordering::Release);
+        RECORDER_LEASE_REVOKES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn self_unbias_cold(&self, slot: &'static RecorderThreadSlot) {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        self.unbias_pending.set(false);
+        self.flush_local_stats_locked();
+        slot.leave(self.addr());
+        if self.biased_slot.compare_exchange(slot.addr(), 0, AcqRel, Relaxed).is_ok() {
+            RECORDER_LEASE_SELF_UNBIASES.fetch_add(1, Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    fn bias_for_test(&self) -> (u64, bool) {
+        let biased = self.biased_slot.load(Ordering::Acquire);
+        let owner_addr = biased & !RECORDER_REVOKING_BIT;
+        if owner_addr == 0 {
+            return (0, false);
+        }
+        let owner = unsafe { RecorderThreadSlot::from_addr(owner_addr) };
+        (owner.tid, biased & RECORDER_REVOKING_BIT != 0)
+    }
+
+    #[cfg(test)]
+    fn owner_busy_for_test(&self) -> bool {
+        let owner_addr = self.biased_slot.load(Ordering::Acquire) & !RECORDER_REVOKING_BIT;
+        current_thread_slot().active_gate.load(Ordering::Relaxed) == self.addr()
+            || (owner_addr != 0
+                && unsafe { RecorderThreadSlot::from_addr(owner_addr) }
+                    .active_gate
+                    .load(Ordering::Acquire)
+                    == self.addr())
     }
 
     #[cold]
@@ -384,6 +829,9 @@ impl RecorderGate {
     #[inline(always)]
     fn clear_owner_locked(&self) {
         self.last_recorder.set(0);
+        if self.fast_enabled {
+            self.unbias_pending.set(true);
+        }
     }
 
     #[inline(always)]
@@ -444,6 +892,9 @@ fn panic_state_double_borrow() -> ! {
 /// drops back to `0`.
 pub(crate) struct GateLease<'a> {
     gate: &'a RecorderGate,
+    slot: &'static RecorderThreadSlot,
+    fast: bool,
+    recording: bool,
     /// Keeps leases and all guards built on them strictly `!Send + !Sync` so a
     /// lease can never be dropped on another thread and race on `RecorderGate`
     /// `Cell` fields or release another thread's `active_tid`.
@@ -456,7 +907,26 @@ impl Drop for GateLease<'_> {
         let next = self.gate.outer_depth.get() - 1;
         self.gate.outer_depth.set(next);
         if next == 0 {
-            self.gate.active_tid.store(0, std::sync::atomic::Ordering::Release);
+            if self.fast {
+                if !self.recording || self.gate.unbias_pending.get() {
+                    self.gate.self_unbias_cold(self.slot);
+                } else {
+                    self.slot.leave(self.gate.addr());
+                }
+            } else {
+                if self.gate.fast_enabled {
+                    let unbias = self.gate.unbias_pending.replace(false);
+                    if self.recording
+                        && !unbias
+                        && self.gate.biased_slot.load(std::sync::atomic::Ordering::Relaxed) == 0
+                    {
+                        self.gate
+                            .biased_slot
+                            .store(self.slot.addr(), std::sync::atomic::Ordering::Release);
+                    }
+                }
+                self.gate.active_tid.store(0, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 }
@@ -485,6 +955,7 @@ fn init_missing_state<S>(slot: &mut Option<Box<S>>, default_state: fn() -> Box<S
 pub(crate) struct FusedRecorder<R, S> {
     gate: RecorderGate,
     recording: std::cell::UnsafeCell<R>,
+    main: std::cell::Cell<Option<crate::allocators::Lease>>,
     state: std::cell::UnsafeCell<Option<Box<S>>>,
 }
 
@@ -495,13 +966,27 @@ unsafe impl<R: Send, S: Send> Sync for FusedRecorder<R, S> {}
 
 impl<R, S> FusedRecorder<R, S> {
     pub(crate) fn new(recording: R) -> Self {
-        Self::with_mode(recording, recorder_owner_mode())
+        Self::with_mode_and_fast(
+            recording,
+            recorder_owner_mode(),
+            crate::perf_flags::recorder_lease_fast(),
+        )
     }
 
+    #[cfg(test)]
     pub(crate) const fn with_mode(recording: R, owner_mode: u8) -> Self {
+        Self::with_mode_and_fast(recording, owner_mode, false)
+    }
+
+    pub(crate) const fn with_mode_and_fast(
+        recording: R,
+        owner_mode: u8,
+        fast_enabled: bool,
+    ) -> Self {
         Self {
-            gate: RecorderGate::with_mode(owner_mode),
+            gate: RecorderGate::with_mode_and_fast(owner_mode, fast_enabled),
             recording: std::cell::UnsafeCell::new(recording),
+            main: std::cell::Cell::new(None),
             state: std::cell::UnsafeCell::new(None),
         }
     }
@@ -514,6 +999,11 @@ impl<R, S> FusedRecorder<R, S> {
     #[inline(always)]
     pub(crate) fn lifecycle_scope(&self) -> GateLease<'_> {
         self.gate.enter_outer(false)
+    }
+
+    pub(crate) fn replace_main(&self, lease: Option<crate::allocators::Lease>) -> Option<crate::allocators::Lease> {
+        let _scope = self.gate.enter_inner(false);
+        self.main.replace(lease)
     }
 
     #[inline(always)]
@@ -929,6 +1419,404 @@ fn fused_recorder_close_submit_reset_handoff_and_multithread_exclusion() {
     assert_eq!(shared.active_tid_for_test(), 0);
 }
 
+#[cfg(test)]
+fn lease_fast_test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+#[test]
+fn recorder_lease_fast_single_thread_and_voluntary_handoff_zero_revokes() {
+    let _serial = lease_fast_test_serial();
+    if !recorder_lease_fast_supported() {
+        return;
+    }
+    let revokes_before = RECORDER_LEASE_REVOKES.load(Ordering::Relaxed);
+    let hits_before = RECORDER_LEASE_FAST_HITS.load(Ordering::Relaxed);
+    let unbiases_before = RECORDER_LEASE_SELF_UNBIASES.load(Ordering::Relaxed);
+
+    let fused: FusedRecorder<u64, u64> =
+        FusedRecorder::with_mode_and_fast(0, OWNER_MODE_STRICT, true);
+    let tid1 = current_thread_tag();
+    for i in 0..512u64 {
+        fused.with_state_recording(|| Box::new(0), |s| {
+            *s += 1;
+            *fused.rec_mut(true) += 1;
+            if i == 0 {
+                assert_eq!(fused.active_tid_for_test(), tid1);
+            } else {
+                // Subsequent recording calls run on the biased fast path with zero CAS.
+                assert_eq!(fused.active_tid_for_test(), 0);
+                assert_eq!(fused.gate.bias_for_test(), (tid1, false));
+                assert!(fused.gate.owner_busy_for_test());
+            }
+            assert_eq!(fused.outer_depth_for_test(), 1);
+        });
+    }
+    assert!(!fused.gate.owner_busy_for_test());
+    assert_eq!(fused.gate.bias_for_test(), (tid1, false));
+
+    // Simulated close(): outermost lifecycle scope on the recording thread voluntarily self-unbiases.
+    {
+        let _close = fused.lifecycle_scope();
+        fused.with_state_recording(|| Box::new(0), |s| assert_eq!(*s, 512));
+        assert_eq!(*fused.rec_ref(false), 512);
+    }
+    assert_eq!(fused.gate.bias_for_test(), (0, false));
+    assert!(!fused.gate.owner_busy_for_test());
+    assert!(RECORDER_LEASE_SELF_UNBIASES.load(Ordering::Relaxed) > unbiases_before);
+    assert!(RECORDER_LEASE_FAST_HITS.load(Ordering::Relaxed) >= hits_before + 511);
+
+    // Foreign submit thread reads published state via lifecycle with zero forced revokes.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                assert_eq!(*fused.rec_ref(false), 512);
+                fused.with_state_lifecycle(|slot| assert_eq!(slot.as_deref().copied(), Some(512)));
+            })
+            .join()
+            .unwrap();
+    });
+    assert_eq!(
+        RECORDER_LEASE_REVOKES.load(Ordering::Relaxed),
+        revokes_before,
+        "voluntary close() self-unbias must avoid cross-thread revocations"
+    );
+
+    // Reset + clear_owner hands off cleanly to a new recording thread, which claims bias.
+    fused.clear_owner();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let tid2 = current_thread_tag();
+                for _ in 0..64 {
+                    fused.with_state_recording(|| Box::new(0), |s| *s += 2);
+                }
+                assert_eq!(fused.gate.bias_for_test(), (tid2, false));
+                let _close = fused.lifecycle_scope();
+            })
+            .join()
+            .unwrap();
+    });
+    assert_eq!(fused.gate.bias_for_test(), (0, false));
+    fused.with_state_lifecycle(|slot| assert_eq!(slot.as_deref().copied(), Some(640)));
+}
+
+#[cfg(test)]
+#[test]
+fn recorder_lease_fast_concurrent_contention_and_close_reset_race_free() {
+    let _serial = lease_fast_test_serial();
+    if !recorder_lease_fast_supported() {
+        return;
+    }
+    let shared: FusedRecorder<(u64, u64), u64> =
+        FusedRecorder::with_mode_and_fast((0, 0), OWNER_MODE_DEFAULT, true);
+    shared.with_state_lifecycle(|slot| *slot = Some(Box::new(0)));
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // 3 recording threads hammering with_state_recording + nested rec_mut/rec_ref.
+        for _ in 0..3 {
+            scope.spawn(|| {
+                for i in 0..1_500u64 {
+                    shared.with_state_recording(|| Box::new(0), |s| {
+                        let before = *s;
+                        let mut rec = shared.rec_mut(true);
+                        assert_eq!(rec.0, before);
+                        assert_eq!(rec.1, before);
+                        let next = before + 1;
+                        rec.0 = next;
+                        if i % 7 == 0 {
+                            std::thread::yield_now();
+                        }
+                        rec.1 = next;
+                        *s = next;
+                    });
+                    if i % 31 == 0 {
+                        let _close = shared.lifecycle_scope();
+                        shared.clear_owner();
+                    }
+                }
+            });
+        }
+        // 1 lifecycle thread racing close/reset/lifecycle checks concurrently.
+        scope.spawn(|| {
+            for _ in 0..600 {
+                {
+                    let _lc = shared.lifecycle_scope();
+                    let rec = shared.rec_ref(false);
+                    assert_eq!(rec.0, rec.1, "torn write observed under lifecycle_scope");
+                    let v = rec.0;
+                    drop(rec);
+                    shared.with_state_lifecycle(|slot| {
+                        assert_eq!(slot.as_deref().copied(), Some(v));
+                    });
+                }
+                std::thread::yield_now();
+            }
+            done.store(true, Ordering::Release);
+        });
+        // 1 watchdog thread polling try_rec_ref concurrently.
+        scope.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                if let Some(rec) = shared.try_rec_ref(8) {
+                    assert_eq!(rec.0, rec.1, "torn write observed under try_rec_ref");
+                }
+                std::thread::yield_now();
+            }
+        });
+    });
+
+    assert_eq!(shared.active_tid_for_test(), 0);
+    assert!(!shared.gate.owner_busy_for_test());
+    assert_eq!(*shared.rec_ref(false), (4_500, 4_500));
+    shared.with_state_lifecycle(|slot| assert_eq!(slot.as_deref().copied(), Some(4_500)));
+}
+
+#[cfg(test)]
+#[test]
+fn recorder_lease_fast_reentrant_during_revocation_no_deadlock() {
+    let _serial = lease_fast_test_serial();
+    if !recorder_lease_fast_supported() {
+        return;
+    }
+    let fused: FusedRecorder<u64, u64> =
+        FusedRecorder::with_mode_and_fast(0, OWNER_MODE_DEFAULT, true);
+    // Warm bias on this thread.
+    fused.with_state_recording(|| Box::new(0), |s| *s = 1);
+    let my_tid = current_thread_tag();
+    assert_eq!(fused.gate.bias_for_test(), (my_tid, false));
+
+    let entered = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let revoker = scope.spawn(|| {
+            entered.wait();
+            // Force revocation while the biased thread is actively inside its CS.
+            let _lc = fused.lifecycle_scope();
+            assert_eq!(*fused.rec_ref(false), 42);
+            fused.with_state_lifecycle(|slot| assert_eq!(slot.as_deref().copied(), Some(42)));
+        });
+
+        fused.with_state_recording(|| Box::new(0), |s| {
+            entered.wait();
+            // Wait until the foreign revoker has set RECORDER_REVOKING_BIT.
+            while !fused.gate.bias_for_test().1 {
+                std::thread::yield_now();
+            }
+            // Re-enter via BOTH outer (`recording_scope`) and inner (`rec_mut`/`rec_ref`) while
+            // REVOKING_BIT is set — must not deadlock on `active_tid` held by `revoker`.
+            let _nested_outer = fused.recording_scope();
+            assert_eq!(fused.outer_depth_for_test(), 2);
+            *fused.rec_mut(true) = 42;
+            assert_eq!(*fused.rec_ref(true), 42);
+            *s = 42;
+        });
+
+        revoker.join().unwrap();
+    });
+
+    assert_eq!(fused.active_tid_for_test(), 0);
+    assert!(!fused.gate.owner_busy_for_test());
+    assert_eq!(fused.gate.bias_for_test(), (0, false));
+}
+
+#[cfg(test)]
+#[test]
+fn recorder_lease_fast_panic_unwind_leaves_gate_clean() {
+    let _serial = lease_fast_test_serial();
+    if !recorder_lease_fast_supported() {
+        return;
+    }
+    let fused: FusedRecorder<u64, u64> =
+        FusedRecorder::with_mode_and_fast(1, OWNER_MODE_DEFAULT, true);
+    fused.with_state_recording(|| Box::new(0), |s| *s = 10);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fused.with_state_recording(|| Box::new(0), |s| {
+            *s = 11;
+            panic!("simulated recording panic");
+        });
+    }));
+    assert!(res.is_err());
+    assert!(!fused.gate.owner_busy_for_test());
+    assert_eq!(fused.outer_depth_for_test(), 0);
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                fused.with_state_lifecycle(|slot| assert_eq!(slot.as_deref().copied(), Some(11)));
+            })
+            .join()
+            .unwrap();
+    });
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct CriticalSectionProbe {
+    inside: std::sync::atomic::AtomicUsize,
+    max_inside: std::sync::atomic::AtomicUsize,
+    entries: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl CriticalSectionProbe {
+    fn enter(&self) {
+        let inside = self.inside.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_inside.fetch_max(inside, Ordering::SeqCst);
+        self.entries.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn leave(&self) {
+        self.inside.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn entries(&self) -> usize {
+        self.entries.load(Ordering::SeqCst)
+    }
+
+    fn max_inside(&self) -> usize {
+        self.max_inside.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+const LEASE_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[cfg(test)]
+fn wait_until_revoking(gate: &RecorderGate, owner_tid: u64) {
+    let deadline = std::time::Instant::now() + LEASE_TEST_TIMEOUT;
+    while gate.bias_for_test() != (owner_tid, true) {
+        assert!(std::time::Instant::now() < deadline, "no revocation of the live fast lease");
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(test)]
+type EnterGate = for<'a> fn(&'a RecorderGate, bool) -> GateLease<'a>;
+
+#[cfg(test)]
+fn assert_preempted_entry_waits_for_new_owner(enter: EnterGate) {
+    let gate = RecorderGate::with_mode_and_fast(OWNER_MODE_DEFAULT, true);
+    let probe = CriticalSectionProbe::default();
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let (gate, probe) = (&gate, &probe);
+        let preempted = scope.spawn(move || {
+            drop(gate.enter_outer(true));
+            assert_eq!(gate.bias_for_test(), (current_thread_tag(), false));
+            PRE_BUSY_HOOK.set(Some(Box::new(move || {
+                paused_tx.send(()).unwrap();
+                resume_rx.recv_timeout(LEASE_TEST_TIMEOUT).unwrap();
+            })));
+            let lease = enter(gate, true);
+            probe.enter();
+            assert!(!lease.fast);
+            probe.leave();
+        });
+
+        paused_rx.recv_timeout(LEASE_TEST_TIMEOUT).unwrap();
+        let owner_tid = current_thread_tag();
+        drop(gate.enter_outer(true));
+        assert_eq!(gate.bias_for_test(), (owner_tid, false));
+        let lease = enter(gate, true);
+        assert!(lease.fast);
+        probe.enter();
+        resume_tx.send(()).unwrap();
+
+        wait_until_revoking(gate, owner_tid);
+        assert!(gate.owner_busy_for_test(), "rolled-back entry cleared the live owner's busy state");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert_eq!(probe.entries(), 1);
+        assert_eq!(gate.bias_for_test(), (owner_tid, true));
+        probe.leave();
+        drop(lease);
+        preempted.join().unwrap();
+    });
+    assert_eq!(probe.entries(), 2);
+    assert_eq!(probe.max_inside(), 1);
+    assert_eq!(gate.active_tid.load(Ordering::Relaxed), 0);
+    assert_eq!(gate.outer_depth.get(), 0);
+    assert!(!gate.owner_busy_for_test());
+}
+
+#[cfg(test)]
+#[test]
+fn recorder_lease_fast_preempted_tentative_entry_cannot_clear_new_owner_busy() {
+    let _serial = lease_fast_test_serial();
+    if !recorder_lease_fast_supported() {
+        return;
+    }
+    assert_preempted_entry_waits_for_new_owner(RecorderGate::enter_outer);
+    assert_preempted_entry_waits_for_new_owner(RecorderGate::enter_inner);
+}
+
+#[cfg(test)]
+#[test]
+fn recorder_lease_fast_nested_two_gates_on_same_thread() {
+    let _serial = lease_fast_test_serial();
+    if !recorder_lease_fast_supported() {
+        return;
+    }
+    let gate1 = RecorderGate::with_mode_and_fast(OWNER_MODE_DEFAULT, true);
+    let gate2 = RecorderGate::with_mode_and_fast(OWNER_MODE_DEFAULT, true);
+    let probe = CriticalSectionProbe::default();
+    let tid = current_thread_tag();
+    drop(gate1.enter_outer(true));
+    drop(gate2.enter_outer(true));
+    assert_eq!(gate1.bias_for_test(), (tid, false));
+    assert_eq!(gate2.bias_for_test(), (tid, false));
+
+    std::thread::scope(|scope| {
+        let (gate1, gate2, probe) = (&gate1, &gate2, &probe);
+        let outer1 = gate1.enter_outer(true);
+        assert!(outer1.fast);
+        probe.enter();
+        let contender = scope.spawn(move || {
+            let lease = gate1.enter_outer(true);
+            probe.enter();
+            assert!(!lease.fast);
+            probe.leave();
+        });
+        wait_until_revoking(gate1, tid);
+
+        {
+            let outer2 = gate2.enter_outer(true);
+            assert!(!outer2.fast);
+            assert_eq!(gate2.active_tid.load(Ordering::Relaxed), tid);
+            let inner2 = gate2.enter_inner(true);
+            assert!(!inner2.fast);
+            assert_eq!(gate2.outer_depth.get(), 2);
+            assert!(scope.spawn(move || gate2.try_enter_inner(8).is_none()).join().unwrap());
+            let inner1 = gate1.enter_inner(true);
+            assert!(inner1.fast);
+            assert_eq!(gate1.outer_depth.get(), 2);
+        }
+        assert_eq!(gate2.active_tid.load(Ordering::Relaxed), 0);
+        assert_eq!(gate2.outer_depth.get(), 0);
+        assert_eq!(gate2.bias_for_test(), (tid, false));
+
+        assert_eq!(current_thread_slot().active_gate.load(Ordering::Relaxed), gate1.addr());
+        assert_eq!(gate1.outer_depth.get(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert_eq!(probe.entries(), 1);
+        assert_eq!(gate1.bias_for_test(), (tid, true));
+        probe.leave();
+        drop(outer1);
+        contender.join().unwrap();
+    });
+    assert_eq!(probe.entries(), 2);
+    assert_eq!(probe.max_inside(), 1);
+    assert_eq!(gate1.active_tid.load(Ordering::Relaxed), 0);
+    assert_eq!(gate1.outer_depth.get(), 0);
+    assert!(!gate1.owner_busy_for_test());
+
+    let fast2 = gate2.enter_outer(true);
+    assert!(fast2.fast);
+    assert_eq!(gate2.active_tid.load(Ordering::Relaxed), 0);
+    assert_eq!(current_thread_slot().active_gate.load(Ordering::Relaxed), gate2.addr());
+}
+
 /// Direct fast path for `thin` translator replay on a known non-thin back `List`.
 #[inline]
 fn with_back_state(back: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
@@ -962,7 +1850,8 @@ fn clear_back_owner(back: This) {
 fn push_back_upload(back: This, block: Vec<u8>, place: u64, size: u64) {
     // SAFETY: `back` is a translator-owned back `List`.
     let list = unsafe { &*back.cast::<List>() };
-    list.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    let source = UploadSource::new(block, place as usize, size as usize);
+    list.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(source);
     with_back_state(back, |_, s| s.upload_block(place, size));
 }
 
@@ -1006,6 +1895,33 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     if was_front {
         list.clear_recorder_owner();
     }
+}
+
+// Same root setters as the list methods, with one recorder lease for a
+// complete flush. No callback into the title is permitted inside with_state.
+pub(crate) unsafe fn direct(
+    this: This,
+    compute: bool,
+    tables: &[(u32, u64, Option<u64>)],
+    runs: &[(u32, usize, usize); 3],
+) {
+    with_state(this, |_, state| {
+        for &(slot, handle, layout) in tables {
+            state.set_table_noted(compute, slot, handle, layout);
+        }
+        // SAFETY: apply_roots supplies a live context through this call.
+        unsafe { state.set_root_runs(compute, runs) };
+    });
+}
+
+pub(crate) fn root_view_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
+    state::root_size(compute, uav, slot, address)
+}
+
+pub(crate) unsafe fn native_flush(this: This, words: &[usize; crate::draw::NATIVE_FLUSH_WORDS]) -> u8 {
+    let mut answer = 0;
+    with_state(this, |_, state| answer = unsafe { state.native_flush(words) });
+    answer
 }
 
 #[inline]
@@ -1095,6 +2011,7 @@ fn seal_rect_wave_slow(list: &mut List) -> Option<crate::indirect::RectBatchStat
     prepass.close();
     let waits = std::mem::take(&mut list.gate);
     list.earlier.push(Part { waits, host: prepass });
+    list.rect_wave.recycle_jobs(jobs);
     stats
 }
 
@@ -1270,7 +2187,7 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
     // into it.
     let list = unsafe { &*this.cast::<List>() };
     (list.earlier.iter().map(|p| p.host.as_ref()).chain(list.host.as_deref()))
-        .map(|h| h.list.as_raw() as usize)
+        .map(|h| h.raw_list().as_raw() as usize)
         .collect()
 }
 
@@ -1426,7 +2343,7 @@ fn replace_t4_part(this: This, continuation: Box<crate::host::HostList>) {
 /// commands name, kept until it has run.
 pub(crate) struct Detached {
     host: Box<crate::host::HostList>,
-    _uploads: Vec<Vec<u8>>,
+    _uploads: Vec<UploadSource>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
     _state: Option<Box<crate::draw::State>>,
@@ -1463,7 +2380,33 @@ unsafe impl Send for Idle {}
 /// command allocators and two lists, and for four in ten a budget and an
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
 /// graphics kernel's time to free them).
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+struct IdlePool {
+    lists: Vec<Idle>,
+    bytes: u64,
+}
+
+impl IdlePool {
+    const fn new() -> Self {
+        Self { lists: Vec::new(), bytes: 0 }
+    }
+
+    fn push(&mut self, item: Idle) {
+        self.bytes += item.1;
+        self.lists.push(item);
+    }
+
+    fn pop(&mut self) -> Option<Idle> {
+        let item = self.lists.pop()?;
+        self.bytes -= item.1;
+        Some(item)
+    }
+}
+
+fn idle_slot(alloc_kind: usize) -> usize {
+    if alloc_kind == crate::allocators::COMPUTE { 1 } else { 0 }
+}
+
+static IDLE: std::sync::Mutex<[IdlePool; 2]> = std::sync::Mutex::new([IdlePool::new(), IdlePool::new()]);
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
@@ -1494,32 +2437,59 @@ fn spare_state() -> Box<crate::draw::State> {
         .unwrap_or_default()
 }
 
-/// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<Box<crate::host::HostList>> {
-    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
-    idle.1 -= bytes;
+/// A host list of `alloc_kind` that has run and was given back ([`IDLE`]).
+fn idle_list_for(alloc_kind: usize) -> Option<Box<crate::host::HostList>> {
+    let mut pools = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let Idle(list, _bytes) = pools[idle_slot(alloc_kind)].pop()?;
+    debug_assert_eq!(list.alloc_kind(), alloc_kind);
     Some(list)
 }
 
-/// A host list open for recording on one of this thread's allocators (for
-/// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<Box<crate::host::HostList>> {
-    match idle_list() {
+fn return_idle(host: Box<crate::host::HostList>, bytes: u64) {
+    let slot = idle_slot(host.alloc_kind());
+    let mut pools = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let total_len = pools[0].lists.len() + pools[1].lists.len();
+    let total_bytes = pools[0].bytes + pools[1].bytes;
+    if total_len < IDLE_MOST.0 && total_bytes + bytes <= IDLE_MOST.1 {
+        pools[slot].push(Idle(host, bytes));
+    } else {
+        drop(pools);
+        drop(host);
+    }
+}
+
+/// A host list of `alloc_kind` open for recording on one of this thread's allocators.
+fn fresh_list_for(alloc_kind: usize) -> Option<Box<crate::host::HostList>> {
+    match idle_list_for(alloc_kind) {
         Some(list) => {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list().ok().map(Box::new)),
+        None => crate::host::host().and_then(|h| h.new_list_for(alloc_kind).ok().map(Box::new)),
     }
 }
 
-/// A closed host list on no allocator, for a title list whose host side a
-/// submission takes: the title's next call on its list is a reset, which
-/// opens it on the thread that records ([`reset`]). One that has run, or a
-/// new one.
+fn continuation_list_for(alloc_kind: usize) -> Option<Box<crate::host::HostList>> {
+    let list = spare_list_for(alloc_kind)?;
+    list.begin_title();
+    Some(list)
+}
+
+/// A DIRECT host list open for recording on one of this thread's allocators.
+fn fresh_list() -> Option<Box<crate::host::HostList>> {
+    fresh_list_for(crate::allocators::DIRECT)
+}
+
+/// A closed host list of `alloc_kind` on no allocator.
+pub(crate) fn spare_list_for(alloc_kind: usize) -> Option<Box<crate::host::HostList>> {
+    idle_list_for(alloc_kind)
+        .or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(alloc_kind).ok().map(Box::new)))
+}
+
+/// A closed DIRECT host list on no allocator.
+#[allow(dead_code)]
 pub(crate) fn spare_list() -> Option<Box<crate::host::HostList>> {
-    idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok().map(Box::new)))
+    spare_list_for(crate::allocators::DIRECT)
 }
 
 thread_local! {
@@ -1540,7 +2510,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let (mut states, mut to_idle) = RECYCLE_SCRATCH.try_with(|s| s.take()).unwrap_or_default();
         states.clear();
         to_idle.clear();
-        let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+        let idle_len = { let p = IDLE.lock().unwrap_or_else(|e| e.into_inner()); p[0].lists.len() + p[1].lists.len() };
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
@@ -1580,11 +2550,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             #[allow(clippy::vec_box)]
             let mut overflow: Vec<Box<crate::host::HostList>> = Vec::new();
             {
-                let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pools = IDLE.lock().unwrap_or_else(|e| e.into_inner());
                 for (host, bytes) in to_idle.drain(..) {
-                    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-                        idle.0.push(Idle(host, bytes));
-                        idle.1 += bytes;
+                    let total_len = pools[0].lists.len() + pools[1].lists.len();
+                    let total_bytes = pools[0].bytes + pools[1].bytes;
+                    if total_len < IDLE_MOST.0 && total_bytes + bytes <= IDLE_MOST.1 {
+                        let slot = idle_slot(host.alloc_kind());
+                        pools[slot].push(Idle(host, bytes));
                     } else {
                         overflow.push(host);
                         #[cfg(feature = "diagnostics")]
@@ -1617,7 +2589,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if { let p = IDLE.lock().unwrap_or_else(|e| e.into_inner()); p[0].lists.len() + p[1].lists.len() } >= IDLE_MOST.0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -1626,10 +2598,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes; and its allocators' leases.
         host.release();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
+        let mut pools = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let total_len = pools[0].lists.len() + pools[1].lists.len();
+        let total_bytes = pools[0].bytes + pools[1].bytes;
+        if total_len < IDLE_MOST.0 && total_bytes + bytes <= IDLE_MOST.1 {
+            let slot = idle_slot(host.alloc_kind());
+            pools[slot].push(Idle(host, bytes));
         } else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
@@ -1675,7 +2649,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = continuation_list_for(current.alloc_kind()) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1782,7 +2756,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = continuation_list_for(current.alloc_kind()) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -1892,6 +2866,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        host.detached();
+        for part in &earlier {
+            part.host.detached();
+        }
         let state = host.take_draw_state();
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
@@ -1936,7 +2914,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 
 fn take_host(list: &mut List) -> Option<Box<crate::host::HostList>> {
     if list.taken.load(std::sync::atomic::Ordering::Relaxed) {
-        spare_list()
+        spare_list_for(crate::queues::allocator_kind_for_title(list.kind))
     } else {
         list.host.take()
     }
@@ -1996,6 +2974,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        host.detached();
+        for part in &earlier {
+            part.host.detached();
+        }
         let state = host.take_draw_state();
         let first_place = taken.len();
         for part in earlier {
@@ -2092,10 +3074,12 @@ fn back_list_boxed(kind: u32) -> Box<List> {
 
 fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
     let host = match made {
-        Made::Title => crate::host::host().and_then(|h| match h.new_list() {
+        Made::Title => crate::host::host().and_then(|h| match h.new_closed_list_for(crate::queues::allocator_kind_for_title(kind)) {
             Ok(list) => {
+                list.begin_title();
                 let mut state = Box::new(crate::draw::State::default());
                 state.set_pipeline(pipeline);
+                state.set_sun_seed(crate::rr_sun::recording_seed());
                 list.attach_draw_state(state);
                 Some(Box::new(list))
             }
@@ -2214,15 +3198,25 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
     list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
     list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+    let want_kind = crate::queues::allocator_kind_for_title(list.kind);
+    if list.host.as_deref().is_some_and(|h| h.alloc_kind() != want_kind) {
+        if let Some(old) = list.host.take() {
+            if !old.released() {
+                old.close();
+                old.release();
+            }
+            let bytes = old.scratch_kept();
+            return_idle(old, bytes);
+        }
+    }
     if list.host.is_none() {
-        list.host = spare_list();
+        list.host = spare_list_for(want_kind);
     }
     if let Some(host) = list.host.as_deref() {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-        host.reset();
-        crate::cardzones::own(host, crate::cardzones::START);
+        host.begin_title();
         host.reset_draw_state(pipeline, spare_state);
         #[cfg(feature = "diagnostics")]
         crate::copystat::recorded(started);
@@ -2393,7 +3387,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             list.mark_work();
             list.bump_indirect_epoch();
             // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            unsafe { list.list().ResourceBarrier(host) };
         }
     }
     0
@@ -2407,6 +3401,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
     if let Some((copy, _)) = crate::resource::host_side(resource) {
         list.uses(resource, &copy, state);
+    }
+}
+
+pub(crate) fn uses_depth(list: &crate::host::HostList, resource: This, state: u32, writes_stencil: bool) {
+    if let Some((copy, _)) = crate::resource::host_side(resource) {
+        list.uses_depth(resource, &copy, state, writes_stencil);
+    }
+}
+
+pub(crate) fn bump_content_epoch(list: &crate::host::HostList, resource: This) {
+    if let Some((copy, _)) = crate::resource::host_side(resource) {
+        list.bump_content_epoch(&copy);
     }
 }
 
@@ -2438,11 +3444,11 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
 /// is released right after the copy is recorded). False otherwise: the copy
 /// is done in title memory at submission, as before.
 fn on_card(at: u64, len: u64) -> bool {
-    crate::regions::owned(at as usize, len as usize) || crate::gut_uma::owns(at as usize, len as usize)
+    crate::regions::owned(at as usize, len as usize)
 }
 
 fn card_only(at: u64, len: u64) -> bool {
-    crate::regions::owned(at as usize, len as usize) || crate::gut_uma::card_only(at as usize, len as usize)
+    crate::regions::owned(at as usize, len as usize)
 }
 
 pub(crate) fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> bool {
@@ -2512,18 +3518,18 @@ pub(crate) fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: 
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
-            list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
+            list.list().CopyBufferRegion(&through, 0, &from.buffer, at, len);
             // The temporary becomes the source and the original buffer
             // becomes the destination within this ExecuteCommandLists scope.
-            list.list.ResourceBarrier(&[
+            list.list().ResourceBarrier(&[
                 crate::host::transition(&through, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 crate::host::transition(&from.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
             ]);
             crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
-            list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
+            list.list().CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
-            list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+            list.list().CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
     crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);
@@ -2547,7 +3553,7 @@ extern "system" fn copy_buffer_region(
         && let Some(from) = buffer_range(src, src_offset, len)
     {
         let _scope = list.recording_scope();
-        if !crate::rt::size_copied(list, to as usize, from as usize, len)
+        if !crate::rt::size_copied(list, dst, to as usize, from as usize, len)
             && !copy_owned(list, to as u64, from as u64, len)
         {
             list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
@@ -2590,6 +3596,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         if crate::texture::title_written(from) {
             crate::texture::used(src);
         }
+        list.hudless().written(dst as usize);
         uses(list, dst, COPY_DEST);
         uses(list, src, COPY_SOURCE);
         crate::texture::host_written(dst);
@@ -2599,7 +3606,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         list.mark_work();
         list.bump_indirect_epoch();
         // SAFETY: an open list and live textures.
-        unsafe { list.list.CopyResource(to, from) };
+        unsafe { list.list().CopyResource(to, from) };
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -2735,6 +3742,7 @@ extern "system" fn copy_texture_region(
         uses(list, src.resource, COPY_SOURCE);
         from.resource = texture.as_raw().cast_const().cast();
     }
+    list.hudless().written(dst.resource as usize);
     uses(list, dst.resource, COPY_DEST);
     crate::texture::host_written(dst.resource);
     let mut to_location = dst;
@@ -2769,7 +3777,7 @@ extern "system" fn copy_texture_region(
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
-        list.list.CopyTextureRegion(
+        list.list().CopyTextureRegion(
             (&raw const to_location).cast(),
             x,
             y,
@@ -2815,8 +3823,8 @@ fn owned_footprint_source(
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
-        list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
-        list.list.ResourceBarrier(&[crate::host::transition(
+        list.list().CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
+        list.list().ResourceBarrier(&[crate::host::transition(
             &through,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -2901,7 +3909,7 @@ fn read_back(
         // footprint lies in the copy (checked above); the box is the
         // title's.
         unsafe {
-            list.list
+            list.list()
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
         crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);
@@ -2933,7 +3941,7 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     unsafe {
-        list.list
+        list.list()
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
@@ -2970,13 +3978,15 @@ pub(crate) fn copy_into_block(
     // emit CopyBefore/CopyAfter waits when the layout already holds COPY_SOURCE.
     let bracket = if copy.rest().is_none() {
         list.layout_of_now(&copy, subresource)
-            .filter(|&l| !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
+            .filter(|&l| !crate::barriers::holds_on_queue(l, crate::barriers::ACCESS_COPY_SOURCE, list.is_compute()))
             .map(|l| {
-                crate::barriers::around(
+                crate::barriers::around_on_queue(
                     texture,
                     [subresource, 0, 0, 0, 0, 0],
                     l,
                     crate::barriers::ACCESS_COPY_SOURCE,
+                    list.is_compute(),
+                    crate::barriers::SYNC_ALL,
                 )
             })
     } else {
@@ -2988,7 +3998,7 @@ pub(crate) fn copy_into_block(
     list.bump_indirect_epoch();
     if let Some([to_barrier, _]) = bracket {
         crate::barriers::flush(list);
-        crate::barriers::record_textures(&list.list, &[to_barrier]);
+        crate::barriers::record_textures_q(list.list(), &[to_barrier], list.is_compute());
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     } else {
@@ -3007,10 +4017,10 @@ pub(crate) fn copy_into_block(
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
-        list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        list.list().CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     if let Some([_, from_barrier]) = bracket {
-        crate::barriers::record_textures(&list.list, &[from_barrier]);
+        crate::barriers::record_textures_q(list.list(), &[from_barrier], list.is_compute());
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
@@ -3129,6 +4139,9 @@ extern "system" fn resolve(
         // SAFETY: both resources belong to the live host copies above.
         let (a, b) = unsafe { (to.texture.GetDesc(), from.texture.GetDesc()) };
         static SKIPPED: AtomicU64 = AtomicU64::new(0);
+        if list.refuse_graphics_on_compute(crate::queues::FALLBACK_RESOLVE) {
+            return;
+        }
         let Some(op) = resolve_op(
             ResolveSide { desc: a, shape: to.shape(), sub: dst_sub },
             ResolveSide { desc: b, shape: from.shape(), sub: src_sub },
@@ -3138,6 +4151,7 @@ extern "system" fn resolve(
             return;
         };
         let _scope = list.recording_scope();
+        list.hudless().written(dst as usize);
         list.uses(dst, &to, RESOLVE_DEST);
         list.uses(src, &from, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
@@ -3151,10 +4165,10 @@ extern "system" fn resolve(
         unsafe {
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             match op {
-                ResolveOp::Full => list.list.ResolveSubresource(&to.texture, dst_sub, &from.texture, src_sub, format),
+                ResolveOp::Full => list.list().ResolveSubresource(&to.texture, dst_sub, &from.texture, src_sub, format),
                 ResolveOp::Region(right, bottom) => {
                     let rect = RECT { left: 0, top: 0, right, bottom };
-                    list.list7.ResolveSubresourceRegion(
+                    list.list7().ResolveSubresourceRegion(
                         &to.texture,
                         dst_sub,
                         0,
@@ -3317,8 +4331,13 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
-    else {
+    let Some(list) = host_list(this) else {
+        return;
+    };
+    if list.refuse_graphics_on_compute(crate::queues::FALLBACK_CLEAR_RTV) {
+        return;
+    }
+    let Some(record) = crate::descriptor::rtv_record(handle) else {
         return;
     };
     let (Some((texture, bounds)), Some(host)) = (
@@ -3352,10 +4371,11 @@ extern "system" fn clear_rtv(
     crate::barriers::flush(list);
     list.mark_work();
     list.bump_indirect_epoch();
+    list.hudless().written(record.resource as usize);
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
-        list.list.ClearRenderTargetView(rtv, color, rects);
+        list.list().ClearRenderTargetView(rtv, color, rects);
     }
 }
 
@@ -3371,7 +4391,6 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
-    use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
         return;
@@ -3399,25 +4418,70 @@ extern "system" fn clear_dsv(
     crate::passrec::clear(list, record.resource as usize, || {
         format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
+    clear_depth_texture(
+        list,
+        &host,
+        record.resource,
+        texture,
+        record.depth_desc().as_ref(),
+        flags,
+        depth,
+        stencil,
+        rects,
+    );
+}
+
+pub(crate) fn clear_depth_texture(
+    list: &crate::host::HostList,
+    host: &crate::host::Host,
+    resource: This,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    desc: Option<&windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC>,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    rects: Option<&[windows::Win32::Foundation::RECT]>,
+) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     const DEPTH_WRITE: u32 = 0x10;
-    let _scope = list.recording_scope();
-    uses(list, record.resource, DEPTH_WRITE);
-    if crate::resource::depth_and_unordered(record.resource) {
-        crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if list.refuse_graphics_on_compute(crate::queues::FALLBACK_CLEAR_DSV) {
+        return;
     }
+    let _scope = list.recording_scope();
     let clear_flags = flags as i32 & 3;
+    let private = list.local_shadow.clear(
+        list, &host.device, resource as usize, texture, desc,
+        flags == 1 && depth == 1.0 && stencil == 0 && rects.is_none(),
+    );
+    if private.is_none() {
+        uses(list, resource, DEPTH_WRITE);
+        if crate::resource::depth_and_unordered(resource) {
+            crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     if clear_flags == 0 {
         return;
     }
-    let Some(dsv) = host.dsv(texture, record.depth_desc().as_ref()) else {
+    if private.is_none()
+        && crate::pt::tracks_stencil_write(resource as usize)
+    {
+        bump_content_epoch(list, resource);
+    }
+    let Some(dsv) = private.or_else(|| host.dsv(texture, desc)) else {
         return;
     };
+    if private.is_none()
+        && clear_flags & windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAG_DEPTH.0 != 0
+        && crate::dlssfg::wants_synced_camera()
+        && let Some(depth) = crate::resource::host_copy(resource)
+    {
+        list.start_depth_render(depth);
+    }
     crate::barriers::flush(list);
     list.mark_work();
     list.bump_indirect_epoch();
-    // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
-        list.list
+        list.list()
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
 }
@@ -3683,7 +4747,8 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     // Moving the vector keeps its heap block where it is.
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    let source = UploadSource::new(block, at as usize, size as usize);
+    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(source);
     with_state(this, |_, s| s.upload_block(at as u64, size));
     at
 }
@@ -3901,7 +4966,12 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| {
+            if list.refuse_graphics_on_compute(crate::queues::FALLBACK_SET_TARGETS) {
+                return;
+            }
+            s.set_targets(list, &handles, depth)
+        });
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -3913,6 +4983,9 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
+            if list.refuse_graphics_on_compute(crate::queues::FALLBACK_DRAW) {
+                return;
+            }
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
@@ -3928,16 +5001,16 @@ mod state {
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
-    /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
-    /// programs take `x` groups only.
+    /// Preserve the full List6 dispatch grid.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
-        if y * z != 1 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
-        }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| {
+            if list.refuse_graphics_on_compute(crate::queues::FALLBACK_DRAW) {
+                return;
+            }
+            s.dispatch_mesh(list, [x, y, z])
+        });
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -3957,7 +5030,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| s.dispatch_mesh(list, [x, 1, 1]));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -3970,6 +5043,9 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
+            if list.refuse_graphics_on_compute(crate::queues::FALLBACK_DRAW) {
+                return;
+            }
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -4007,8 +5083,19 @@ extern "system" fn execute_indirect(
         note_indirect_drop(this, None, Reason::InvalidSignature);
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| (p as u64, p as u64 + offset));
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let argument_buffer = crate::resource::buffer_bytes(arguments);
+    let count_buffer = crate::resource::buffer_bytes(count);
+    let address = argument_buffer
+        .filter(|&(_, width)| {
+            !crate::indirect::rejects_ranges()
+                || crate::indirect::ranges_fit(
+                    (args.first().map_or(0, |arg| arg[0]), stride, max),
+                    (width, offset),
+                    count_buffer.map(|(_, width)| (width, count_offset)),
+                )
+        })
+        .map(|(p, _)| (p as u64, p as u64 + offset));
+    let counter = count_buffer.map(|(p, _)| p as u64 + count_offset);
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -4062,6 +5149,8 @@ extern "system" fn execute_indirect(
             stride,
             ?args,
             max,
+            offset,
+            width = ?argument_buffer.map(|(_, width)| width),
             address = ?address.map(|(_, a)| format!("{a:#x}")),
             counted = !count.is_null(),
             "indirect execution: dropped (said once per signature)"
@@ -4463,6 +5552,13 @@ const MORE_METHODS: [(usize, *const ()); 9] = [
     (137, reset_x as *const ()), // 0x448
 ];
 
+#[test]
+fn list_offsets_keep_the_driver_hint_and_mesh_dispatch_distinct() {
+    assert_eq!(list_table(false)[99], driver_hint as *const ());
+    assert_eq!(list_table(true)[0x328 / 8], driver_hint as *const ());
+    assert_eq!(list_table(true)[0x408 / 8], state::dispatch_mesh as *const ());
+}
+
 /// Newer titles' lists have two more methods in the console part of the
 /// base list, after the clears (0x198/0x1a0 as before) and before
 /// ExecuteIndirect, which moved from 0x1d8 to 0x1e8: every slot from 0x1d8
@@ -4519,7 +5615,7 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
-pub(crate) use thin::{defer_rr_evaluate, is_front as is_deferred_front};
+pub(crate) use thin::{Recording as ThinRecording, defer_rr_evaluate, is_front as is_deferred_front, retain_until_translated, tail_layout0};
 
 /// Whether list calls are deferred through `thin` (`LARP_DEFER_LISTS=1|auto`).
 pub fn thin_on() -> bool {
@@ -4576,6 +5672,18 @@ mod zero_frame_alloc_detached_tests {
     use super::*;
 
     #[test]
+    fn safecopy_upload_registration_covers_only_its_owned_payload() {
+        let block = vec![0u8; 96];
+        let base = block.as_ptr() as usize + 16;
+        let upload = UploadSource::new(block, base, 64);
+        assert!(crate::regions::in_live_read_source(base + 16, 48));
+        assert!(!crate::regions::in_live_read_source(base - 1, 64));
+        assert!(!crate::regions::in_live_read_source(base, 65));
+        drop(upload);
+        assert!(!crate::regions::in_live_read_source(base, 64));
+    }
+
+    #[test]
     fn detached_boxes_draw_state_so_detached_stays_compact() {
         assert!(
             std::mem::size_of::<Detached>() <= 64,
@@ -4627,6 +5735,25 @@ mod lazy_spare_tests {
 
 
 #[cfg(test)]
+pub(crate) struct TestDirectList(Box<List>);
+
+#[cfg(test)]
+impl TestDirectList {
+    pub(crate) fn as_this(&self) -> This {
+        (&raw const *self.0).cast()
+    }
+
+    pub(crate) fn host(&self) -> &crate::host::HostList {
+        self.0.host.as_deref().expect("test direct list host")
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_direct_list() -> TestDirectList {
+    TestDirectList(boxed(0, std::ptr::null(), Made::Title))
+}
+
+#[cfg(test)]
 mod zero_gs_rect_wave_tests {
     use super::*;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -4661,7 +5788,7 @@ mod zero_gs_rect_wave_tests {
         copy.keep(&rb);
         copy.mark_work();
         unsafe {
-            copy.list.CopyBufferRegion(&rb, 0, src, src_offset, bytes);
+            copy.list().CopyBufferRegion(&rb, 0, src, src_offset, bytes);
         }
         copy.close();
         host.execute(&[&copy]);
@@ -4779,8 +5906,8 @@ mod zero_gs_rect_wave_tests {
         init.keep(&count_buf);
         init.mark_work();
         unsafe {
-            init.list.CopyBufferRegion(&ind_buf, 0, &w1_ind_up, 0, (90 * 16) as u64);
-            init.list.CopyBufferRegion(&count_buf, 0, &w1_cnt_up, 0, 16);
+            init.list().CopyBufferRegion(&ind_buf, 0, &w1_ind_up, 0, (90 * 16) as u64);
+            init.list().CopyBufferRegion(&count_buf, 0, &w1_cnt_up, 0, 16);
         }
         init.close();
         host.execute(&[&init]);
@@ -4817,8 +5944,8 @@ mod zero_gs_rect_wave_tests {
             host_0.keep(&count_buf);
             host_0.mark_work();
             unsafe {
-                host_0.list.CopyBufferRegion(&ind_buf, 0, &w2_ind_up, 0, (90 * 16) as u64);
-                host_0.list.CopyBufferRegion(&count_buf, 0, &w2_cnt_up, 0, 16);
+                host_0.list().CopyBufferRegion(&ind_buf, 0, &w2_ind_up, 0, (90 * 16) as u64);
+                host_0.list().CopyBufferRegion(&count_buf, 0, &w2_cnt_up, 0, 16);
             }
             crate::barriers::sync_wait(host_0);
         }
@@ -4946,5 +6073,22 @@ mod zero_gs_rect_wave_tests {
             p.host.release();
         }
         list_thin.host.as_deref().unwrap().release();
+    }
+}
+
+#[cfg(test)]
+mod real_compute_idle_pool_tests {
+    use super::{IdlePool, idle_slot};
+
+    #[test]
+    fn idle_slots_strictly_separate_direct_and_compute() {
+        assert_eq!(idle_slot(crate::allocators::DIRECT), 0);
+        assert_eq!(idle_slot(crate::allocators::COMPUTE), 1);
+        assert_ne!(idle_slot(crate::allocators::DIRECT), idle_slot(crate::allocators::COMPUTE));
+        let mut pools = [IdlePool::new(), IdlePool::new()];
+        assert_eq!(pools[0].lists.len(), 0);
+        assert_eq!(pools[1].lists.len(), 0);
+        assert!(pools[0].pop().is_none());
+        assert!(pools[1].pop().is_none());
     }
 }

@@ -74,7 +74,7 @@ impl CullDispatch {
         tracing::info!(frame, qpc, submit, submit_qpc, title_frame = self.title_frame, list = self.list,
             shader = %format_args!("{:016x}", self.shader), groups = ?self.groups,
             indirect_args = ?self.indirect, user_data = ?self.user_data,
-            s3_texture_fast_clear = crate::barriers::s3_fast_clear_enabled(), "flicker_batch_cull");
+            "flicker_batch_cull");
         for b in &self.buffers {
             tracing::info!(frame, qpc, submit, list = self.list,
                 shader = %format_args!("{:016x}", self.shader), binding = b.binding, slot = b.slot,
@@ -265,9 +265,9 @@ pub(crate) fn record_check(list: &HostList, source: (&ID3D12Resource, u64),
     crate::barriers::wait(list, crate::barriers::Wait::BufferCopyBefore);
     // SAFETY: both live copies were bounds-checked by execute_indirect.
     unsafe {
-        list.list.CopyBufferRegion(&readback, 0, source.0, source.1, 12);
+        list.list().CopyBufferRegion(&readback, 0, source.0, source.1, 12);
         if let Some((counter, offset)) = count {
-            list.list.CopyBufferRegion(&readback, 12, counter, offset, 4);
+            list.list().CopyBufferRegion(&readback, 12, counter, offset, 4);
         }
     }
     crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);

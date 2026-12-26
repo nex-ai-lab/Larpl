@@ -10,9 +10,14 @@ const LOG: u64 = 2 << 20;
 const ZIP: usize = 16 << 20;
 const MAX_CACHE_WALK: usize = 20_000;
 
-pub fn decode(code: u32) -> &'static str {
+pub fn decode(code: u32, gpu_vendor: &str) -> &'static str {
     match code {
-        0x887a0005 => "Graphics device removed. Check GPU driver and NVIDIA shader heap size.",
+        0x887a0005 if gpu_vendor == "nvidia" => {
+            "Graphics device removed. Check GPU driver and NVIDIA shader heap size."
+        }
+        0x887a0005 => {
+            "Graphics device removed. Update the GPU driver, then check video memory use and GPU overclocks."
+        }
         0x887a0006 => "Graphics device hung. Try a clean session without frame generation or mods.",
         0xc0000005 => "Access violation. Try the last working settings.",
         1 => "Generic exit 1. Verify signed files and check Windows Security for matching events.",
@@ -41,7 +46,10 @@ pub fn issue_url(build: &str, crash: u32) -> Result<String> {
                 .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
     );
     let title = format!("Launch problem {build}");
-    let body = format!("Build {build}\nExit 0x{crash:08X}\n{}", decode(crash));
+    let body = format!(
+        "Build {build}\nExit 0x{crash:08X}\n{}",
+        decode(crash, "unknown")
+    );
     let s = format!(
         "https://github.com/larp-more-better/larp-more-better/issues/new?title={}&body={}",
         utf8_percent_encode(&title, NON_ALPHANUMERIC),
@@ -98,6 +106,10 @@ fn replace_ci(hay: &str, needle: &str, with: &str) -> String {
     out
 }
 
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
 fn push_path_variants(out: &mut Vec<String>, p: &str) {
     let trimmed = p.trim().trim_end_matches(['\\', '/']);
     if trimmed.len() < 3 {
@@ -124,6 +136,7 @@ fn strip_ansi(s: &str) -> String {
 }
 
 struct Redactor {
+    sources: Vec<String>,
     roots: Vec<String>,
     homes: Vec<String>,
     host: Option<String>,
@@ -138,6 +151,19 @@ impl Redactor {
             push_path_variants(&mut roots, &canon.to_string_lossy());
         }
         roots.sort_by_key(|s| std::cmp::Reverse(s.len()));
+
+        let mut sources = Vec::new();
+        let configured = store::load_lmb(root)
+            .ok()
+            .map(|cfg| PathBuf::from(cfg.meta.game_dir.trim()));
+        for source in native_setup::recorded_source(root)
+            .into_iter()
+            .chain(configured)
+            .filter(|path| path.is_absolute())
+        {
+            push_path_variants(&mut sources, &source.to_string_lossy());
+        }
+        sources.sort_by_key(|s| std::cmp::Reverse(s.len()));
 
         let mut homes = Vec::new();
         for key in [
@@ -157,7 +183,7 @@ impl Redactor {
         let host = std::env::var("COMPUTERNAME")
             .ok()
             .map(|v| v.trim().to_owned())
-            .filter(|v| v.len() >= 2);
+            .filter(|v| v.len() >= 2 && !generic_username(v));
         let user = ["USERNAME", "USER"]
             .into_iter()
             .filter_map(|k| std::env::var(k).ok())
@@ -165,11 +191,23 @@ impl Redactor {
             .find(|v| include_canary("USERNAME", v) && !generic_username(v));
 
         Self {
+            sources,
             roots,
             homes,
             host,
             user,
         }
+    }
+
+    #[cfg(test)]
+    fn with_identity(mut self, host: Option<&str>, user: Option<&str>) -> Self {
+        self.host = host
+            .map(|v| v.trim().to_owned())
+            .filter(|v| v.len() >= 2 && !generic_username(v));
+        self.user = user
+            .map(|v| v.trim().to_owned())
+            .filter(|v| include_canary("USERNAME", v) && !generic_username(v));
+        self
     }
 
     fn text(&self, raw: &str) -> String {
@@ -207,11 +245,15 @@ impl Redactor {
             LazyLock::new(|| regex::Regex::new(r"\b7656119\d{10}\b").unwrap());
         static BEARER_RE: LazyLock<regex::Regex> =
             LazyLock::new(|| regex::Regex::new(r#"(?i)\bbearer\s+[^\s"'<>|,;)\]]+"#).unwrap());
-        static TOKEN_RE: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r#"(?i)\btoken\s*=\s*[^\s"'<>|,;)\]]+"#).unwrap());
+        static TOKEN_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+                r#"(?i)\b(?:[a-z0-9_]+_)?token\s*=\s*(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|[^\s"'<>|,;)\]]+)"#,
+            )
+            .unwrap()
+        });
         static SECRET_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(
-                r#"(?i)\b(?:password|passwd|secret|api_key|apikey)\s*=\s*[^\s"'<>|,;)\]]+"#,
+                r#"(?i)\b(?:[a-z0-9_]+_)?(?:password|passwd|secret|api_key|apikey)\s*=\s*(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|[^\s"'<>|,;)\]]+)"#,
             )
             .unwrap()
         });
@@ -220,9 +262,9 @@ impl Redactor {
         static EMAIL_RE: LazyLock<regex::Regex> =
             LazyLock::new(|| regex::Regex::new(r#"[^\s@"'<>|,;)\]]+@[^\s@"'<>|,;)\]]+"#).unwrap());
         static CI_USERS_SLASH: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r"(?i)/users/").unwrap());
+            LazyLock::new(|| regex::Regex::new(r"(?i)/[u]sers/").unwrap());
         static CI_HOME_SLASH: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r"(?i)/home/").unwrap());
+            LazyLock::new(|| regex::Regex::new(r"(?i)/[h]ome/").unwrap());
         static CI_BEARER_SPACE: LazyLock<regex::Regex> =
             LazyLock::new(|| regex::Regex::new(r"(?i)bearer ").unwrap());
         static CI_TOKEN_EQ: LazyLock<regex::Regex> =
@@ -234,6 +276,9 @@ impl Redactor {
         s = DISPLAY_DEV.replace_all(&s, "$1").into_owned();
 
         // Replace explicit install root and user home roots first (including paths with spaces).
+        for source in &self.sources {
+            s = replace_ci(&s, source, "<source>");
+        }
         for root in &self.roots {
             s = replace_ci(&s, root, "<root>");
         }
@@ -426,7 +471,16 @@ pub struct ReportPlan<'a> {
 
 const STEAM_ACCOUNT: &str = "STEAM_ACCOUNT";
 fn include_canary(key: &str, value: &str) -> bool {
-    !value.is_empty() && (!matches!(key, "USERNAME" | STEAM_ACCOUNT) || value.chars().count() >= 5)
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match key {
+        "USERNAME" | "USER" => trimmed.chars().count() >= 5 && !generic_username(trimmed),
+        "COMPUTERNAME" => trimmed.chars().count() >= 2 && !generic_username(trimmed),
+        STEAM_ACCOUNT => trimmed.chars().count() >= 5,
+        _ => true,
+    }
 }
 fn account_canaries(account: u32) -> Vec<String> {
     let id = account.to_string();
@@ -476,7 +530,8 @@ fn short_steam_accounts_keep_path_and_steam64_checks() {
     let owned = account_canaries(10000);
     let canaries: Vec<_> = owned.iter().map(String::as_str).collect();
     assert!(scan(report, &canaries).is_ok());
-    assert!(scan(b"known_bytes=4100002", &canaries).is_err());
+    assert!(scan(b"known_bytes=4100002", &canaries).is_ok());
+    assert!(scan(b"steam_account=10000", &canaries).is_err());
 }
 
 #[test]
@@ -525,31 +580,450 @@ pub fn runtime_canaries(root: &Path, steam: &[PathBuf]) -> Vec<String> {
     values
 }
 
-fn scan(b: &[u8], extra: &[&str]) -> Result<()> {
-    let s = std::str::from_utf8(b)?.to_lowercase();
-    let canonical = s.replace('\\', "/");
-    let user_dir = ["", "users", ""].join("/");
-    for needle in [
-        "privacy_canary",
-        "@",
-        "\\\\",
-        ":/",
-        &user_dir,
-        "/home/",
-        "bearer ",
-        "token=",
-    ]
-    .into_iter()
-    .chain(extra.iter().copied())
-    {
-        ensure!(
-            !needle.is_empty()
-                && !s.contains(&needle.to_lowercase())
-                && !canonical.contains(&needle.to_lowercase().replace('\\', "/")),
-            "report blocked by privacy check"
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivacyRule {
+    KnownPath,
+    LocalAccount,
+    SteamAccount,
+    Credential,
+    CustomCanary,
+}
+
+impl PrivacyRule {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KnownPath => "KnownPath",
+            Self::LocalAccount => "LocalAccount",
+            Self::SteamAccount => "SteamAccount",
+            Self::Credential => "Credential",
+            Self::CustomCanary => "CustomCanary",
+        }
+    }
+}
+
+struct PrivacyPolicy {
+    known_paths: Vec<String>,
+    local_accounts: Vec<String>,
+    steam_markers: Vec<String>,
+    steam_bare_ids: Vec<String>,
+    credentials: Vec<String>,
+    custom_canaries: Vec<String>,
+}
+
+fn normalize_path_for_privacy(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    while let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_owned();
+    }
+    while let Some(rest) = s.strip_prefix("//./") {
+        s = rest.to_owned();
+    }
+    s.trim_end_matches('/').to_owned()
+}
+
+fn is_steam64_token(s: &str) -> bool {
+    s.len() == 17 && s.starts_with("7656119") && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_identifier_canary(s: &str) -> bool {
+    s.len() >= 2
+        && !s.contains(['/', '\\', ':', '@', '='])
+        && !s.chars().any(char::is_whitespace)
+}
+
+impl PrivacyPolicy {
+    fn from_canaries(extra: &[&str]) -> Self {
+        let mut policy = Self {
+            known_paths: Vec::new(),
+            local_accounts: Vec::new(),
+            steam_markers: Vec::new(),
+            steam_bare_ids: Vec::new(),
+            credentials: Vec::new(),
+            custom_canaries: Vec::new(),
+        };
+        for raw in extra {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let norm = lower.replace('\\', "/");
+            if lower.contains("privacy_canary")
+                || lower.contains('@')
+                || lower.contains("bearer ")
+                || lower.contains("token=")
+                || lower.contains("password=")
+                || lower.contains("secret=")
+                || lower.contains("api_key=")
+            {
+                policy.credentials.push(lower);
+            } else if is_steam64_token(trimmed) {
+                policy.steam_markers.push(lower);
+            } else if norm.starts_with("userdata/")
+                && norm["userdata/".len()..]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                && !norm["userdata/".len()..].is_empty()
+            {
+                policy.steam_markers.push(norm);
+            } else if norm.starts_with("[u:1:") {
+                policy.steam_markers.push(norm);
+            } else if trimmed.len() >= 5 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                policy.steam_bare_ids.push(lower);
+            } else if trimmed.contains(['/', '\\'])
+                || (trimmed.len() >= 2
+                    && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                    && trimmed.as_bytes()[1] == b':')
+            {
+                let p = normalize_path_for_privacy(trimmed);
+                if p.len() >= 3 {
+                    policy.known_paths.push(p);
+                }
+            } else if is_identifier_canary(trimmed) {
+                policy.local_accounts.push(lower);
+            } else {
+                policy.custom_canaries.push(lower);
+            }
+        }
+        policy
+    }
+}
+
+fn has_version_prefix_before(hay: &str, pos: usize) -> bool {
+    static VER_SUFFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[^a-z0-9_])v?\d+\.\d+(?:\.\d+)?(?:-[a-z0-9._-]+)?[-_]$")
+            .unwrap()
+    });
+    VER_SUFFIX.is_match(&hay[..pos])
+}
+
+fn has_identity_prefix_before(hay: &str, pos: usize) -> bool {
+    static ID_PREFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(?:(?:/(?:[u]sers|[h]ome)/)|(?:\\(?:[u]sers|[h]ome)\\)|(?:\\\\)|(?:\b(?:user|username|owner|host|hostname|computer|computername|login|profile|account)\s*[=:]\s*["']?))$"#,
         )
+        .unwrap()
+    });
+    ID_PREFIX.is_match(&hay[..pos])
+}
+
+fn has_steam_account_prefix_before(hay: &str, pos: usize) -> bool {
+    static STEAM_PREFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(?:userdata[\\/]|\[u:1:|\b(?:steam|steamid|steam_id|steam_account|steamaccount|account|account_id|accountid|userid|user_id|friendcode|friend_code|partner|persona)\s*(?:[=:/\\]|\s+)\s*["']?)$"#,
+        )
+        .unwrap()
+    });
+    STEAM_PREFIX.is_match(&hay[..pos])
+}
+
+fn matches_local_account(hay: &str, acct: &str) -> bool {
+    let generic = generic_username(acct);
+    if !acct.is_ascii() {
+        let lower_hay = hay.to_lowercase();
+        let lower_acct = acct.to_lowercase();
+        if !lower_hay.contains(&lower_acct) {
+            return false;
+        }
+        return !generic;
+    }
+    let (h, n) = (hay.as_bytes(), acct.as_bytes());
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            let left_ok = i == 0 || !is_word_byte(h[i - 1]);
+            let right_ok = i + n.len() == h.len() || !is_word_byte(h[i + n.len()]);
+            if left_ok && right_ok {
+                if generic {
+                    if has_identity_prefix_before(hay, i) {
+                        return true;
+                    }
+                } else if !has_version_prefix_before(hay, i) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn matches_bare_steam_id(hay: &str, id: &str) -> bool {
+    let (h, n) = (hay.as_bytes(), id.as_bytes());
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        if &h[i..i + n.len()] == n {
+            let left_ok = i == 0 || !h[i - 1].is_ascii_digit();
+            let right_ok = i + n.len() == h.len() || !h[i + n.len()].is_ascii_digit();
+            if left_ok && right_ok && has_steam_account_prefix_before(hay, i) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn matches_digit_bounded(hay: &str, digits: &str) -> bool {
+    let (h, n) = (hay.as_bytes(), digits.as_bytes());
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        if &h[i..i + n.len()] == n {
+            let left_ok = i == 0 || !h[i - 1].is_ascii_digit();
+            let right_ok = i + n.len() == h.len() || !h[i + n.len()].is_ascii_digit();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn scan_text_value(
+    text: &str,
+    field_is_schema_safe: bool,
+    policy: &PrivacyPolicy,
+) -> std::result::Result<(), PrivacyRule> {
+    static REFRESH_RATE_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\b\d+x\d+@\d+(?:\.\d+)?[Hh][Zz]\b").unwrap());
+    static BEARER_CRED_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)\bbearer\s+\S+").unwrap());
+    static SECRET_KV_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:^|[^a-z0-9_])(?:[a-z0-9_]+_)?(?:token|password|passwd|secret|api_key|apikey)\s*=\s*\S+",
+        )
+        .unwrap()
+    });
+    static PERSONAL_HOME_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(?:^|[^a-z0-9_<]|/(?:device/harddiskvolume[^/\s"'<>|,;)\]}]*|mnt/[a-z]|cygdrive/[a-z]))/(?:[u]sers|[h]ome)/([^/\s"'<>|,;)\]}]+)"#,
+        )
+        .unwrap()
+    });
+    static WIN_DRIVE_PATH_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:^|[^a-z0-9_])[a-z]:/[^\s"'<>|,;)\]}]+"#).unwrap()
+    });
+    static UNC_PATH_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(?:^|[\s"'(=,;:{\[])\\\\(?:\?\\)?[a-z0-9._-]+\\[^\s"'<>|,;)\]}]+"#,
+        )
+        .unwrap()
+    });
+    static STEAM64_BOUNDED_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?:^|[^0-9])7656119\d{10}(?:$|[^0-9])").unwrap());
+    static STEAM_USERDATA_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[^a-z0-9_])userdata/\d+(?:$|[^0-9])").unwrap()
+    });
+    static STEAM3_TOKEN_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)\[u:1:\d+(?::\d*)?\]?").unwrap());
+
+    let lower = text.to_lowercase();
+    let canonical = lower.replace('\\', "/");
+    let canonical_no_ext = canonical.replace("//?/", "").replace("//./", "");
+
+    // 1. Credentials & explicit privacy canary
+    if lower.contains("privacy_canary")
+        || BEARER_CRED_RE.is_match(text)
+        || SECRET_KV_RE.is_match(text)
+    {
+        return Err(PrivacyRule::Credential);
+    }
+    if text.contains('@') {
+        let without_refresh = REFRESH_RATE_RE.replace_all(text, "");
+        if without_refresh.contains('@') {
+            return Err(PrivacyRule::Credential);
+        }
+    }
+    for cred in &policy.credentials {
+        if lower.contains(cred) {
+            return Err(PrivacyRule::Credential);
+        }
+    }
+
+    // 2. Known / personal paths
+    for cap in PERSONAL_HOME_RE.captures_iter(&canonical_no_ext) {
+        let seg = cap.get(1).map_or("", |m| m.as_str());
+        if !matches!(seg, "<users>" | "<home>" | "<user>" | "<redacted>") {
+            return Err(PrivacyRule::KnownPath);
+        }
+    }
+    if WIN_DRIVE_PATH_RE.is_match(&canonical_no_ext) || UNC_PATH_RE.is_match(text) {
+        return Err(PrivacyRule::KnownPath);
+    }
+    for path in &policy.known_paths {
+        if canonical_no_ext.contains(path) {
+            return Err(PrivacyRule::KnownPath);
+        }
+    }
+
+    if field_is_schema_safe {
+        return Ok(());
+    }
+
+    // 3. Steam account tokens & account-boundary bare IDs
+    if STEAM64_BOUNDED_RE.is_match(text)
+        || STEAM_USERDATA_RE.is_match(&canonical)
+        || STEAM3_TOKEN_RE.is_match(text)
+    {
+        return Err(PrivacyRule::SteamAccount);
+    }
+    for marker in &policy.steam_markers {
+        if is_steam64_token(marker) {
+            if matches_digit_bounded(text, marker) {
+                return Err(PrivacyRule::SteamAccount);
+            }
+        } else if canonical.contains(marker) {
+            return Err(PrivacyRule::SteamAccount);
+        }
+    }
+    for bare in &policy.steam_bare_ids {
+        if matches_bare_steam_id(text, bare) {
+            return Err(PrivacyRule::SteamAccount);
+        }
+    }
+
+    // 4. Local accounts (username / hostname) at identity/word boundaries
+    for acct in &policy.local_accounts {
+        if matches_local_account(text, acct) {
+            return Err(PrivacyRule::LocalAccount);
+        }
+    }
+
+    // 5. Caller-supplied custom canaries
+    for custom in &policy.custom_canaries {
+        if lower.contains(custom) || canonical.contains(&custom.replace('\\', "/")) {
+            return Err(PrivacyRule::CustomCanary);
+        }
     }
     Ok(())
+}
+
+fn is_schema_safe_json_field(entry_name: &str, key_path: &str, value: &str) -> bool {
+    match (entry_name, key_path) {
+        ("build.json", "launcher") => {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        }
+        ("build.json", "release") => issue_url(value, 1).is_ok(),
+        ("build.json", "sha256") => larp_settings::hash(value),
+        ("logs/session.json" | "logs/session.json.prev", "build") => issue_url(value, 1).is_ok(),
+        ("logs/session.json" | "logs/session.json.prev", "sha256") => larp_settings::hash(value),
+        ("logs/session.json" | "logs/session.json.prev", "launch_id") => {
+            !value.is_empty()
+                && value.len() <= 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }
+        ("logs/session.json" | "logs/session.json.prev", "cpu_variant") => {
+            matches!(value, "x86-64-v3" | "znver5" | "alderlake" | "native")
+        }
+        ("logs/session.json" | "logs/session.json.prev", "image") => {
+            !value.contains(['/', '\\', ':'])
+                && value.ends_with(".exe")
+                && value.len() <= 64
+        }
+        (_, path)
+            if (path.ends_with("sha256")
+                || path.starts_with("output_sha256.")
+                || path.starts_with("input_sha256."))
+                && larp_settings::hash(value) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_steam_account_json_key(key_path: &str) -> bool {
+    let leaf = key_path.rsplit('.').next().unwrap_or(key_path);
+    matches!(
+        leaf.to_ascii_lowercase().as_str(),
+        "steam_id" | "steamid" | "steam_account" | "steamaccount" | "account_id" | "accountid"
+    )
+}
+
+fn scan_json_value(
+    entry_name: &str,
+    key_path: &str,
+    val: &Value,
+    policy: &PrivacyPolicy,
+) -> std::result::Result<(), PrivacyRule> {
+    match val {
+        Value::Null | Value::Bool(_) => Ok(()),
+        Value::Number(num) => {
+            if let Some(n) = num.as_u64() {
+                if (76_561_190_000_000_000..=76_561_199_999_999_999).contains(&n) {
+                    return Err(PrivacyRule::SteamAccount);
+                }
+                if is_steam_account_json_key(key_path) {
+                    let s = n.to_string();
+                    if policy.steam_bare_ids.iter().any(|id| id == &s) {
+                        return Err(PrivacyRule::SteamAccount);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Value::String(s) => {
+            let safe = is_schema_safe_json_field(entry_name, key_path, s);
+            if !safe && is_steam_account_json_key(key_path) {
+                let trimmed = s.trim();
+                if policy.steam_bare_ids.iter().any(|id| id == trimmed) {
+                    return Err(PrivacyRule::SteamAccount);
+                }
+            }
+            scan_text_value(s, safe, policy)
+        }
+        Value::Array(items) => {
+            for item in items {
+                scan_json_value(entry_name, key_path, item, policy)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let child = if key_path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{key_path}.{k}")
+                };
+                if !is_schema_safe_json_field(entry_name, &child, "") {
+                    scan_text_value(k, false, policy)?;
+                }
+                scan_json_value(entry_name, &child, v, policy)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn scan_entry(
+    entry_name: &str,
+    data: &[u8],
+    extra: &[&str],
+) -> std::result::Result<(), PrivacyRule> {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return Err(PrivacyRule::CustomCanary);
+    };
+    let policy = PrivacyPolicy::from_canaries(extra);
+    if entry_name.ends_with(".json")
+        && let Ok(val) = serde_json::from_str::<Value>(text)
+    {
+        return scan_json_value(entry_name, "", &val, &policy);
+    }
+    scan_text_value(text, false, &policy)
+}
+
+fn scan(b: &[u8], extra: &[&str]) -> Result<()> {
+    let _ = std::str::from_utf8(b)?;
+    match scan_entry("<inline>", b, extra) {
+        Ok(()) => Ok(()),
+        Err(rule) => bail!("report blocked by privacy check (rule={})", rule.as_str()),
+    }
 }
 
 fn metrics(path: &Path, fields: &[&str]) -> Result<Option<serde_json::Map<String, Value>>> {
@@ -923,39 +1397,220 @@ fn build_system_json(hw: Option<&discover::Hardware>, redactor: &Redactor) -> Va
     Value::Object(obj)
 }
 
+fn is_full_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.starts_with(['/', '\\'])
+        || (bytes.len() > 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
+}
+
+fn scrub_paths(value: &Value, redactor: &Redactor) -> Value {
+    let text = |raw: &str| {
+        if is_full_path(raw) {
+            "<path>".to_owned()
+        } else {
+            redactor.text(raw)
+        }
+    };
+    match value {
+        Value::String(raw) => text(raw).into(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| scrub_paths(item, redactor))
+            .collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, field)| (text(key), scrub_paths(field, redactor)))
+            .collect(),
+        other => other.clone(),
+    }
+}
+
+fn add_native_install(
+    root: &Path,
+    redactor: &Redactor,
+    canaries: &[&str],
+    entries: &mut Map<Vec<u8>>,
+) -> Result<()> {
+    use native_setup::{GENERATIONS, JOURNAL_FILE, NativeNames};
+    let names = NativeNames::of_install(root);
+    let present = |name: &str| root.join(name).is_file();
+    if ![JOURNAL_FILE, names.manifest, names.exe]
+        .into_iter()
+        .any(present)
+    {
+        return Ok(());
+    }
+    for name in [JOURNAL_FILE, names.manifest] {
+        if let Ok(bytes) = read(&root.join(name), LOG)
+            && let Ok(value) = parse::<Value>(&bytes)
+            && let Ok(scrubbed) = canonical(&scrub_paths(&value, redactor))
+            && scan_entry(name, &scrubbed, canaries).is_ok()
+        {
+            entries.insert(name.into(), scrubbed);
+        }
+    }
+    let layout = native_setup::inspect_layout(root);
+    entries.insert(
+        "native-install.json".into(),
+        canonical(&json!({
+            "converted": layout.is_converted(),
+            "missing_files": layout.missing,
+            "missing_tools": layout.missing_tools,
+            "shader_baker": layout.shader_baker,
+            "txp_count": layout.textures.packs.len(),
+            "txp_bytes": layout.textures.bytes,
+            "dstorage_dll": present(native_setup::DIRECT_STORAGE_DLLS[0]),
+            "dstoragecore_dll": present(native_setup::DIRECT_STORAGE_DLLS[1]),
+            "d3d12core_dll": layout.agility,
+        }))?,
+    );
+    let startup_logs = GENERATIONS.map(|names| (names.startup_log, root.join(names.startup_log)));
+    let setup_log = (
+        native_setup::SETUP_LOG,
+        root.join("logs").join(native_setup::SETUP_LOG),
+    );
+    for (name, path) in startup_logs.into_iter().chain([setup_log]) {
+        if path.is_file() {
+            let (text, _) = sanitize(&tail(&path)?, redactor);
+            entries.insert(format!("logs/{name}"), text.into_bytes());
+        }
+    }
+    Ok(())
+}
+
+struct SessionFiles {
+    session: PathBuf,
+    play_log: PathBuf,
+    play_log_err: PathBuf,
+    include_prev: bool,
+}
+
+fn session_launch_id(path: &Path) -> Option<String> {
+    if clean(path).is_err() || !path.is_file() {
+        return None;
+    }
+    let raw = read(path, 65536).ok()?;
+    let val = parse::<Value>(&raw).ok()?;
+    val["launch_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_session_files(logs: &Path, target_launch_id: Option<&str>) -> SessionFiles {
+    let current = SessionFiles {
+        session: logs.join("session.json"),
+        play_log: logs.join("play.log"),
+        play_log_err: logs.join("play.log.err"),
+        include_prev: true,
+    };
+    let Some(want) = target_launch_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return current;
+    };
+    if session_launch_id(&current.session).as_deref() == Some(want) {
+        return current;
+    }
+    let prev_session = logs.join("session.json.prev");
+    if session_launch_id(&prev_session).as_deref() == Some(want) {
+        return SessionFiles {
+            session: prev_session,
+            play_log: logs.join("play.log.prev"),
+            play_log_err: logs.join("play.log.err.prev"),
+            include_prev: false,
+        };
+    }
+    let crashed_dir = logs.join("crashed-session");
+    let crashed_session = crashed_dir.join("session.json");
+    if session_launch_id(&crashed_session).as_deref() == Some(want) {
+        return SessionFiles {
+            session: crashed_session,
+            play_log: crashed_dir.join("play.log"),
+            play_log_err: crashed_dir.join("play.log.err"),
+            include_prev: false,
+        };
+    }
+    current
+}
+
 pub fn build(plan: ReportPlan<'_>) -> Result<PathBuf> {
+    build_for_launch(plan, None)
+}
+
+pub fn build_for_launch(
+    plan: ReportPlan<'_>,
+    target_launch_id: Option<&str>,
+) -> Result<PathBuf> {
+    let redactor = Redactor::for_root(plan.root);
+    build_with_redactor(plan, target_launch_id, redactor)
+}
+
+fn build_with_redactor(
+    plan: ReportPlan<'_>,
+    target_launch_id: Option<&str>,
+    redactor: Redactor,
+) -> Result<PathBuf> {
     let root = plan.root;
     clean(root)?;
-    let redactor = Redactor::for_root(root);
     let logs = inside(root, Path::new("logs"))?;
+    let session_files = resolve_session_files(&logs, target_launch_id);
     let mut entries = Map::<Vec<u8>>::new();
     let mut crash = None;
     let mut play_log_err_clean = String::new();
     let mut play_log_clean = String::new();
 
-    for name in [
-        "play.log",
-        "play.log.err",
-        "system.log",
-        "launcher.log",
-        "plugins.log",
-        "pipelines-in-flight.txt",
-        "session.log",
+    for (entry_name, p, is_primary) in [
+        ("logs/play.log", session_files.play_log.clone(), true),
+        ("logs/play.log.err", session_files.play_log_err.clone(), true),
+        ("logs/system.log", logs.join("system.log"), true),
+        ("logs/launcher.log", logs.join("launcher.log"), true),
+        ("logs/plugins.log", logs.join("plugins.log"), true),
+        (
+            "logs/pipelines-in-flight.txt",
+            logs.join("pipelines-in-flight.txt"),
+            true,
+        ),
+        ("logs/session.log", logs.join("session.log"), true),
     ] {
-        let p = logs.join(name);
         clean(&p)?;
         if !p.try_exists()? {
             continue;
         }
         let (s, n) = sanitize(&tail(&p)?, &redactor);
-        crash = n.or(crash);
-        if name == "play.log.err" {
+        if is_primary {
+            crash = n.or(crash);
+        }
+        if entry_name == "logs/play.log.err" {
             play_log_err_clean = s.clone();
-        } else if name == "play.log" {
+        } else if entry_name == "logs/play.log" {
             play_log_clean = s.clone();
         }
-        entries.insert(format!("logs/{name}"), s.into_bytes());
+        entries.insert(entry_name.into(), s.into_bytes());
     }
+
+    if session_files.include_prev {
+        for prev_name in ["play.log.prev", "play.log.err.prev"] {
+            let p = logs.join(prev_name);
+            if clean(&p).is_ok() && p.try_exists().unwrap_or(false) {
+                let (s, _) = sanitize(&tail(&p)?, &redactor);
+                entries.insert(format!("logs/{prev_name}"), s.into_bytes());
+            }
+        }
+        let prev_session = logs.join("session.json.prev");
+        if clean(&prev_session).is_ok()
+            && prev_session.try_exists().unwrap_or(false)
+            && let Ok(raw) = read(&prev_session, 65536)
+            && let Ok(v) = parse::<Value>(&raw)
+        {
+            let scrubbed_prev = scrub_session_json(&v, &redactor);
+            entries.insert("logs/session.json.prev".into(), canonical(&scrubbed_prev)?);
+        }
+    }
+
+    add_native_install(root, &redactor, plan.canaries, &mut entries)?;
 
     // Include data/<8-hex-title-id>/crashes.log when present.
     let data_dir = inside(root, Path::new("data"))?;
@@ -1006,7 +1661,7 @@ pub fn build(plan: ReportPlan<'_>) -> Result<PathBuf> {
 
     // Parse and include scrubbed logs/session.json + build.json version reporting.
     let mut release = json!({"launcher": env!("CARGO_PKG_VERSION")});
-    let session = logs.join("session.json");
+    let session = session_files.session;
     clean(&session)?;
     if session.try_exists()? {
         let v: Value = parse(&read(&session, 65536)?)?;
@@ -1107,7 +1762,11 @@ pub fn build(plan: ReportPlan<'_>) -> Result<PathBuf> {
             "# Launch report\n{}\n{}",
             crash.map_or("No recorded exit code.".into(), |n| format!(
                 "0x{n:08X} {}",
-                decode(n)
+                decode(
+                    n,
+                    plan.hardware
+                        .map_or("unknown", discover::Hardware::vendor_name)
+                )
             )),
             mods_summary
         )
@@ -1191,13 +1850,33 @@ pub fn build(plan: ReportPlan<'_>) -> Result<PathBuf> {
         "Report exceeds 16 MiB"
     );
 
-    let check = |name: &str, data: &[u8]| {
+    let check = |name: &str, data: &[u8]| -> Result<()> {
         if name.starts_with("save/") {
             let patterns = blocked.as_ref().context("Unexpected save entry")?;
-            save::scan(name.as_bytes(), patterns)?;
-            save::scan(data, patterns)
+            if let Err(err) = save::scan(name.as_bytes(), patterns)
+                .and_then(|_| save::scan(data, patterns))
+            {
+                launch::launcher_log(
+                    root,
+                    &format!("report privacy check blocked entry={name} rule=SaveCanary"),
+                );
+                return Err(err);
+            }
+            Ok(())
+        } else if let Err(rule) = scan_entry(name, data, plan.canaries) {
+            launch::launcher_log(
+                root,
+                &format!(
+                    "report privacy check blocked entry={name} rule={}",
+                    rule.as_str()
+                ),
+            );
+            bail!(
+                "report blocked by privacy check (entry={name}, rule={})",
+                rule.as_str()
+            );
         } else {
-            scan(data, plan.canaries)
+            Ok(())
         }
     };
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -1274,9 +1953,14 @@ mod tests {
 
     #[test]
     fn codes() {
-        assert!(decode(0x887a0006).contains("hung"));
-        assert!(decode(code("-1073741819").unwrap()).contains("Access violation"));
-        assert!(decode(1).starts_with("Generic"));
+        for vendor in ["nvidia", "amd", "intel", "unknown"] {
+            let removed = decode(0x887a0005, vendor);
+            assert!(removed.contains("driver"), "{vendor}: {removed}");
+            assert_eq!(removed.contains("NVIDIA"), vendor == "nvidia", "{removed}");
+            assert!(decode(0x887a0006, vendor).contains("hung"));
+        }
+        assert!(decode(code("-1073741819").unwrap(), "amd").contains("Access violation"));
+        assert!(decode(1, "amd").starts_with("Generic"));
         assert!(issue_url("v0.6.0", 1).unwrap().len() <= 1800);
         assert!(issue_url("v0.7.0-experimental", 1).is_ok());
         assert!(issue_url("v0.7.1_rc1", 1).is_ok());
@@ -1388,7 +2072,7 @@ mod tests {
 
         let mut cfg = LmbConfig::default();
         cfg.apply_profile("high-end")?;
-        cfg.meta.game_dir = r"C:\Users\AliceSecret\Games\GTA6".into();
+        cfg.meta.game_dir = r"C:\Users\AliceSecret\Games\Title".into();
         cfg.meta.cache_dir = r"D:\Users\AliceSecret\Cache".into();
         cfg.overrides
             .insert("LARP_DLSS_PATH".into(), r"C:\Users\AliceSecret\dlss".into());
@@ -1476,10 +2160,9 @@ mod tests {
         let summary = read_entry(&mut archive, "summary.md")?;
         assert!(summary.contains("0x887A0006"));
 
-        // 3. build.json has launcher 0.8.1 and prerelease release string.
+        // 3. build.json records the launcher version and the runtime prerelease tag.
         let build_json: Value = serde_json::from_str(&read_entry(&mut archive, "build.json")?)?;
         assert_eq!(build_json["launcher"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(build_json["launcher"], "0.8.1");
         assert_eq!(build_json["release"], "v0.7.0-experimental");
 
         // 4. system.json has GPU, VRAM, driver, HAGS, Dev Mode, and sanitized monitor.
@@ -1626,4 +2309,422 @@ fn report_includes_scrubbed_mods_summary_and_vise_log() -> Result<()> {
     assert!(!vise_log.contains("SecretName"));
     assert!(!vise_log.contains("C:\\"));
     Ok(())
+}
+
+#[test]
+fn native_installs_report_setup_state_without_personal_paths() -> Result<()> {
+    use native_setup::{
+        DIRECT_STORAGE_DLLS, GENERATIONS, JOURNAL_FILE, SETUP_LOG,
+        testing::{Install, put},
+    };
+    for names in GENERATIONS {
+        let install = Install::named(names);
+        install.set_up();
+        put(&install.root.join(names.startup_log), "started");
+        let root = &install.root;
+        put(&root.join(DIRECT_STORAGE_DLLS[0]), "library");
+        let journal = fs::read_to_string(root.join(JOURNAL_FILE))?;
+        let real = serde_json::to_string(&install.source)?;
+        let personal = [
+            r"C:\Users\Private Person\Target Files",
+            &["", "Users", "Private Person", "Target Files"].join("/"),
+        ];
+        for source in personal {
+            put(
+                &root.join(JOURNAL_FILE),
+                journal.replace(&real, &serde_json::to_string(source)?),
+            );
+            put(
+                &root.join("logs").join(SETUP_LOG),
+                format!("ERROR: cannot open \"{source}/common.rpf\"\nstill readable\n"),
+            );
+            let path = build(ReportPlan {
+                include_save: false,
+                version: "0.8.3",
+                root,
+                canaries: &[],
+                hardware: None,
+            })?;
+            let mut archive = zip::ZipArchive::new(fs::File::open(path)?)?;
+            let mut entries = Map::new();
+            for index in 0..archive.len() {
+                let mut entry = archive.by_index(index)?;
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes)?;
+                entries.insert(
+                    entry.name().to_owned(),
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                );
+            }
+            for (name, text) in &entries {
+                for secret in ["Private", "Person", "Target Title Files", "Direct Launch"] {
+                    assert!(!text.contains(secret), "{name} {secret}: {text}");
+                }
+            }
+            let install: Value = serde_json::from_str(&entries["native-install.json"])?;
+            assert_eq!(install["txp_count"], 5);
+            assert_eq!(install["converted"], true);
+            assert_eq!(install["dstorage_dll"], true);
+            assert_eq!(install["dstoragecore_dll"], false);
+            let journal: Value = serde_json::from_str(&entries[JOURNAL_FILE])?;
+            assert_eq!(journal["source"]["dir"], "<path>");
+            let manifest: Value = serde_json::from_str(&entries[names.manifest])?;
+            assert_eq!(manifest["schema_version"], 1);
+            assert!(entries[&format!("logs/{SETUP_LOG}")].contains("still readable"));
+            assert!(
+                entries
+                    .iter()
+                    .any(|(name, text)| name.ends_with(names.startup_log)
+                        && text.contains("started"))
+            );
+        }
+    }
+    Ok(())
+}
+
+
+#[test]
+fn typed_privacy_rules_pass_all_four_false_positives_and_block_real_leaks() -> Result<()> {
+    // 1. "moonshot" username colliding with schema-validated build.json release tag
+    let build_json = br#"{"launcher":"0.8.3","release":"v0.8.3-moonshot","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#;
+    assert_eq!(scan_entry("build.json", build_json, &["moonshot"]), Ok(()));
+    assert_eq!(
+        scan_entry("logs/play.log", b"build=v0.8.3-moonshot ready\n", &["moonshot"]),
+        Ok(())
+    );
+    // Real username leak outside version tag or schema field MUST block as LocalAccount.
+    assert_eq!(
+        scan_entry("logs/play.log", b"logged in as moonshot\n", &["moonshot"]),
+        Err(PrivacyRule::LocalAccount)
+    );
+
+    // 2. Generic "admin" in "run as admin" must pass, while real user=admin / path must block.
+    assert!(!include_canary("USERNAME", "admin"));
+    assert_eq!(
+        scan_entry("logs/play.log.err", b"Please run as admin to update driver\n", &["admin"]),
+        Ok(())
+    );
+    assert_eq!(
+        scan_entry("logs/play.log.err", b"user=admin failed\n", &["admin"]),
+        Err(PrivacyRule::LocalAccount)
+    );
+    let admin_home = format!("opened {}admin/file.txt\n", ["", "Users", ""].join("/"));
+    assert_eq!(
+        scan_entry("logs/play.log.err", admin_home.as_bytes(), &["admin"]),
+        Err(PrivacyRule::KnownPath)
+    );
+
+    // 3. Steam account digits embedded in byte counts must pass, while account boundaries block.
+    let owned_steam = account_canaries(123456789);
+    let steam_canaries: Vec<&str> = owned_steam.iter().map(String::as_str).collect();
+    assert_eq!(
+        scan_entry(
+            "cache-summary.json",
+            br#"{"file_count":41234567890,"total_bytes":1234567890}"#,
+            &steam_canaries
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        scan_entry(
+            "logs/play.log",
+            b"known_bytes=41234567890 elapsed_ms=123456789\n",
+            &steam_canaries
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        scan_entry("logs/play.log", b"userdata/123456789/config\n", &steam_canaries),
+        Err(PrivacyRule::SteamAccount)
+    );
+    assert_eq!(
+        scan_entry("logs/play.log", b"steam_account=123456789\n", &steam_canaries),
+        Err(PrivacyRule::SteamAccount)
+    );
+    assert_eq!(
+        scan_entry("logs/play.log", b"steam64=76561198083722517\n", &steam_canaries),
+        Err(PrivacyRule::SteamAccount)
+    );
+    assert_eq!(
+        scan_entry("logs/play.log", b"actor=[U:1:123456789]\n", &steam_canaries),
+        Err(PrivacyRule::SteamAccount)
+    );
+
+    // 4. Escaped single backslashes in structured JSON strings must pass, while real UNC/drive paths block.
+    assert_eq!(
+        scan_entry(
+            "logs/prewarm-progress.json",
+            br#"{"phase":"ready","message":"shader\\cache\\ok"}"#,
+            &[]
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        scan_entry(
+            "logs/prewarm-progress.json",
+            br#"{"phase":"ready","message":"\\\\fileserver\\private\\secret.bin"}"#,
+            &[]
+        ),
+        Err(PrivacyRule::KnownPath)
+    );
+    assert_eq!(
+        scan_entry(
+            "logs/play.log",
+            br"opened C:\Users\PrivateUser\Documents\save.bin",
+            &[]
+        ),
+        Err(PrivacyRule::KnownPath)
+    );
+
+    // 5. Real credentials must block as Credential.
+    assert_eq!(
+        scan_entry("logs/play.log", b"Authorization: Bearer topsecretvalue\n", &[]),
+        Err(PrivacyRule::Credential)
+    );
+    assert_eq!(
+        scan_entry("logs/play.log", b"token=abcd1234\n", &[]),
+        Err(PrivacyRule::Credential)
+    );
+    assert_eq!(
+        scan_entry("logs/play.log", b"contact=person@example.com\n", &[]),
+        Err(PrivacyRule::Credential)
+    );
+    Ok(())
+}
+
+#[test]
+fn privacy_block_logs_entry_and_rule_without_secret_value() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    fs::create_dir_all(root.join("logs"))?;
+    let secret = "VeryUniquePersonToken99";
+    fs::write(
+        root.join("logs/play.log"),
+        format!("crash line mentioning {secret} happened\n"),
+    )?;
+    let err = build(ReportPlan {
+        include_save: false,
+        version: "0.8.3",
+        root,
+        canaries: &[secret],
+        hardware: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("report blocked by privacy check"), "{err}");
+    assert!(err.contains("entry=logs/play.log"), "{err}");
+    assert!(err.contains("rule=LocalAccount"), "{err}");
+    assert!(!err.contains(secret), "{err}");
+
+    let diag = fs::read_to_string(root.join("logs/launcher.log"))?;
+    assert!(diag.contains("entry=logs/play.log"), "{diag}");
+    assert!(diag.contains("rule=LocalAccount"), "{diag}");
+    assert!(!diag.contains(secret), "secret leaked to launcher.log: {diag}");
+    assert!(!diag.contains("crash line mentioning"), "raw line leaked: {diag}");
+    Ok(())
+}
+
+#[test]
+fn crash_report_selects_matching_launch_id_after_subsequent_clean_launch() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    fs::create_dir_all(root.join("logs"))?;
+
+    // Launch 1 crashes with 0xC0000005.
+    fs::write(
+        root.join("logs/session.json"),
+        r#"{"build":"v0.8.3-moonshot","exit_code":-1073741819,"launch_id":"crash-run-1","pending":false,"start":100}"#,
+    )?;
+    fs::write(root.join("logs/play.log"), b"run1 stdout marker\n")?;
+    fs::write(
+        root.join("logs/play.log.err"),
+        b"ERROR access violation 0xC0000005 in run1\n",
+    )?;
+
+    // Launch 2 rotates logs and exits cleanly (code 0).
+    let (mut f_out, mut f_err) = launch::rotate_logs_for_launch(root)?;
+    f_out.write_all(b"run2 clean stdout\n")?;
+    f_err.write_all(b"run2 clean stderr\n")?;
+    drop((f_out, f_err));
+    fs::write(
+        root.join("logs/session.json"),
+        r#"{"build":"v0.8.3-moonshot","exit_code":0,"launch_id":"clean-run-2","pending":false,"start":200}"#,
+    )?;
+
+    // Even after Launch 3 rotates again, crashed-session preserves crash-run-1!
+    let (mut f_out3, mut f_err3) = launch::rotate_logs_for_launch(root)?;
+    f_out3.write_all(b"run3 clean stdout\n")?;
+    f_err3.write_all(b"run3 clean stderr\n")?;
+    drop((f_out3, f_err3));
+    fs::write(
+        root.join("logs/session.json"),
+        r#"{"build":"v0.8.3-moonshot","exit_code":0,"launch_id":"clean-run-3","pending":false,"start":300}"#,
+    )?;
+
+    let zip_path = build_for_launch(
+        ReportPlan {
+            include_save: false,
+            version: "0.8.3",
+            root,
+            canaries: &["moonshot", "admin"],
+            hardware: None,
+        },
+        Some("crash-run-1"),
+    )?;
+    let mut archive = zip::ZipArchive::new(fs::File::open(&zip_path)?)?;
+    let mut play_err = String::new();
+    archive
+        .by_name("logs/play.log.err")?
+        .read_to_string(&mut play_err)?;
+    assert!(play_err.contains("0xC0000005 in run1"), "{play_err}");
+    assert!(!play_err.contains("run3 clean"), "{play_err}");
+
+    let mut summary = String::new();
+    archive
+        .by_name("summary.md")?
+        .read_to_string(&mut summary)?;
+    assert!(summary.contains("0xC0000005"), "{summary}");
+
+    let mut session = String::new();
+    archive
+        .by_name("logs/session.json")?
+        .read_to_string(&mut session)?;
+    assert!(session.contains("crash-run-1"), "{session}");
+
+    // Default report (no target launch_id) includes current + .prev logs.
+    let default_zip = build(ReportPlan {
+        include_save: false,
+        version: "0.8.3",
+        root,
+        canaries: &[],
+        hardware: None,
+    })?;
+    let mut default_archive = zip::ZipArchive::new(fs::File::open(&default_zip)?)?;
+    assert!(default_archive.by_name("logs/play.log.prev").is_ok());
+    assert!(default_archive.by_name("logs/play.log.err.prev").is_ok());
+    assert!(default_archive.by_name("logs/session.json.prev").is_ok());
+    Ok(())
+}
+
+#[test]
+fn glued_username_and_host_are_redacted_while_false_positives_pass() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    fs::create_dir_all(root.join("logs"))?;
+
+    let user = "alexm";
+    let host = "alexmpc";
+    fs::write(
+        root.join("logs/play.log"),
+        format!(
+            "build=v0.8.3-moonshot ready\n             audio={user}_x laptop={user}s-pc slot={user}2 prefix=x{user}\n             host={host}_dock alt=my{host}2\n             Please run as admin to update driver\n             known_bytes=41234567890\n"
+        ),
+    )?;
+    fs::write(
+        root.join("logs/prewarm-progress.json"),
+        r#"{"phase":"ready","message":"shader\\cache\\ok"}"#,
+    )?;
+    fs::write(
+        root.join("logs/session.json"),
+        format!(
+            r#"{{"build":"v0.8.3-moonshot","warnings":["device {user}_headset on {user}s-laptop"]}}"#
+        ),
+    )?;
+
+    let owned_steam = account_canaries(123456789);
+    let mut canaries: Vec<&str> = vec![user, host, "moonshot", "admin"];
+    canaries.extend(owned_steam.iter().map(String::as_str));
+
+    let redactor = Redactor::for_root(root).with_identity(Some(host), Some(user));
+    let zip_path = build_with_redactor(
+        ReportPlan {
+            include_save: false,
+            version: "v0.8.3-moonshot",
+            root,
+            canaries: &canaries,
+            hardware: None,
+        },
+        None,
+        redactor,
+    )?;
+
+    let mut archive = zip::ZipArchive::new(fs::File::open(&zip_path)?)?;
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i)?;
+        let name = file.name().to_owned();
+        let mut contents = String::new();
+        file.read_to_string(&mut contents)?;
+        let lower = contents.to_ascii_lowercase();
+        assert!(!lower.contains(user), "username leaked in {name}: {contents}");
+        assert!(!lower.contains(host), "hostname leaked in {name}: {contents}");
+    }
+    Ok(())
+}
+
+#[test]
+fn report_redacts_quoted_credentials() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::create_dir_all(root.join("logs"))?;
+    fs::write(
+        root.join("logs/play.log"),
+        concat!(
+            "auth access_token=\"abc\" client_secret=\"def\" ready\n",
+            "auth refresh_token = \"two words\" db_password = \"with\\\"quote\" ready\n",
+        ),
+    )?;
+    let zip_path = build(ReportPlan {
+        include_save: false,
+        version: "0.8.3",
+        root,
+        canaries: &[],
+        hardware: None,
+    })?;
+    let mut archive = zip::ZipArchive::new(fs::File::open(zip_path)?)?;
+    let mut log = String::new();
+    archive.by_name("logs/play.log")?.read_to_string(&mut log)?;
+    assert_eq!(log, "auth token:<redacted> <secret> ready\n".repeat(2));
+    Ok(())
+}
+
+#[test]
+fn scanner_blocks_nt_device_wsl_home_and_prefixed_token_keys() {
+    let nt_device = ["", "Device", "HarddiskVolume3", "Users", "alexm", "save.dat"].join("\\");
+    let wsl_home = ["", "mnt", "c", "Users", "alexm", "file.txt"].join("/");
+    assert_eq!(
+        scan_entry("logs/play.log", nt_device.as_bytes(), &[]),
+        Err(PrivacyRule::KnownPath)
+    );
+    assert_eq!(
+        scan_entry(
+            "build.json",
+            format!(r#"{{"path":"{}"}}"#, nt_device.replace("\\", "\\\\")).as_bytes(),
+            &[]
+        ),
+        Err(PrivacyRule::KnownPath)
+    );
+    assert_eq!(
+        scan_entry("logs/play.log", wsl_home.as_bytes(), &[]),
+        Err(PrivacyRule::KnownPath)
+    );
+    assert_eq!(
+        scan_entry(
+            "build.json",
+            format!(r#"{{"path":"{wsl_home}"}}"#).as_bytes(),
+            &[]
+        ),
+        Err(PrivacyRule::KnownPath)
+    );
+    assert_eq!(
+        scan_entry("logs/play.log", b"access_token=topsecret123\n", &[]),
+        Err(PrivacyRule::Credential)
+    );
+    assert_eq!(
+        scan_entry(
+            "build.json",
+            br#"{"auth":"refresh_token=xyz987"}"#,
+            &[]
+        ),
+        Err(PrivacyRule::Credential)
+    );
 }

@@ -67,12 +67,13 @@
 //! A submission takes it for its look at the replaced layouts with only its
 //! own lock held, and never while it looks at or makes slots.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{
-    AtomicBool, AtomicU32, AtomicU64,
-    Ordering::{Acquire, Relaxed, Release},
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
 };
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 
@@ -80,15 +81,16 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_HEAP_TIER_2,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_HEAP_TIER_2,
+    D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE,
     D3D12_TILED_RESOURCE_COORDINATE, D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-    DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R11G11B10_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT,
 };
 
 const PAGE: usize = 64 << 10;
@@ -104,6 +106,7 @@ struct Member {
     /// (`crate::formatviews::casts_for`).
     desc: D3D12_RESOURCE_DESC,
     casts: Box<[u32]>,
+    reflection_target: bool,
 }
 
 /// Where a member's host copy lies.
@@ -112,8 +115,8 @@ struct Place {
     heap: usize,
     offset: u64,
     desc: D3D12_RESOURCE_DESC,
-    flags: D3D12_RESOURCE_FLAGS,
     tiles: Option<TileMap>,
+    seat: usize,
 }
 
 #[derive(Clone)]
@@ -145,6 +148,250 @@ struct Layout {
     heap_bytes: u64,
     own_bytes: u64,
     lifetimes: Vec<HeapLifetime>,
+    tenants: Arc<Tenants>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Tenure {
+    Own,
+    Foreign,
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Unused,
+    Own,
+    Lost,
+}
+
+impl From<Part> for Tenure {
+    fn from(part: Part) -> Self {
+        match part {
+            Part::Unused => Self::Unknown,
+            Part::Own => Self::Own,
+            Part::Lost => Self::Foreign,
+        }
+    }
+}
+
+impl Tenure {
+    fn of_all(parts: impl Iterator<Item = Self>) -> Self {
+        parts.reduce(|a, b| if a == b { a } else { Self::Unknown }).unwrap_or(Self::Unknown)
+    }
+}
+
+struct Claim {
+    turn: u64,
+    list: u64,
+    alive: Weak<()>,
+    sub: [u32; 6],
+    layout: u32,
+    judged: Tenure,
+}
+
+#[derive(Default)]
+struct Occupancy {
+    parts: Vec<Part>,
+    claims: Vec<Claim>,
+}
+
+struct Seat {
+    rivals: Box<[usize]>,
+    beside_buffer: bool,
+    waiting: AtomicU32,
+    settled: AtomicBool,
+    evicted: AtomicBool,
+    doubted: AtomicBool,
+    occupancy: Mutex<Occupancy>,
+}
+
+impl Seat {
+    fn occupancy(&self) -> std::sync::MutexGuard<'_, Occupancy> {
+        self.occupancy.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn live_claims(&self) -> std::sync::MutexGuard<'_, Occupancy> {
+        let mut occupancy = self.occupancy();
+        occupancy.claims.retain(|claim| claim.alive.strong_count() != 0);
+        self.waiting.store(occupancy.claims.len() as u32, SeqCst);
+        occupancy
+    }
+
+    fn evict(&self) {
+        if self.evicted.load(Acquire) {
+            return;
+        }
+        let mut occupancy = self.occupancy();
+        occupancy.parts.fill(Part::Lost);
+        self.evicted.store(true, Release);
+        self.settled.store(false, Release);
+    }
+}
+
+pub(crate) struct Tenants {
+    seats: Box<[Seat]>,
+    turn: AtomicU64,
+}
+
+impl Tenants {
+    fn new(rivals: Vec<Vec<usize>>, is_buffer: impl Fn(usize) -> bool) -> Self {
+        let seat = |rivals: Vec<usize>| Seat {
+            beside_buffer: rivals.iter().any(|&rival| is_buffer(rival)),
+            rivals: rivals.into(),
+            waiting: AtomicU32::new(0),
+            settled: AtomicBool::new(false),
+            evicted: AtomicBool::new(false),
+            doubted: AtomicBool::new(false),
+            occupancy: Mutex::default(),
+        };
+        Self { seats: rivals.into_iter().map(seat).collect(), turn: AtomicU64::new(0) }
+    }
+}
+
+pub(crate) struct Tenancy {
+    tenants: Arc<Tenants>,
+    seat: usize,
+    shape: [u32; 3],
+}
+
+static MISJUDGED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn tenures_misjudged() -> u64 {
+    MISJUDGED.load(Relaxed)
+}
+
+impl Tenancy {
+    fn new(tenants: Arc<Tenants>, seat: usize, shape: [u32; 3]) -> Self {
+        {
+            let own = &tenants.seats[seat];
+            let mut occupancy = own.occupancy();
+            let part = if own.evicted.load(Acquire) { Part::Lost } else { Part::Unused };
+            occupancy.parts = vec![part; shape.iter().product::<u32>() as usize];
+            own.settled.store(false, Release);
+        }
+        Self { tenants, seat, shape }
+    }
+
+    fn covered(&self, sub: [u32; 6]) -> impl Iterator<Item = usize> + use<> {
+        let shape = self.shape;
+        (0..shape.iter().product::<u32>())
+            .filter(move |&part| crate::barriers::subresource_in_range(shape, sub, part))
+            .map(|part| part as usize)
+    }
+
+    pub(crate) fn enter(&self, list: u64, alive: &Weak<()>, sub: [u32; 6], layout: u32) -> Tenure {
+        let own = &self.tenants.seats[self.seat];
+        let turn = self.tenants.turn.fetch_add(1, SeqCst);
+        {
+            let mut occupancy = own.live_claims();
+            own.settled.store(false, Release);
+            occupancy.claims.push(Claim { turn, list, alive: alive.clone(), sub, layout, judged: Tenure::Unknown });
+            own.waiting.store(occupancy.claims.len() as u32, SeqCst);
+        }
+        let mut other_lists = false;
+        let mut rival_entered = None;
+        for rival in own.rivals.iter().map(|&rival| &self.tenants.seats[rival]) {
+            if rival.waiting.load(SeqCst) == 0 {
+                continue;
+            }
+            for claim in &rival.live_claims().claims {
+                if claim.list == list {
+                    rival_entered = rival_entered.max(Some(claim.turn));
+                } else {
+                    other_lists = true;
+                }
+            }
+        }
+        let mut occupancy = own.occupancy();
+        other_lists |= occupancy.claims.iter().any(|claim| claim.list != list);
+        let part_tenure = |part: usize| {
+            let covers = |claim: &&Claim| {
+                claim.list == list
+                    && claim.turn != turn
+                    && crate::barriers::subresource_in_range(self.shape, claim.sub, part as u32)
+            };
+            let entered = occupancy.claims.iter().filter(covers).map(|claim| claim.turn).max();
+            if rival_entered > entered {
+                Tenure::Foreign
+            } else if entered.is_some() {
+                Tenure::Own
+            } else if other_lists {
+                Tenure::Unknown
+            } else {
+                occupancy.parts[part].into()
+            }
+        };
+        let judged = if own.beside_buffer || own.doubted.load(Acquire) {
+            Tenure::Unknown
+        } else {
+            Tenure::of_all(self.covered(sub).map(part_tenure))
+        };
+        if let Some(claim) = occupancy.claims.iter_mut().find(|claim| claim.turn == turn) {
+            claim.judged = judged;
+        }
+        judged
+    }
+
+    pub(crate) fn settle(&self, sub: [u32; 6], layout: u32) {
+        let own = &self.tenants.seats[self.seat];
+        if matches!(layout, crate::barriers::LAYOUT_UNDEFINED | crate::barriers::LAYOUT_KEEP) || own.settled.load(Acquire) {
+            return;
+        }
+        let (claimed, moved_in) = {
+            let mut occupancy = own.live_claims();
+            let found = Tenure::of_all(self.covered(sub).map(|part| occupancy.parts[part].into()));
+            let claim = occupancy.claims.iter().find(|claim| claim.sub == sub && claim.layout == layout);
+            if claim.is_some_and(|claim| claim.judged != Tenure::Unknown && claim.judged != found) {
+                own.doubted.store(true, Release);
+                MISJUDGED.fetch_add(1, Relaxed);
+            }
+            let claimed = claim.map(|claim| claim.turn);
+            for part in self.covered(sub) {
+                occupancy.parts[part] = Part::Own;
+            }
+            own.evicted.store(false, Release);
+            (claimed, found != Tenure::Own)
+        };
+        if moved_in {
+            own.rivals.iter().for_each(|&rival| self.tenants.seats[rival].evict());
+        }
+        let mut occupancy = own.occupancy();
+        occupancy.claims.retain(|claim| Some(claim.turn) != claimed);
+        own.waiting.store(occupancy.claims.len() as u32, SeqCst);
+        let whole = occupancy.parts.iter().all(|&part| part == Part::Own);
+        own.settled.store(whole && occupancy.claims.is_empty(), Release);
+    }
+}
+
+pub(crate) fn tenancy(object: usize, address: usize, shape: [u32; 3]) -> Option<Tenancy> {
+    let g = state();
+    let taken = |layout: &Layout| {
+        let place = layout.places.get(&address).filter(|place| place.object == object)?;
+        Some((layout.tenants.clone(), place.seat))
+    };
+    let (tenants, seat) = g.as_ref()?.layouts.iter().rev().find_map(taken)?;
+    Some(Tenancy::new(tenants, seat, shape))
+}
+
+fn rivals_of(tiles: &[(usize, Vec<u32>)]) -> Vec<Vec<usize>> {
+    let mut there: HashMap<(usize, u32), Vec<usize>> = HashMap::new();
+    for (member, (heap, its)) in tiles.iter().enumerate() {
+        for &tile in its {
+            there.entry((*heap, tile)).or_default().push(member);
+        }
+    }
+    let mut rivals = vec![Vec::new(); tiles.len()];
+    for members in there.values() {
+        for &member in members {
+            rivals[member].extend(members.iter().copied().filter(|&other| other != member));
+        }
+    }
+    for its in &mut rivals {
+        its.sort_unstable();
+        its.dedup();
+    }
+    rivals
 }
 
 /// A layout the title replaced: it placed the pool again, or freed the
@@ -356,6 +603,37 @@ static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// heaps' bytes.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+thread_local! {
+    static REFLECTION_ALLOCATION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Mark the pool members created by a verified reflection texture factory.
+pub fn reflection_allocation<T>(allocate: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REFLECTION_ALLOCATION.set(self.0);
+        }
+    }
+
+    let _restore = Restore(REFLECTION_ALLOCATION.replace(true));
+    allocate()
+}
+
+impl Member {
+    fn new(object: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) -> Self {
+        let reflection_target = desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && REFLECTION_ALLOCATION.get();
+        Self { object, end, desc, casts, reflection_target }
+    }
+
+    fn exemption(&self, desc: &D3D12_RESOURCE_DESC, rr_enabled: bool) -> Option<Exempt> {
+        if rr_enabled && self.reflection_target {
+            return Some(Exempt::Reflection);
+        }
+        exempt_from_pool(self.object, desc, rr_enabled)
+    }
+}
+
 /// The title made `object`, of host description `desc`, at `[address,
 /// end)` (a buffer's: its bytes on 64 KiB): a member, if the address is in
 /// the pool.
@@ -364,11 +642,12 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
-    state().get_or_insert_with(State::default).register(address, Member { object, end, desc, casts });
+    state().get_or_insert_with(State::default).register(address, Member::new(object, end, desc, casts));
 }
 
 /// `object` at `address` ended.
 pub(crate) fn gone(object: usize, address: usize) {
+    forget_rr_pt_target(object);
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     s.unregister(address, object);
@@ -379,7 +658,7 @@ pub(crate) fn gone(object: usize, address: usize) {
 /// memory of its own.
 pub(crate) fn texture(
     object: usize, address: usize, desc: &D3D12_RESOURCE_DESC,
-) -> Option<(Where, D3D12_RESOURCE_FLAGS)> {
+) -> Option<Where> {
     let found = place(address, Some(object), desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -390,7 +669,7 @@ pub(crate) fn texture(
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
 pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
-    let found = match place(address, None, &buffer_desc(size))?.0 {
+    let found = match place(address, None, &buffer_desc(size))? {
         Where::Placed(heap, offset) => Some((heap, offset)),
         Where::Tiled(..) => None,
     };
@@ -552,6 +831,7 @@ mod replaced_tests {
     fn laid_out(layouts: &[((usize, usize), u64)]) -> State {
         let layout = |&(range, placement): &_| Layout {
             range, placement, heaps: Vec::new(), places: HashMap::new(), heap_bytes: 0, own_bytes: 0, lifetimes: Vec::new(),
+            tenants: Arc::new(Tenants::new(Vec::new(), |_| false)),
         };
         State { layouts: layouts.iter().map(layout).collect(), ..Default::default() }
     }
@@ -583,9 +863,9 @@ mod replaced_tests {
         let mut s = laid_out(&[(POOL, 1)]);
         let at = POOL.0;
         let desc = buffer_desc(PAGE as u64);
-        let member = |object| Member { object, end: at + PAGE, desc, casts: Box::default() };
+        let member = |object| Member::new(object, at + PAGE, desc, Box::default());
         s.register(at, member(1));
-        s.layouts[0].places.insert(at, Place { object: 1, heap: 0, offset: 0, desc, flags: desc.Flags, tiles: None });
+        s.layouts[0].places.insert(at, Place { object: 1, heap: 0, offset: 0, desc, tiles: None, seat: 0 });
         assert_eq!(s.member_at(at, Some(1)).unwrap().object, 1);
 
         s.register(at, member(2));
@@ -601,7 +881,7 @@ mod replaced_tests {
         let mut new = laid_out(&[(POOL, 2)]).layouts.pop().unwrap();
         let object = s.members[&at].last().unwrap().object;
         assert_eq!(object, 2);
-        new.places.insert(at, Place { object, heap: 0, offset: 0, desc, flags: desc.Flags, tiles: None });
+        new.places.insert(at, Place { object, heap: 0, offset: 0, desc, tiles: None, seat: 0 });
         s.layouts.push(new);
         s.unregister(at, 1);
         assert_eq!(s.member_at(at, Some(2)).unwrap().object, 2);
@@ -654,7 +934,7 @@ mod replaced_tests {
         assert_eq!((s.replaced[0].slots, s.replaced[0].looks, s.replaced[0].due), (2, 1, 500 + look_delay_ms(1)));
         let ended = s.looked(500 + look_delay_ms(1), |_| Some(1), |_| 0);
         assert_eq!(ended.iter().map(|e| (e.left, e.layout.slots, e.layout.looks)).collect::<Vec<_>>(), [(0, 3, 2)]);
-        assert_eq!(placements(&s).1, []);
+        assert!(placements(&s).1.is_empty());
     }
 
     /// What goes on holding a heap is looked for a number of times, ever
@@ -814,52 +1094,216 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-/// Whether `desc` matches one of the title's opaque deferred G-buffer guide targets
-/// (slots 0..=2: diffuse albedo, normals+smoothness, specular albedo — single-mip,
-/// single-slice, non-MSAA full-render-size RGBA8 render targets).
-fn is_rr_guide_target(desc: &D3D12_RESOURCE_DESC) -> bool {
-    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-        && !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+fn is_coat_format(format: DXGI_FORMAT) -> bool {
+    matches!(format, DXGI_FORMAT_B8G8R8A8_TYPELESS | DXGI_FORMAT_B8G8R8A8_UNORM)
+}
+
+fn exempt_by_shape(desc: &D3D12_RESOURCE_DESC) -> Option<Exempt> {
+    let full_size = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && desc.MipLevels <= 1
         && desc.DepthOrArraySize == 1
         && desc.SampleDesc.Count <= 1
         && desc.Width >= 512
-        && desc.Height >= 288
-        && matches!(
-            desc.Format,
-            DXGI_FORMAT_R8G8B8A8_TYPELESS
-                | DXGI_FORMAT_R8G8B8A8_UNORM
-                | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-        )
+        && desc.Height >= 288;
+    if !full_size {
+        return None;
+    }
+    if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+        return (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS).then_some(Exempt::DepthStencil);
+    }
+    if !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
+        return None;
+    }
+    match desc.Format {
+        DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+            Some(Exempt::GuideShaped)
+        }
+        format if is_coat_format(format) => Some(Exempt::WetCoat),
+        _ => None,
+    }
 }
 
-/// Exempts G-buffer guide targets from shared alias-pool heaps whenever the host is DLSS-RR
-/// capable (`dlss::rr_capable()`) so their host backing remains unpooled (`HostTexture::pooled() == false`)
-/// even across live SR->RR runtime toggles without restart.
-fn exempt_from_pool(object: usize, desc: &D3D12_RESOURCE_DESC, rr_enabled: bool) -> bool {
-    rr_enabled && (crate::gbuffer::guide_slot(object).is_some() || is_rr_guide_target(desc))
+pub const RR_PT_TARGETS: usize = 32;
+
+struct RrPtTargets {
+    slots: [AtomicUsize; RR_PT_TARGETS],
+    looks: AtomicU32,
+    resets: AtomicU32,
+}
+
+const LOOKS_AFTER_A_CHANGE: u32 = 2;
+const RESETS_IN_A_ROW: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Follow {
+    Settled,
+    Reset,
+    GaveUp,
+}
+
+impl RrPtTargets {
+    const fn new() -> Self {
+        Self {
+            slots: [const { AtomicUsize::new(0) }; RR_PT_TARGETS],
+            looks: AtomicU32::new(0),
+            resets: AtomicU32::new(0),
+        }
+    }
+
+    fn set(&self, ids: &[usize]) {
+        debug_assert!(ids.len() <= RR_PT_TARGETS);
+        let mut changed = false;
+        for (slot, id) in self.slots.iter().zip(ids.iter().copied().chain(std::iter::repeat(0))) {
+            if slot.load(Acquire) != id {
+                slot.store(id, Release);
+                changed |= id != 0;
+            }
+        }
+        if changed {
+            self.looks.store(LOOKS_AFTER_A_CHANGE, Release);
+        }
+    }
+
+    fn holds(&self, object: usize) -> bool {
+        object != 0 && self.slots.iter().any(|slot| slot.load(Acquire) == object)
+    }
+
+    fn forget(&self, object: usize) {
+        if self.holds(object) {
+            for slot in &self.slots {
+                let _ = slot.compare_exchange(object, 0, AcqRel, Relaxed);
+            }
+        }
+    }
+
+    fn follow(&self, needed: bool, pooled: impl FnOnce([usize; RR_PT_TARGETS]) -> u64) -> Follow {
+        let looks = self.looks.load(Acquire);
+        if looks == 0 || !needed {
+            return Follow::Settled;
+        }
+        let late = pooled(self.slots.each_ref().map(|slot| slot.load(Acquire)));
+        if late == 0 {
+            self.looks.store(looks - 1, Release);
+            if looks == 1 {
+                self.resets.store(0, Release);
+            }
+            return Follow::Settled;
+        }
+        RR_PT_LATE.fetch_add(late, Relaxed);
+        self.looks.store(0, Release);
+        if self.resets.fetch_add(1, AcqRel) < RESETS_IN_A_ROW { Follow::Reset } else { Follow::GaveUp }
+    }
+}
+
+static PROTECTED_RR_PT_TARGETS: RrPtTargets = RrPtTargets::new();
+static RR_PT_LATE: AtomicU64 = AtomicU64::new(0);
+static RR_PT_RESETS: AtomicU64 = AtomicU64::new(0);
+
+pub fn register_rr_pt_targets(ids: &[usize]) {
+    PROTECTED_RR_PT_TARGETS.set(ids);
+}
+
+fn is_rr_pt_target(object: usize) -> bool {
+    PROTECTED_RR_PT_TARGETS.holds(object)
+}
+
+fn forget_rr_pt_target(object: usize) {
+    PROTECTED_RR_PT_TARGETS.forget(object);
+}
+
+pub(crate) fn unpool_rr_pt_targets(needed: bool) {
+    match PROTECTED_RR_PT_TARGETS.follow(needed, |ids| crate::resource::pooled_copies(&ids)) {
+        Follow::Settled => {}
+        Follow::Reset => {
+            RR_PT_RESETS.fetch_add(1, Relaxed);
+            tracing::info!("alias pool: ray reconstruction or path tracing targets share memory: placed again at a frame reset");
+            crate::upscaler::control::request_pt_reset();
+        }
+        Follow::GaveUp => {
+            tracing::warn!("alias pool: ray reconstruction or path tracing targets still share memory after a frame reset");
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Exempt {
+    Guide,
+    GuideShaped,
+    DepthStencil,
+    WetCoat,
+    Reflection,
+    PtStep1,
+}
+
+pub(crate) const EXEMPT_REASONS: [&str; Exempt::PtStep1 as usize + 1] =
+    ["guide", "guide_shaped", "depth_stencil", "wet_coat", "reflection", "pt_step1"];
+
+static EXEMPT: [[AtomicU64; 2]; EXEMPT_REASONS.len()] = [const { [const { AtomicU64::new(0) }; 2] }; EXEMPT_REASONS.len()];
+
+fn count_exempt(why: Exempt, desc: &D3D12_RESOURCE_DESC) {
+    let bytes = crate::host::host().map_or(0, |host| {
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]) };
+        if info.SizeInBytes == u64::MAX { 0 } else { info.SizeInBytes }
+    });
+    let [copies, held] = &EXEMPT[why as usize];
+    copies.fetch_add(1, Relaxed);
+    held.fetch_add(bytes, Relaxed);
+}
+
+fn exempt_figures() -> [[u64; 2]; EXEMPT_REASONS.len()] {
+    EXEMPT.each_ref().map(|figures| figures.each_ref().map(|figure| figure.load(Relaxed)))
+}
+
+pub(crate) fn report_exempt() {
+    for (reason, [copies, bytes]) in EXEMPT_REASONS.into_iter().zip(exempt_figures()) {
+        tracing::info!(reason, copies, made_mib = bytes >> 20, "alias pool: host copies kept out of the shared heaps");
+    }
+    tracing::info!(
+        shared = RR_PT_LATE.load(Relaxed),
+        resets = RR_PT_RESETS.load(Relaxed),
+        "alias pool: ray reconstruction and path tracing targets found in the shared heaps"
+    );
+}
+
+fn exempt_from_pool(object: usize, desc: &D3D12_RESOURCE_DESC, rr_enabled: bool) -> Option<Exempt> {
+    let registered = is_rr_pt_target(object);
+    if !registered && !rr_enabled {
+        return None;
+    }
+    if crate::gbuffer::guide_slot(object).is_some() {
+        Some(Exempt::Guide)
+    } else if !registered {
+        exempt_by_shape(desc)
+    } else if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+        Some(Exempt::DepthStencil)
+    } else if is_coat_format(desc.Format) {
+        Some(Exempt::WetCoat)
+    } else {
+        Some(Exempt::PtStep1)
+    }
 }
 
 fn place(
     address: usize, object: Option<usize>, desc: &D3D12_RESOURCE_DESC,
-) -> Option<(Where, D3D12_RESOURCE_FLAGS)> {
-    if let Some(obj) = object
-        && exempt_from_pool(obj, desc, crate::dlss::rr_capable())
-    {
-        return None;
-    }
+) -> Option<Where> {
     let placement = crate::regions::pool_placements();
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
         return None;
     }
+    let rr_enabled = crate::dlss::rr_capable();
     let mut g = state();
     let s = g.as_mut()?;
     if placement != crate::regions::pool_placements() {
         return None;
     }
-    let object = s.member_at(address, object)?.object;
+    let member = s.member_at(address, object)?;
+    if let Some(why) = member.exemption(desc, rr_enabled) {
+        drop(g);
+        count_exempt(why, desc);
+        return None;
+    }
+    let object = member.object;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // The layouts of placements before this one, and of reservations the
         // title freed, are replaced: a submission has their heaps let go.
@@ -910,7 +1354,7 @@ fn place(
         Some(tiles) => Where::Tiled(heap, tiles.clone()),
         None => Where::Placed(heap, place.offset),
     };
-    Some((backing, place.flags))
+    Some(backing)
 }
 
 fn tiled_size(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC) -> Option<u64> {
@@ -1018,28 +1462,6 @@ fn shared_backing(why: Option<&'static str>, tiled: impl FnOnce() -> bool) -> Op
 
 fn tiled_gate(one_heap: bool, tier: i32, nvidia: bool, wine: bool) -> bool {
     one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && nvidia && !wine
-}
-
-pub(crate) fn clearable_uav_rtv(desc: &D3D12_RESOURCE_DESC) -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    let enabled = crate::perf_flags::env_bool_default_on(
-        &ENABLED, "LARP_POOL_CLEARABLE_UAV_RTV", "promote clearable alias UAVs to render targets",
-    );
-    clearable_uav_format(desc, enabled) && crate::resource::s3_rtv_clear_format(desc.Dimension.0 as u32, desc.Format.0 as u32).is_some()
-}
-
-fn clearable_uav_format(desc: &D3D12_RESOURCE_DESC, enabled: bool) -> bool {
-    let forbidden = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-    // Concrete single-plane color formats. Also query the adapter for RTV
-    // support in the resource dimension before promoting.
-    enabled
-        && matches!(desc.Dimension, D3D12_RESOURCE_DIMENSION_TEXTURE1D | D3D12_RESOURCE_DIMENSION_TEXTURE2D)
-        && desc.Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR
-        && desc.SampleDesc.Count == 1
-        && (desc.Flags & forbidden).0 == 0
-        && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-        && matches!(desc.Format.0, 2..=4 | 10..=14 | 16..=18 | 24..=26 | 28 | 30..=32 | 34..=38 | 41..=43
-            | 49..=52 | 54 | 56..=59 | 61..=64)
 }
 
 fn whole_in_tiles(desc: &D3D12_RESOURCE_DESC, tier: i32) -> bool {
@@ -1312,7 +1734,7 @@ fn lay_out(
         // Use the newest registration. Earlier layouts are still tied to
         // their original objects by Place::object.
         let Some(m) = at.last() else { continue };
-        if exempt_from_pool(m.object, &m.desc, rr_enabled) {
+        if m.exemption(&m.desc, rr_enabled).is_some() {
             continue;
         }
         // One the title gave no pages has no memory of the pool's.
@@ -1373,21 +1795,6 @@ fn lay_out(
         return Err(Why::Room);
     };
     for one in &mut ones {
-        if clearable_uav_rtv(&one.desc) {
-            let mut promoted = one.desc;
-            promoted.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-            // SAFETY: a plain query on a live device.
-            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[promoted]) };
-            if info.SizeInBytes != u64::MAX && info.Alignment != 0 {
-                let castable = castable_info(host, &promoted, &one.member.casts);
-                one.desc = promoted;
-                one.size = info.SizeInBytes.max(castable.map_or(0, |c| c.0));
-                one.alignment = info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64);
-                if !one_heap {
-                    one.heap = kind(&promoted);
-                }
-            }
-        }
         if tiled && !whole_in_tiles(&one.desc, tier) && let Some(size) = tiled_size(host, &one.desc) {
             one.size = one.size.max(size);
         }
@@ -1525,16 +1932,27 @@ fn lay_out(
             "alias_pool_layout: shared backing"
         );
     }
+    let occupied: Vec<(usize, Vec<u32>)> = ones
+        .iter()
+        .enumerate()
+        .map(|(i, one)| {
+            let tile = PAGE as u64;
+            let own = || (offsets[i] / tile) as u32..(offsets[i] + one.size).div_ceil(tile) as u32;
+            (one.heap, tile_maps[i].as_ref().map_or_else(|| own().collect(), |map| map.tiles.to_vec()))
+        })
+        .collect();
+    let is_buffer = |i: usize| ones[i].desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    let tenants = Arc::new(Tenants::new(rivals_of(&occupied), is_buffer));
     let places = ones
         .iter()
         .zip(tile_maps)
         .enumerate()
         .map(|(i, (o, tiles))| (o.address, Place {
             object: o.member.object, heap: o.heap, offset: offsets[i],
-            desc: o.member.desc, flags: o.desc.Flags, tiles,
+            desc: o.member.desc, tiles, seat: i,
         }))
         .collect();
-    Ok(Layout { range, placement, heaps, places, heap_bytes: held, own_bytes: own, lifetimes })
+    Ok(Layout { range, placement, heaps, places, heap_bytes: held, own_bytes: own, lifetimes, tenants })
 }
 
 /// Evaluates one deterministic placement `(order, max_overlap_fit)` for
@@ -1782,16 +2200,27 @@ pub(crate) struct VramSnapshot {
     pub(crate) tiled: usize,
     pub(crate) placed: usize,
     pub(crate) own_fallbacks: u64,
+    pub(crate) exempt: [[u64; 2]; EXEMPT_REASONS.len()],
+    pub(crate) rr_pt_shared: u64,
+    pub(crate) rr_pt_resets: u64,
+}
+
+/// Atomic counters only. A dump need not lock or walk the layouts.
+pub(crate) fn counter_snapshot() -> VramSnapshot {
+    VramSnapshot {
+        // A tiled placement failure also reaches REFUSED at its caller.
+        own_fallbacks: [LATE, UNLIKE, REFUSED, BUSY, NO_HEAP, REFUSED_RANGE]
+            .iter().map(|&i| COUNT[i].load(Relaxed)).sum(),
+        exempt: exempt_figures(),
+        rr_pt_shared: RR_PT_LATE.load(Relaxed),
+        rr_pt_resets: RR_PT_RESETS.load(Relaxed),
+        ..VramSnapshot::default()
+    }
 }
 
 pub(crate) fn vram_snapshot() -> VramSnapshot {
     let guard = state();
-    let mut snapshot = VramSnapshot {
-        // A tiled placement failure also reaches REFUSED at its caller.
-        own_fallbacks: [LATE, UNLIKE, REFUSED, BUSY, NO_HEAP, REFUSED_RANGE]
-            .iter().map(|&i| COUNT[i].load(Relaxed)).sum(),
-        ..VramSnapshot::default()
-    };
+    let mut snapshot = counter_snapshot();
     let Some(state) = guard.as_ref() else { return snapshot };
     for layout in &state.layouts {
         snapshot.active_heaps += layout.heaps.len();
@@ -1846,6 +2275,122 @@ pub(crate) fn report() {
         c[NO_HEAP],
         c[MORE_TILES],
     );
+    report_exempt();
+}
+
+#[cfg(test)]
+mod tenancy_tests {
+    use super::*;
+    use crate::barriers::{LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, WHOLE};
+
+    const UAV: u32 = LAYOUT_UNORDERED_ACCESS;
+    const MIP: fn(u32) -> [u32; 6] = |mip| [mip, 0, 0, 0, 0, 0];
+
+    fn sharing(shapes: &[[u32; 3]]) -> Vec<Tenancy> {
+        let n = shapes.len();
+        let rivals = (0..n).map(|i| (0..n).filter(|&j| j != i).collect()).collect();
+        seated(Tenants::new(rivals, |_| false), shapes)
+    }
+
+    fn seated(tenants: Tenants, shapes: &[[u32; 3]]) -> Vec<Tenancy> {
+        let tenants = Arc::new(tenants);
+        shapes.iter().enumerate().map(|(i, &shape)| Tenancy::new(tenants.clone(), i, shape)).collect()
+    }
+
+    struct List(u64, Arc<()>);
+
+    impl List {
+        fn new(id: u64) -> Self {
+            Self(id, Arc::new(()))
+        }
+
+        fn enter(&self, member: &Tenancy) -> Tenure {
+            member.enter(self.0, &Arc::downgrade(&self.1), WHOLE, UAV)
+        }
+    }
+
+    #[test]
+    fn a_member_keeps_its_pages_until_another_is_submitted_over_them() {
+        let [a, b] = &sharing(&[[1, 1, 1]; 2])[..] else { unreachable!() };
+        let first = List::new(1);
+        assert_eq!(first.enter(a), Tenure::Unknown);
+        a.settle(WHOLE, UAV);
+        a.settle(WHOLE, LAYOUT_SHADER_RESOURCE);
+        a.settle(WHOLE, LAYOUT_UNDEFINED);
+        assert_eq!(List::new(2).enter(a), Tenure::Own);
+        a.settle(WHOLE, UAV);
+        let third = List::new(3);
+        assert_eq!(third.enter(b), Tenure::Foreign);
+        b.settle(WHOLE, UAV);
+        assert_eq!(List::new(4).enter(a), Tenure::Foreign);
+    }
+
+    #[test]
+    fn one_list_orders_its_own_members() {
+        let [a, b] = &sharing(&[[1, 1, 1]; 2])[..] else { unreachable!() };
+        let list = List::new(1);
+        let _elsewhere = (List::new(2), List::new(3));
+        assert_eq!(_elsewhere.0.enter(b), Tenure::Unknown);
+        assert_eq!(list.enter(a), Tenure::Unknown);
+        assert_eq!(list.enter(a), Tenure::Own);
+        assert_eq!(list.enter(b), Tenure::Foreign);
+        assert_eq!(list.enter(a), Tenure::Foreign);
+        assert_eq!(list.enter(a), Tenure::Own);
+    }
+
+    #[test]
+    fn a_list_not_submitted_yet_leaves_the_owner_unknown_and_a_dropped_one_does_not() {
+        let [a, b] = &sharing(&[[1, 1, 1]; 2])[..] else { unreachable!() };
+        a.settle(WHOLE, UAV);
+        let open = List::new(1);
+        assert_eq!(open.enter(b), Tenure::Foreign);
+        assert_eq!(List::new(2).enter(a), Tenure::Unknown);
+        drop(open);
+        assert_eq!(List::new(3).enter(a), Tenure::Own);
+    }
+
+    #[test]
+    fn a_list_submitted_out_of_the_order_it_was_judged_in_is_not_believed_again() {
+        let [a, b] = &sharing(&[[1, 1, 1]; 2])[..] else { unreachable!() };
+        a.settle(WHOLE, UAV);
+        let (early, late) = (List::new(1), List::new(2));
+        assert_eq!(early.enter(a), Tenure::Own);
+        assert_eq!(late.enter(b), Tenure::Unknown);
+        let before = tenures_misjudged();
+        b.settle(WHOLE, UAV);
+        a.settle(WHOLE, UAV);
+        assert_eq!(tenures_misjudged() - before, 1);
+        assert_eq!(List::new(3).enter(a), Tenure::Unknown);
+    }
+
+    #[test]
+    fn each_mip_is_judged_by_its_own_last_owner() {
+        let [a, b] = &sharing(&[[2, 1, 1], [1, 1, 1]])[..] else { unreachable!() };
+        a.settle(WHOLE, UAV);
+        b.settle(WHOLE, UAV);
+        a.settle(MIP(0), UAV);
+        let enter = |sub| {
+            let list = List::new(9);
+            a.enter(9, &Arc::downgrade(&list.1), sub, UAV)
+        };
+        assert_eq!([MIP(0), MIP(1), WHOLE].map(enter), [Tenure::Own, Tenure::Foreign, Tenure::Unknown]);
+    }
+
+    #[test]
+    fn a_member_beside_a_buffer_is_never_judged() {
+        let rivals = vec![vec![1], vec![0], vec![]];
+        let members = seated(Tenants::new(rivals, |i| i == 1), &[[1, 1, 1]; 3]);
+        members[0].settle(WHOLE, UAV);
+        members[2].settle(WHOLE, UAV);
+        assert_eq!(List::new(1).enter(&members[0]), Tenure::Unknown);
+        assert_eq!(List::new(2).enter(&members[2]), Tenure::Own);
+    }
+
+    #[test]
+    fn rivals_are_the_members_on_a_common_tile_of_one_heap() {
+        let tiles = [(0, vec![0, 1, 2]), (0, vec![2, 3]), (0, vec![4]), (1, vec![2]), (0, vec![9, 1, 3])];
+        assert_eq!(rivals_of(&tiles), [vec![1, 4], vec![0, 4], vec![], vec![], vec![0, 1]]);
+    }
 }
 
 #[cfg(test)]
@@ -1975,47 +2520,12 @@ mod tiled_tests {
     }
 
     #[test]
-    fn pooled_uav_promotion_requires_a_concrete_clearable_target_and_enabled_switch() {
-        use windows::Win32::Graphics::Dxgi::Common::*;
-        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        let mut desc = texture(DXGI_FORMAT_R8G8B8A8_UNORM, uav);
-        desc.SampleDesc.Count = 1;
-        for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_UINT] {
-            desc.Format = format;
-            assert!(clearable_uav_format(&desc, true), "{format:?}");
-        }
-        for format in [DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_D32_FLOAT,
-            DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_NV12,
-            DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM, DXGI_FORMAT_UNKNOWN] {
-            desc.Format = format;
-            assert!(!clearable_uav_format(&desc, true), "{format:?}");
-        }
-        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        for disabled in ["0", "OFF", " false ", "no"] {
-            assert!(!clearable_uav_format(&desc, crate::perf_flags::flag_on_default_on(Some(disabled))));
-        }
-        desc.SampleDesc.Count = 4;
-        assert!(!clearable_uav_format(&desc, true));
-        desc.SampleDesc.Count = 1;
-        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        assert!(!clearable_uav_format(&desc, true));
-        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | uav;
-        assert!(!clearable_uav_format(&desc, true));
-        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | uav;
-        assert!(!clearable_uav_format(&desc, true));
-        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-        assert!(!clearable_uav_format(&desc, true));
-    }
-
-    #[test]
     fn tiled_gate_on_first_by_need_layout_requires_nvidia_and_tier_two() {
         let tier2 = D3D12_TILED_RESOURCES_TIER_2.0;
         let tier3 = D3D12_TILED_RESOURCES_TIER_3.0;
         let tier1 = D3D12_TILED_RESOURCES_TIER_1.0;
         for (budget, own) in [(14500, 4277), (11229, 2774)] {
-            let why = crate::cardmem::shares_by_need(true, budget << 20, own << 20, 0, false)
+            let why = crate::cardmem::shares_by_need(true, budget << 20, own << 20, 0, true)
                 .map(crate::cardmem::ShareNeed::why);
             let first = |vendor, tier| shared_backing(why, || tiled_gate(true, tier, vendor == 0x10de, false));
             assert_eq!(first(0x10de, tier2).map(|(_, tiled)| tiled), Some(true));
@@ -2023,7 +2533,7 @@ mod tiled_tests {
             assert_eq!(first(0x1002, tier2).map(|(_, tiled)| tiled), Some(false));
             assert_eq!(first(0x8086, tier2).map(|(_, tiled)| tiled), Some(false));
         }
-        let flagship = crate::cardmem::shares_by_need(true, 31419 << 20, 8000 << 20, 0, false)
+        let flagship = crate::cardmem::shares_by_need(true, 31419 << 20, 8000 << 20, 0, true)
             .map(crate::cardmem::ShareNeed::why);
         assert_eq!(shared_backing(flagship, || panic!("an unshared layout cannot tile")), None);
         assert!(!tiled_gate(false, tier2, true, false));
@@ -2393,6 +2903,231 @@ mod tiled_tests {
     }
 
     #[test]
+    fn rr_first_reflection_members_are_private_at_the_first_pool_layout() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+        let mut desc = texture(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        desc.Width = 2224;
+        desc.Height = 1248;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        let address = 0x7100_0000;
+        let object = 0x7200_0000;
+        let make = || Member::new(object, address + PAGE, desc, Box::default());
+        let mut state = State::default();
+        state.register(address, reflection_allocation(make));
+
+        let history = state.member_at(address, Some(object)).unwrap();
+        assert_eq!(history.exemption(&desc, true), Some(Exempt::Reflection));
+        assert_eq!(history.exemption(&desc, false), None);
+
+        state.unregister(address, object);
+        state.register(address, make());
+        let reused = state.member_at(address, Some(object)).unwrap();
+        assert_eq!(reused.exemption(&desc, true), None);
+    }
+
+    #[test]
+    fn registered_targets_of_every_reader_are_exempt_by_identity_until_released() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS as UAV, D3D12_RESOURCE_FLAGS};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R24G8_TYPELESS,
+            DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8G8_UNORM,
+        };
+        let _watch = crate::gbuffer::WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let depth: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        const FIRST: usize = 0x7300_0000;
+        let members = [
+            (DXGI_FORMAT_R8G8B8A8_UNORM, UAV, Exempt::Guide),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, UAV, Exempt::Guide),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, UAV, Exempt::Guide),
+            (DXGI_FORMAT_R32G8X24_TYPELESS, depth, Exempt::DepthStencil),
+            (DXGI_FORMAT_R24G8_TYPELESS, depth, Exempt::DepthStencil),
+            (DXGI_FORMAT_B8G8R8A8_UNORM, UAV, Exempt::WetCoat),
+            (DXGI_FORMAT_B8G8R8A8_TYPELESS, UAV, Exempt::WetCoat),
+            (DXGI_FORMAT_R16G16B16A16_TYPELESS, UAV, Exempt::PtStep1),
+            (DXGI_FORMAT_R8_TYPELESS, UAV, Exempt::PtStep1),
+            (DXGI_FORMAT_R16_FLOAT, UAV, Exempt::PtStep1),
+            (DXGI_FORMAT_R8_UINT, UAV, Exempt::PtStep1),
+            (DXGI_FORMAT_R8G8_UNORM, UAV, Exempt::PtStep1),
+            (DXGI_FORMAT_R32_UINT, UAV, Exempt::PtStep1),
+            (DXGI_FORMAT_R11G11B10_FLOAT, UAV, Exempt::PtStep1),
+            (DXGI_FORMAT_R16_UINT, UAV, Exempt::PtStep1),
+        ];
+        let ids: Vec<usize> = (0..members.len()).map(|i| FIRST + i).collect();
+        let found = |rr: bool| -> Vec<Option<Exempt>> {
+            ids.iter().zip(&members).map(|(&id, &(format, flags, _))| exempt_from_pool(id, &texture(format, flags), rr)).collect()
+        };
+        let small = texture(DXGI_FORMAT_R32G8X24_TYPELESS, depth);
+        assert!(small.Width < 512, "only identity can exempt these");
+        assert!(found(true).iter().all(Option::is_none));
+        register_rr_pt_targets(&ids);
+        assert!(crate::gbuffer::register_front_door_guides(FIRST, FIRST + 1, FIRST + 2));
+        let want: Vec<Option<Exempt>> = members.iter().map(|&(_, _, why)| Some(why)).collect();
+        assert_eq!(found(true), want);
+        assert_eq!(found(false), want, "a tracer without ray reconstruction reads them too");
+        assert_eq!(exempt_from_pool(FIRST + members.len(), &small, true), None);
+        assert_eq!(exempt_from_pool(0, &small, true), None);
+        crate::gbuffer::clear_front_door_guides();
+        for &id in &ids {
+            assert!(is_rr_pt_target(id));
+            gone(id, 0);
+            assert!(!is_rr_pt_target(id));
+        }
+        assert!(found(true).iter().all(Option::is_none), "an object made at a released address is not exempt");
+        register_rr_pt_targets(&ids[..2]);
+        assert_eq!(ids.iter().map(|&id| is_rr_pt_target(id)).filter(|&held| held).count(), 2);
+        register_rr_pt_targets(&[]);
+        assert!(ids.iter().all(|&id| !is_rr_pt_target(id)));
+    }
+
+    #[test]
+    fn full_size_depth_stencil_and_coat_targets_are_exempt_before_they_are_registered() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
+        let sized = |format, flags, width, height| {
+            D3D12_RESOURCE_DESC { Width: width, Height: height, DepthOrArraySize: 1, ..texture(format, flags) }
+        };
+        let (depth, target) = (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let why = |desc: &D3D12_RESOURCE_DESC, rr| exempt_from_pool(0x7400_0000, desc, rr);
+        let scene = sized(DXGI_FORMAT_R32G8X24_TYPELESS, depth, 2560, 1440);
+        let coats = [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_TYPELESS].map(|format| sized(format, target, 1712, 960));
+        assert_eq!(why(&scene, true), Some(Exempt::DepthStencil));
+        assert_eq!(why(&scene, false), None);
+        for coat in &coats {
+            assert_eq!(why(coat, true), Some(Exempt::WetCoat));
+            assert_eq!(why(coat, false), None);
+        }
+        for shared in [
+            sized(DXGI_FORMAT_D32_FLOAT, depth, 2560, 1440),
+            sized(DXGI_FORMAT_R32G8X24_TYPELESS, depth, 256, 256),
+            D3D12_RESOURCE_DESC { MipLevels: 5, ..scene },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 4, ..scene },
+            D3D12_RESOURCE_DESC { MipLevels: 5, ..coats[0] },
+            sized(DXGI_FORMAT_R16G16B16A16_FLOAT, target, 2560, 1440),
+        ] {
+            assert_eq!(why(&shared, true), None, "{:?} {}x{}", shared.Format, shared.Width, shared.Height);
+        }
+    }
+
+    #[test]
+    fn a_target_registered_after_it_was_shared_asks_for_a_bounded_number_of_resets() {
+        let table = RrPtTargets::new();
+        let shared = |count| move |_: [usize; RR_PT_TARGETS]| count;
+        let unasked = |_: [usize; RR_PT_TARGETS]| -> u64 { panic!("nothing to look at") };
+        assert_eq!(table.follow(true, unasked), Follow::Settled);
+        table.set(&[7, 8]);
+        assert_eq!(table.follow(false, unasked), Follow::Settled, "not looked at until something reads them");
+        assert_eq!(table.follow(true, |ids| { assert_eq!(ids[..3], [7, 8, 0]); 1 }), Follow::Reset);
+        assert_eq!(table.follow(true, unasked), Follow::Settled, "one reset for one look");
+        table.set(&[7, 8]);
+        assert_eq!(table.follow(true, unasked), Follow::Settled, "the same targets change nothing");
+
+        table.forget(7);
+        table.set(&[7, 8]);
+        assert_eq!(table.follow(true, shared(0)), Follow::Settled, "a new object at the old address is looked at again");
+        assert_eq!(table.follow(true, shared(0)), Follow::Settled);
+        assert_eq!(table.follow(true, unasked), Follow::Settled);
+
+        for want in [Follow::Reset, Follow::Reset, Follow::GaveUp, Follow::GaveUp] {
+            table.forget(8);
+            table.set(&[7, 8]);
+            assert_eq!(table.follow(true, shared(2)), want);
+        }
+    }
+
+    #[test]
+    fn a_shared_target_registered_live_has_its_own_memory_after_the_frame_reset() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        const HALF: usize = 1 << 20;
+        static BASE: AtomicUsize = AtomicUsize::new(0);
+        fn halves_share(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
+            let base = BASE.load(Relaxed);
+            out.extend((from..to).step_by(PAGE).map(|at| (at, [1, (at - base) % HALF])));
+            true
+        }
+        let made = |address: usize| {
+            let desc = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 256,
+                Height: 256,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut raw = std::ptr::null();
+            let made = crate::resource::create_at_address(
+                std::ptr::without_provenance::<u8>(8).cast(), address as u64, std::ptr::from_ref(&desc).cast(),
+                crate::barriers::LAYOUT_UNDEFINED, std::ptr::null(), &crate::resource::PAGEABLE_IIDS[0], &mut raw,
+            );
+            assert_eq!(made, 0);
+            unsafe { IUnknown::from_raw(raw.cast_mut().cast()) }
+        };
+        crate::cardmem::isolated_gpu_test_env(
+            concat!(module_path!(), "::a_shared_target_registered_live_has_its_own_memory_after_the_frame_reset"),
+            None,
+            &[("LARP_ALIAS_SHARE", Some("1"))],
+            || {
+                if crate::host::host().is_none() {
+                    eprintln!("skipped: no D3D12 host here");
+                    return;
+                }
+                let request = Box::leak(Box::new(0u8));
+                crate::upscaler::control::reset_hooked(std::ptr::from_mut(request) as usize);
+                let room = std::alloc::Layout::from_size_align(2 * HALF, PAGE).unwrap();
+                let base = unsafe { std::alloc::alloc_zeroed(room) } as usize;
+                BASE.store(base, Relaxed);
+                crate::regions::mapped_pages_from(halves_share);
+                let (kind, flags, protect) = crate::regions::POOL;
+                let title_places_the_pool = || crate::regions::reserved(base, 2 * HALF, kind, flags, protect, false);
+                let pooled = |object: &IUnknown| crate::resource::host_copy(object.as_raw().cast()).expect("host copy").pooled();
+
+                title_places_the_pool();
+                let [target, sibling] = [base, base + HALF].map(made);
+                assert!(pooled(&target) && pooled(&sibling));
+                register_rr_pt_targets(&[target.as_raw() as usize]);
+                unpool_rr_pt_targets(false);
+                crate::upscaler::control::render_frame_begins(1);
+                assert_eq!(*request, 0, "nothing reads the target yet");
+                unpool_rr_pt_targets(true);
+                crate::upscaler::control::render_frame_begins(2);
+                assert_eq!(*request, 1);
+                assert_eq!(vram_snapshot().rr_pt_shared, 1);
+
+                *request = 0;
+                crate::upscaler::control::resetting();
+                let released = target.as_raw() as usize;
+                drop((target, sibling));
+                assert!(!is_rr_pt_target(released));
+                title_places_the_pool();
+                let [target, sibling, other] = [base, base + HALF, base + HALF / 2].map(made);
+                register_rr_pt_targets(&[target.as_raw() as usize]);
+                assert!(!pooled(&target) && pooled(&sibling) && pooled(&other));
+                for frame in 3..6 {
+                    unpool_rr_pt_targets(true);
+                    crate::upscaler::control::render_frame_begins(frame);
+                }
+                assert_eq!(*request, 0);
+                let snapshot = vram_snapshot();
+                let [copies, bytes] = snapshot.exempt[Exempt::PtStep1 as usize];
+                assert!(copies == 1 && bytes >= 256 * 256 * 8, "{copies} {bytes}");
+                assert_eq!((snapshot.rr_pt_shared, snapshot.rr_pt_resets), (1, 1));
+
+                drop((target, sibling, other));
+                title_places_the_pool();
+                crate::dlss::ask_upscaler(Some(crate::dlss::DLSS_RR));
+                let history = reflection_allocation(|| made(base));
+                let sibling = made(base + HALF);
+                let other = made(base + HALF / 2);
+                assert!(!pooled(&history) && pooled(&sibling) && pooled(&other));
+                assert_eq!(vram_snapshot().exempt[Exempt::Reflection as usize][0], 1);
+            },
+        );
+    }
+
+    #[test]
     fn two_hdr_members_kept_from_a_third_never_share_tiles_with_each_other() {
         let (a, b, c) = (0, 1, 2);
         let descs = vec![
@@ -2755,24 +3490,24 @@ mod tiled_hardware_tests {
         let uav_only = rt_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 2224, 1248, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 
         // When RR is enabled: full-res RGBA8 RT guide targets are exempted so pooled == false.
-        assert!(exempt_from_pool(0x1000, &guide_unorm, true));
-        assert!(exempt_from_pool(0x1000, &guide_srgb, true));
-        assert!(exempt_from_pool(0x1000, &guide_typeless, true));
+        assert_eq!(exempt_from_pool(0x1000, &guide_unorm, true), Some(Exempt::GuideShaped));
+        assert_eq!(exempt_from_pool(0x1000, &guide_srgb, true), Some(Exempt::GuideShaped));
+        assert_eq!(exempt_from_pool(0x1000, &guide_typeless, true), Some(Exempt::GuideShaped));
         // Non-guide members stay eligible for shared alias-pool packing.
-        assert!(!exempt_from_pool(0x1000, &motion_rg16f, true));
-        assert!(!exempt_from_pool(0x1000, &depth, true));
-        assert!(!exempt_from_pool(0x1000, &tiny_rt, true));
-        assert!(!exempt_from_pool(0x1000, &uav_only, true));
+        assert_eq!(exempt_from_pool(0x1000, &motion_rg16f, true), None);
+        assert_eq!(exempt_from_pool(0x1000, &depth, true), None);
+        assert_eq!(exempt_from_pool(0x1000, &tiny_rt, true), None);
+        assert_eq!(exempt_from_pool(0x1000, &uav_only, true), None);
         // When RR is disabled (DLSS-SR / FSR / XeSS / Own): zero exemptions.
-        assert!(!exempt_from_pool(0x1000, &guide_unorm, false));
-        assert!(!exempt_from_pool(0x1000, &guide_srgb, false));
-        assert!(!exempt_from_pool(0x1000, &guide_typeless, false));
+        assert_eq!(exempt_from_pool(0x1000, &guide_unorm, false), None);
+        assert_eq!(exempt_from_pool(0x1000, &guide_srgb, false), None);
+        assert_eq!(exempt_from_pool(0x1000, &guide_typeless, false), None);
 
         // Live SR->RR toggle safety: when rr_capable() is true (even if booted in SR), full-res RGBA8 RT targets
         // remain unpooled before gbuffer::guide_slot has even registered them.
         crate::dlss::ask_upscaler(Some(crate::dlss::DLSS_RR));
         assert!(crate::dlss::rr_capable());
-        assert!(exempt_from_pool(0x9999, &guide_unorm, crate::dlss::rr_capable()));
+        assert_eq!(exempt_from_pool(0x9999, &guide_unorm, crate::dlss::rr_capable()), Some(Exempt::GuideShaped));
         crate::dlss::ask_upscaler(None);
     }
 }

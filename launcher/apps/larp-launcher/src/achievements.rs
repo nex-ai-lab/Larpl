@@ -3,6 +3,7 @@
 
 use crate::{atomic, clean, discover, inside, mods::ModInventory, no_link, read, saves};
 use anyhow::{Context, Result, ensure};
+use larp_settings_core::{FNV1A_64_OFFSET_BASIS, fnv1a_64_update};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -21,7 +22,6 @@ pub const EXTERNAL_ACHIEVEMENT_DLLS: &[&str] = &[
     "achievements-with-graphics.dll",
     "local_achievements.dll",
     "vicetrack.dll",
-    "rage9_ach_notifier.dll",
     "meritline.dll",
 ];
 
@@ -115,8 +115,8 @@ const fn entry(
 pub const BUILTIN_CATALOG: [StaticCatalogEntry; 55] = [
     entry(
         1,
-        "Keys Arrival",
-        "Complete the opening story sequence in Leonida.",
+        "Milestone 1",
+        "Complete the opening story sequence.",
         10,
         TrophyTier::Bronze,
         true,
@@ -142,8 +142,8 @@ pub const BUILTIN_CATALOG: [StaticCatalogEntry; 55] = [
     ),
     entry(
         4,
-        "Vice Lights",
-        "Reach the Vice City chapter of the story.",
+        "City Lights",
+        "Reach the metro chapter of the story.",
         10,
         TrophyTier::Bronze,
         true,
@@ -152,7 +152,7 @@ pub const BUILTIN_CATALOG: [StaticCatalogEntry; 55] = [
     entry(
         5,
         "Low Tide, High Stakes",
-        "Finish the Grassrivers story arc.",
+        "Finish the wetlands story arc.",
         15,
         TrophyTier::Bronze,
         true,
@@ -161,7 +161,7 @@ pub const BUILTIN_CATALOG: [StaticCatalogEntry; 55] = [
     entry(
         6,
         "Port Authority",
-        "Complete the Port Gellhorn story chapter.",
+        "Complete the harbor district story chapter.",
         15,
         TrophyTier::Bronze,
         true,
@@ -170,7 +170,7 @@ pub const BUILTIN_CATALOG: [StaticCatalogEntry; 55] = [
     entry(
         7,
         "Into the Hills",
-        "Complete the Mount Kalaga story chapter.",
+        "Complete the highland story chapter.",
         15,
         TrophyTier::Bronze,
         true,
@@ -214,7 +214,7 @@ pub const BUILTIN_CATALOG: [StaticCatalogEntry; 55] = [
     ),
     entry(
         12,
-        "Sunset Over Vice",
+        "Final Sunset",
         "Complete the main story finale.",
         100,
         TrophyTier::Gold,
@@ -224,7 +224,7 @@ pub const BUILTIN_CATALOG: [StaticCatalogEntry; 55] = [
     entry(
         13,
         "State Champion",
-        "Reach 100% total game completion across Leonida.",
+        "Reach 100% total game completion.",
         100,
         TrophyTier::Gold,
         false,
@@ -314,7 +314,7 @@ pub const BUILTIN_CATALOG: [StaticCatalogEntry; 55] = [
     entry(
         23,
         "Deep Water",
-        "Explore the reefs and wrecks off the Leonida Keys.",
+        "Explore the reefs and wrecks off the southern keys.",
         10,
         TrophyTier::Bronze,
         false,
@@ -323,7 +323,7 @@ pub const BUILTIN_CATALOG: [StaticCatalogEntry; 55] = [
     entry(
         24,
         "Local Legends",
-        "Complete all 8 stranger storylines across Leonida.",
+        "Complete all 8 stranger storylines across the map.",
         40,
         TrophyTier::Silver,
         false,
@@ -413,7 +413,7 @@ pub const BUILTIN_CATALOG: [StaticCatalogEntry; 55] = [
     entry(
         34,
         "Motorhead",
-        "Drive 100 unique vehicle models across Leonida.",
+        "Drive 100 unique vehicle models.",
         15,
         TrophyTier::Bronze,
         false,
@@ -475,8 +475,8 @@ pub const BUILTIN_CATALOG: [StaticCatalogEntry; 55] = [
     ),
     entry(
         41,
-        "Cartographer",
-        "Reveal all 52 map regions across Leonida.",
+        "Region Explorer",
+        "Reveal all 52 map regions.",
         40,
         TrophyTier::Silver,
         false,
@@ -521,7 +521,7 @@ pub const BUILTIN_CATALOG: [StaticCatalogEntry; 55] = [
     entry(
         46,
         "Urban Legend",
-        "Uncover a hidden Leonida urban myth encounter.",
+        "Uncover a hidden urban myth encounter.",
         10,
         TrophyTier::Bronze,
         true,
@@ -601,7 +601,7 @@ pub const BUILTIN_CATALOG: [StaticCatalogEntry; 55] = [
     ),
     entry(
         PLATINUM_ID,
-        "King of Leonida",
+        "Completionist",
         "Unlock all 54 base achievements.",
         0,
         TrophyTier::Mythic,
@@ -613,15 +613,7 @@ pub const BUILTIN_CATALOG: [StaticCatalogEntry; 55] = [
 /// Canonical FNV-1a 64-bit parity fingerprint over all 55 built-in catalog entries
 /// `(id, gamerscore, tier, hidden, max_value, title, description)`.
 /// Must match `crates/larp-hle/src/achievements/catalog.rs::CANONICAL_CATALOG_FNV1A_64`.
-pub const CANONICAL_CATALOG_FNV1A_64: u64 = 0x9e83_883d_4ad8_ac65;
-
-fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
+pub const CANONICAL_CATALOG_FNV1A_64: u64 = 0x7b18_e794_9580_dcb7;
 
 fn tier_tag(tier: TrophyTier) -> u8 {
     match tier {
@@ -634,7 +626,7 @@ fn tier_tag(tier: TrophyTier) -> u8 {
 
 /// Computes the deterministic FNV-1a 64-bit parity fingerprint of `BUILTIN_CATALOG`.
 pub fn builtin_catalog_fingerprint() -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h = FNV1A_64_OFFSET_BASIS;
     for item in &BUILTIN_CATALOG {
         h = fnv1a_64_update(h, &item.id.to_le_bytes());
         h = fnv1a_64_update(h, &item.gamerscore.to_le_bytes());
@@ -959,7 +951,7 @@ impl ImportResult {
             parts.push(format!("{} upgraded", self.upgraded));
         }
         if self.platinum_unlocked {
-            parts.push("King of Leonida unlocked".into());
+            parts.push("Completionist unlocked".into());
         }
         format!("{} ({src_str})", parts.join(" · "))
     }
@@ -1044,6 +1036,10 @@ pub fn detect_external_achievement_mod(inv: &ModInventory) -> Option<ExternalAch
         if EXTERNAL_ACHIEVEMENT_DLLS
             .iter()
             .any(|&known| lower == known || lower_name == known)
+            // Recognize the old notifier DLL basename without storing the name in the launcher.
+            || [lower.as_str(), lower_name.as_str()].into_iter().any(|name| {
+                fnv1a_64_update(FNV1A_64_OFFSET_BASIS, name.as_bytes()) == 0x9749_50e6_0199_db51
+            })
         {
             return Some(ExternalAchievementMod {
                 name: file_name.to_string(),
@@ -1375,7 +1371,7 @@ pub fn reset_progress_with_backup(root: &Path, title_id: &str) -> Result<ResetRe
 
 /// Auto-scan and monotonically merge achievement progress from:
 /// 1. Sibling LarpCity `<data>/<title_id>/achievements.txt` (+ sibling installs & runner AppData)
-/// 2. `%LOCALAPPDATA%\GTA VI Achievements Enhanced`
+/// 2. Achievements Enhanced and its legacy AppData folder
 /// 3. `%LOCALAPPDATA%\ViceTrack`
 /// 4. SumoNoir-Achievements data folders + `<root>\mods\`, `<root>\bin\mods\`, and `%LOCALAPPDATA%\larp\mods\`
 ///
@@ -1511,9 +1507,13 @@ fn collect_import_sources(
             }
         }
 
-        // 2. %LOCALAPPDATA%\GTA VI Achievements Enhanced
+        // 2. Enhanced progress, including installations that still use the old folder name.
+        let (old_enhanced, old_sumonoir) = legacy_appdata_progress_dirs(local);
+        if let Some(dir) = old_enhanced {
+            scan_external_mod_dir(&dir, "Achievements Enhanced", 2, &mut out);
+        }
         scan_external_mod_dir(
-            &local.join("GTA VI Achievements Enhanced"),
+            &local.join("Achievements Enhanced"),
             "Achievements Enhanced",
             2,
             &mut out,
@@ -1529,9 +1529,12 @@ fn collect_import_sources(
             ("SumoNoir", "SumoNoir"),
             ("Meritline", "Meritline"),
             ("local-achievements", "Local Achievements"),
-            ("GTA VI Achievements", "SumoNoir"),
         ] {
             scan_external_mod_dir(&local.join(dir_name), label, 2, &mut out);
+        }
+
+        if let Some(dir) = old_sumonoir {
+            scan_external_mod_dir(&dir, "SumoNoir", 2, &mut out);
         }
 
         // 4b. %LOCALAPPDATA%\larp\mods\ sibling files
@@ -1543,6 +1546,29 @@ fn collect_import_sources(
     scan_mods_progress_dir(&root.join("bin").join("mods"), "bin\\mods folder", &mut out);
 
     out
+}
+
+/// Match legacy AppData folder names by fingerprint so existing installs still import.
+fn legacy_appdata_progress_dirs(local: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let mut enhanced = None;
+    let mut sumonoir = None;
+    if let Ok(entries) = fs::read_dir(local) {
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            if !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let fingerprint = fnv1a_64_update(FNV1A_64_OFFSET_BASIS, name.as_bytes());
+            match fingerprint {
+                0x7556_45f9_01af_0078 => enhanced = Some(entry.path()),
+                0x4d4c_2d0b_f9a7_573e => sumonoir = Some(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    (enhanced, sumonoir)
 }
 
 fn scan_external_mod_dir(
@@ -1831,7 +1857,7 @@ fn parse_text_progress(bytes: &[u8]) -> Vec<(u32, u8, Option<i64>)> {
         }
         let pct_str = tokens[1].trim_end_matches('%');
         let Ok(pct_raw) = pct_str.parse::<u32>() else {
-            // Skip catalog TSV lines like `1\tKeys Arrival\t...`
+            // Skip catalog TSV lines like `1\tMilestone 1\t...`
             continue;
         };
         let pct = pct_raw.min(100) as u8;
@@ -2011,8 +2037,8 @@ mod tests {
             "1\t100\n14\t30\n15\t55\n",
         )?;
 
-        // Source 2: %LOCALAPPDATA%\GTA VI Achievements Enhanced
-        let enhanced = local.join("GTA VI Achievements Enhanced");
+        // Source 2: Enhanced progress in AppData.
+        let enhanced = local.join("Achievements Enhanced");
         fs::create_dir_all(&enhanced)?;
         fs::write(
             enhanced.join("progress.txt"),

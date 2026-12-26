@@ -45,7 +45,7 @@ mod tests {
     fn the_master_build_seeds_its_frontier_draws_and_every_quad_was_drawn() {
         let drawn = keys(XBOX_SERIES_MASTER.drawn);
         let quads = keys(XBOX_SERIES_MASTER.quads);
-        assert_eq!((drawn.len(), quads.len()), (2403, 283));
+        assert_eq!((drawn.len(), quads.len()), (2738, 283));
         assert!(
             drawn
                 .binary_search(&"fe82fb68eae0270d80818df967132d79")
@@ -59,5 +59,31 @@ mod tests {
             master.map(|b| b.seed_pipelines.drawn),
             Some(XBOX_SERIES_MASTER.drawn)
         );
+    }
+
+    #[test]
+    fn warmup_seeds_the_live_drive_pipeline_misses() {
+        let drawn = keys(XBOX_SERIES_MASTER.drawn);
+        for key in [
+            "bc623e9edd365ab8a299eacb98f8da37",
+            "01f40f9eab16dfbed3305ce6cffb8d24",
+            "6bc0fbac01fd06c27f9087a5d55bd1e9",
+            "ff1c56979296f364a60e3d9e075e7cec",
+        ] {
+            assert!(drawn.binary_search(&key).is_ok(), "missing live drive pipeline {key}");
+        }
+    }
+
+    #[test]
+    fn warmup_seeds_the_morning_route_pipeline_misses() {
+        let drawn = keys(XBOX_SERIES_MASTER.drawn);
+        for key in [
+            "8f30f466eb8359322775c4eb27f9505c",
+            "92bcebe1f2ecaef9522b80e22d54cdab",
+            "6bf5f8b7e4173f7e8cfcc7b90ea4761b",
+            "de90a147fb923e15d4c23fa0e71efd94",
+        ] {
+            assert!(drawn.binary_search(&key).is_ok(), "missing route pipeline {key}");
+        }
     }
 }

@@ -1,5 +1,5 @@
 //! Wave C Lane 4 (Vodka Bucket D) verification, 2,527-corpus `dxv` gate,
-//! and 16-target `sm_120` SASS dump harness.
+//! and 16-target `gpu_host` (`sm_120`) SASS dump harness.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,15 +32,15 @@ const WAVEC_TARGETS: &[&str] = &[
 ];
 
 fn corpus_dir() -> PathBuf {
-    PathBuf::from("./shader-corpus")
+    PathBuf::from("./fixtures/p0-flm3-diff/shader-db-backtest/corpus")
 }
 
 fn dxc_path() -> PathBuf {
-    PathBuf::from("dxc")
+    PathBuf::from("./fixtures/tools/dxc/bin/dxc")
 }
 
 fn dxv_path() -> PathBuf {
-    PathBuf::from("dxv")
+    PathBuf::from("./fixtures/tools/dxc/bin/dxv")
 }
 
 fn find_by_prefix(dir: &Path, prefix: &str) -> Option<(String, PathBuf)> {
@@ -85,7 +85,7 @@ fn dxv_validate(dxil: &[u8], tag: &str) -> Result<(), String> {
     std::fs::write(&tmp, dxil).map_err(|e| format!("write {tag}: {e}"))?;
     let out = Command::new(&dxv)
         .arg(&tmp)
-        .env("LD_LIBRARY_PATH", "")
+        .env("LD_LIBRARY_PATH", "./fixtures/tools/dxc/lib")
         .output()
         .map_err(|e| format!("exec dxv {tag}: {e}"))?;
     let _ = std::fs::remove_file(&tmp);
@@ -122,7 +122,7 @@ fn dump_ir_metrics(dxil: &[u8], tag: &str) -> Result<(IrMetrics, String), String
     std::fs::write(&tmp, dxil).map_err(|e| format!("write {tag}: {e}"))?;
     let out = Command::new(&dxc)
         .args(["-dumpbin", tmp.to_str().unwrap()])
-        .env("LD_LIBRARY_PATH", "")
+        .env("LD_LIBRARY_PATH", "./fixtures/tools/dxc/lib")
         .output()
         .map_err(|e| format!("exec dxc {tag}: {e}"))?;
     let _ = std::fs::remove_file(&tmp);
@@ -226,8 +226,8 @@ fn wavec_bucket_d_key_targets_and_dedup_discards() {
 }
 
 #[test]
-#[ignore = "dumps 16 Wave C targets + IR metrics for sm_120 SASS runner"]
-fn wavec_bucket_d_dump_16_targets_for_sm120() {
+#[ignore = "dumps 16 Wave C targets + IR metrics for gpu_host nv-sass-runner"]
+fn wavec_bucket_d_dump_16_targets_for_gpu_host() {
     let dir = corpus_dir();
     assert!(dir.exists(), "corpus dir missing");
     init_nvidia_host();

@@ -1,0 +1,28 @@
+[meta]
+console = "series-x"
+launcher_preset = "series_x"
+launcher_preset_settings = "c1d202d9b424bf434d81b38eaf93f01649196a512f5033a91217f40d6d96fc0a"
+profile = "series_x"
+
+[graphics]
+aniso_16 = true
+dlss_preset = "default"
+fg_backend = "auto"
+fg_multiplier = "2x"
+hair_tile_shadows = true
+latency_mode = "reflex_boost"
+low_memory = "auto"
+rain_fix = true
+ray_reconstruction = false
+rr_mode = "default"
+rr_rt_blend = "off"
+rt_gi_ultra = false
+rt_ultra = "off"
+stream_budget = 0
+tree_tessellation = false
+ui_half = "default"
+upscaler = "dlss"
+upscaler_mode = "quality"
+vram_limit = "off"
+water_disturber_order = true
+weather_fix = true

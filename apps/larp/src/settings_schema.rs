@@ -507,7 +507,7 @@ mod tests {
             assert_eq!(r.get("ini").map(|i| matches!(i, Json::Map(m) if m["file"] == Json::from("ui"))), Some(true));
         }
         assert_eq!(row("exposure")["default"], Json::from("0.0"));
-        assert_eq!(row("rr_preset")["default"], Json::from("f"));
+        assert_eq!(row("rr_preset")["default"], Json::from("e"));
         assert_eq!(row("upscaler")["default"], Json::Null);
         let budget = row("stream_budget");
         assert_eq!((budget.get("env"), &budget["default"]), (None, &Json::Null));

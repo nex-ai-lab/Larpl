@@ -3,9 +3,15 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(not(feature = "runtime-shader-compiler"))]
+extern crate larp_shader_abi as larp_shader;
+
 mod advisor;
 mod agility;
+mod buffer_deadline;
 mod census;
+mod constant_slab;
+mod constant_uploads;
 mod copyback;
 #[cfg(windows)]
 mod cpu_guard;
@@ -13,6 +19,7 @@ mod first_person_fov;
 mod hair;
 mod heap_events;
 mod hooks;
+mod frustum;
 mod host_name;
 mod hud_virtual;
 mod inspect;
@@ -21,7 +28,9 @@ mod letterbox;
 mod mips;
 mod mods;
 #[cfg(windows)]
-mod nvprofile;
+pub mod nvprofile;
+mod pc_binds;
+mod phone_exposure;
 mod pieces;
 mod poolfix;
 mod poolfull;
@@ -36,9 +45,11 @@ mod shader_cert;
 mod bench_route;
 mod spawn_spot;
 mod subrender;
+mod sunshadow;
 mod thread_policy;
 mod title_opt;
 mod tupdate_trace;
+#[cfg(feature = "runtime-shader-compiler")]
 mod translate;
 mod vehfree;
 mod vehlock;
@@ -572,11 +583,17 @@ fn main() -> Result<()> {
             missing,
         } => census::run(paths, strict, missing),
         Command::LibExports { lib, list } => inspect::lib_exports(&lib, list),
+        #[cfg(not(feature = "runtime-shader-compiler"))]
+        Command::ShaderInfo { .. } | Command::Translate { .. } | Command::Sites { .. } => {
+            anyhow::bail!("this build has no shader translator (it was built without `runtime-shader-compiler`)")
+        }
+        #[cfg(feature = "runtime-shader-compiler")]
         Command::ShaderInfo {
             paths,
             verbose,
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
+        #[cfg(feature = "runtime-shader-compiler")]
         Command::Translate {
             paths,
             validate,
@@ -591,6 +608,7 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
+        #[cfg(feature = "runtime-shader-compiler")]
         Command::Sites { paths, out, listed, only, verbose, dump, check, alone, jobs } => {
             let out = match out.or_else(sites_folder) {
                 Some(out) => out,
@@ -904,6 +922,7 @@ mod tests {
 }
 
 /// Where the user's own sites entries are kept: `sites` in the data folder.
+#[cfg(feature = "runtime-shader-compiler")]
 fn sites_folder() -> Option<PathBuf> {
     larp_core::Config::load().ok().map(|cfg| cfg.data_dir.join("sites"))
 }
@@ -964,6 +983,7 @@ fn scans_report_a_missing_root_even_when_another_exists() {
 }
 
 /// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other LARP switches do.
+#[cfg(any(test, feature = "runtime-shader-compiler"))]
 fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
     value.and_then(|value| value.trim().parse().ok())
 }

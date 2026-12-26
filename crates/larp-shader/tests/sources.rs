@@ -4,6 +4,11 @@ use std::path::{Path, PathBuf};
 #[allow(dead_code)]
 #[path = "../build_normalize.rs"]
 mod normalize;
+#[allow(dead_code)]
+#[path = "../../larp-shader-abi/stock_parity.rs"]
+mod stock_parity;
+
+const RR_VARIANT_SOURCE: &str = "emit/distant_shadow.rs";
 
 fn source_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -17,14 +22,16 @@ fn source_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn all_sources() -> BTreeMap<String, String> {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    source_files(&src, &mut files);
-    files
-        .iter()
-        .map(|path| {
-            let name = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
-            (name, std::fs::read_to_string(path).unwrap())
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    [("", manifest.join("src")), ("abi/", manifest.join("../larp-shader-abi/src"))]
+        .into_iter()
+        .flat_map(|(prefix, src)| {
+            let mut files = Vec::new();
+            source_files(&src, &mut files);
+            files.into_iter().map(move |path| {
+                let name = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                (format!("{prefix}{name}"), std::fs::read_to_string(&path).unwrap())
+            })
         })
         .collect()
 }
@@ -41,6 +48,7 @@ fn translator_digest(files: &BTreeMap<String, String>) -> [u8; 32] {
 fn test_only_modules(name: &str, text: &str) -> Vec<String> {
     let dir = match name.strip_suffix(".rs") {
         Some("lib") => String::new(),
+        Some("abi/lib") => "abi/".to_owned(),
         Some(stem) if stem.ends_with("/mod") => stem.trim_end_matches("mod").to_owned(),
         Some(stem) => format!("{stem}/"),
         None => return Vec::new(),
@@ -124,7 +132,10 @@ fn include_targets_are_data_and_path_modules_are_translator_code() {
         let tokens = normalize::code_tokens(&files[name]);
         for target in include_targets(&tokens) {
             let target = resolve(name, &target);
-            assert!(data.contains(&target.as_str()), "{name} includes {target}, which is not a data source");
+            assert!(
+                data.contains(&target.as_str()) || target == RR_VARIANT_SOURCE,
+                "{name} includes {target}, which is not a data source"
+            );
         }
         for target in literal_after(&tokens, &["#", "[", "path", "="]) {
             let target = resolve(name, &target);
@@ -177,13 +188,49 @@ fn no_location_macros_in_translator_code() {
 #[test]
 fn translator_digests_match_the_normalized_sources_on_disk() {
     let files = all_sources();
-    assert_eq!(translator_digest(&files), larp_shader::TRANSLATOR_DIGEST);
-    let scoped: Vec<&str> = larp_shader::SCOPED_DIGESTS.iter().map(|(n, _)| *n).collect();
+    assert_eq!(translator_digest(&files), larp_shader_abi::TRANSLATOR_SOURCE_DIGEST);
+    let scoped: Vec<&str> = larp_shader_abi::SCOPED_SOURCE_DIGESTS.iter().map(|(n, _)| *n).collect();
     assert_eq!(scoped, larp_shader::scoped_sources());
-    for (name, digest) in larp_shader::SCOPED_DIGESTS {
-        let input = normalize::digest_input(normalize::SCOPED_DOMAIN, [(*name, files[*name].as_str())]);
+    for (name, digest) in larp_shader_abi::SCOPED_SOURCE_DIGESTS {
+        let core = larp_shader::sources().iter().map(|&n| (n, files[n].as_str()));
+        let input = normalize::scoped_input(name, &files[*name], core);
         assert_eq!(blake3::hash(&input).as_bytes(), digest, "{name}");
     }
+}
+
+#[test]
+fn stock_keys_are_the_ones_the_parity_record_gives_these_sources() {
+    let (translator, scoped) = stock_parity::stock_digests(
+        &stock_parity::PROVEN,
+        larp_shader_abi::TRANSLATOR_SOURCE_DIGEST,
+        &larp_shader_abi::DATA_DIGEST,
+        larp_shader_abi::SCOPED_SOURCE_DIGESTS.iter().copied().filter(|(name, _)| *name != RR_VARIANT_SOURCE).collect(),
+    );
+    assert_eq!(translator, larp_shader::TRANSLATOR_DIGEST);
+    assert_eq!(scoped, larp_shader::SCOPED_DIGESTS);
+}
+
+#[test]
+fn a_parity_record_serves_only_the_exact_sources_it_was_proven_for() {
+    let (translator, data) = ([1; 32], [2; 32]);
+    let scoped = vec![("a.rs", [3; 32]), ("b.rs", [4; 32])];
+    let proven = stock_parity::StockParity {
+        inputs: stock_parity::inputs_digest(&translator, &data, &scoped).leak(),
+        translator: "0505050505050505050505050505050505050505050505050505050505050505",
+        scoped: &[("b.rs", "0606060606060606060606060606060606060606060606060606060606060606")],
+    };
+    let served = |translator, data, scoped: &Vec<_>| stock_parity::stock_digests(&proven, translator, &data, scoped.clone());
+    assert_eq!(served(translator, data, &scoped), ([5; 32], vec![("a.rs", [3; 32]), ("b.rs", [6; 32])]));
+
+    assert_eq!(served([9; 32], data, &scoped), ([9; 32], scoped.clone()));
+    assert_eq!(served(translator, [9; 32], &scoped), (translator, scoped.clone()));
+    for at in 0..scoped.len() {
+        let mut edited = scoped.clone();
+        edited[at].1[31] ^= 1;
+        assert_eq!(served(translator, data, &edited), (translator, edited));
+    }
+    let shorter = scoped[..1].to_vec();
+    assert_eq!(served(translator, data, &shorter), (translator, shorter));
 }
 
 #[test]
@@ -293,7 +340,7 @@ fn a_rules_data_edit_leaves_the_translator_digest() {
     let text = edited.get_mut(data).unwrap();
     *text = text.replacen("&[", "&[\n    0x0123456789abcdef,", 1);
     assert_ne!(edited[data], files[data]);
-    assert_eq!(translator_digest(&edited), larp_shader::TRANSLATOR_DIGEST);
+    assert_eq!(translator_digest(&edited), larp_shader_abi::TRANSLATOR_SOURCE_DIGEST);
 }
 
 #[test]
@@ -314,7 +361,7 @@ fn a_tune_table_entries_edit_leaves_the_translator_digest() {
     let text = edited.get_mut(data).unwrap();
     *text = text.replacen("&[", "&[\n    (0x0123_4567_89ab_cdef, TUNE_NO_PRESSURE_HOIST),", 1);
     assert_ne!(edited[data], files[data]);
-    assert_eq!(translator_digest(&edited), larp_shader::TRANSLATOR_DIGEST);
+    assert_eq!(translator_digest(&edited), larp_shader_abi::TRANSLATOR_SOURCE_DIGEST);
 }
 
 #[test]
@@ -338,4 +385,51 @@ fn tracing_log_edits_leave_shader_cache_digest_unchanged() {
         "fn open(x: u32) { tracing::info!(\"msg\"); let y = x + 1; }",
         "fn open(x: u32) { tracing::info!(\"msg\"); let y = x + 2; }"
     ));
+}
+
+#[test]
+fn hooks_rekey_only_the_scope_they_are_marked_for() {
+    let modules = [
+        ("window shader", "emit/window_rooms.rs"),
+        ("probe light", "emit/by_hash/gi_probes.rs"),
+        ("probe activation", "emit/by_hash/gi_probe_activation.rs"),
+    ];
+    let keys = |source: &str, module: &str, body: &str| {
+        let core = [("emit/lower.rs", source)];
+        (
+            normalize::digest_input(normalize::TRANSLATOR_DOMAIN, core),
+            normalize::scoped_input(module, body, core),
+        )
+    };
+    for (k, (scope, module)) in modules.into_iter().enumerate() {
+        let other = modules[(k + 1) % modules.len()].1;
+        let source = format!("common();\n// BEGIN {scope} scope\nhook();\n// END {scope} scope\n");
+        let changed = source.replace("hook()", "changed()");
+        let (global, local) = keys(&source, module, "fn hook() {}");
+        assert_eq!(global, keys("common();", module, "fn hook() {}").0);
+        let (same, edited) = keys(&changed, module, "fn hook() {}");
+        assert_eq!(global, same);
+        assert_ne!(local, edited);
+        assert_eq!(keys(&source, other, "fn hook() {}").1, keys(&changed, other, "fn hook() {}").1);
+        let (same, edited) = keys(&source, module, "fn hook() { new_rule(); }");
+        assert_eq!(global, same);
+        assert_ne!(local, edited);
+        let (edited, same) = keys(&source.replace("common()", "other()"), module, "fn hook() {}");
+        assert_ne!(global, edited);
+        assert_eq!(local, same);
+    }
+}
+
+#[test]
+fn every_inline_pair_reaches_the_translator_digest() {
+    const PAIRS: &str = "emit/pc_inline_pairs.rs";
+    let mut files = all_sources();
+    let table = files[PAIRS].clone();
+    let rows: Vec<&str> = table.lines().filter(|line| line.trim_start().starts_with("(0x")).collect();
+    assert_eq!(rows.len(), larp_shader::emit::PC_INLINE_PAIRS.len());
+    let mut digests = BTreeSet::from([translator_digest(&files)]);
+    for row in rows {
+        files.insert(PAIRS.to_owned(), table.replacen(row, &row.replacen("0x", "0x1", 1), 1));
+        assert!(digests.insert(translator_digest(&files)), "{row}");
+    }
 }
