@@ -1,19 +1,18 @@
 name: compare
 on: { push: { branches: [gtx16-check] } }
-permissions: { contents: read }
+permissions: { contents: read, actions: read }
 env:
   CARGO_TERM_COLOR: never
   NO_COLOR: 1
   BASE_URL: https://github.com/larp-more-better/larp-more-better/releases/download/v0.9.0/LarpMoreBetter-0.9.0-Moonshot.zip
 jobs:
-  suite:
+  repeat:
     runs-on: windows-latest
-    timeout-minutes: 120
-    strategy: { fail-fast: false, matrix: { include: [ { name: official, ref: 356917d0473bf02dd036748d9c19a9d569d8081b }, { name: gtx16, ref: 43a92f6283f97e1a5d3a3177ae22ce9a4bc58f6d } ] } }
+    timeout-minutes: 60
+    strategy: { fail-fast: false, matrix: { include: [ { name: official, ref: 356917d0473bf02dd036748d9c19a9d569d8081b }, { name: gtx16, ref: 408a3305f8e1d090042c3d1dc95133cc86e9872e } ] } }
     steps:
       - uses: actions/checkout@v4
         with: { ref: "${{ matrix.ref }}", fetch-depth: 0, persist-credentials: false }
-      - run: git checkout 43a92f6283f97e1a5d3a3177ae22ce9a4bc58f6d -- crates/larp-hle/build.rs
       - run: rustup show
       - uses: taiki-e/install-action@v2
         with: { tool: cargo-nextest }
@@ -24,13 +23,31 @@ jobs:
           Expand-Archive $env:RUNNER_TEMP/base.zip -DestinationPath $env:RUNNER_TEMP/base
           New-Item -ItemType Directory -Force target/debug/deps/D3D12 | Out-Null
           Copy-Item $env:RUNNER_TEMP/base/LarpMoreBetter-0.9.0/D3D12/D3D12Core.dll target/debug/deps/D3D12/
-          "[profile.default]`nslow-timeout = { period = '60s', terminate-after = 4 }" | Set-Content $env:RUNNER_TEMP/nx.toml
-      - name: gpu
+      - name: helpers
+        shell: pwsh
+        run: |
+          foreach ($n in 1..25) { cargo nextest run --locked -p larp-gpu -p larp-formats --features larp-formats/bcpack --lib --status-level none --final-status-level none --failure-output never writeback_parallel_stream_matches_serial 2>&1 | Select-String 'Summary' | ForEach-Object { "REPEAT $n $_" } }
+          exit 0
+      - name: heap and passes
         continue-on-error: true
-        run: cargo nextest run --config-file ${{ runner.temp }}/nx.toml --locked -p larp-gpu -p larp-formats --features larp-formats/bcpack --lib --no-fail-fast --status-level all --final-status-level fail --failure-output final
-      - name: shader
-        continue-on-error: true
-        run: cargo nextest run --config-file ${{ runner.temp }}/nx.toml --locked -p larp-shader -p larp-shader-abi --no-fail-fast --status-level all --final-status-level fail --failure-output final
-      - name: app
-        continue-on-error: true
-        run: cargo nextest run --config-file ${{ runner.temp }}/nx.toml --locked -p larp -p larp-shader-baker --no-fail-fast --status-level all --final-status-level fail --failure-output final
+        run: |
+          cargo nextest run --locked -p larp-gpu -p larp-formats --features larp-formats/bcpack --lib --no-fail-fast --status-level all --final-status-level fail --failure-output never draw:: descriptor:: pc_bindless:: bvh:: rt:: ambient:: heapfeed::
+  artifacts:
+    runs-on: windows-latest
+    steps:
+      - name: inspect
+        shell: pwsh
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh run download 51975275135 -R ${{ github.repository }} -D got
+          foreach ($k in 'FULL','UPDATE') { Write-Host "== $k"; Get-ChildItem -Recurse -File "got/LarpMoreBetter-0.9.0-gtx16-$k" | ForEach-Object { "$($_.Length)`t$([IO.Path]::GetRelativePath("$PWD/got", $_.FullName))" } }
+          $root = 'got/LarpMoreBetter-0.9.0-gtx16-FULL/LarpMoreBetter-0.9.0'
+          $m = Get-Content "$root/release-manifest.json" -Raw | ConvertFrom-Json -AsHashtable
+          $n = 0
+          foreach ($f in $m.files.GetEnumerator()) { if ((Get-FileHash "$root/$($f.Key)").Hash.ToLower() -ne $f.Value.sha256) { throw "$($f.Key) differs" }; $n++ }
+          Write-Host "$n match; runtime $($m.components.runtime.commit)"
+          foreach ($t in 'larp_runtime.dll','larp-shader-baker.exe') { "$t same in both: " + ((Get-FileHash "$root/tools/$t").Hash -eq (Get-FileHash "got/LarpMoreBetter-0.9.0-gtx16-UPDATE/tools/$t").Hash) }
+          & "$root/tools/larp-shader-baker.exe" --version; Write-Host "baker exit $LASTEXITCODE"
+          $p = Start-Process -FilePath (Resolve-Path "$root/larp-launcher.exe") -ArgumentList '--inventory' -WorkingDirectory (Resolve-Path $root) -PassThru -RedirectStandardOutput inv.txt -RedirectStandardError inv.err
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); Write-Host 'inventory: no answer' } else { Write-Host "inventory exit $($p.ExitCode)" }
+          Get-Content inv.txt, inv.err | Select-Object -First 40
