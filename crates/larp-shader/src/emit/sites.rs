@@ -87,7 +87,7 @@ use crate::ShaderError;
 /// Whether the sites with a candidate body count their lanes, candidates, commits and hits
 /// and keep samples of the hits ([`SLOT_RT_COUNTS`]; diagnostics builds).
 pub fn counted() -> bool {
-    cfg!(feature = "diagnostics")
+    cfg!(feature = "diagnostics") && host_ray_queries()
 }
 
 /// Committed triangle source for a device-qualified translation profile.
@@ -132,6 +132,59 @@ pub fn host_ray_queries() -> bool {
     let software = *SOFTWARE.get_or_init(|| std::env::var("LARP_SOFTWARE_RT").is_ok_and(|v| matches!(v.trim(), "1" | "on")));
     let host = HOST_RT.load(std::sync::atomic::Ordering::Acquire);
     !software && (host & HOST_INITIALIZED == 0 || host & HOST_RAY_QUERIES != 0)
+}
+
+/// Whether every ray of the title's misses: the host has no ray queries (a card below
+/// ray-tracing tier 1.1, such as the GTX 16 series, or `LARP_SOFTWARE_RT=1`), so nothing builds
+/// the title's structures and a walk of their memory finds noise or nothing at all. Listed
+/// programs then translate with their sites substituted, as on a card with ray queries, and each
+/// site gives what its query gives on a miss (`lower::rayquery`, `synthetic_miss`): several of
+/// them do not translate with their walks, so what they write (the lamps' shadow masks) was
+/// never written. A program outside the table keeps its walk, whose node tests answer a miss
+/// (`lower::intersect`). Nothing of DXR is in either. `LARP_RT_MISS=0`: the walks, as before.
+pub fn rays_miss() -> bool {
+    #[cfg(test)]
+    if let Some(miss) = MISS_IN_TEST.get() {
+        return miss;
+    }
+    static WALKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let walks = *WALKS.get_or_init(|| walks_asked(std::env::var("LARP_RT_MISS").ok().as_deref()));
+    !walks && !host_ray_queries()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`rays_miss`] for the translations of one test's thread.
+    static MISS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn walks_asked(set: Option<&str>) -> bool {
+    set.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Programs whose rays only ask whether the sun reaches a point, and which answer yes on a miss:
+/// where every ray misses ([`rays_miss`]) they lit each room's indirect light and fog by the sun
+/// in daytime (white rooms). Theirs hit instead: the sun is left to the cascaded shadow maps'
+/// direct light. The irradiance cache's sun visibility (`f607780aa8e502d0`, two sites whose only
+/// output is whether they hit). From AURA v1.1.2 (GPL-3.0-or-later), `by_hash.rs`
+/// `OCCLUDED_WALKS`.
+const OCCLUDED: &[u64] = &[0xf607_780a_a8e5_02d0];
+
+/// Whether the rays of the program with this hash hit, where every ray misses.
+pub(crate) fn occluded(hash: u64) -> bool {
+    OCCLUDED.contains(&hash)
+}
+
+/// Whether the site with ordinal `n` is of such a program.
+pub(crate) fn occluded_site(n: u32) -> bool {
+    let mut first = 0;
+    table()
+        .iter()
+        .find(|e| {
+            first += e.sites.len() as u32;
+            n < first
+        })
+        .is_some_and(|e| occluded(e.hash))
 }
 
 /// Whether extended RT translations fetch triangle positions from the acceleration structure.
@@ -755,6 +808,12 @@ pub fn listed(hash: u64) -> bool {
     table().iter().any(|e| e.hash == hash)
 }
 
+/// Whether the program with this hash is listed and may run with its walks: not where every ray
+/// misses, which leaves none of a listed program's.
+pub fn walks_kept(hash: u64) -> bool {
+    listed(hash) && !rays_miss()
+}
+
 /// Whether the program with this hash has a site with a candidate body: its translation
 /// counts in diagnostics builds ([`counted`]).
 pub fn has_bodies(hash: u64) -> bool {
@@ -876,8 +935,8 @@ fn first_ordinal(hash: u64) -> u32 {
 /// entries before it (a release build reads an ordinal only to find the site again). Whether the
 /// program is listed.
 pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) -> bool {
-    // Walks kept (no host ray queries): translated as a program not listed.
-    if !host_ray_queries() {
+    // Walks kept (no host ray queries, `LARP_RT_MISS=0`): translated as a program not listed.
+    if !host_ray_queries() && !rays_miss() {
         return false;
     }
     let Some(Entry { hash: _, unread, own_lanes, unrolled, sites }) = table().iter().find(|e| e.hash == hash) else {
@@ -5328,7 +5387,8 @@ fn picked(inst: &Inst, scc: bool, wave64: bool, vgprs: u16) -> Result<Inst, &'st
 /// passes; the outcome is logged by program.
 pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
     let _zone = larp_tracy::zone!("shader: ray-query sites");
-    if !host_ray_queries() {
+    let miss = rays_miss();
+    if !host_ray_queries() && !miss {
         return None;
     }
     let hash = super::by_hash::hash(c);
@@ -5343,7 +5403,12 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
                 None
             }
             Ok(q) => {
-                note(hash, &format!("{} sites as host ray queries, {}", plan.len(), plan.mode()));
+                if miss {
+                    let answer = if occluded(hash) { "hits" } else { "misses" };
+                    note(hash, &format!("{} sites as {answer} (no host ray tracing), {}", plan.len(), plan.mode()));
+                } else {
+                    note(hash, &format!("{} sites as host ray queries, {}", plan.len(), plan.mode()));
+                }
                 Some(q)
             }
             Err(e) => {
@@ -5409,6 +5474,159 @@ pub(crate) fn note(hash: u64, what: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_walks_come_back_only_when_asked() {
+        for set in [None, Some(""), Some("1"), Some("on"), Some("maybe")] {
+            assert!(!walks_asked(set), "{set:?}");
+        }
+        for set in ["0", " off ", "FALSE", "no"] {
+            assert!(walks_asked(Some(set)), "{set}");
+        }
+    }
+
+    /// A program whose rays hit where every ray misses gives nothing of the hit but that it hit:
+    /// no distance, no instance, no triangle, which the miss path would have to make up.
+    #[test]
+    fn occluded_programs_only_ask_whether_they_hit() {
+        for &hash in OCCLUDED {
+            let entry = table().iter().find(|e| e.hash == hash).expect("listed");
+            for site in entry.sites {
+                assert!(site.opaque_query() && !site.extended_fields() && !site.needs_t(), "{hash:016x}");
+                assert!(site.outputs.iter().all(|o| o.1 == Meaning::Hit), "{hash:016x}");
+            }
+        }
+    }
+
+    /// A compute program that sets every register site `n` reads or keeps, runs the site's
+    /// synthetic instructions one after another, and stores the registers they wrote to a
+    /// buffer: translated, with whether it asks for ray tracing (its container's feature flag),
+    /// and whether it binds a structure.
+    fn translated_alone(n: u32, site: &Site) -> Result<(bool, bool), String> {
+        use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
+        let kinds: &[Kind] = if site.opaque_query() {
+            &[Kind::Query]
+        } else {
+            &[Kind::Trace, Kind::Proceed, Kind::Candidate, Kind::Commit, Kind::Committed]
+        };
+        let shared = |spare: u8, fields: u8, kind: Kind| Synthetic { kind, site: n, spare, fields };
+        // The registers it names, the spares past them.
+        let (mut top, mut scalars) = (0u8, BTreeSet::new());
+        for &kind in kinds {
+            let (reads, writes) = shared(200, 220, kind).effects(1);
+            for r in reads.into_iter().chain(writes) {
+                match r {
+                    Reg::V(v) if v < 200 => top = top.max(v),
+                    Reg::S(s) if s < 96 => {
+                        scalars.insert(s);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let spare = top + 1;
+        let block = SHARED_SPARES as u8;
+        let fields = spare + block;
+        let vgprs = fields + site.committed_field_count();
+        let mut words: Vec<u32> = vec![0xF408_1802, 125 << 25]; // s_load_dwordx4 s[96:99], s[4:5]
+        words.push(0xBE85_0380); // s_mov_b32 s5, 0 (the table address's high half: before it)
+        words.swap(2, 0);
+        words.swap(2, 1);
+        // s_mov_b32 s<n>, 0, but for the user data
+        words.extend(scalars.iter().filter(|&&s| s > 5).map(|&s| 0xBE80_0380 | u32::from(s) << 16));
+        // v_mov_b32 v<n>, 0
+        words.extend((0..vgprs).map(|v| 0x7E00_0280 | u32::from(v) << 17));
+        let mut written = Vec::new();
+        for &kind in kinds {
+            written.extend(shared(spare, fields, kind).effects(1).1.into_iter().filter_map(|r| match r {
+                Reg::V(v) => Some(v),
+                _ => None,
+            }));
+        }
+        written.sort_unstable();
+        written.dedup();
+        let first_store = words.len() * 4;
+        for (k, &v) in written.iter().enumerate() {
+            // buffer_store_dword v<v>, s[96:99], 4k
+            words.extend([0xE070_0000 | 4 * k as u32, 0x8018_0000 | u32::from(v) << 8]);
+        }
+        words.push(0xBF81_0000);
+        let native = crate::NativeProgram {
+            stage: crate::HwStage::Cs,
+            wave64: false,
+            vgprs: u16::from(vgprs),
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 7 | 1 << 15, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build(&native.code, false, native.vgprs).map_err(|e| format!("IR: {e}"))?;
+        let p = crate::ir::rebuilt(&p, |blocks| {
+            let at = blocks[0].insts.iter().position(|i| i.machine.offset == first_store).ok_or("the first store")?;
+            for (k, &kind) in kinds.iter().enumerate().rev() {
+                blocks[0].insts.insert(at, shared(spare, fields, kind).inst(0x1_0000 + 4 * k, false));
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("rebuilt: {e}"))?;
+        let c = crate::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let shader = crate::emit::translate_built(&c, &native, &p).map_err(|e| e.to_string())?;
+        let made = crate::Container::parse(&shader.dxil).map_err(|e| e.to_string())?;
+        let flags = made.part(crate::FourCC::SFI0).ok_or("no feature flags")?.data;
+        let traces = u64::from_le_bytes(flags[..8].try_into().expect("8 bytes")) & 0x10_0000 != 0;
+        Ok((traces, shader.root_srvs.iter().copied().any(is_rtas_slot)))
+    }
+
+    /// On a card without ray tracing (the GTX 16 series) every site of every listed program
+    /// translates, and asks for no ray tracing and no structure. The control: with ray queries
+    /// each of the same programs wants the structure of its view, which none of them loads.
+    #[test]
+    fn every_site_translates_without_ray_tracing() {
+        let sites: Vec<&'static Site> = table().iter().flat_map(|e| e.sites.iter()).collect();
+        let run = |miss: bool, n: usize| {
+            MISS_IN_TEST.set(Some(miss));
+            let r = translated_alone(n as u32, sites[n]);
+            MISS_IN_TEST.set(None);
+            r
+        };
+        let mut failed = Vec::new();
+        for (n, site) in sites.iter().enumerate() {
+            let missed = run(true, n);
+            if missed != Ok((false, false)) {
+                failed.push(format!("site {n} (entry {:#x}): {missed:?}", site.entry));
+            }
+            match run(false, n) {
+                Err(why) if why.contains("structure view load") => {}
+                traced => failed.push(format!("site {n} (entry {:#x}), the control: {traced:?}", site.entry)),
+            }
+        }
+        assert!(failed.is_empty(), "{} failures at {} sites:\n{}", failed.len(), sites.len(), failed.join("\n"));
+        assert!(sites.len() > 300, "{}", sites.len());
+    }
+
+    #[test]
+    fn a_site_is_occluded_by_its_program() {
+        let mut n = 0;
+        for e in table() {
+            for _ in e.sites {
+                assert_eq!(occluded_site(n), e.hash == 0xf607_780a_a8e5_02d0, "site {n} of {:016x}", e.hash);
+                n += 1;
+            }
+        }
+        assert!(!occluded_site(n));
+    }
 
     const BODY: Body = Body {
         c: 0x100,

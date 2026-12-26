@@ -192,7 +192,9 @@ fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
 /// in the description's dwords 4 and 5. Only with the builder's calls hooked: without them no
 /// structure is built, and a program is given 0.
 pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
-    if !hooked() {
+    // Where every ray misses no structure is built either, and no program reads one: given 0, not
+    // the address of title memory nothing wrote (whose pages would be copied to the card).
+    if !hooked() || larp_shader::emit::sites::rays_miss() {
         return None;
     }
     let crate::descriptor::View::Shader(_, Some(d)) = view else {

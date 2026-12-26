@@ -23,6 +23,10 @@ impl<'a> Lower<'a> {
         if !sun_shadows::leaf_alpha(super::super::by_hash::current_hash()) || inst.name() != "buffer_load_dword" {
             return None;
         }
+        // (Where every ray misses no body is entered, and there is no query to ask.)
+        if sites::rays_miss() {
+            return None;
+        }
         let &Fields::Buffer {
             data: Some(Operand::Vector { reg, .. }),
             soffset: Operand::Const(ZERO),

@@ -4205,6 +4205,7 @@ mod tests {
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
         let shader = Arc::new(Shader {
+            lighting: Default::default(),
             stage,
             hash: name.to_owned(),
             cull: false,
@@ -4445,6 +4446,7 @@ mod tests {
     #[test]
     fn the_fast_tier_prewarms_dispatched_compute_culling_bake_and_drawn_and_falls_back_to_essential() {
         let culling = Arc::new(Shader {
+            lighting: Default::default(),
             stage: "vertex",
             hash: "cv".to_owned(),
             cull: true,
@@ -4492,6 +4494,7 @@ mod tests {
     fn the_essential_tier_keeps_compute_culling_bake_and_drawn_pipelines_but_not_undrawn_shadow() {
         let marked = |stage, name: &str, cull, shadow| {
             Arc::new(Shader {
+                lighting: Default::default(),
                 stage,
                 hash: name.to_owned(),
                 cull,
@@ -4542,6 +4545,7 @@ mod tests {
 
     fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
         Arc::new(Shader {
+            lighting: Default::default(),
             stage,
             hash: name.to_owned(),
             cull: false,

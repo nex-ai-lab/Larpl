@@ -28,6 +28,7 @@ use crate::pipeline::host::{HostPipeline, Plan, RectMode, TablePlan};
 use crate::shadow::Shadow;
 use crate::tablefill::Described;
 
+mod lighting;
 mod water;
 
 const INLINE_ROOT_CONSTS: usize = 16;
@@ -8525,6 +8526,10 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        // (Without ray tracing: nothing to shade, or the sky's light in rooms; `lighting`.)
+        if self.left_out_without_rays(p) {
+            return;
+        }
         let use_bind_plan = bind_plan_enabled();
         let read_only = crate::perf_flags::store_provenance() && p.uber.is_none() && !p.stages.is_empty()
             && p.stages.iter().all(|s| {
@@ -8647,6 +8652,10 @@ impl State {
         self.local_dispatched += 1;
         if crate::rrraw::armed() && x != 0 && y != 0 && z != 0 {
             self.raw_dispatched(list, p);
+        }
+        // The stand-in for traced light after the title's programs it follows (`lighting`).
+        if x != 0 && y != 0 && z != 0 {
+            self.after_lighting(list, p, false);
         }
     }
 
@@ -13917,6 +13926,10 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return dropped(reason);
         };
+        // (As in `dispatch`. Handled: it is not one of the drops told below.)
+        if kind == DISPATCH && self.left_out_without_rays(p) {
+            return true;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
@@ -14345,6 +14358,9 @@ impl State {
                     None => {}
                 }
             }
+            // The reflections' miss program runs through here only, once for each kind of
+            // surface, and with no ray tracing gives what is not found on screen the sky's light.
+            self.after_lighting(list, p, true);
         } else {
             self.local_drawn += 1;
             if let Some(flicker) = flicker {

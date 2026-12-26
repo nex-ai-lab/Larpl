@@ -107,6 +107,9 @@ impl<'a> Lower<'a> {
     /// A synthetic instruction of [`sites`].
     pub(super) fn synthetic(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
         let site = sites::site(s.site).ok_or("a ray-query site not in the table")?;
+        if s.kind != Kind::Init && sites::rays_miss() {
+            return self.synthetic_miss(inst, b, i, s, site);
+        }
         match s.kind {
             Kind::Init => {
                 let zero = self.s.m.i32(0);
@@ -135,6 +138,105 @@ impl<'a> Lower<'a> {
             Kind::Candidate => self.ray_candidate(inst, b, i, s, site),
             Kind::Commit => self.ray_commit(inst, b, i, s, site),
             Kind::Committed => self.ray_committed(inst, b, i, s, site),
+        }
+    }
+
+    /// A synthetic instruction other than [`Kind::Init`] where every ray misses
+    /// ([`sites::rays_miss`]): what it writes is what the query's writes on a miss, and nothing
+    /// of DXR is emitted (no query, no structure's handle, so no ray-tracing feature bit and no
+    /// structure slot in the root signature).
+    ///
+    /// ```text
+    /// Query:      outputs (and extended fields) as on a miss, or as on a hit in a program of
+    ///             `sites::OCCLUDED`
+    /// Trace:      the candidate count 0; the query is recorded as not traced
+    /// Proceed:    flag and count 0 in every lane: the body is never entered
+    /// Candidate:  0 in what it writes (never reached)
+    /// Commit:     nothing (never reached)
+    /// Committed:  outputs as on a miss (t, hit kind, barycentrics: their values at E), fields 0
+    /// ```
+    fn synthetic_miss(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        let zero = self.s.m.i32(0);
+        match s.kind {
+            Kind::Init => Ok(()),
+            Kind::Query => {
+                let guard = self.guard(b, i)?;
+                let hit = self.s.m.bool(sites::occluded_site(s.site));
+                let (fls, no_t) = (self.s.m.bool(false), self.s.m.f32(0));
+                let extended = site.extended_fields();
+                let q = Traced {
+                    hit,
+                    t: site.needs_t().then_some(no_t),
+                    front: extended.then_some(fls),
+                    bary: extended.then_some([no_t; 2]),
+                    committed: Vec::new(),
+                };
+                for &(reg, meaning) in site.outputs {
+                    let v = self.output(inst, reg, meaning, &q)?;
+                    self.write_placed(inst, Reg::V(reg), v, guard);
+                }
+                if extended {
+                    for reg in s.committed_fields() {
+                        self.write_placed(inst, reg, zero, guard);
+                    }
+                }
+                Ok(())
+            }
+            Kind::Trace => {
+                let i32t = self.s.t.i32;
+                let rq = self.s.m.undef(i32t);
+                let traced = self.s.m.bool(false);
+                self.write_placed(inst, s.proceed_count(), zero, None);
+                self.ray_queries.insert(s.site, OpenQuery { rq, traced, ray: [zero; 8] });
+                Ok(())
+            }
+            Kind::Proceed => {
+                self.open_query(s)?;
+                self.write_placed(inst, s.proceed_count(), zero, None);
+                self.write_placed(inst, s.proceed(), zero, None);
+                Ok(())
+            }
+            Kind::Candidate => {
+                let body = site.body.as_ref().ok_or("a candidate at a site without a body")?;
+                self.open_query(s)?;
+                let guard = self.guard(b, i)?;
+                for &(reg, _) in body.candidates {
+                    self.write_placed(inst, Reg::V(reg), zero, guard);
+                }
+                for reg in s.candidate_fields() {
+                    self.write_placed(inst, reg, zero, guard);
+                }
+                for &(reg, _) in body.scalars {
+                    self.write_placed(inst, Reg::S(reg), zero, None);
+                }
+                Ok(())
+            }
+            Kind::Commit => {
+                site.body.as_ref().ok_or("a commit at a site without a body")?;
+                self.open_query(s)?;
+                Ok(())
+            }
+            Kind::Committed => {
+                self.open_query(s)?;
+                let guard = self.guard(b, i)?;
+                for &(reg, meaning) in site.outputs {
+                    let v = match meaning {
+                        Meaning::Hit | Meaning::Instance | Meaning::Zero => zero,
+                        Meaning::CommittedTOrEntry | Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ => {
+                            let v = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                            self.i32_of(v)?
+                        }
+                        Meaning::T | Meaning::Offset | Meaning::Stack | Meaning::Facing => {
+                            return Err("an output the committed hit cannot give");
+                        }
+                    };
+                    self.write_placed(inst, Reg::V(reg), v, guard);
+                }
+                for reg in s.committed_fields() {
+                    self.write_placed(inst, reg, zero, guard);
+                }
+                Ok(())
+            }
         }
     }
 

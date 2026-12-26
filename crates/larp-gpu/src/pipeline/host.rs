@@ -1700,7 +1700,7 @@ impl HostPipeline {
                             canon_unused_cbvs: mapped.unused_cbv_params,
                             root_srvs: mapped.root_srvs,
                             root_uavs: Vec::new(),
-                            walks_listed: u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                            walks_listed: u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::walks_kept),
                             heap_structures: uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                             quad,
                             layer_constants: None,
@@ -1768,7 +1768,7 @@ impl HostPipeline {
                                 root_srvs: mapped.root_srvs,
                                 root_uavs: mapped.root_uavs,
                                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::walks_kept),
                                 heap_structures: uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                                 quad,
                                 layer_constants: None,
@@ -1851,7 +1851,7 @@ impl HostPipeline {
                         root_srvs: Vec::new(),
                         root_uavs: Vec::new(),
                         walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                            && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                            && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::walks_kept),
                         heap_structures: uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                         quad,
                         layer_constants: None,

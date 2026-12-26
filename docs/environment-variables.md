@@ -145,6 +145,25 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in bounded per-thread cache mapping resource addresses and descriptions to placed textures. Uses up to about 1 MiB per recording thread. |
 | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot weak memo for repeated shadow lookups inside a draw. Invalidates at list close/reset, a stage sequence change or the next frame. |
 
+### Light Without Ray Tracing (cards below DXR tier 1.1)
+
+These do nothing on a card that traces rays, unless `LARP_AMBIENT_RT` or `LARP_SOFTWARE_RT` is set.
+
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_RT_MISS` | `0`, `1` | `1` | Every ray of the title's misses on a card below DXR tier 1.1. `0` keeps the title's own walks over structures nothing builds, as v0.8.1 did, and turns the estimate off. Changing it builds the shaders again. |
+| `LARP_SOFTWARE_RT` | `1` | unset | Treats any card as one below DXR tier 1.1, to compare the two. |
+| `LARP_AMBIENT` | float, `0`/`off`, `constant:<level>` | `0.8` | Share of the estimated indirect light. |
+| `LARP_AMBIENT_FLOOR` | float | `0.03` | Least light in a room. |
+| `LARP_AMBIENT_MOST` | `1`..`64` | `4` | Most the title's own light may be, as a multiple of the estimate. `1` ends figures that glow in dark rooms. |
+| `LARP_AMBIENT_SKY` | `0`..`1` | `0` | Share of the light last seen far away that every point gets at least. |
+| `LARP_AMBIENT_SHADE` | `<strength>,<radius in metres>` | `1,0.6` | Darkening in creases and corners. |
+| `LARP_AMBIENT_AIR`, `LARP_AMBIENT_ALPHA` | float | `1` | Most light the air, and smoke, dust and glass, may hold, as a multiple of the light around. `0` leaves what the title has. |
+| `LARP_AMBIENT_AIR_ROOM` | `0`, `1` | `0` | Holds the air near the camera to the lesser of the room's light and the surface's behind it. |
+| `LARP_AMBIENT_SPECULAR` | `<share>[,<sky>]` | unset | Reflections whose rays found nothing take the estimate along the reflected direction. Needs `LARP_RAYMISS_ESTIMATED=1`. |
+| `LARP_RAYMISS_KEEP` | `0`, `1` | unset | `1` runs the title's program that gives missed reflection rays the sky's light, for opaque surfaces too. |
+| `LARP_RT_HITS_KEEP` | `0`, `1` | `0` | `1` runs the title's programs that shade ray hits, though there are none. |
+
 ### v0.6.0 Runtime Defaults
 
 | Variable | Values | Default | Description |

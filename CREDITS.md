@@ -21,6 +21,16 @@ The BUILD.txt file is a text file that is included in Windows archived files tha
 | `v0.8.0` | `4f79012` / launcher `f2d40e6` | `crates/`, `apps/`, `launcher/` | Fat-LTO + PGO portable `x86-64-v3` and Zen 5 builds, 2 MB Large Pages (`MIMALLOC_ALLOW_LARGE_OS_PAGES=1` + Win32 LSA helper + UAC split-token detection), VBS/HVCI & Power Saver preflight warnings, NVIDIA Streamline FG (`skodar`), Beer RR raw reflections & varied weather (`Beer`), Vodka shader optimizations & `#4044`/`#4224`/`#4312` fixes (`Vodka`), DualSense USB/Bluetooth PS5 haptics (`dualsense-ps5-compatibility`, `DualSense PS5 Parity`, `SAxense`), NVIDIA foliage flicker (`alfredhermesthethird`), far-lamp `TextureCubeArray` (`#248`/`#129`), Vignette-OFF bilateral-grid fix, DLSS SR idle-release hitch fix, live DLSS mode switch (`#305`, `EmanuelErnesto`), 5K/ultrawide lighting tiles (`#284`, `plt-ops`), PS5 Pro preset (`Feroz`), water disturber order (`#217`, `@Phantom`), Intel XeSS 3.0.2 bundling, and unified `lmb.toml` settings/presets |
 | `v0.8.1` | `ec5b73a` / launcher `dae869d` | `crates/`, `apps/`, `launcher/` | Beer RR ray capture after culling and restored water/glass guide layers (`Beer`), Beer RR on in the PS5 Pro and High End PC presets, `D16_S8` depth-bias scaling for headlight shadow ripples (`Beer`), `#4020` mip-streaming repair and complete-texture guard (`Vodka`), 12 GiB+ mip-pressure recovery, MVFG backend, RTX 40-series `3x`-`6x` MFG and RTX 20/30-series external MFG proxy rule, FG Camera Mode with non-16:9 Synced (GPU) fix, `Streamline (Skodar)` label (`skodar`), Sony-only DualSense haptics with Xbox rumble restored, personal `card_budget`, v0.6.3 frosted-glass HUD and 27 advanced F10 rows (RenoDX HDR sliders), and launcher self-contained Large Pages setup, bounded cache carry, DLC reconciliation, strict NVIDIA profile probe, one-click pagefile fix and PS5 Pro preset parity |
 
+## Light estimate for cards below DXR tier 1.1 (GTX 16 series)
+
+Unofficial, on top of `v0.8.1` (`eb5ba05`). Not part of an upstream release.
+
+| Part | Paths | From |
+|---|---|---|
+| Indirect light estimated from the picture | `crates/larp-gpu/src/ambient.rs`, `crates/larp-gpu/src/draw/lighting.rs`, `crates/larp-gpu/src/program_text.rs` | AURA v1.1.2 (`nogueiraaaabb/aura`), itself from Darner (`TrustNo1`, `git.gtahub.st/TrustNo1/Darner`). Both GPL-3.0-or-later. |
+| Ray-hit shading programs left out where rays find nothing | `crates/larp-gpu/src/draw/lighting.rs` | AURA v1.1.6 |
+| Ray queries answered as misses at each site | `crates/larp-shader/src/emit/` (`sites.rs`, `rayquery.rs`, `intersect.rs`, `sun_alpha.rs`, `by_hash.rs`) | Written for this branch, after the behaviour of Darner's and AURA's no-ray-query shaders |
+
 ## Reproducing a release from source
 
 Building from source is possible but it does require some specific things:

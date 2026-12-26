@@ -26,6 +26,7 @@ pub mod nr;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod ambient;
 mod askwhy;
 mod texheap;
 mod keptagain;
@@ -144,6 +145,7 @@ mod outputrate;
 pub mod pipeline;
 pub mod progress;
 mod primitive;
+mod program_text;
 pub mod query;
 pub mod queue;
 mod queues;

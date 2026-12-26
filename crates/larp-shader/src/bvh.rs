@@ -93,6 +93,10 @@ pub fn vertex_map(k: u32) -> u32 {
 /// What a triangle the ray misses returns.
 pub const MISS: [f32; 4] = [f32::INFINITY, 1.0, 0.0, 0.0];
 
+/// What a triangle the ray hits returns, for the few programs whose rays hit where every ray
+/// misses (`emit::sites::occluded`): one metre out, inside the triangle.
+pub const HIT: [f32; 4] = [1.0, 1.0, 0.25, 0.25];
+
 /// How far the box test pushes out the far end of a ray's span through a
 /// box, relative to its size: `2 γ₃` with `γ₃ = 3u / (1 − 3u)` and
 /// `u = 2⁻²⁴`, which bounds the rounding of the subtraction, the

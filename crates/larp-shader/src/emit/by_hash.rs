@@ -1013,6 +1013,9 @@ const RT_PROCEDURAL_TAG: u64 = 44;
 const RT_POSITIONS_6_10_TAG: u64 = 45;
 const RT_NVAPI_OP98_TAG: u64 = 0x4e56_4f50_3938;
 const RT_COMMITTED_GUARD_TAG: u64 = 46;
+/// Every ray of the program's misses ([`super::sites::rays_miss`]): in the key of a program with
+/// listed sites or a node test, and of no other.
+const RT_MISS_TAG: u64 = 0x5254_5f4d_4953_53;
 const SCOPED_TAG: u64 = 0x7363_6f70_6564_7631;
 const OVERRIDE_TAG: u64 = 0x6f76_6572_7269_6431;
 const BLACKWELL_CLIFF_TAG: u64 = 52;
@@ -1052,6 +1055,7 @@ const TOP_LEVEL_TAGS: &[u64] = &[
     RT_PROCEDURAL_TAG,
     RT_POSITIONS_6_10_TAG,
     RT_COMMITTED_GUARD_TAG,
+    RT_MISS_TAG,
     RT_NVAPI_OP98_TAG,
     sm120_picks::UNSUNK_TAG,
     sm120_picks::UNSUNK_UNHOISTED_TAG,
@@ -1339,6 +1343,10 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             perm_or_movrel: code.perm_or_movrel || patched.perm_or_movrel,
         }
     });
+    if super::sites::rays_miss() && (sited || features.bvh) {
+        f.u64(RT_MISS_TAG);
+        any = true;
+    }
     any |= feed_scoped(&scoped_gates(program.as_ref(), features, h, sited), &mut f);
     any |= feed_override(tune_table::override_for(h), &mut f);
     if let Some(tag) = super::hdr_join::cache_tag(h) {

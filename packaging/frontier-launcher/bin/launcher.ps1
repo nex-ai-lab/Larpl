@@ -4860,8 +4860,8 @@ $wzSteps = @{}
 # env.ini lines (launch.ps1 sets them last). Only those for this computer's graphics card are listed
 # unless asked; each one at Default leaves no line.
 $debugOptions = @(
-    @{ Var = 'LARP_SOFTWARE_RT'; Gpu = 'all'; Name = 'Ray tracing in software (as on GTX cards)'; Values = @(@('On', '1'))
-       About = 'Cards without DXR 1.1 (GTX 10 and 16) always trace the game''s rays in software, in its own shaders: slow, but its ray-traced effects run. On: the same on any card, to compare the two (its shaders are built and kept apart from the hardware ones).' },
+    @{ Var = 'LARP_SOFTWARE_RT'; Gpu = 'all'; Name = 'No ray tracing (as on GTX cards)'; Values = @(@('On', '1'))
+       About = 'On cards without DXR 1.1 (GTX 16) the game''s rays find nothing and its indirect light is estimated from the picture. On: the same on any card, to compare the two (its shaders are built and kept apart from the ray-traced ones).' },
     @{ Var = 'LARP_REA_SCHED'; Gpu = 'all'; Name = 'Performance test: Dynamic render-phase scheduling (CPU-bound PCs)'; Values = @(@('On', '1'))
        About = 'The render phases ordered by how long they take, the lighting phase split 4 ways and the scene/water/SSR phase 2 ways across the recording threads (measured -3.4 ms a frame measured on a CPU-bound Ryzen 7 5700X3D). A/B for CPU time; a freeze or missing lighting mean it is wrong. Each part has its own switch (LARP_LIGHTING_SPLIT, LARP_P11_SPLIT, LARP_SUBRENDER_LPT).' },
     @{ Var = 'LARP_ALIAS_SHARE'; Gpu = 'all'; Name = 'Memory test: share the render targets'' memory (8 GB cards)'; Values = @(@('On', '1'), @('By the card (before 12 Dec)', 'auto'))

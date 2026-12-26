@@ -234,7 +234,12 @@ fn ready() -> Option<&'static Ready> {
     READY
         .get_or_init(|| {
             let r = make_ready();
-            if r.is_none() {
+            if r.is_none() && larp_shader::emit::sites::rays_miss() {
+                tracing::warn!(
+                    "host ray tracing: off, every ray of the title's misses (LARP_RT_MISS); its indirect light is \
+                     estimated from the picture (LARP_AMBIENT)"
+                );
+            } else if r.is_none() {
                 tracing::warn!(
                     "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
                      dispatches of the programs translated with host queries are dropped"
@@ -243,6 +248,12 @@ fn ready() -> Option<&'static Ready> {
             r
         })
         .as_ref()
+}
+
+/// Whether the title's rays can find anything (`crate::ambient`): the host traces them, or walks
+/// were asked for in place of misses (`LARP_RT_MISS=0`).
+pub(crate) fn rays_found() -> bool {
+    !larp_shader::emit::sites::rays_miss()
 }
 
 /// [`Ready`] if it is made, without making it.
@@ -268,6 +279,10 @@ fn make_ready() -> Option<Ready> {
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
+        return None;
+    }
+    if larp_shader::emit::sites::rays_miss() {
+        tracing::warn!("host ray tracing: not used, as on a card without it (LARP_SOFTWARE_RT)");
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
