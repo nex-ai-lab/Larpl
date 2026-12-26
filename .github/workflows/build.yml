@@ -4,16 +4,16 @@ permissions: { contents: read }
 env:
   CARGO_TERM_COLOR: never
   NO_COLOR: 1
-  BASE_URL: https://github.com/larp-more-better/larp-more-better/releases/download/v0.8.1/LarpMoreBetter-0.8.1.zip
+  BASE_URL: https://github.com/larp-more-better/larp-more-better/releases/download/v0.9.0/LarpMoreBetter-0.9.0-Moonshot.zip
 jobs:
   suite:
     runs-on: windows-latest
     timeout-minutes: 120
-    strategy: { fail-fast: false, matrix: { include: [ { name: official, ref: 1988bc08b56c7f18a3747ea98c6bd53a9d454aa7 }, { name: gtx16, ref: fe6dd2028cd70f386613aa6301caa787634420b9 } ] } }
+    strategy: { fail-fast: false, matrix: { include: [ { name: official, ref: 356917d0473bf02dd036748d9c19a9d569d8081b }, { name: gtx16, ref: 43a92f6283f97e1a5d3a3177ae22ce9a4bc58f6d } ] } }
     steps:
       - uses: actions/checkout@v4
         with: { ref: "${{ matrix.ref }}", fetch-depth: 0, persist-credentials: false }
-      - run: git checkout fe6dd2028cd70f386613aa6301caa787634420b9 -- crates/larp-hle/build.rs
+      - run: git checkout 43a92f6283f97e1a5d3a3177ae22ce9a4bc58f6d -- crates/larp-hle/build.rs
       - run: rustup show
       - uses: taiki-e/install-action@v2
         with: { tool: cargo-nextest }
@@ -23,11 +23,14 @@ jobs:
           Invoke-WebRequest $env:BASE_URL -OutFile $env:RUNNER_TEMP/base.zip
           Expand-Archive $env:RUNNER_TEMP/base.zip -DestinationPath $env:RUNNER_TEMP/base
           New-Item -ItemType Directory -Force target/debug/deps/D3D12 | Out-Null
-          Copy-Item $env:RUNNER_TEMP/base/LarpMoreBetter-0.8.1/bin/D3D12/D3D12Core.dll target/debug/deps/D3D12/
+          Copy-Item $env:RUNNER_TEMP/base/LarpMoreBetter-0.9.0/D3D12/D3D12Core.dll target/debug/deps/D3D12/
           "[profile.default]`nslow-timeout = { period = '60s', terminate-after = 4 }" | Set-Content $env:RUNNER_TEMP/nx.toml
       - name: gpu
         continue-on-error: true
-        run: cargo nextest run --config-file ${{ runner.temp }}/nx.toml --locked -p larp-gpu --lib --no-fail-fast --status-level all --final-status-level fail --failure-output final
+        run: cargo nextest run --config-file ${{ runner.temp }}/nx.toml --locked -p larp-gpu -p larp-formats --features larp-formats/bcpack --lib --no-fail-fast --status-level all --final-status-level fail --failure-output final
+      - name: shader
+        continue-on-error: true
+        run: cargo nextest run --config-file ${{ runner.temp }}/nx.toml --locked -p larp-shader -p larp-shader-abi --no-fail-fast --status-level all --final-status-level fail --failure-output final
       - name: app
         continue-on-error: true
-        run: cargo nextest run --config-file ${{ runner.temp }}/nx.toml --locked -p larp --no-fail-fast --status-level all --final-status-level fail --failure-output final
+        run: cargo nextest run --config-file ${{ runner.temp }}/nx.toml --locked -p larp -p larp-shader-baker --no-fail-fast --status-level all --final-status-level fail --failure-output final
