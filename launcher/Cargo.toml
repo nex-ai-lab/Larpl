@@ -1,0 +1,26 @@
+[workspace]
+members=["crates/larp-settings-core","crates/larp-settings","apps/larp-launcher","crates/larp-ui","crates/larp-ui-d3d12"]
+resolver="3"
+
+[workspace.package]
+version="0.1.0"
+edition="2024"
+publish=false
+[workspace.dependencies]
+larp-settings-core={path="crates/larp-settings-core"}
+bytemuck={version="1.25",features=["derive"]}
+fontdue="0.9"
+png="0.18"
+windows="0.62.2"
+larp-ui={path="crates/larp-ui"}
+larp-ui-d3d12={path="crates/larp-ui-d3d12"}
+serde={version="1",features=["derive"]}
+serde_json="1"
+sha2="0.10"
+anyhow="1"
+# Keep the pipeline contract matrix fast in the test profile.
+[profile.test.package.larp-settings-core]
+opt-level = 2
+
+[profile.release]
+strip=true

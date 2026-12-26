@@ -1,0 +1,61 @@
+@echo off
+setlocal
+title Larp - Series S (Xbox Gamepad)
+set "LARP_ROOT=%~dp0"
+if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
+
+if not exist "%LARP_ROOT%\game-dir.txt" (
+    echo ERROR: game-dir.txt not found!
+    echo Please run 1-Select-Game-Folder.bat first to choose your game folder.
+    pause
+    exit /b 1
+)
+
+rem game-dir.txt is UTF-8 (written by 1-Select-Game-Folder.bat): read it with code page 65001, then restore.
+set "LARP_OLD_CP="
+for /f "tokens=2 delims=:." %%c in ('chcp') do set /a "LARP_OLD_CP=%%c"
+chcp 65001 >nul
+set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
+if defined LARP_OLD_CP chcp %LARP_OLD_CP% >nul
+set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
+if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
+for /f "usebackq delims=" %%e in (`powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$d = $env:LARP_GAME_DIR; $m = Join-Path $d 'MicrosoftGame.config'; $exe = $null; if (Test-Path -LiteralPath $m) { try { $x = [xml](Get-Content -LiteralPath $m -Raw); $n = @($x.SelectNodes('//Executable') | ForEach-Object { $_.GetAttribute('Name') } | Where-Object { $_ })[0]; if ($n) { $c = Join-Path $d $n; if (Test-Path -LiteralPath $c) { $exe = $c } } } catch {} }; if (-not $exe) { $f = Get-ChildItem -LiteralPath $d -Filter '*.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1; if ($f) { $exe = $f.FullName } }; if ($exe) { Write-Output $exe }"`) do set "LARP_GAME_EXE=%%e"
+
+if not defined LARP_GAME_EXE (
+    echo ERROR: No GDK title executable found in:
+    echo   %LARP_GAME_DIR%
+    echo Please re-run 1-Select-Game-Folder.bat and pick the correct folder.
+    pause
+    exit /b 1
+)
+
+if not exist "%LARP_ROOT%\cache" mkdir "%LARP_ROOT%\cache"
+if not exist "%LARP_ROOT%\data" mkdir "%LARP_ROOT%\data"
+if not exist "%LARP_ROOT%\logs" mkdir "%LARP_ROOT%\logs"
+if not exist "%LARP_ROOT%\mods" mkdir "%LARP_ROOT%\mods"
+
+set "LARP_CACHE_DIR=%LARP_ROOT%\cache"
+set "LARP_DATA_DIR=%LARP_ROOT%\data"
+set "LARP_DLSS_PATH=%LARP_ROOT%\bin\dlss"
+set "LARP_FSR_PATH=%LARP_ROOT%\bin\fsr"
+set "LARP_SHADER_REPLACE=%LARP_ROOT%\bin\shader-replace"
+set "LARP_CONTROLS=pad"
+set "LARP_PROMPTS=xbox"
+set "LARP_KEYBOARD_DRIVING=0"
+set "LARP_DISPLAY_MODE=borderless"
+set "LARP_PRELOAD_THREADS=high"
+
+echo Starting Larp (Series S, Xbox Gamepad)...
+echo Game:     %LARP_GAME_DIR%
+echo Mode:     Xbox Gamepad (A/B/X/Y prompts, mouse cursor free)
+echo Data:     %LARP_DATA_DIR%
+echo Cache:    %LARP_CACHE_DIR%
+echo In-game:  F10 = Settings, F9 = Overlay, F7 = 1st-Person, Alt+Enter = Fullscreen
+echo.
+
+pushd "%LARP_ROOT%"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriess-xbox-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-s --execute 2>&1 | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
+set "RC=%ERRORLEVEL%"
+popd
+if not "%RC%"=="0" pause
+exit /b %RC%
