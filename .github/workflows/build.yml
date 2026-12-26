@@ -1,8 +1,9 @@
 name: compare
 on: { push: { branches: [gtx16-check] } }
-permissions: { contents: read, actions: read }
+permissions: { contents: read }
 env:
   CARGO_TERM_COLOR: never
+  NO_COLOR: 1
   BASE_URL: https://github.com/larp-more-better/larp-more-better/releases/download/v0.8.1/LarpMoreBetter-0.8.1.zip
 jobs:
   suite:
@@ -11,8 +12,11 @@ jobs:
     strategy: { fail-fast: false, matrix: { include: [ { name: official, ref: 1988bc08b56c7f18a3747ea98c6bd53a9d454aa7 }, { name: gtx16, ref: fe6dd2028cd70f386613aa6301caa787634420b9 } ] } }
     steps:
       - uses: actions/checkout@v4
-        with: { ref: "${{ matrix.ref }}", persist-credentials: false }
+        with: { ref: "${{ matrix.ref }}", fetch-depth: 0, persist-credentials: false }
+      - run: git checkout fe6dd2028cd70f386613aa6301caa787634420b9 -- crates/larp-hle/build.rs
       - run: rustup show
+      - uses: taiki-e/install-action@v2
+        with: { tool: cargo-nextest }
       - name: runtime
         shell: pwsh
         run: |
@@ -20,34 +24,10 @@ jobs:
           Expand-Archive $env:RUNNER_TEMP/base.zip -DestinationPath $env:RUNNER_TEMP/base
           New-Item -ItemType Directory -Force target/debug/deps/D3D12 | Out-Null
           Copy-Item $env:RUNNER_TEMP/base/LarpMoreBetter-0.8.1/bin/D3D12/D3D12Core.dll target/debug/deps/D3D12/
+          "[profile.default]`nslow-timeout = { period = '60s', terminate-after = 4 }" | Set-Content $env:RUNNER_TEMP/nx.toml
       - name: gpu
         continue-on-error: true
-        timeout-minutes: 40
-        run: cargo test --locked -p larp-gpu --lib --no-fail-fast
-      - name: shader
-        continue-on-error: true
-        timeout-minutes: 40
-        run: cargo test --locked -p larp-shader --no-fail-fast
+        run: cargo nextest run --config-file ${{ runner.temp }}/nx.toml --locked -p larp-gpu --lib --no-fail-fast --status-level all --final-status-level fail --failure-output final
       - name: app
         continue-on-error: true
-        timeout-minutes: 40
-        run: cargo test --locked -p larp --no-fail-fast
-  artifacts:
-    runs-on: windows-latest
-    steps:
-      - name: inspect
-        shell: pwsh
-        env: { GH_TOKEN: "${{ github.token }}" }
-        run: |
-          gh run download 51915587856 -R ${{ github.repository }} -D got
-          foreach ($k in 'FULL','UPDATE') { Write-Host "== $k"; Get-ChildItem -Recurse -File "got/LarpMoreBetter-gtx16-$k" | ForEach-Object { "$($_.Length)`t$([IO.Path]::GetRelativePath("$PWD/got", $_.FullName))" } }
-          $root = 'got/LarpMoreBetter-gtx16-FULL/LarpMoreBetter-0.8.1'
-          Get-Content "$root/bin/BUILD.txt"
-          $n = 0
-          foreach ($line in Get-Content "$root/bin/SHA256SUMS.txt") { $sum, $name = $line -split '\s+', 2; if ((Get-FileHash "$root/$name").Hash.ToLower() -ne $sum) { throw "$name differs" }; $n++ }
-          Write-Host "$n match"
-          (Get-FileHash "$root/bin/larp.exe").Hash -eq (Get-FileHash got/LarpMoreBetter-gtx16-UPDATE/bin/larp.exe).Hash
-          & "$root/bin/larp.exe" --version; Write-Host "exit $LASTEXITCODE"
-          $p = Start-Process -FilePath (Resolve-Path "$root/larp-launcher.exe") -ArgumentList '--inventory' -WorkingDirectory (Resolve-Path $root) -PassThru -RedirectStandardOutput inv.txt -RedirectStandardError inv.err
-          if (-not $p.WaitForExit(60000)) { $p.Kill(); Write-Host 'inventory: no answer' } else { Write-Host "inventory exit $($p.ExitCode)" }
-          Get-Content inv.txt, inv.err | Select-Object -First 80
+        run: cargo nextest run --config-file ${{ runner.temp }}/nx.toml --locked -p larp --no-fail-fast --status-level all --final-status-level fail --failure-output final
